@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+task_python="${ROWVANE_ORACLE_PYTHON:-$task_root/.tools/python/bin/python}"
+if [[ "$task_python" != /* || ! -x "$task_python" ]]; then
+  echo 'Install requirements-oracle.txt in .tools/python or set an absolute ROWVANE_ORACLE_PYTHON.' >&2
+  exit 1
+fi
+cd "$task_root"
+"$task_python" -I -B -m unittest discover -s testkit -p test_oracle.py -v
+"$task_root/scripts/dev" cargo test --offline -p rowvane-core --test oracle_sequences

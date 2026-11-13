@@ -10,6 +10,16 @@ Rust 1.100.0 is pinned. In this checkout the toolchain lives in ignored `.tools/
 scripts/check
 ```
 
-This runs the workspace tests, formatting check and Clippy with warnings denied. The core library currently establishes exact typed values, schema validation, canonical request/row identity checked signed-multiset operations and a finite SQL allowlist/binder. It does not yet provide a query daemon, console or durability guarantee.
+This runs the workspace tests, formatting check and Clippy with warnings denied. The core library now maintains predicates, projections, exact SUM/COUNT and indexed inner joins through atomic keyed batches. It does not yet provide a query daemon, console or durability guarantee.
 
-The supplied blueprint is a preserved local design input. [Foundation decisions](docs/adr/0001-foundation.md), [dependency inventory](docs/dependencies.md) and the active packet plans describe the implementation boundary. Normal query execution will use owned operators; DuckDB will be an independent test oracle only.
+The test suite requires the independent Python oracle; missing setup fails explicitly. Create an isolated environment with Python 3.12 and install the pinned test dependency once:
+
+```sh
+python3 -m venv .tools/python
+.tools/python/bin/python -m pip install -r requirements-oracle.txt
+scripts/check-oracle
+```
+
+An existing environment can be selected with an absolute `ROWVANE_ORACLE_PYTHON`. The standard generated run uses 16 seeds and 64 batch steps per seed. Set `ROWVANE_ORACLE_SEEDS` and `ROWVANE_ORACLE_STEPS` for a larger deterministic run. Each accepted/rejected prefix checks an independent keyed base model and full DuckDB result bags. Synthetic failure replays are retained in ignored `target/oracle-failures/`.
+
+The supplied blueprint is a preserved local design input. [Foundation decisions](docs/adr/0001-foundation.md), [dependency inventory](docs/dependencies.md) and the active packet plans describe the implementation boundary. Normal query execution uses owned operators; DuckDB is an independent test oracle only.

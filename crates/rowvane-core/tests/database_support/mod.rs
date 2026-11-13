@@ -84,7 +84,10 @@ pub fn batch(operations: Vec<Mutation>) -> Batch {
     }
 }
 pub fn seed_demo(db: &mut Database) {
-    db.apply_batch(&batch(vec![
+    db.apply_batch(&batch(demo_operations())).unwrap();
+}
+pub fn demo_operations() -> Vec<Mutation> {
+    vec![
         insert(CUSTOMERS, vec![i(1), t("Retail")]),
         insert(CUSTOMERS, vec![i(2), t("Business")]),
         insert(CUSTOMERS, vec![i(3), t("Retail")]),
@@ -94,7 +97,6 @@ pub fn seed_demo(db: &mut Database) {
         insert(ORDERS, order(104, 3, Some(5000))),
         insert(ORDERS, order(105, 99, Some(7000))),
         insert(ORDERS, order(106, 2, None)),
-    ]))
-    .unwrap();
+    ]
 }
 pub const REVENUE: &str = "SELECT c.segment, SUM(o.amount_minor) AS total_minor, COUNT(*) AS order_count, COUNT(o.amount_minor) AS priced_count FROM orders o JOIN customers c ON o.customer_id=c.id GROUP BY c.segment";
