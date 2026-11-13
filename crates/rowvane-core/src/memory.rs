@@ -12,7 +12,9 @@ pub(crate) fn value(v: &Value) -> u64 {
     })
 }
 pub(crate) fn row(r: &Row) -> u64 {
-    (size_of::<Row>() as u64).saturating_add(r.iter().map(value).fold(0, u64::saturating_add))
+    (size_of::<Row>() as u64)
+        .saturating_add(r.iter().map(value).fold(0, u64::saturating_add))
+        .saturating_add((r.capacity().saturating_sub(r.len()) * size_of::<Value>()) as u64)
 }
 pub(crate) fn columns(c: &[Column]) -> u64 {
     c.iter()

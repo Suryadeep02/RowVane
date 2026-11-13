@@ -58,6 +58,7 @@ impl Database {
                 .ok_or_else(|| Error::new("UNKNOWN_TABLE", "mutation table not found"))?;
             let key = if let Some(row) = row {
                 table.schema.validate(row)?;
+                budget.reserve_bytes(crate::memory::value(&row[table.schema.primary_key()]))?;
                 row[table.schema.primary_key()].clone()
             } else {
                 let key = delete_key
@@ -72,34 +73,49 @@ impl Database {
                         "delete key type differs from primary key",
                     ));
                 }
+                budget.reserve_bytes(crate::memory::value(key))?;
                 key.clone()
             };
-            let images = overlay
-                .entry((table_id.clone(), key.clone()))
-                .or_insert_with(|| {
+            budget.reserve_bytes(
+                crate::memory::value(&key).saturating_add(table_id.len() as u64 + 80),
+            )?;
+            let images = match overlay.entry((table_id.clone(), key.clone())) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if let Some(before) = table.rows.get(&key) {
+                        budget.reserve_bytes(crate::memory::row(before).saturating_mul(2))?;
+                    }
                     let before = table.rows.get(&key).cloned();
-                    (before.clone(), before)
-                });
+                    entry.insert((before.clone(), before))
+                }
+            };
             if is_insert && images.1.is_some() {
                 return Err(Error::new(
                     "DUPLICATE_KEY",
                     "INSERT key already exists in transaction state",
                 ));
             }
+            if let Some(row) = row {
+                budget.reserve_bytes(crate::memory::row(row))?;
+            }
             images.1 = row.cloned();
         }
-        let mut changes = Vec::new();
+        budget.reserve_bytes((overlay.len() * std::mem::size_of::<NormalizedChange>()) as u64)?;
+        let mut changes = Vec::with_capacity(overlay.len());
         let mut deltas: BTreeMap<String, Delta> = BTreeMap::new();
         for ((table_id, key), (before, after)) in overlay {
             if before == after {
                 continue;
             }
+            budget.reserve_bytes(
+                (table_id.len() + std::mem::size_of::<NormalizedChange>() + 80) as u64,
+            )?;
             let delta = deltas.entry(table_id.clone()).or_default();
             if let Some(row) = &before {
-                budget.emit(delta, row.clone(), -1)?;
+                budget.emit_clone(delta, row, -1)?;
             }
             if let Some(row) = &after {
-                budget.emit(delta, row.clone(), 1)?;
+                budget.emit_clone(delta, row, 1)?;
             }
             changes.push(NormalizedChange {
                 table_id,
@@ -126,6 +142,11 @@ impl Database {
                 ));
             }
             if let Some(after) = &change.after {
+                budget.reserve_bytes(
+                    crate::memory::row(after)
+                        .saturating_add(crate::memory::value(&change.key))
+                        .saturating_add(80),
+                )?;
                 table.rows.insert(change.key.clone(), after.clone());
             } else {
                 table.rows.remove(&change.key);

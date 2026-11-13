@@ -56,6 +56,20 @@ impl Database {
         if self.tables.len() >= self.limits.max_tables {
             return Err(Error::new("CATALOG_LIMIT", "table limit exceeded"));
         }
+        let mut budget = self.catalog_budget()?;
+        budget.charge(schema.columns().len() as u64 * 2)?;
+        // Both the keyed table and binder catalog own independent schema/name/ID copies.
+        budget.reserve_bytes(
+            crate::memory::schema(&schema)
+                .saturating_mul(2)
+                .saturating_add(
+                    (4 * id.len()
+                        + 2 * name.as_str().len()
+                        + std::mem::size_of::<Table>()
+                        + std::mem::size_of::<CatalogTable>()
+                        + 128) as u64,
+                ),
+        )?;
         let commit = self.next_commit()?;
         let receipt = CatalogReceipt {
             id: id.into(),
@@ -110,7 +124,14 @@ impl Database {
         if self.views.len() >= self.limits.max_views {
             return Err(Error::new("CATALOG_LIMIT", "view limit exceeded"));
         }
+        let mut budget = self.catalog_budget()?;
+        budget.reserve_bytes(
+            (3 * id.len() + name.as_str().len() + sql.len() + std::mem::size_of::<View>() + 64)
+                as u64,
+        )?;
         let plan = sql::bind(sql, &self.catalog)?;
+        budget.charge((plan.outputs.len() + plan.group_by.len() + plan.inputs.len()) as u64)?;
+        budget.reserve_bytes(crate::memory::plan(&plan))?;
         for input in &plan.inputs {
             let table = self
                 .tables
@@ -128,10 +149,17 @@ impl Database {
             .iter()
             .any(|o| matches!(o, Output::Aggregate { .. }))
         {
+            budget.reserve_bytes(AggregateState::initial_estimated_bytes(&plan))?;
             Some(AggregateState::new(&plan)?)
         } else {
             None
         };
+        if aggregate.is_some() && plan.group_by.is_empty() {
+            let singleton = (std::mem::size_of::<Row>()
+                + plan.outputs.len() * std::mem::size_of::<Value>()
+                + 80) as u64;
+            budget.reserve_bytes(singleton.saturating_mul(2))?;
+        }
         let result = aggregate
             .as_ref()
             .map(|a| a.initial_result(&plan))
@@ -144,6 +172,7 @@ impl Database {
             ));
         }
         let indexes = if let Some(join) = &plan.join {
+            budget.reserve_bytes((2 * std::mem::size_of::<Arrangement>()) as u64)?;
             let left_width = plan.inputs[0].schema.columns().len();
             Some((
                 Arrangement::new(join.left, left_width)?,

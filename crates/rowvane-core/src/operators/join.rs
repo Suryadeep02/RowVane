@@ -49,7 +49,10 @@ impl Arrangement {
         budget.reserve_bytes(self.estimated_bytes())?;
         let mut next = self.clone();
         for (key, change) in by_key {
-            let old = self.buckets.get(&key).cloned().unwrap_or_default();
+            let empty = Relation::default();
+            let old = self.buckets.get(&key).unwrap_or(&empty);
+            budget.reserve_bytes(crate::memory::relation(old))?;
+            budget.reserve_delta(&change)?;
             let new = old.apply(&change)?;
             let mut count = 0_i128;
             for weight in new.rows().values() {
@@ -89,7 +92,8 @@ fn index_delta(
         budget.charge(1)?;
         let key = arrangement.key(row)?;
         if !key.is_null() {
-            budget.emit(result.entry(key.clone()).or_default(), row.clone(), *weight)?;
+            budget.reserve_bytes(crate::memory::value(key).saturating_add(80))?;
+            budget.emit_clone(result.entry(key.clone()).or_default(), row, *weight)?;
         }
     }
     Ok(result)
@@ -106,8 +110,14 @@ fn pair(
     let product = lw
         .checked_mul(rw)
         .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "join multiplicity product overflow"))?;
+    let bytes = left
+        .iter()
+        .chain(right)
+        .map(crate::memory::value)
+        .fold(std::mem::size_of::<Row>() as u64, u64::saturating_add);
+    budget.reserve_bytes(bytes.saturating_add(80))?;
     let row = left.iter().chain(right).cloned().collect();
-    budget.emit(output, row, product)
+    budget.emit_reserved(output, row, product)
 }
 
 pub fn join_delta(

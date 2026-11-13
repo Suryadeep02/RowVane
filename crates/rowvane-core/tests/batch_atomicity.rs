@@ -201,14 +201,18 @@ fn batch_and_work_limits_reject_without_advancing_the_root() {
     );
     assert_eq!(db.commit(), commit);
     let mut db = orders(Limits {
-        max_work: 1,
+        max_work: 7,
         ..Limits::default()
     });
     let commit = db.commit();
     assert_eq!(
-        db.apply_batch(&batch(vec![insert(ORDERS, order(1, 7, Some(1)))]))
-            .unwrap_err()
-            .code,
+        db.apply_batch(&batch(
+            (1..=3)
+                .map(|key| insert(ORDERS, order(key, 7, Some(1))))
+                .collect()
+        ))
+        .unwrap_err()
+        .code,
         "WORK_LIMIT"
     );
     assert_eq!(db.commit(), commit);
@@ -275,14 +279,18 @@ fn estimated_state_and_staging_memory_limits_leave_the_original_state_intact() {
     assert_eq!(db.commit(), commit);
     assert!(db.table_rows(ORDERS).unwrap().is_empty());
     let mut db = orders(Limits {
-        max_staged_bytes: 1,
+        max_staged_bytes: 3_000,
         ..Limits::default()
     });
     let commit = db.commit();
     assert_eq!(
-        db.apply_batch(&batch(vec![insert(ORDERS, order(1, 7, Some(1)))]))
-            .unwrap_err()
-            .code,
+        db.apply_batch(&batch(
+            (1..=5)
+                .map(|key| insert(ORDERS, order(key, 7, Some(1))))
+                .collect()
+        ))
+        .unwrap_err()
+        .code,
         "MEMORY_LIMIT"
     );
     assert_eq!(db.commit(), commit);

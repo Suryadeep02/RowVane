@@ -74,6 +74,26 @@ impl Group {
         }
         Ok(row)
     }
+    fn reserve_output(&self, key: &Row, plan: &Plan, budget: &mut WorkBudget) -> Result<()> {
+        let mut bytes = std::mem::size_of::<Row>() as u64;
+        for output in &plan.outputs {
+            bytes = bytes.saturating_add(match output {
+                Output::Column(index) => {
+                    let position = plan
+                        .group_by
+                        .iter()
+                        .position(|i| i == index)
+                        .ok_or_else(|| Error::new("INVALID_PLAN", "output is not a group key"))?;
+                    crate::memory::value(
+                        key.get(position)
+                            .ok_or_else(|| Error::new("INVALID_PLAN", "missing group key"))?,
+                    )
+                }
+                Output::Aggregate { .. } => std::mem::size_of::<Value>() as u64,
+            });
+        }
+        budget.reserve_bytes(bytes)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -83,6 +103,21 @@ pub struct AggregateState {
     outputs: Vec<Output>,
 }
 impl AggregateState {
+    pub(crate) fn initial_estimated_bytes(plan: &Plan) -> u64 {
+        let metadata = (std::mem::size_of::<Self>()
+            + plan.group_by.len() * std::mem::size_of::<usize>()
+            + plan.outputs.len() * std::mem::size_of::<Output>()) as u64;
+        if plan.group_by.is_empty() {
+            metadata.saturating_add(
+                (std::mem::size_of::<Row>()
+                    + std::mem::size_of::<Group>()
+                    + plan.outputs.len() * std::mem::size_of::<Cell>()
+                    + 64) as u64,
+            )
+        } else {
+            metadata
+        }
+    }
     pub(crate) fn estimated_bytes(&self) -> u64 {
         let metadata = (std::mem::size_of::<Self>()
             + self.group_by.len() * std::mem::size_of::<usize>()
@@ -164,22 +199,42 @@ impl AggregateState {
         let mut touched = BTreeMap::new();
         for (row, weight) in delta.iter() {
             budget.charge(1)?;
-            let key = plan
-                .group_by
-                .iter()
-                .map(|i| {
-                    row.get(*i)
-                        .cloned()
+            super::validate_input(row, plan, budget)?;
+            let key_bytes = plan.group_by.iter().try_fold(
+                std::mem::size_of::<Row>() as u64,
+                |bytes, index| {
+                    row.get(*index)
+                        .map(|v| bytes.saturating_add(crate::memory::value(v)))
                         .ok_or_else(|| Error::new("ROW_SHAPE", "group key missing"))
-                })
-                .collect::<Result<Row>>()?;
+                },
+            )?;
+            budget.reserve_bytes(key_bytes)?;
+            let mut key = Vec::with_capacity(plan.group_by.len());
+            for index in &plan.group_by {
+                key.push(
+                    row.get(*index)
+                        .ok_or_else(|| Error::new("ROW_SHAPE", "group key missing"))?
+                        .clone(),
+                );
+            }
             if !touched.contains_key(&key) {
+                budget.reserve_bytes(key_bytes.saturating_add(80))?;
+                if let Some(group) = self.groups.get(&key) {
+                    group.reserve_output(&key, plan, budget)?;
+                }
                 let old = self
                     .groups
                     .get(&key)
                     .map(|g| g.output(&key, plan))
                     .transpose()?;
                 touched.insert(key.clone(), old);
+            }
+            if !next.groups.contains_key(&key) {
+                budget.reserve_bytes(
+                    (std::mem::size_of::<Group>()
+                        + plan.outputs.len() * std::mem::size_of::<Cell>()
+                        + 64) as u64,
+                )?;
             }
             let group = next
                 .groups
@@ -232,6 +287,7 @@ impl AggregateState {
             let new = if group.rows == 0 && !plan.group_by.is_empty() {
                 None
             } else {
+                group.reserve_output(&key, plan, budget)?;
                 Some(group.output(&key, plan)?)
             };
             if new.is_none() {

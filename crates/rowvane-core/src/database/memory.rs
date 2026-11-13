@@ -1,14 +1,29 @@
 use super::*;
 
 impl Database {
+    pub(super) fn catalog_budget(&self) -> Result<crate::operators::WorkBudget> {
+        let mut budget = crate::operators::WorkBudget::new(&self.limits);
+        let rows = self
+            .tables
+            .values()
+            .map(|t| t.rows.len() as u64)
+            .chain(self.views.values().map(|v| v.result.rows().len() as u64))
+            .fold(1u64, u64::saturating_add);
+        budget.charge(rows)?;
+        budget.reserve_bytes(self.estimated_bytes())?;
+        Ok(budget)
+    }
     pub(super) fn estimated_bytes(&self) -> u64 {
         let mut bytes = std::mem::size_of::<Self>() as u64;
         for (id, table) in &self.tables {
             bytes = bytes
                 .saturating_add(crate::memory::schema(&table.schema))
                 .saturating_add(
-                    (id.len() + table.name.as_str().len() + std::mem::size_of::<Table>() + 64)
-                        as u64,
+                    (id.len()
+                        + table.receipt.id.len()
+                        + table.name.as_str().len()
+                        + std::mem::size_of::<Table>()
+                        + 64) as u64,
                 );
             for (key, row) in &table.rows {
                 bytes = bytes
@@ -20,12 +35,15 @@ impl Database {
         for (name, table) in &self.catalog.tables {
             bytes = bytes
                 .saturating_add(crate::memory::schema(&table.schema))
-                .saturating_add((name.as_str().len() + table.id.len() + 128) as u64);
+                .saturating_add(
+                    (name.as_str().len() + table.name.as_str().len() + table.id.len() + 128) as u64,
+                );
         }
         for (id, view) in &self.views {
             bytes = bytes
                 .saturating_add(
                     (id.len()
+                        + view.receipt.id.len()
                         + view.name.as_str().len()
                         + view.sql.capacity()
                         + std::mem::size_of::<View>()

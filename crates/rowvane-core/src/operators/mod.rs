@@ -8,6 +8,30 @@ use crate::{Error, Result, Row, bag::Delta, limits::Limits};
 pub use predicate::evaluate;
 pub use projection::{filter, project};
 
+fn validate_input(row: &Row, plan: &crate::sql::Plan, budget: &mut WorkBudget) -> Result<()> {
+    let width = plan
+        .inputs
+        .iter()
+        .try_fold(0usize, |width, input| {
+            width.checked_add(input.schema.columns().len())
+        })
+        .ok_or_else(|| Error::new("INVALID_PLAN", "input width overflow"))?;
+    if row.len() != width {
+        return Err(Error::new(
+            "ROW_SHAPE",
+            "operator row width differs from bound input",
+        ));
+    }
+    let mut offset = 0;
+    for input in &plan.inputs {
+        let end = offset + input.schema.columns().len();
+        budget.charge((end - offset) as u64)?;
+        input.schema.validate(&row[offset..end])?;
+        offset = end;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkBudget {
     pub(crate) limits: Limits,
@@ -54,8 +78,20 @@ impl WorkBudget {
         Ok(())
     }
     pub(crate) fn emit(&mut self, delta: &mut Delta, row: Row, weight: i128) -> Result<()> {
-        self.charge(1)?;
         self.reserve_bytes(crate::memory::row(&row).saturating_add(80))?;
+        self.emit_reserved(delta, row, weight)
+    }
+    pub(crate) fn emit_clone(&mut self, delta: &mut Delta, row: &Row, weight: i128) -> Result<()> {
+        self.reserve_bytes(crate::memory::row(row).saturating_add(80))?;
+        self.emit_reserved(delta, row.clone(), weight)
+    }
+    pub(crate) fn emit_reserved(
+        &mut self,
+        delta: &mut Delta,
+        row: Row,
+        weight: i128,
+    ) -> Result<()> {
+        self.charge(1)?;
         if weight != 0 && !delta.contains(&row) && delta.len() >= self.limits.max_delta_rows {
             return Err(Error::new(
                 "DELTA_LIMIT",
@@ -63,5 +99,11 @@ impl WorkBudget {
             ));
         }
         delta.add(row, weight)
+    }
+    pub(crate) fn reserve_delta(&mut self, delta: &Delta) -> Result<()> {
+        for (row, _) in delta.iter() {
+            self.reserve_bytes(crate::memory::row(row).saturating_add(80))?;
+        }
+        Ok(())
     }
 }
