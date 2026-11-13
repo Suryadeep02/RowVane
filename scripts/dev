@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export CARGO_HOME="$task_root/.tools/cargo"
+export RUSTUP_HOME="$task_root/.tools/rustup"
+export PATH="$CARGO_HOME/bin:$task_root/.tools/node/bin:$PATH"
+cd "$task_root"
+exec "$@"

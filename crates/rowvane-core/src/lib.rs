@@ -1,0 +1,10 @@
+//! Deterministic types and relational machinery for RowVane.
+
+pub mod error;
+pub mod schema;
+pub mod types;
+
+pub use error::{Error, Result};
+pub use schema::{Column, Identifier, Schema};
+pub use types::{DataType, Value};
+pub type Row = Vec<Value>;

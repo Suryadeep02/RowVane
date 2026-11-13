@@ -1,0 +1,14 @@
+.DS_Store
+/.tools/
+/.superpowers/
+/target/
+**/node_modules/
+/console/dist/
+/data/
+/output/
+*.log
+.env
+.env.*
+!.env.example
+/RowVane-Blueprint-v4.pdf
+/rowvane-planning-v4/
