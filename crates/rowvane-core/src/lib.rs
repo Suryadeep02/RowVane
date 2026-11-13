@@ -4,6 +4,7 @@ pub mod bag;
 pub mod canonical;
 pub mod database;
 pub mod error;
+pub mod journal;
 pub mod limits;
 mod memory;
 pub mod operators;
