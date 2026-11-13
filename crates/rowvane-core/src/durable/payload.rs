@@ -1,0 +1,146 @@
+use super::{DecimalU64, Id};
+use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::RecordKind};
+use serde::{Deserialize, Deserializer, Serialize};
+fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(deserializer)
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredColumn {
+    pub column_id: Id,
+    pub name: Identifier,
+    #[serde(rename = "type")]
+    pub data_type: DataType,
+    pub nullable: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableDefinition {
+    pub name: Identifier,
+    pub primary_key_column_id: Id,
+    pub columns: Vec<StoredColumn>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultColumn {
+    pub name: Identifier,
+    #[serde(rename = "type")]
+    pub data_type: DataType,
+    pub nullable: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewDefinition {
+    pub name: Identifier,
+    pub sql: String,
+    pub bound_table_ids: Vec<Id>,
+    pub output_schema: Vec<ResultColumn>,
+    pub plan_semantic_version: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CatalogDefinition {
+    Table(TableDefinition),
+    View(ViewDefinition),
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogOperation {
+    CreateTable,
+    RegisterView,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogPayload {
+    pub payload_version: String,
+    pub semantic_version: String,
+    pub operation: CatalogOperation,
+    pub catalog_id: Id,
+    pub definition: CatalogDefinition,
+    pub receipt: CommitReceipt,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitReceipt {
+    pub commit: DecimalU64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationDefinition {
+    pub label: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationReceipt {
+    pub registration_commit: DecimalU64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerPayload {
+    pub payload_version: String,
+    pub semantic_version: String,
+    pub producer_id: Id,
+    pub definition: RegistrationDefinition,
+    pub receipt: RegistrationReceipt,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    #[serde(deserialize_with = "required_option")]
+    pub expected_commit: Option<DecimalU64>,
+    pub operations: Vec<Mutation>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub table_id: Id,
+    pub key: Value,
+    #[serde(deserialize_with = "required_option")]
+    pub before: Option<Row>,
+    #[serde(deserialize_with = "required_option")]
+    pub after: Option<Row>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StableReceipt {
+    pub commit: DecimalU64,
+    pub operation_count: DecimalU64,
+    pub changed_key_count: DecimalU64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataPayload {
+    pub payload_version: String,
+    pub semantic_version: String,
+    pub producer_id: Id,
+    pub sequence: DecimalU64,
+    pub request: Request,
+    pub request_sha256: String,
+    pub changes: Vec<Change>,
+    pub receipt: StableReceipt,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Transition {
+    Catalog(CatalogPayload),
+    DataBatch(DataPayload),
+    ProducerRegistration(ProducerPayload),
+}
+impl Transition {
+    pub fn kind(&self) -> RecordKind {
+        match self {
+            Self::Catalog(_) => RecordKind::Catalog,
+            Self::DataBatch(_) => RecordKind::DataBatch,
+            Self::ProducerRegistration(_) => RecordKind::ProducerRegistration,
+        }
+    }
+    pub fn commit(&self) -> u64 {
+        match self {
+            Self::Catalog(p) => p.receipt.commit.get(),
+            Self::DataBatch(p) => p.receipt.commit.get(),
+            Self::ProducerRegistration(p) => p.receipt.registration_commit.get(),
+        }
+    }
+}

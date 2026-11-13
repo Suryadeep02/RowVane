@@ -3,6 +3,7 @@
 pub mod bag;
 pub mod canonical;
 pub mod database;
+pub mod durable;
 pub mod error;
 pub mod journal;
 pub mod limits;

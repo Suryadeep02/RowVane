@@ -1,0 +1,51 @@
+use super::{Request, Transition};
+use crate::{Error, Result, canonical, journal::Frame};
+use sha2::{Digest, Sha256};
+pub fn request_bytes(request: &Request) -> Result<Vec<u8>> {
+    let value = serde_json::to_value(request)
+        .map_err(|_| Error::new("INVALID_DURABLE_PAYLOAD", "invalid typed request"))?;
+    canonical::encode_journal(&value)
+}
+pub fn request_sha256(request: &Request) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(request_bytes(request)?)))
+}
+pub fn encode_transition(transition: &Transition) -> Result<Vec<u8>> {
+    transition.validate()?;
+    let value = serde_json::to_value(transition).map_err(|_| {
+        Error::new(
+            "INVALID_DURABLE_PAYLOAD",
+            "cannot encode durable transition",
+        )
+    })?;
+    canonical::encode_journal(&value)
+}
+pub fn decode_transition(frame: &Frame) -> Result<Transition> {
+    let text = std::str::from_utf8(&frame.payload)
+        .map_err(|_| Error::new("INVALID_DURABLE_PAYLOAD", "durable payload is not UTF-8"))?;
+    let value = canonical::parse_journal(text)?;
+    let transition: Transition = serde_json::from_value(value).map_err(|_| {
+        Error::new(
+            "INVALID_DURABLE_PAYLOAD",
+            "durable payload fields or types are invalid",
+        )
+    })?;
+    if transition.kind() != frame.kind {
+        return Err(Error::new(
+            "DURABLE_KIND_MISMATCH",
+            "header and payload kinds differ",
+        ));
+    }
+    if transition.commit() != frame.commit {
+        return Err(Error::new(
+            "DURABLE_COMMIT_MISMATCH",
+            "header and stable receipt commits differ",
+        ));
+    }
+    if encode_transition(&transition)? != frame.payload {
+        return Err(Error::new(
+            "NONCANONICAL_PAYLOAD",
+            "durable payload differs from its canonical v1 encoding",
+        ));
+    }
+    Ok(transition)
+}
