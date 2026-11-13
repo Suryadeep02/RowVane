@@ -4,6 +4,7 @@ pub mod bag;
 pub mod canonical;
 pub mod error;
 pub mod schema;
+pub mod sql;
 pub mod types;
 
 pub use error::{Error, Result};

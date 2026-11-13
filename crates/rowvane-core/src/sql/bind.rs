@@ -1,0 +1,562 @@
+use super::{
+    validate::{self, unsupported},
+    *,
+};
+use crate::{Column, DataType, Value};
+use sqlparser::{
+    ast::{self as a, Spanned},
+    dialect::GenericDialect,
+    parser::Parser,
+};
+use std::collections::BTreeSet;
+
+fn byte_offset(sql: &str, line: u64, column: u64) -> usize {
+    let mut start = 0;
+    for (index, text) in sql.split_inclusive('\n').enumerate() {
+        if index as u64 + 1 == line {
+            return start
+                + text
+                    .char_indices()
+                    .nth(column.saturating_sub(1) as usize)
+                    .map_or(text.len(), |(i, _)| i);
+        }
+        start += text.len();
+    }
+    sql.len()
+}
+fn attach(sql: &str, span: sqlparser::tokenizer::Span, err: Error) -> Error {
+    if err.details.is_some() || span.start.line == 0 || span.end.line == 0 {
+        return err;
+    }
+    err.at(
+        byte_offset(sql, span.start.line, span.start.column),
+        byte_offset(sql, span.end.line, span.end.column),
+    )
+}
+
+fn ident(i: &a::Ident) -> Result<Identifier> {
+    if i.quote_style.is_some_and(|c| c != '"') {
+        return Err(unsupported());
+    }
+    Identifier::new(&i.value, i.quote_style.is_some())
+}
+fn object(name: &a::ObjectName) -> Result<Identifier> {
+    let [a::ObjectNamePart::Identifier(i)] = name.0.as_slice() else {
+        return Err(unsupported());
+    };
+    ident(i)
+}
+fn source(factor: &a::TableFactor, catalog: &Catalog, offset: usize) -> Result<Input> {
+    let a::TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+    } = factor
+    else {
+        return Err(unsupported());
+    };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+        || sample.is_some()
+        || !index_hints.is_empty()
+    {
+        return Err(unsupported());
+    }
+    let name = object(name)?;
+    let table = catalog
+        .tables
+        .get(&name)
+        .ok_or_else(|| Error::new("UNKNOWN_TABLE", "table not found in this catalog"))?;
+    let qualifier = if let Some(a::TableAlias {
+        explicit: _,
+        name,
+        columns,
+        at,
+    }) = alias
+    {
+        if !columns.is_empty() || at.is_some() {
+            return Err(unsupported());
+        }
+        ident(name)?
+    } else {
+        name.clone()
+    };
+    Ok(Input {
+        id: table.id.clone(),
+        name,
+        qualifier,
+        schema: table.schema.clone(),
+        offset,
+    })
+}
+
+struct Binder<'a> {
+    inputs: Vec<Input>,
+    nodes: usize,
+    sql: &'a str,
+}
+impl Binder<'_> {
+    fn at(&self, expr: &a::Expr, err: Error) -> Error {
+        // sqlparser's function span omits delimiters. Highlight its name exactly.
+        let span = if let a::Expr::Function(f) = expr {
+            f.name.span()
+        } else {
+            expr.span()
+        };
+        attach(self.sql, span, err)
+    }
+    fn tick(&mut self, depth: usize) -> Result<()> {
+        self.nodes += 1;
+        if depth > 32 || self.nodes > 2_000 {
+            return Err(Error::new(
+                "LIMIT_EXCEEDED",
+                "SQL AST depth or node budget exceeded",
+            ));
+        }
+        Ok(())
+    }
+    fn column(&self, expr: &a::Expr) -> Result<(usize, Column)> {
+        self.resolve_column(expr).map_err(|err| self.at(expr, err))
+    }
+    fn resolve_column(&self, expr: &a::Expr) -> Result<(usize, Column)> {
+        let (qualifier, name) = match expr {
+            a::Expr::Identifier(name) => (None, ident(name)?),
+            a::Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                (Some(ident(&parts[0])?), ident(&parts[1])?)
+            }
+            _ => return Err(unsupported()),
+        };
+        let mut matches = Vec::new();
+        for input in &self.inputs {
+            if qualifier.as_ref().is_some_and(|q| q != &input.qualifier) {
+                continue;
+            }
+            for (i, col) in input.schema.columns().iter().enumerate() {
+                if col.name == name {
+                    matches.push((input.offset + i, col.clone()));
+                }
+            }
+        }
+        match matches.len() {
+            0 => Err(Error::new(
+                "UNKNOWN_COLUMN",
+                "column or qualifier not found",
+            )),
+            1 => Ok(matches.remove(0)),
+            _ => Err(Error::new(
+                "AMBIGUOUS_COLUMN",
+                "qualify the ambiguous column",
+            )),
+        }
+    }
+    fn infer(&self, expr: &a::Expr) -> Result<Option<DataType>> {
+        self.infer_scalar(expr).map_err(|err| self.at(expr, err))
+    }
+    fn infer_scalar(&self, expr: &a::Expr) -> Result<Option<DataType>> {
+        match expr {
+            a::Expr::Identifier(_) | a::Expr::CompoundIdentifier(_) => {
+                Ok(Some(self.column(expr)?.1.data_type))
+            }
+            a::Expr::Value(v) => match &v.value {
+                a::Value::Null => Ok(None),
+                a::Value::Boolean(_) => Ok(Some(DataType::Bool)),
+                a::Value::SingleQuotedString(_) => Ok(Some(DataType::Text)),
+                a::Value::Number(n, false) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                    Ok(Some(DataType::Int64))
+                }
+                _ => Err(unsupported()),
+            },
+            a::Expr::UnaryOp {
+                op: a::UnaryOperator::Minus,
+                expr,
+            } if matches!(expr.as_ref(),a::Expr::Value(v) if matches!(&v.value,a::Value::Number(n,false) if n.bytes().all(|b|b.is_ascii_digit()))) => {
+                Ok(Some(DataType::Int64))
+            }
+            a::Expr::Nested(expr) => self.infer(expr),
+            _ => Err(unsupported()),
+        }
+    }
+    fn scalar(&mut self, expr: &a::Expr, hint: Option<DataType>, depth: usize) -> Result<Expr> {
+        self.bind_scalar(expr, hint, depth)
+            .map_err(|err| self.at(expr, err))
+    }
+    fn bind_scalar(
+        &mut self,
+        expr: &a::Expr,
+        hint: Option<DataType>,
+        depth: usize,
+    ) -> Result<Expr> {
+        self.tick(depth)?;
+        let (kind, ty, nullable) = match expr {
+            a::Expr::Identifier(_) | a::Expr::CompoundIdentifier(_) => {
+                let (i, c) = self.column(expr)?;
+                (ExprKind::Column(i), c.data_type, c.nullable)
+            }
+            a::Expr::Nested(inner) => return self.scalar(inner, hint, depth + 1),
+            _ => {
+                self.infer(expr)?;
+                let value = match expr {
+                    a::Expr::Value(v) => match &v.value {
+                        a::Value::Number(n, false) => Value::parse_int64(n)?,
+                        a::Value::SingleQuotedString(s) => Value::Text(Some(s.clone())),
+                        a::Value::Boolean(v) => Value::Bool(Some(*v)),
+                        a::Value::Null => match hint.unwrap_or(DataType::Int64) {
+                            DataType::Int64 => Value::Int64(None),
+                            DataType::Text => Value::Text(None),
+                            DataType::Bool => Value::Bool(None),
+                            DataType::Int128 => Value::Int128(None),
+                        },
+                        _ => return Err(unsupported()),
+                    },
+                    a::Expr::UnaryOp {
+                        op: a::UnaryOperator::Minus,
+                        expr,
+                    } => {
+                        let a::Expr::Value(v) = expr.as_ref() else {
+                            return Err(unsupported());
+                        };
+                        let a::Value::Number(n, false) = &v.value else {
+                            return Err(unsupported());
+                        };
+                        Value::parse_int64(&format!("-{n}"))?
+                    }
+                    _ => return Err(unsupported()),
+                };
+                value.validate()?;
+                let ty = value.data_type();
+                let nullable = value.is_null();
+                (ExprKind::Literal(value), ty, nullable)
+            }
+        };
+        if hint.is_some_and(|h| h != ty) {
+            return Err(Error::new(
+                "TYPE_MISMATCH",
+                "comparison operands must have the same type",
+            ));
+        }
+        Ok(Expr {
+            kind,
+            data_type: ty,
+            nullable,
+        })
+    }
+    fn predicate(&mut self, expr: &a::Expr, depth: usize) -> Result<Expr> {
+        self.bind_predicate(expr, depth)
+            .map_err(|err| self.at(expr, err))
+    }
+    fn bind_predicate(&mut self, expr: &a::Expr, depth: usize) -> Result<Expr> {
+        self.tick(depth)?;
+        let (kind, nullable) = match expr {
+            a::Expr::Nested(e) => return self.predicate(e, depth + 1),
+            a::Expr::UnaryOp {
+                op: a::UnaryOperator::Not,
+                expr,
+            } => {
+                let e = self.predicate(expr, depth + 1)?;
+                let nullable = e.nullable;
+                (ExprKind::Not(Box::new(e)), nullable)
+            }
+            a::Expr::IsNull(e) | a::Expr::IsNotNull(e) => {
+                let inner = self.scalar(e, None, depth + 1)?;
+                (
+                    ExprKind::IsNull {
+                        expr: Box::new(inner),
+                        negated: matches!(expr, a::Expr::IsNotNull(_)),
+                    },
+                    false,
+                )
+            }
+            a::Expr::BinaryOp { left, op, right } => {
+                let op = match op {
+                    a::BinaryOperator::Eq => BinaryOp::Eq,
+                    a::BinaryOperator::NotEq => BinaryOp::Ne,
+                    a::BinaryOperator::Lt => BinaryOp::Lt,
+                    a::BinaryOperator::LtEq => BinaryOp::Le,
+                    a::BinaryOperator::Gt => BinaryOp::Gt,
+                    a::BinaryOperator::GtEq => BinaryOp::Ge,
+                    a::BinaryOperator::And => BinaryOp::And,
+                    a::BinaryOperator::Or => BinaryOp::Or,
+                    _ => return Err(unsupported()),
+                };
+                let (left, right) = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    (
+                        self.predicate(left, depth + 1)?,
+                        self.predicate(right, depth + 1)?,
+                    )
+                } else {
+                    let lt = self.infer(left)?;
+                    let rt = self.infer(right)?;
+                    let ty = lt.or(rt).unwrap_or(DataType::Int64);
+                    if lt.zip(rt).is_some_and(|(l, r)| l != r) {
+                        return Err(Error::new(
+                            "TYPE_MISMATCH",
+                            "comparison operand types differ",
+                        ));
+                    }
+                    if ty == DataType::Bool && !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                        return Err(Error::new(
+                            "TYPE_MISMATCH",
+                            "BOOLEAN ordering is unsupported",
+                        ));
+                    }
+                    (
+                        self.scalar(left, Some(ty), depth + 1)?,
+                        self.scalar(right, Some(ty), depth + 1)?,
+                    )
+                };
+                let nullable = left.nullable || right.nullable;
+                (
+                    ExprKind::Binary {
+                        op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                    nullable,
+                )
+            }
+            _ => return Err(unsupported()),
+        };
+        Ok(Expr {
+            kind,
+            data_type: DataType::Bool,
+            nullable,
+        })
+    }
+    fn aggregate(&mut self, function: &a::Function) -> Result<Output> {
+        let a::Function {
+            name,
+            uses_odbc_syntax,
+            parameters,
+            args,
+            within_group,
+            filter,
+            null_treatment,
+            over,
+        } = function;
+        if *uses_odbc_syntax
+            || !matches!(parameters, a::FunctionArguments::None)
+            || !within_group.is_empty()
+            || filter.is_some()
+            || null_treatment.is_some()
+            || over.is_some()
+        {
+            return Err(unsupported());
+        }
+        let name = object(name)?;
+        let kind = match name.as_str() {
+            "sum" => AggregateKind::Sum,
+            "count" => AggregateKind::Count,
+            _ => return Err(unsupported()),
+        };
+        let a::FunctionArguments::List(a::FunctionArgumentList {
+            duplicate_treatment,
+            args,
+            clauses,
+        }) = args
+        else {
+            return Err(unsupported());
+        };
+        if duplicate_treatment.is_some() || !clauses.is_empty() {
+            return Err(unsupported());
+        }
+        let [a::FunctionArg::Unnamed(arg)] = args.as_slice() else {
+            return Err(unsupported());
+        };
+        let column = match arg {
+            a::FunctionArgExpr::Wildcard if kind == AggregateKind::Count => None,
+            a::FunctionArgExpr::Expr(expr) => {
+                self.tick(1)?;
+                let (index, col) = self.column(expr)?;
+                if kind == AggregateKind::Sum && col.data_type != DataType::Int64 {
+                    return Err(Error::new("TYPE_MISMATCH", "SUM requires INT64"));
+                }
+                Some(index)
+            }
+            _ => return Err(unsupported()),
+        };
+        Ok(Output::Aggregate { kind, column })
+    }
+}
+
+pub fn bind(sql: &str, catalog: &Catalog) -> Result<Plan> {
+    if sql.len() > 32 * 1024 {
+        return Err(Error::new("LIMIT_EXCEEDED", "SQL exceeds 32 KiB"));
+    }
+    let mut statements = Parser::new(&GenericDialect {})
+        .with_recursion_limit(32)
+        .try_with_sql(sql)
+        .and_then(|mut p| p.parse_statements())
+        .map_err(|e| Error::new("SQL_PARSE", e.to_string()))?;
+    if statements.len() != 1 {
+        return Err(unsupported());
+    }
+    let a::Statement::Query(query) = statements.remove(0) else {
+        return Err(unsupported());
+    };
+    bind_query(sql, catalog, &query).map_err(|err| attach(sql, query.span(), err))
+}
+
+fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
+    let select = validate::select(query)?;
+    let [table] = select.from.as_slice() else {
+        return Err(unsupported());
+    };
+    if table.joins.len() > 1 {
+        return Err(unsupported());
+    }
+    let mut inputs = vec![source(&table.relation, catalog, 0)?];
+    if let Some(join) = table.joins.first() {
+        if join.global {
+            return Err(unsupported());
+        }
+        let right = source(&join.relation, catalog, inputs[0].schema.columns().len())?;
+        if inputs[0].id == right.id {
+            return Err(unsupported());
+        }
+        if inputs[0].qualifier == right.qualifier {
+            return Err(Error::new(
+                "DUPLICATE_ALIAS",
+                "input qualifiers must be distinct",
+            ));
+        }
+        inputs.push(right);
+    }
+    let mut b = Binder {
+        inputs,
+        nodes: 0,
+        sql,
+    };
+    let join = if let Some(join) = table.joins.first() {
+        let (a::JoinOperator::Join(a::JoinConstraint::On(on))
+        | a::JoinOperator::Inner(a::JoinConstraint::On(on))) = &join.join_operator
+        else {
+            return Err(unsupported());
+        };
+        let a::Expr::BinaryOp {
+            left,
+            op: a::BinaryOperator::Eq,
+            right,
+        } = on
+        else {
+            return Err(unsupported());
+        };
+        b.tick(1)?;
+        let (l, lc) = b.column(left)?;
+        let (r, rc) = b.column(right)?;
+        let cut = b.inputs[1].offset;
+        if (l < cut) == (r < cut) {
+            return Err(unsupported());
+        }
+        if lc.data_type != rc.data_type {
+            return Err(Error::new("TYPE_MISMATCH", "join key types differ"));
+        }
+        Some(if l < cut {
+            Join { left: l, right: r }
+        } else {
+            Join { left: r, right: l }
+        })
+    } else {
+        None
+    };
+    let predicate = select
+        .selection
+        .as_ref()
+        .map(|e| b.predicate(e, 0))
+        .transpose()?;
+    let a::GroupByExpr::Expressions(groups, modifiers) = &select.group_by else {
+        return Err(unsupported());
+    };
+    if !modifiers.is_empty() {
+        return Err(unsupported());
+    }
+    let mut group_by = Vec::new();
+    for group in groups {
+        b.tick(0)?;
+        let index = b.column(group)?.0;
+        if !group_by.contains(&index) {
+            group_by.push(index);
+        }
+    }
+    let mut outputs = Vec::new();
+    let mut output_schema = Vec::new();
+    let mut names = BTreeSet::new();
+    for item in &select.projection {
+        b.tick(0)?;
+        let (expr, alias) = match item {
+            a::SelectItem::UnnamedExpr(expr) => (expr, None),
+            a::SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident(alias)?)),
+            _ => return Err(unsupported()),
+        };
+        let (output, col) = if let a::Expr::Function(f) = expr {
+            let name = alias.ok_or_else(|| {
+                Error::new(
+                    "AGGREGATE_ALIAS_REQUIRED",
+                    "aggregate needs a unique output alias",
+                )
+            })?;
+            let output = b.aggregate(f).map_err(|err| b.at(expr, err))?;
+            let nullable = matches!(
+                output,
+                Output::Aggregate {
+                    kind: AggregateKind::Sum,
+                    ..
+                }
+            );
+            (
+                output,
+                Column {
+                    name,
+                    data_type: DataType::Int128,
+                    nullable,
+                },
+            )
+        } else {
+            let (index, mut col) = b.column(expr)?;
+            if let Some(alias) = alias {
+                col.name = alias;
+            }
+            (Output::Column(index), col)
+        };
+        if !names.insert(col.name.clone()) {
+            return Err(Error::new(
+                "DUPLICATE_OUTPUT",
+                "output names must be unique",
+            ));
+        }
+        outputs.push(output);
+        output_schema.push(col);
+    }
+    let has_aggregate = outputs
+        .iter()
+        .any(|o| matches!(o, Output::Aggregate { .. }));
+    if (!group_by.is_empty() && !has_aggregate)
+        || (has_aggregate
+            && outputs
+                .iter()
+                .any(|o| matches!(o,Output::Column(i) if !group_by.contains(i))))
+    {
+        return Err(Error::new(
+            "INVALID_GROUPING",
+            "nonaggregate outputs must be grouped and GROUP BY needs an aggregate",
+        ));
+    }
+    Ok(Plan {
+        inputs: b.inputs,
+        join,
+        predicate,
+        group_by,
+        outputs,
+        output_schema,
+    })
+}

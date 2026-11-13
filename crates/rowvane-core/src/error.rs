@@ -8,6 +8,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Error {
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<SourceSpan>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSpan {
+    pub start: usize,
+    pub end: usize,
 }
 
 impl Error {
@@ -15,7 +24,12 @@ impl Error {
         Self {
             code: code.into(),
             message: message.into(),
+            details: None,
         }
+    }
+    pub fn at(mut self, start: usize, end: usize) -> Self {
+        self.details = Some(SourceSpan { start, end });
+        self
     }
 }
 
