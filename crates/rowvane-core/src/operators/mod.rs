@@ -1,4 +1,6 @@
+mod aggregate;
 mod predicate;
+pub use aggregate::AggregateState;
 mod projection;
 use crate::{Error, Result, Row, bag::Delta, limits::Limits};
 pub use predicate::evaluate;
