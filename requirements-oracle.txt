@@ -1,0 +1,2 @@
+# Development-only independent SQL oracle; never imported by the engine.
+duckdb==2.0.0

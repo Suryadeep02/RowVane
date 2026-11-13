@@ -4,9 +4,10 @@ use super::{
 };
 use crate::{Column, DataType, Value};
 use sqlparser::{
-    ast::{self as a, Spanned},
+    ast::{self as a},
     dialect::GenericDialect,
-    parser::Parser,
+    parser::{Parser, ParserOptions},
+    tokenizer::{Span, Token, Tokenizer},
 };
 use std::collections::BTreeSet;
 
@@ -108,11 +109,22 @@ struct Binder<'a> {
 }
 impl Binder<'_> {
     fn at(&self, expr: &a::Expr, err: Error) -> Error {
-        // sqlparser's function span omits delimiters. Highlight its name exactly.
-        let span = if let a::Expr::Function(f) = expr {
-            f.name.span()
-        } else {
-            expr.span()
+        if err.details.is_some() {
+            return err;
+        }
+        // Never recursively traverse a rejected AST for diagnostics. Even a
+        // parser-valid tree can exceed our depth budget and the thread stack.
+        let span = match expr {
+            a::Expr::Identifier(i) => i.span,
+            a::Expr::CompoundIdentifier(parts) => {
+                parts.iter().fold(Span::empty(), |s, i| s.union(&i.span))
+            }
+            a::Expr::Value(v) => v.span,
+            a::Expr::Function(f) => match f.name.0.as_slice() {
+                [a::ObjectNamePart::Identifier(i)] => i.span,
+                _ => return err,
+            },
+            _ => return err,
         };
         attach(self.sql, span, err)
     }
@@ -295,6 +307,9 @@ impl Binder<'_> {
                         self.predicate(right, depth + 1)?,
                     )
                 } else {
+                    if !column_operand(left) && !column_operand(right) {
+                        return Err(unsupported());
+                    }
                     let lt = self.infer(left)?;
                     let rt = self.infer(right)?;
                     let ty = lt.or(rt).unwrap_or(DataType::Int64);
@@ -393,10 +408,27 @@ pub fn bind(sql: &str, catalog: &Catalog) -> Result<Plan> {
     if sql.len() > 32 * 1024 {
         return Err(Error::new("LIMIT_EXCEEDED", "SQL exceeds 32 KiB"));
     }
+    let tokens = Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize_with_location()
+        .map_err(|e| Error::new("SQL_PARSE", e.to_string()))?;
+    let mut after_comma = false;
+    for t in &tokens {
+        if matches!(t.token, Token::Whitespace(_)) {
+            continue;
+        }
+        if matches!(t.token, Token::DoubleEq)
+            || (after_comma
+                && matches!(&t.token,Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("FROM")))
+        {
+            return Err(unsupported());
+        }
+        after_comma = matches!(t.token, Token::Comma);
+    }
     let mut statements = Parser::new(&GenericDialect {})
         .with_recursion_limit(32)
-        .try_with_sql(sql)
-        .and_then(|mut p| p.parse_statements())
+        .with_options(ParserOptions::new().with_trailing_commas(false))
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
         .map_err(|e| Error::new("SQL_PARSE", e.to_string()))?;
     if statements.len() != 1 {
         return Err(unsupported());
@@ -404,11 +436,31 @@ pub fn bind(sql: &str, catalog: &Catalog) -> Result<Plan> {
     let a::Statement::Query(query) = statements.remove(0) else {
         return Err(unsupported());
     };
-    bind_query(sql, catalog, &query).map_err(|err| attach(sql, query.span(), err))
+    bind_query(sql, catalog, &query).map_err(|err| {
+        if err.details.is_some() {
+            err
+        } else {
+            err.at(0, sql.len())
+        }
+    })
+}
+
+fn column_operand(mut expr: &a::Expr) -> bool {
+    for _ in 0..=32 {
+        match expr {
+            a::Expr::Nested(e) => expr = e,
+            a::Expr::Identifier(_) | a::Expr::CompoundIdentifier(_) => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
     let select = validate::select(query)?;
+    if select.projection.is_empty() {
+        return Err(unsupported());
+    }
     let [table] = select.from.as_slice() else {
         return Err(unsupported());
     };

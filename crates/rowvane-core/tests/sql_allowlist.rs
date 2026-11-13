@@ -106,3 +106,67 @@ fn rejects_sql_length_and_deep_or_excessive_expression_work() {
         "LIMIT_EXCEEDED"
     );
 }
+
+#[test]
+fn empty_projection_and_literal_only_comparisons_are_not_stage_a_sql() {
+    let c = common::catalog();
+    for sql in [
+        "SELECT FROM orders",
+        "SELECT id FROM orders WHERE 1=2",
+        "SELECT id FROM orders WHERE TRUE=FALSE",
+        "SELECT id FROM orders WHERE NULL=NULL",
+        "SELECT id FROM orders WHERE (1)=(2)",
+    ] {
+        assert_eq!(bind(sql, &c).unwrap_err().code, "UNSUPPORTED_SQL", "{sql}");
+    }
+    assert!(bind("SELECT id FROM orders WHERE (1)=(id)", &c).is_ok());
+}
+
+#[test]
+fn parser_normalized_unlisted_operator_and_trailing_projection_comma_reject() {
+    let c = common::catalog();
+    for sql in [
+        "SELECT id FROM orders WHERE id==1",
+        "SELECT id, FROM orders",
+    ] {
+        assert!(bind(sql, &c).is_err(), "accepted {sql}");
+    }
+}
+
+#[test]
+fn rejected_deep_ast_diagnostics_do_not_abort_a_process() {
+    const FLAG: &str = "ROWVANE_DEEP_AST_TEST_TERMS";
+    if let Ok(terms) = std::env::var(FLAG) {
+        let terms: usize = terms.parse().unwrap();
+        std::thread::spawn(move || {
+            let sql = format!(
+                "SELECT id FROM orders WHERE {}",
+                vec!["id=1"; terms].join(" OR ")
+            );
+            assert_eq!(
+                bind(&sql, &common::catalog()).unwrap_err().code,
+                "LIMIT_EXCEEDED"
+            );
+        })
+        .join()
+        .unwrap();
+        return;
+    }
+    for terms in [500, 2_000] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rejected_deep_ast_diagnostics_do_not_abort_a_process",
+                "--nocapture",
+            ])
+            .env(FLAG, terms.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{terms} terms: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
