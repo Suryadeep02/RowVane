@@ -1,0 +1,96 @@
+use super::{Frame, FrameContext, encode_frame, frame::header_total};
+use crate::{Error, Result};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+pub trait JournalIo: Read + Write + Seek {
+    fn sync_all(&mut self) -> io::Result<()>;
+    fn set_len(&mut self, length: u64) -> io::Result<()>;
+}
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum WriterStatus {
+    Ready,
+    Faulted,
+    Exhausted,
+}
+pub struct JournalWriter<T: JournalIo> {
+    io: T,
+    context: FrameContext,
+    next_commit: Option<u64>,
+    max_payload: usize,
+    position: u64,
+    faulted: bool,
+}
+impl<T: JournalIo> JournalWriter<T> {
+    /// Open only after the owner has verified/repaired the existing complete
+    /// prefix and synchronized it. `context` names that prefix's next record.
+    pub fn new(mut io: T, context: FrameContext, max_payload: usize) -> Result<Self> {
+        header_total(&[], context)?;
+        let position = io
+            .seek(SeekFrom::End(0))
+            .map_err(|_| Error::new("STORAGE_IO", "cannot locate journal append position"))?;
+        Ok(Self {
+            io,
+            context,
+            next_commit: Some(context.next_commit),
+            max_payload,
+            position,
+            faulted: false,
+        })
+    }
+    /// A successful return establishes synchronized bytes only. The owning
+    /// coordinator must still publish its prepared state before acknowledging.
+    pub fn append_sync(&mut self, frame: &Frame) -> Result<()> {
+        if self.faulted {
+            return Err(Error::new(
+                "WRITER_FAULTED",
+                "recovery is required before further writes",
+            ));
+        }
+        let next = self
+            .next_commit
+            .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "commit counter exhausted"))?;
+        let bytes = encode_frame(frame, self.max_payload)?;
+        header_total(
+            &bytes[..72],
+            FrameContext {
+                next_commit: next,
+                ..self.context
+            },
+        )?;
+        let position = self
+            .position
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "journal byte counter exhausted"))?;
+        // Once append starts even an error from its first syscall is uncertain.
+        // Keep the writer faulted; never infer rollback from write/sync failure.
+        if self
+            .io
+            .write_all(&bytes)
+            .and_then(|_| self.io.sync_all())
+            .is_err()
+        {
+            self.faulted = true;
+            return Err(Error::new(
+                "OUTCOME_UNKNOWN",
+                "journal append or synchronization failed; recover and resolve the same request identity",
+            ));
+        }
+        self.position = position;
+        self.next_commit = next.checked_add(1);
+        Ok(())
+    }
+    pub fn status(&self) -> WriterStatus {
+        if self.faulted {
+            WriterStatus::Faulted
+        } else if self.next_commit.is_none() {
+            WriterStatus::Exhausted
+        } else {
+            WriterStatus::Ready
+        }
+    }
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+    pub fn into_inner(self) -> T {
+        self.io
+    }
+}
