@@ -1,4 +1,6 @@
 mod aggregate;
+mod join;
+pub use join::{Arrangement, join_delta};
 mod predicate;
 pub use aggregate::AggregateState;
 mod projection;

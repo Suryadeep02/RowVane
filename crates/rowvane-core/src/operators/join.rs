@@ -1,0 +1,155 @@
+use super::WorkBudget;
+use crate::{
+    Error, Result, Row, Value,
+    bag::{Delta, Relation},
+    sql::Join,
+};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Arrangement {
+    key_column: usize,
+    width: usize,
+    buckets: BTreeMap<Value, Relation>,
+}
+impl Arrangement {
+    pub fn new(key_column: usize, width: usize) -> Result<Self> {
+        if key_column >= width {
+            return Err(Error::new("INVALID_PLAN", "join key outside row schema"));
+        }
+        Ok(Self {
+            key_column,
+            width,
+            buckets: BTreeMap::new(),
+        })
+    }
+    fn key<'a>(&self, row: &'a Row) -> Result<&'a Value> {
+        if row.len() != self.width {
+            return Err(Error::new(
+                "ROW_SHAPE",
+                "join row width differs from bound schema",
+            ));
+        }
+        Ok(&row[self.key_column])
+    }
+    pub fn apply(&self, delta: &Delta, budget: &mut WorkBudget) -> Result<Self> {
+        let by_key = index_delta(self, delta, budget)?;
+        let cloned_rows: usize = self.buckets.values().map(|r| r.rows().len()).sum();
+        budget.charge(cloned_rows as u64)?;
+        let mut next = self.clone();
+        for (key, change) in by_key {
+            let old = self.buckets.get(&key).cloned().unwrap_or_default();
+            let new = old.apply(&change)?;
+            let mut count = 0_i128;
+            for weight in new.rows().values() {
+                count = count
+                    .checked_add(*weight)
+                    .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "join bucket count overflow"))?;
+            }
+            if count > budget.limits.max_join_bucket as i128 {
+                return Err(Error::new(
+                    "JOIN_BUCKET_LIMIT",
+                    "candidate join bucket exceeds limit",
+                ));
+            }
+            if new.rows().is_empty() {
+                next.buckets.remove(&key);
+            } else {
+                next.buckets.insert(key, new);
+            }
+        }
+        Ok(next)
+    }
+    pub fn bucket(&self, key: &Value) -> Option<&Relation> {
+        self.buckets.get(key)
+    }
+}
+
+fn index_delta(
+    arrangement: &Arrangement,
+    delta: &Delta,
+    budget: &mut WorkBudget,
+) -> Result<BTreeMap<Value, Delta>> {
+    if delta.len() > budget.limits.max_delta_rows {
+        return Err(Error::new("DELTA_LIMIT", "input delta exceeds row budget"));
+    }
+    let mut result: BTreeMap<Value, Delta> = BTreeMap::new();
+    for (row, weight) in delta.iter() {
+        budget.charge(1)?;
+        let key = arrangement.key(row)?;
+        if !key.is_null() {
+            budget.emit(result.entry(key.clone()).or_default(), row.clone(), *weight)?;
+        }
+    }
+    Ok(result)
+}
+
+fn pair(
+    left: &Row,
+    right: &Row,
+    lw: i128,
+    rw: i128,
+    output: &mut Delta,
+    budget: &mut WorkBudget,
+) -> Result<()> {
+    let product = lw
+        .checked_mul(rw)
+        .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "join multiplicity product overflow"))?;
+    let row = left.iter().chain(right).cloned().collect();
+    budget.emit(output, row, product)
+}
+
+pub fn join_delta(
+    left: &Arrangement,
+    right: &Arrangement,
+    d_left: &Delta,
+    d_right: &Delta,
+    join: &Join,
+    budget: &mut WorkBudget,
+) -> Result<Delta> {
+    if join.left != left.key_column || left.width.checked_add(right.key_column) != Some(join.right)
+    {
+        return Err(Error::new(
+            "INVALID_PLAN",
+            "join keys and arrangements differ",
+        ));
+    }
+    if d_left.len() > budget.limits.max_delta_rows {
+        return Err(Error::new("DELTA_LIMIT", "input delta exceeds row budget"));
+    }
+    let d_right_index = index_delta(right, d_right, budget)?;
+    let mut output = Delta::default();
+    // dL join R, probing only the immutable old right index.
+    for (l, lw) in d_left.iter() {
+        budget.charge(1)?;
+        let key = left.key(l)?;
+        if key.is_null() {
+            continue;
+        }
+        if let Some(bucket) = right.buckets.get(key) {
+            for (r, rw) in bucket.rows() {
+                pair(l, r, *lw, *rw, &mut output, budget)?;
+            }
+        }
+        // dL join dR, with signed weights in the small delta index.
+        if let Some(bucket) = d_right_index.get(key) {
+            for (r, rw) in bucket.iter() {
+                pair(l, r, *lw, *rw, &mut output, budget)?;
+            }
+        }
+    }
+    // L join dR, probing only the immutable old left index.
+    for (r, rw) in d_right.iter() {
+        budget.charge(1)?;
+        let key = right.key(r)?;
+        if key.is_null() {
+            continue;
+        }
+        if let Some(bucket) = left.buckets.get(key) {
+            for (l, lw) in bucket.rows() {
+                pair(l, r, *lw, *rw, &mut output, budget)?;
+            }
+        }
+    }
+    Ok(output)
+}
