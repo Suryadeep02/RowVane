@@ -1,5 +1,6 @@
 //! Deterministic types and relational machinery for RowVane.
 
+pub mod canonical;
 pub mod error;
 pub mod schema;
 pub mod types;

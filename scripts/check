@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+"$task_root/scripts/dev" cargo test --offline --workspace
+"$task_root/scripts/dev" cargo fmt --all -- --check
+"$task_root/scripts/dev" cargo clippy --offline --workspace --all-targets -- -D warnings
