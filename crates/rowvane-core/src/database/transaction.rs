@@ -1,0 +1,197 @@
+use super::*;
+use crate::{bag::Delta, operators::WorkBudget};
+use std::io::{self, Write};
+
+struct RequestBytes(usize);
+impl Write for RequestBytes {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let next = self
+            .0
+            .checked_add(b.len())
+            .ok_or_else(|| io::Error::other("request size overflow"))?;
+        if next > 1_048_576 {
+            return Err(io::Error::other("request exceeds 1 MiB"));
+        }
+        self.0 = next;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Database {
+    pub fn prepare(&self, batch: &Batch) -> Result<PreparedBatch> {
+        if batch.expected_commit.is_some_and(|n| n != self.commit) {
+            return Err(Error::new(
+                "CONFLICT",
+                "expected commit differs from published root",
+            ));
+        }
+        if batch.operations.len() > self.limits.max_batch_ops {
+            return Err(Error::new("BATCH_LIMIT", "batch operation limit exceeded"));
+        }
+        serde_json::to_writer(&mut RequestBytes(0), &batch.operations).map_err(|e| {
+            Error::new(
+                if e.is_io() {
+                    "REQUEST_LIMIT"
+                } else {
+                    "INVALID_VALUE"
+                },
+                e.to_string(),
+            )
+        })?;
+        let mut budget = WorkBudget::new(&self.limits);
+        budget.charge(batch.operations.len() as u64)?;
+        type Images = (Option<Row>, Option<Row>);
+        let mut overlay: BTreeMap<(String, Value), Images> = BTreeMap::new();
+        for operation in &batch.operations {
+            budget.charge(1)?;
+            let (table_id, row, delete_key, is_insert) = match operation {
+                Mutation::Insert { table_id, row } => (table_id, Some(row), None, true),
+                Mutation::Upsert { table_id, row } => (table_id, Some(row), None, false),
+                Mutation::Delete { table_id, key } => (table_id, None, Some(key), false),
+            };
+            let table = self
+                .tables
+                .get(table_id)
+                .ok_or_else(|| Error::new("UNKNOWN_TABLE", "mutation table not found"))?;
+            let key = if let Some(row) = row {
+                table.schema.validate(row)?;
+                row[table.schema.primary_key()].clone()
+            } else {
+                let key = delete_key
+                    .ok_or_else(|| Error::new("INVALID_MUTATION", "delete key missing"))?;
+                key.validate()?;
+                if key.is_null() {
+                    return Err(Error::new("NULL_VIOLATION", "primary key cannot be NULL"));
+                }
+                if key.data_type() != table.schema.columns()[table.schema.primary_key()].data_type {
+                    return Err(Error::new(
+                        "TYPE_MISMATCH",
+                        "delete key type differs from primary key",
+                    ));
+                }
+                key.clone()
+            };
+            let images = overlay
+                .entry((table_id.clone(), key.clone()))
+                .or_insert_with(|| {
+                    let before = table.rows.get(&key).cloned();
+                    (before.clone(), before)
+                });
+            if is_insert && images.1.is_some() {
+                return Err(Error::new(
+                    "DUPLICATE_KEY",
+                    "INSERT key already exists in transaction state",
+                ));
+            }
+            images.1 = row.cloned();
+        }
+        let mut changes = Vec::new();
+        let mut deltas: BTreeMap<String, Delta> = BTreeMap::new();
+        for ((table_id, key), (before, after)) in overlay {
+            if before == after {
+                continue;
+            }
+            let delta = deltas.entry(table_id.clone()).or_default();
+            if let Some(row) = &before {
+                budget.emit(delta, row.clone(), -1)?;
+            }
+            if let Some(row) = &after {
+                budget.emit(delta, row.clone(), 1)?;
+            }
+            changes.push(NormalizedChange {
+                table_id,
+                key,
+                before,
+                after,
+            });
+        }
+        let staged_base_rows_copied: usize = self.tables.values().map(|t| t.rows.len()).sum();
+        let mut staged_result_rows_copied: usize =
+            self.views.values().map(|v| v.result.rows().len()).sum();
+        budget.charge((staged_base_rows_copied + staged_result_rows_copied) as u64)?;
+        budget.reserve_bytes(self.estimated_bytes())?;
+        let mut next = self.clone();
+        for change in &changes {
+            let table = next
+                .tables
+                .get_mut(&change.table_id)
+                .ok_or_else(|| Error::new("INVARIANT_VIOLATION", "normalized table missing"))?;
+            if table.rows.get(&change.key) != change.before.as_ref() {
+                return Err(Error::new(
+                    "INVARIANT_VIOLATION",
+                    "normalized before-image mismatch",
+                ));
+            }
+            if let Some(after) = &change.after {
+                table.rows.insert(change.key.clone(), after.clone());
+            } else {
+                table.rows.remove(&change.key);
+            }
+        }
+        let mut total = 0_usize;
+        for table in next.tables.values() {
+            if table.rows.len() > self.limits.max_rows_per_table {
+                return Err(Error::new(
+                    "ROW_LIMIT",
+                    "candidate table row limit exceeded",
+                ));
+            }
+            total = total
+                .checked_add(table.rows.len())
+                .ok_or_else(|| Error::new("ROW_LIMIT", "total row counter overflow"))?;
+        }
+        if total > self.limits.max_total_rows {
+            return Err(Error::new(
+                "ROW_LIMIT",
+                "candidate total row limit exceeded",
+            ));
+        }
+        for view in next.views.values_mut() {
+            if view
+                .plan
+                .inputs
+                .iter()
+                .any(|input| deltas.contains_key(&input.id))
+            {
+                staged_result_rows_copied += view.result.rows().len();
+                view.maintain(&deltas, &mut budget)?;
+            }
+        }
+        next.check_memory()?;
+        next.commit = self.next_commit()?;
+        next.root = Arc::new(());
+        let receipt = BatchReceipt {
+            commit: next.commit,
+            operation_count: batch.operations.len(),
+            changed_key_count: changes.len(),
+            work_units: budget.used(),
+            staged_base_rows_copied,
+            staged_result_rows_copied,
+            staged_bytes_estimate: budget.staged_bytes(),
+        };
+        Ok(PreparedBatch {
+            base_commit: self.commit,
+            base_token: self.root.clone(),
+            next,
+            receipt,
+            changes,
+        })
+    }
+    pub fn publish(&mut self, candidate: PreparedBatch) -> Result<BatchReceipt> {
+        if candidate.base_commit != self.commit || !Arc::ptr_eq(&candidate.base_token, &self.root) {
+            return Err(Error::new(
+                "CONFLICT",
+                "prepared candidate is based on another published root",
+            ));
+        }
+        *self = candidate.next;
+        Ok(candidate.receipt)
+    }
+    pub fn apply_batch(&mut self, batch: &Batch) -> Result<BatchReceipt> {
+        let candidate = self.prepare(batch)?;
+        self.publish(candidate)
+    }
+}

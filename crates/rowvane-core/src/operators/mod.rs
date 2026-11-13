@@ -12,16 +12,35 @@ pub use projection::{filter, project};
 pub struct WorkBudget {
     pub(crate) limits: Limits,
     used: u64,
+    staged_bytes: u64,
 }
 impl WorkBudget {
     pub fn new(limits: &Limits) -> Self {
         Self {
             limits: limits.clone(),
             used: 0,
+            staged_bytes: 0,
         }
     }
     pub fn used(&self) -> u64 {
         self.used
+    }
+    pub fn staged_bytes(&self) -> u64 {
+        self.staged_bytes
+    }
+    pub(crate) fn reserve_bytes(&mut self, bytes: u64) -> Result<()> {
+        let next = self
+            .staged_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| Error::new("MEMORY_LIMIT", "staging estimate overflow"))?;
+        if next > self.limits.max_staged_bytes {
+            return Err(Error::new(
+                "MEMORY_LIMIT",
+                "staging byte estimate exceeds limit",
+            ));
+        }
+        self.staged_bytes = next;
+        Ok(())
     }
     pub(crate) fn charge(&mut self, units: u64) -> Result<()> {
         let next = self
@@ -36,6 +55,7 @@ impl WorkBudget {
     }
     pub(crate) fn emit(&mut self, delta: &mut Delta, row: Row, weight: i128) -> Result<()> {
         self.charge(1)?;
+        self.reserve_bytes(crate::memory::row(&row).saturating_add(80))?;
         if weight != 0 && !delta.contains(&row) && delta.len() >= self.limits.max_delta_rows {
             return Err(Error::new(
                 "DELTA_LIMIT",

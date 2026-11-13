@@ -13,6 +13,16 @@ pub struct Arrangement {
     buckets: BTreeMap<Value, Relation>,
 }
 impl Arrangement {
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.buckets
+            .iter()
+            .map(|(key, r)| {
+                crate::memory::value(key)
+                    .saturating_add(crate::memory::relation(r))
+                    .saturating_add(64)
+            })
+            .fold(std::mem::size_of::<Self>() as u64, u64::saturating_add)
+    }
     pub fn new(key_column: usize, width: usize) -> Result<Self> {
         if key_column >= width {
             return Err(Error::new("INVALID_PLAN", "join key outside row schema"));
@@ -36,6 +46,7 @@ impl Arrangement {
         let by_key = index_delta(self, delta, budget)?;
         let cloned_rows: usize = self.buckets.values().map(|r| r.rows().len()).sum();
         budget.charge(cloned_rows as u64)?;
+        budget.reserve_bytes(self.estimated_bytes())?;
         let mut next = self.clone();
         for (key, change) in by_key {
             let old = self.buckets.get(&key).cloned().unwrap_or_default();

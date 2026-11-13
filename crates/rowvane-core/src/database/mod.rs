@@ -1,0 +1,155 @@
+mod catalog;
+mod memory;
+mod transaction;
+mod view;
+use crate::{
+    Column, Error, Identifier, Result, Row, Schema, Value,
+    bag::Relation,
+    limits::Limits,
+    operators::{AggregateState, Arrangement},
+    sql::{Catalog, Plan},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Mutation {
+    Insert { table_id: String, row: Row },
+    Upsert { table_id: String, row: Row },
+    Delete { table_id: String, key: Value },
+}
+#[derive(Clone, Debug, Default)]
+pub struct Batch {
+    pub expected_commit: Option<u64>,
+    pub operations: Vec<Mutation>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogReceipt {
+    pub id: String,
+    pub commit: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchReceipt {
+    pub commit: u64,
+    pub operation_count: usize,
+    pub changed_key_count: usize,
+    pub work_units: u64,
+    pub staged_base_rows_copied: usize,
+    pub staged_result_rows_copied: usize,
+    pub staged_bytes_estimate: u64,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    pub view_id: String,
+    pub generation: u64,
+    pub commit: u64,
+    pub columns: Vec<Column>,
+    pub result: Relation,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BaseSnapshot {
+    pub id: String,
+    pub name: Identifier,
+    pub schema: Schema,
+    pub rows: Vec<Row>,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NormalizedChange {
+    pub table_id: String,
+    pub key: Value,
+    pub before: Option<Row>,
+    pub after: Option<Row>,
+}
+#[derive(Clone, Debug)]
+pub struct PreparedBatch {
+    base_commit: u64,
+    base_token: Arc<()>,
+    next: Database,
+    receipt: BatchReceipt,
+    changes: Vec<NormalizedChange>,
+}
+impl PreparedBatch {
+    pub fn receipt(&self) -> &BatchReceipt {
+        &self.receipt
+    }
+    pub fn changes(&self) -> &[NormalizedChange] {
+        &self.changes
+    }
+}
+#[derive(Clone, Debug)]
+struct Table {
+    name: Identifier,
+    schema: Schema,
+    rows: BTreeMap<Value, Row>,
+    receipt: CatalogReceipt,
+}
+#[derive(Clone, Debug)]
+struct View {
+    name: Identifier,
+    sql: String,
+    plan: Plan,
+    result: Relation,
+    aggregate: Option<AggregateState>,
+    indexes: Option<(Arrangement, Arrangement)>,
+    receipt: CatalogReceipt,
+}
+#[derive(Clone, Debug)]
+pub struct Database {
+    limits: Limits,
+    commit: u64,
+    catalog: Catalog,
+    tables: BTreeMap<String, Table>,
+    views: BTreeMap<String, View>,
+    root: Arc<()>,
+}
+
+impl Database {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            commit: 0,
+            catalog: Catalog::default(),
+            tables: BTreeMap::new(),
+            views: BTreeMap::new(),
+            root: Arc::new(()),
+        }
+    }
+    pub fn commit(&self) -> u64 {
+        self.commit
+    }
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+    pub fn table_rows(&self, id: &str) -> Result<&BTreeMap<Value, Row>> {
+        self.tables
+            .get(id)
+            .map(|t| &t.rows)
+            .ok_or_else(|| Error::new("UNKNOWN_TABLE", "table not found"))
+    }
+    pub fn base_snapshot(&self) -> Vec<BaseSnapshot> {
+        self.tables
+            .iter()
+            .map(|(id, t)| BaseSnapshot {
+                id: id.clone(),
+                name: t.name.clone(),
+                schema: t.schema.clone(),
+                rows: t.rows.values().cloned().collect(),
+            })
+            .collect()
+    }
+    pub fn snapshot(&self, view_id: &str) -> Result<Snapshot> {
+        let view = self
+            .views
+            .get(view_id)
+            .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view not found"))?;
+        Ok(Snapshot {
+            view_id: view_id.into(),
+            generation: 1,
+            commit: self.commit,
+            columns: view.plan.output_schema.clone(),
+            result: view.result.clone(),
+        })
+    }
+}

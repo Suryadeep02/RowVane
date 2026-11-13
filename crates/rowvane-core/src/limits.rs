@@ -9,6 +9,8 @@ pub struct Limits {
     pub max_work: u64,
     pub max_delta_rows: usize,
     pub max_groups: usize,
+    pub max_state_bytes: u64,
+    pub max_staged_bytes: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -22,6 +24,8 @@ impl Default for Limits {
             max_work: 2_000_000,
             max_delta_rows: 250_000,
             max_groups: 100_000,
+            max_state_bytes: 256 * 1_048_576,
+            max_staged_bytes: 256 * 1_048_576,
         }
     }
 }

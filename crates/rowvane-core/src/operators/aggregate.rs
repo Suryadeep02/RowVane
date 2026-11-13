@@ -83,6 +83,21 @@ pub struct AggregateState {
     outputs: Vec<Output>,
 }
 impl AggregateState {
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        let metadata = (std::mem::size_of::<Self>()
+            + self.group_by.len() * std::mem::size_of::<usize>()
+            + self.outputs.len() * std::mem::size_of::<Output>()) as u64;
+        self.groups
+            .iter()
+            .map(|(key, g)| {
+                crate::memory::row(key).saturating_add(
+                    (std::mem::size_of::<Group>()
+                        + g.cells.capacity() * std::mem::size_of::<Cell>()
+                        + 64) as u64,
+                )
+            })
+            .fold(metadata, u64::saturating_add)
+    }
     pub fn new(plan: &Plan) -> Result<Self> {
         if !plan
             .outputs
@@ -144,6 +159,7 @@ impl AggregateState {
         self.check_plan(plan)?;
         // R0 candidate cloning is explicit work, not a hidden full-query rebuild.
         budget.charge(self.groups.len() as u64)?;
+        budget.reserve_bytes(self.estimated_bytes())?;
         let mut next = self.clone();
         let mut touched = BTreeMap::new();
         for (row, weight) in delta.iter() {
