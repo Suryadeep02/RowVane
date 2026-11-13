@@ -1,0 +1,27 @@
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub max_batch_ops: usize,
+    pub max_rows_per_table: usize,
+    pub max_total_rows: usize,
+    pub max_tables: usize,
+    pub max_views: usize,
+    pub max_join_bucket: usize,
+    pub max_work: u64,
+    pub max_delta_rows: usize,
+    pub max_groups: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_batch_ops: 1_000,
+            max_rows_per_table: 100_000,
+            max_total_rows: 250_000,
+            max_tables: 16,
+            max_views: 16,
+            max_join_bucket: 25_000,
+            max_work: 2_000_000,
+            max_delta_rows: 250_000,
+            max_groups: 100_000,
+        }
+    }
+}

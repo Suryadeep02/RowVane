@@ -3,6 +3,8 @@
 pub mod bag;
 pub mod canonical;
 pub mod error;
+pub mod limits;
+pub mod operators;
 pub mod schema;
 pub mod sql;
 pub mod types;

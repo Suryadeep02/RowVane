@@ -4,6 +4,15 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Delta(BTreeMap<Row, i128>);
 impl Delta {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(crate) fn contains(&self, row: &Row) -> bool {
+        self.0.contains_key(row)
+    }
     pub fn add(&mut self, row: Row, weight: i128) -> Result<()> {
         for value in &row {
             value.validate()?;
