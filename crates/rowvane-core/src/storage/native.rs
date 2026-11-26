@@ -1,0 +1,283 @@
+use super::fs::*;
+use crate::{Error, Result, journal::JournalIo};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+fn io_error() -> Error {
+    Error::new(
+        "STORAGE_IO",
+        "local storage operation failed; preserve the directory for diagnosis",
+    )
+}
+fn missing() -> Error {
+    Error::new(
+        "MISSING_REFERENCED_FILE",
+        "a required storage file or directory is absent",
+    )
+}
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Error::new(
+                    "SYMLINK_REJECTED",
+                    "storage paths must not follow symbolic links",
+                ));
+            }
+            Ok(Some(meta))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(io_error()),
+    }
+}
+fn private(meta: &fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(Error::new(
+            "INSECURE_PERMISSIONS",
+            "owned storage entries must be accessible only to their owner",
+        ));
+    }
+    Ok(())
+}
+pub struct NativeFs {
+    root: PathBuf,
+}
+pub struct NativeFile {
+    file: File,
+}
+pub struct NativeLock {
+    _file: File,
+}
+impl DirectoryLock for NativeLock {
+    fn synchronize(&mut self) -> io::Result<()> {
+        self._file.sync_all()
+    }
+}
+impl Read for NativeFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.file.read(bytes)
+    }
+}
+impl Write for NativeFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+impl Seek for NativeFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+impl JournalIo for NativeFile {
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+    fn set_len(&mut self, length: u64) -> io::Result<()> {
+        self.file.set_len(length)
+    }
+}
+impl NativeFs {
+    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+        if !cfg!(unix) {
+            return Err(Error::new(
+                "UNSUPPORTED_PLATFORM",
+                "native storage currently requires a tested Unix adapter",
+            ));
+        }
+        let path = if path.as_ref().is_absolute() {
+            path.as_ref().to_path_buf()
+        } else {
+            std::env::current_dir().map_err(|_| io_error())?.join(path)
+        };
+        let leaf = path.file_name().ok_or_else(|| {
+            Error::new(
+                "INVALID_DATA_DIRECTORY",
+                "select a directory below an existing parent",
+            )
+        })?;
+        let parent = path
+            .parent()
+            .ok_or_else(io_error)?
+            .canonicalize()
+            .map_err(|_| io_error())?;
+        let root = parent.join(leaf);
+        if let Some(meta) = metadata(&root)?
+            && !meta.is_dir()
+        {
+            return Err(Error::new(
+                "INVALID_DATA_DIRECTORY",
+                "selected storage root is not a directory",
+            ));
+        }
+        Ok(Self { root })
+    }
+    fn dir_path(&self, directory: StorageDir) -> PathBuf {
+        self.root.join(directory.relative())
+    }
+    fn checked_dir(&self, directory: StorageDir) -> Result<PathBuf> {
+        let path = self.dir_path(directory);
+        let meta = metadata(&path)?.ok_or_else(missing)?;
+        if !meta.is_dir() {
+            return Err(Error::new(
+                "INVALID_DATA_DIRECTORY",
+                "storage directory role is occupied by another file type",
+            ));
+        }
+        private(&meta)?;
+        Ok(path)
+    }
+    fn file_path(&self, file: StorageFile) -> Result<PathBuf> {
+        self.checked_dir(StorageDir::Root)?;
+        let directory = self.checked_dir(file.directory())?;
+        let path = directory.join(file.name());
+        if let Some(meta) = metadata(&path)? {
+            if !meta.is_file() {
+                return Err(Error::new(
+                    "INVALID_DATA_DIRECTORY",
+                    "storage file role is occupied by another file type",
+                ));
+            }
+            private(&meta)?;
+        }
+        Ok(path)
+    }
+    fn acquire(file: NativeFile) -> Result<NativeLock> {
+        match file.file.try_lock() {
+            Ok(()) => Ok(NativeLock { _file: file.file }),
+            Err(TryLockError::WouldBlock) => Err(Error::new(
+                "DATA_DIRECTORY_LOCKED",
+                "another process holds the data directory lock",
+            )),
+            Err(TryLockError::Error(_)) => Err(io_error()),
+        }
+    }
+}
+impl StorageFs for NativeFs {
+    type File = NativeFile;
+    type Lock = NativeLock;
+    fn root_empty(&self) -> Result<bool> {
+        if metadata(&self.root)?.is_none() {
+            return Ok(true);
+        }
+        match fs::read_dir(&self.root).map_err(|_| io_error())?.next() {
+            None => Ok(true),
+            Some(Ok(_)) => Ok(false),
+            Some(Err(_)) => Err(io_error()),
+        }
+    }
+    fn prepare_root(&mut self) -> Result<()> {
+        if !self.root_empty()? {
+            return Err(Error::new(
+                "DIRECTORY_NOT_EMPTY",
+                "initialization requires an absent or empty selected directory",
+            ));
+        }
+        if metadata(&self.root)?.is_none() {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(&self.root).map_err(|_| io_error())?;
+        } else {
+            #[cfg(unix)]
+            fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
+                .map_err(|_| io_error())?;
+        }
+        Ok(())
+    }
+    fn sync_parent(&mut self) -> Result<()> {
+        File::open(self.root.parent().ok_or_else(io_error)?)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| io_error())
+    }
+    fn create_dir(&mut self, directory: StorageDir) -> Result<()> {
+        self.checked_dir(StorageDir::Root)?;
+        if directory == StorageDir::Root {
+            return Err(Error::new(
+                "INVALID_DATA_DIRECTORY",
+                "root creation uses the initialization boundary",
+            ));
+        }
+        let path = self.dir_path(directory);
+        if metadata(&path)?.is_some() {
+            return Err(Error::new(
+                "STORAGE_ALREADY_EXISTS",
+                "exclusive directory target already exists",
+            ));
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(path).map_err(|_| io_error())
+    }
+    fn sync_dir(&mut self, directory: StorageDir) -> Result<()> {
+        File::open(self.checked_dir(directory)?)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| io_error())
+    }
+    fn directory_exists(&self, directory: StorageDir) -> Result<bool> {
+        if metadata(&self.dir_path(directory))?.is_none() {
+            return Ok(false);
+        }
+        self.checked_dir(directory)?;
+        Ok(true)
+    }
+    fn file_exists(&self, file: StorageFile) -> Result<bool> {
+        Ok(metadata(&self.file_path(file)?)?.is_some())
+    }
+    fn create_lock(&mut self) -> Result<NativeLock> {
+        Self::acquire(self.create_file(StorageFile::Lock)?)
+    }
+    fn lock_existing(&mut self) -> Result<NativeLock> {
+        Self::acquire(self.open_file(StorageFile::Lock)?)
+    }
+    fn create_file(&mut self, file: StorageFile) -> Result<NativeFile> {
+        let path = self.file_path(file)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Error::new(
+                    "STORAGE_ALREADY_EXISTS",
+                    "exclusive file target already exists",
+                )
+            } else {
+                io_error()
+            }
+        })?;
+        Ok(NativeFile { file })
+    }
+    fn open_file(&mut self, file: StorageFile) -> Result<NativeFile> {
+        let path = self.file_path(file)?;
+        if metadata(&path)?.is_none() {
+            return Err(missing());
+        }
+        Ok(NativeFile {
+            file: OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|_| io_error())?,
+        })
+    }
+    fn rename(&mut self, from: StorageFile, to: StorageFile) -> Result<()> {
+        let from = self.file_path(from)?;
+        let to_path = self.file_path(to)?;
+        if to != StorageFile::Manifest && metadata(&to_path)?.is_some() {
+            return Err(Error::new(
+                "STORAGE_ALREADY_EXISTS",
+                "immutable storage target already exists",
+            ));
+        }
+        fs::rename(from, to_path).map_err(|_| io_error())
+    }
+}

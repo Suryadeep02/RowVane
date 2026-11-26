@@ -11,6 +11,7 @@ mod memory;
 pub mod operators;
 pub mod schema;
 pub mod sql;
+pub mod storage;
 pub mod types;
 
 pub use error::{Error, Result};
