@@ -29,12 +29,18 @@ pub enum StorageFile {
     Checkpoint(u64),
     CheckpointTemp(u64),
     Wal(u64),
+    TailQuarantine {
+        generation: u64,
+        cut: u64,
+        slot: u64,
+    },
 }
 impl StorageFile {
     pub fn directory(self) -> StorageDir {
         match self {
             Self::Checkpoint(_) | Self::CheckpointTemp(_) => StorageDir::Checkpoints,
             Self::Wal(_) => StorageDir::Wal,
+            Self::TailQuarantine { .. } => StorageDir::Diagnostics,
             _ => StorageDir::Root,
         }
     }
@@ -48,6 +54,11 @@ impl StorageFile {
             Self::Checkpoint(n) => super::metadata_validate::checkpoint_file(n),
             Self::CheckpointTemp(n) => format!("checkpoint-{n:020}.tmp"),
             Self::Wal(n) => super::metadata_validate::wal_file(n),
+            Self::TailQuarantine {
+                generation,
+                cut,
+                slot,
+            } => format!("tail-{generation:020}-{cut:020}-{slot:020}.bin"),
         }
     }
     pub fn relative(self) -> String {
@@ -67,6 +78,7 @@ pub trait DirectoryLock {
 pub trait StorageFs {
     type File: JournalIo;
     type Lock: DirectoryLock;
+    fn available_space(&self) -> Result<u64>;
     fn root_empty(&self) -> Result<bool>;
     fn prepare_root(&mut self) -> Result<()>;
     fn sync_parent(&mut self) -> Result<()>;

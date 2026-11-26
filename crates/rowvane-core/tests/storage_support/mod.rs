@@ -1,3 +1,4 @@
+#![allow(dead_code)] // Shared integration-test adapter; each test uses a subset.
 use rowvane_core::{
     Error, Result,
     journal::JournalIo,
@@ -22,6 +23,7 @@ struct Disk {
     trace: Vec<String>,
     fail_at: Option<usize>,
     write_chunk: Option<usize>,
+    free_bytes: Option<u64>,
 }
 struct Node {
     directory: bool,
@@ -45,6 +47,9 @@ fn missing() -> Error {
     Error::new("MISSING_REFERENCED_FILE", "modeled file is absent")
 }
 impl ModelFs {
+    pub fn free_space(&self, bytes: u64) {
+        self.0.borrow_mut().free_bytes = Some(bytes);
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -156,6 +161,9 @@ fn file(d: &Disk, role: StorageFile) -> Result<Option<usize>> {
 impl StorageFs for ModelFs {
     type File = ModelFile;
     type Lock = ModelLock;
+    fn available_space(&self) -> Result<u64> {
+        self.op("available-space", |d| Ok(d.free_bytes.unwrap_or(u64::MAX)))
+    }
     fn root_empty(&self) -> Result<bool> {
         self.op("root-empty", |d| Ok(!d.root_live || d.visible.is_empty()))
     }

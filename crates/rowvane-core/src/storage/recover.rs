@@ -1,0 +1,145 @@
+use super::*;
+use crate::{
+    Error, Result,
+    durable::{DurableState, Id, decode_transition},
+    journal::{FrameContext, JournalIo, JournalWriter, scan_journal},
+    limits::Limits,
+};
+use std::io::{Seek, SeekFrom, Write};
+
+pub(super) fn instance_bytes(id: &Id) -> [u8; 16] {
+    // Id already guarantees the lowercase UUIDv4 representation.
+    u128::from_str_radix(&id.as_str().replace('-', ""), 16)
+        .expect("validated Id")
+        .to_be_bytes()
+}
+fn io_error() -> Error {
+    Error::new(
+        "STORAGE_IO",
+        "recovery synchronization or quarantine failed; preserve files and retry recovery",
+    )
+}
+pub(super) fn empty_state(limits: &Limits) -> Result<DurableState> {
+    let state = DurableState::new(limits.clone());
+    if state.state_bytes_estimate() > limits.max_state_bytes {
+        return Err(Error::new(
+            "RECOVERY_RESOURCE_INCOMPATIBLE",
+            "memory limit cannot represent the empty durable root",
+        ));
+    }
+    Ok(state)
+}
+type Recovered<F> = (
+    DurableState,
+    JournalWriter<<F as StorageFs>::File>,
+    RecoveryReport,
+);
+pub(super) fn recover<F: StorageFs>(
+    directory: &mut OwnedDirectory<F>,
+    options: &StoreOptions,
+) -> Result<Recovered<F>> {
+    let MetadataRecord::Manifest(manifest) = &directory.metadata().manifest else {
+        unreachable!()
+    };
+    let generation = manifest.wal.generation.get();
+    let context = FrameContext {
+        instance: instance_bytes(directory.instance_id()),
+        generation,
+        next_commit: manifest.wal.first_commit.get(),
+    };
+    let header = directory.wal_header_bytes();
+    let mut state = empty_state(&options.limits)?;
+    let mut wal = directory.fs.open_file(StorageFile::Wal(generation))?;
+    wal.seek(SeekFrom::Start(header)).map_err(|_| io_error())?;
+    let scan = scan_journal(&mut wal, context, |frame| {
+        state.apply_replay(&decode_transition(frame)?, frame.commit)
+    })?;
+    let cut = header
+        .checked_add(scan.valid_bytes)
+        .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "WAL size exhausted"))?;
+    let quarantine_file = if scan.incomplete_tail.is_empty() {
+        None
+    } else {
+        let path = quarantine(&mut directory.fs, generation, cut, &scan.incomplete_tail)?;
+        wal.set_len(cut).map_err(|_| io_error())?;
+        Some(path)
+    };
+    // Complete unacknowledged surviving records are durable before READY too.
+    wal.sync_all().map_err(|_| io_error())?;
+    directory.fs.sync_dir(StorageDir::Root)?;
+    let next_commit = scan
+        .last_commit
+        .checked_add(1)
+        .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "recovered commit counter is exhausted"))?;
+    let writer = JournalWriter::new(
+        wal,
+        FrameContext {
+            next_commit,
+            ..context
+        },
+        options.max_payload_bytes,
+    )?;
+    Ok((
+        state,
+        writer,
+        RecoveryReport {
+            last_commit: scan.last_commit,
+            replayed_frames: scan.frames_replayed,
+            repaired_tail_bytes: scan.incomplete_tail.len() as u64,
+            quarantine_file,
+        },
+    ))
+}
+fn quarantine<F: StorageFs>(
+    fs: &mut F,
+    generation: u64,
+    cut: u64,
+    tail: &[u8],
+) -> Result<StorageFile> {
+    if !fs.directory_exists(StorageDir::Diagnostics)? {
+        fs.create_dir(StorageDir::Diagnostics)?;
+    }
+    fs.sync_dir(StorageDir::Diagnostics)?;
+    fs.sync_dir(StorageDir::Root)?;
+    // Preserve partial evidence. Reuse an identical complete quarantine on retry.
+    for slot in 0..1024 {
+        let path = StorageFile::TailQuarantine {
+            generation,
+            cut,
+            slot,
+        };
+        let mut file = if fs.file_exists(path)? {
+            let mut file = fs.open_file(path)?;
+            if !matches_tail(&mut file, tail)? {
+                continue;
+            }
+            file
+        } else {
+            let mut file = fs.create_file(path)?;
+            file.write_all(tail).map_err(|_| io_error())?;
+            file
+        };
+        file.sync_all().map_err(|_| io_error())?;
+        fs.sync_dir(StorageDir::Diagnostics)?;
+        return Ok(path);
+    }
+    Err(Error::new(
+        "RECOVERY_RESOURCE_INCOMPATIBLE",
+        "diagnostic quarantine slots exhausted; preserve evidence for offline diagnosis",
+    ))
+}
+fn matches_tail(file: &mut impl JournalIo, tail: &[u8]) -> Result<bool> {
+    if file.seek(SeekFrom::End(0)).map_err(|_| io_error())? != tail.len() as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|_| io_error())?;
+    let mut buffer = [0; 8192];
+    for chunk in tail.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()])
+            .map_err(|_| io_error())?;
+        if &buffer[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

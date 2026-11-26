@@ -34,6 +34,19 @@ fn bad(payload: Json) -> String {
 fn parsed(bytes: &[u8]) -> Json {
     serde_json::from_slice(bytes).unwrap()
 }
+
+#[test]
+fn future_payload_or_semantics_is_reported_before_interpreting_future_tags() {
+    for (version, code) in [
+        ("payload_version", "UNSUPPORTED_PAYLOAD_VERSION"),
+        ("semantic_version", "UNSUPPORTED_SEMANTICS"),
+    ] {
+        let mut value = parsed(DATA);
+        value[version] = json!("2");
+        value["kind"] = json!("future_transition");
+        assert_eq!(bad(value), code);
+    }
+}
 fn rehash(value: &mut Json) {
     use sha2::{Digest, Sha256};
     value["request_sha256"] = json!(format!(

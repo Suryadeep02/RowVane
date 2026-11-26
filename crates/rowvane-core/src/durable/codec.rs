@@ -23,6 +23,23 @@ pub fn decode_transition(frame: &Frame) -> Result<Transition> {
     let text = std::str::from_utf8(&frame.payload)
         .map_err(|_| Error::new("INVALID_DURABLE_PAYLOAD", "durable payload is not UTF-8"))?;
     let value = canonical::parse_journal(text)?;
+    // A future version may change enum tags and field shapes. Report the
+    // compatibility boundary before attempting to interpret its v1 schema.
+    for (key, code) in [
+        ("payload_version", "UNSUPPORTED_PAYLOAD_VERSION"),
+        ("semantic_version", "UNSUPPORTED_SEMANTICS"),
+    ] {
+        if value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|version| version != "1")
+        {
+            return Err(Error::new(
+                code,
+                "unsupported durable version; preserve history and use a compatible reader",
+            ));
+        }
+    }
     let transition: Transition = serde_json::from_value(value).map_err(|_| {
         Error::new(
             "INVALID_DURABLE_PAYLOAD",

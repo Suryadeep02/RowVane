@@ -1,7 +1,12 @@
+mod coordinator;
 mod directory;
 mod fs;
 mod metadata;
 mod native;
+mod recover;
+pub use coordinator::{
+    CommitOutcome, CommitPoint, EngineStore, RecoveryReport, StoreLifecycle, StoreOptions,
+};
 pub use directory::OwnedDirectory;
 pub use fs::{DirectoryLock, StorageDir, StorageFile, StorageFs};
 pub use native::NativeFs;

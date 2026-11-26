@@ -1,0 +1,273 @@
+use super::*;
+use crate::{
+    Error, Identifier, Result,
+    database::Snapshot,
+    durable::*,
+    journal::{Frame, JournalWriter, MAX_FRAME_BYTES, WriterStatus},
+    limits::Limits,
+};
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct StoreOptions {
+    pub limits: Limits,
+    pub max_payload_bytes: usize,
+    pub max_wal_bytes: u64,
+    pub minimum_free_bytes: u64,
+}
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            limits: Limits::default(),
+            max_payload_bytes: 8 * 1_048_576,
+            max_wal_bytes: 256 * 1_048_576,
+            minimum_free_bytes: 128 * 1_048_576,
+        }
+    }
+}
+impl StoreOptions {
+    fn validate(&self) -> Result<()> {
+        if self.max_payload_bytes > MAX_FRAME_BYTES - 96 {
+            return Err(Error::new(
+                "INVALID_CONFIGURATION",
+                "new payload limit exceeds the v1 frame bound",
+            ));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoreLifecycle {
+    Ready,
+    Faulted,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommitPoint {
+    Prepared,
+    BeforeAppend,
+    Written,
+    Synchronized,
+    Published,
+}
+#[derive(Debug)]
+pub enum CommitOutcome {
+    Rejected(Error),
+    Committed(DurableReceipt),
+    Unknown(Error),
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecoveryReport {
+    pub last_commit: u64,
+    pub replayed_frames: u64,
+    pub repaired_tail_bytes: u64,
+    pub quarantine_file: Option<StorageFile>,
+}
+type Observer = Box<dyn FnMut(CommitPoint, &DurableState) + Send>;
+/// A single owner serializes all mutations. The writer drops before the lock.
+pub struct EngineStore<F: StorageFs = NativeFs> {
+    writer: JournalWriter<F::File>,
+    state: DurableState,
+    options: StoreOptions,
+    report: RecoveryReport,
+    faulted: bool,
+    observer: Option<Observer>,
+    directory: OwnedDirectory<F>,
+}
+impl EngineStore<NativeFs> {
+    pub fn initialize(path: impl AsRef<Path>, instance: Id, options: StoreOptions) -> Result<Self> {
+        Self::initialize_with_fs(NativeFs::new(path)?, instance, options)
+    }
+    pub fn open(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
+        Self::open_with_fs(NativeFs::new(path)?, options)
+    }
+}
+impl<F: StorageFs> EngineStore<F> {
+    pub fn initialize_with_fs(fs: F, instance: Id, options: StoreOptions) -> Result<Self> {
+        options.validate()?;
+        super::recover::empty_state(&options.limits)?;
+        Self::recover(OwnedDirectory::initialize_with(fs, instance)?, options)
+    }
+    pub fn open_with_fs(fs: F, options: StoreOptions) -> Result<Self> {
+        options.validate()?;
+        Self::recover(OwnedDirectory::open_with(fs)?, options)
+    }
+    fn recover(mut directory: OwnedDirectory<F>, options: StoreOptions) -> Result<Self> {
+        let (state, writer, report) = super::recover::recover(&mut directory, &options)?;
+        Ok(Self {
+            writer,
+            state,
+            options,
+            report,
+            faulted: false,
+            observer: None,
+            directory,
+        })
+    }
+    pub fn create_table(&mut self, id: Id, definition: TableDefinition) -> CommitOutcome {
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_table(id, definition);
+        self.commit(prepared)
+    }
+    pub fn register_view(&mut self, id: Id, name: Identifier, sql: String) -> CommitOutcome {
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_view(id, name, sql);
+        self.commit(prepared)
+    }
+    pub fn register_producer(
+        &mut self,
+        id: Id,
+        definition: RegistrationDefinition,
+    ) -> CommitOutcome {
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_producer(id, definition);
+        self.commit(prepared)
+    }
+    pub fn submit(&mut self, id: &Id, sequence: u64, request: Request) -> CommitOutcome {
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_submit(id, sequence, request);
+        self.commit(prepared)
+    }
+    fn observe(&mut self, point: CommitPoint) {
+        if let Some(observer) = &mut self.observer {
+            observer(point, &self.state);
+        }
+    }
+    fn frame(&mut self, candidate: &PreparedTransition) -> Result<Frame> {
+        let payload = encode_transition(candidate.transition())?;
+        if payload.len() > self.options.max_payload_bytes {
+            return Err(Error::new(
+                "FRAME_LIMIT",
+                "normalized payload exceeds new-write limit",
+            ));
+        }
+        let frame_bytes = (payload.len() as u64).saturating_add(96);
+        if self
+            .writer
+            .position()
+            .checked_add(frame_bytes)
+            .is_none_or(|end| end > self.options.max_wal_bytes)
+        {
+            return Err(Error::new(
+                "DISK_BUDGET_EXCEEDED",
+                "WAL ceiling requires checkpointing before more writes",
+            ));
+        }
+        // The canonical payload and writer's complete encoded frame coexist.
+        if candidate
+            .staged_bytes_estimate()
+            .saturating_add(payload.len() as u64)
+            .saturating_add(frame_bytes)
+            > self.options.limits.max_staged_bytes
+        {
+            return Err(Error::new(
+                "MEMORY_LIMIT",
+                "journal serialization exceeds staged byte estimate",
+            ));
+        }
+        // Advisory only: actual append/sync failures still require recovery.
+        // A7 replaces this conservative checkpoint reserve with format sizing.
+        let reserve = candidate
+            .state_bytes_estimate()
+            .saturating_mul(6)
+            .saturating_add(self.options.max_payload_bytes as u64)
+            .saturating_add(96)
+            .max(self.options.minimum_free_bytes);
+        if self.directory.fs.available_space()? < reserve {
+            return Err(Error::new(
+                "DISK_BUDGET_EXCEEDED",
+                "insufficient advisory space for checkpoint and largest frame",
+            ));
+        }
+        let MetadataRecord::Manifest(manifest) = &self.directory.metadata().manifest else {
+            unreachable!()
+        };
+        Ok(Frame {
+            kind: candidate.transition().kind(),
+            instance: super::recover::instance_bytes(self.directory.instance_id()),
+            generation: manifest.wal.generation.get(),
+            commit: candidate.receipt().commit(),
+            previous_commit: self.state.commit(),
+            payload,
+        })
+    }
+    fn commit(&mut self, prepared: Result<DurablePreparation>) -> CommitOutcome {
+        let candidate = match prepared {
+            Err(error) => return CommitOutcome::Rejected(error),
+            Ok(DurablePreparation::Existing(receipt)) => return CommitOutcome::Committed(receipt),
+            Ok(DurablePreparation::Pending(candidate)) => candidate,
+        };
+        self.observe(CommitPoint::Prepared);
+        let frame = match self.frame(&candidate) {
+            Ok(frame) => frame,
+            Err(error) => return CommitOutcome::Rejected(error),
+        };
+        self.observe(CommitPoint::BeforeAppend);
+        // Remains armed if a callback or publication unwinds after append begins.
+        self.faulted = true;
+        let state = &self.state;
+        let observer = &mut self.observer;
+        if let Err(error) = self.writer.append_sync_observed(&frame, || {
+            if let Some(observer) = observer {
+                observer(CommitPoint::Written, state);
+            }
+        }) {
+            if self.writer.status() == WriterStatus::Ready {
+                self.faulted = false;
+                return CommitOutcome::Rejected(error);
+            }
+            return CommitOutcome::Unknown(error);
+        }
+        self.observe(CommitPoint::Synchronized);
+        let receipt = match self.state.publish(*candidate) {
+            Ok(receipt) => receipt,
+            Err(_) => {
+                return CommitOutcome::Unknown(Error::new(
+                    "OUTCOME_UNKNOWN",
+                    "synchronized transition needs recovery before publication",
+                ));
+            }
+        };
+        self.faulted = false;
+        self.observe(CommitPoint::Published);
+        CommitOutcome::Committed(receipt)
+    }
+    pub fn published_commit(&self) -> u64 {
+        self.state.commit()
+    }
+    pub fn lifecycle(&self) -> StoreLifecycle {
+        if self.faulted {
+            StoreLifecycle::Faulted
+        } else {
+            StoreLifecycle::Ready
+        }
+    }
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        &self.report
+    }
+    pub fn snapshot(&self, id: &str) -> Result<Snapshot> {
+        self.state.database().snapshot(id)
+    }
+    pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
+        self.state.producer_status(id)
+    }
+    pub fn set_observer(
+        &mut self,
+        observer: impl FnMut(CommitPoint, &DurableState) + Send + 'static,
+    ) {
+        self.observer = Some(Box::new(observer));
+    }
+}
+fn faulted() -> CommitOutcome {
+    CommitOutcome::Rejected(Error::new(
+        "WRITER_FAULTED",
+        "recovery is required before further writes",
+    ))
+}

@@ -39,6 +39,15 @@ impl<T: JournalIo> JournalWriter<T> {
     /// A successful return establishes synchronized bytes only. The owning
     /// coordinator must still publish its prepared state before acknowledging.
     pub fn append_sync(&mut self, frame: &Frame) -> Result<()> {
+        self.append_sync_observed(frame, || {})
+    }
+    /// Observe complete append before sync for truthful diagnostics and owned
+    /// crash supervisors. Unwinding from the observer requires recovery too.
+    pub fn append_sync_observed(
+        &mut self,
+        frame: &Frame,
+        after_write: impl FnOnce(),
+    ) -> Result<()> {
         if self.faulted {
             return Err(Error::new(
                 "WRITER_FAULTED",
@@ -62,13 +71,12 @@ impl<T: JournalIo> JournalWriter<T> {
             .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "journal byte counter exhausted"))?;
         // Once append starts even an error from its first syscall is uncertain.
         // Keep the writer faulted; never infer rollback from write/sync failure.
-        if self
-            .io
-            .write_all(&bytes)
-            .and_then(|_| self.io.sync_all())
-            .is_err()
-        {
-            self.faulted = true;
+        self.faulted = true;
+        if self.io.write_all(&bytes).is_err() {
+            return Err(unknown());
+        }
+        after_write();
+        if self.io.sync_all().is_err() {
             return Err(Error::new(
                 "OUTCOME_UNKNOWN",
                 "journal append or synchronization failed; recover and resolve the same request identity",
@@ -76,6 +84,7 @@ impl<T: JournalIo> JournalWriter<T> {
         }
         self.position = position;
         self.next_commit = next.checked_add(1);
+        self.faulted = false;
         Ok(())
     }
     pub fn status(&self) -> WriterStatus {
@@ -93,4 +102,10 @@ impl<T: JournalIo> JournalWriter<T> {
     pub fn into_inner(self) -> T {
         self.io
     }
+}
+fn unknown() -> Error {
+    Error::new(
+        "OUTCOME_UNKNOWN",
+        "journal append or synchronization failed; recover and resolve the same request identity",
+    )
 }

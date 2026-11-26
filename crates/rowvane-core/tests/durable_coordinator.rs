@@ -1,0 +1,523 @@
+mod storage_support;
+use rowvane_core::{
+    DataType, Identifier, Value, database::Mutation, durable::*, journal::JournalIo,
+    limits::Limits, storage::*,
+};
+use std::{
+    io::{Read, Seek, SeekFrom, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex},
+};
+use storage_support::ModelFs;
+const TABLE: &str = "11111111-1111-4111-8111-111111111111";
+const PRODUCER: &str = "22222222-2222-4222-8222-222222222222";
+const VIEW: &str = "33333333-3333-4333-8333-333333333333";
+fn id(value: &str) -> Id {
+    Id::new(value).unwrap()
+}
+fn name(value: &str) -> Identifier {
+    Identifier::new(value, false).unwrap()
+}
+fn definition() -> TableDefinition {
+    TableDefinition {
+        name: name("facts"),
+        primary_key_column_id: id("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+        columns: vec![
+            StoredColumn {
+                column_id: id("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+                name: name("id"),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            StoredColumn {
+                column_id: id("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+                name: name("amount"),
+                data_type: DataType::Int64,
+                nullable: true,
+            },
+        ],
+    }
+}
+fn request(amount: i64) -> Request {
+    Request {
+        expected_commit: Some(DecimalU64::new(3)),
+        operations: vec![Mutation::Upsert {
+            table_id: TABLE.into(),
+            row: vec![Value::Int64(Some(1)), Value::Int64(Some(amount))],
+        }],
+    }
+}
+fn success(outcome: CommitOutcome) -> DurableReceipt {
+    match outcome {
+        CommitOutcome::Committed(receipt) => receipt,
+        _ => panic!("expected committed outcome: {outcome:?}"),
+    }
+}
+fn rejection(outcome: CommitOutcome) -> String {
+    match outcome {
+        CommitOutcome::Rejected(error) => error.code,
+        _ => panic!("expected rejected outcome: {outcome:?}"),
+    }
+}
+fn ready(disk: ModelFs) -> EngineStore<ModelFs> {
+    let mut store = EngineStore::initialize_with_fs(
+        disk,
+        id("44444444-4444-4444-8444-444444444444"),
+        StoreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        success(store.create_table(id(TABLE), definition())).commit(),
+        1
+    );
+    assert_eq!(
+        success(store.register_view(
+            id(VIEW),
+            name("totals"),
+            "SELECT COUNT(*) AS n, SUM(amount) AS total FROM facts".into()
+        ))
+        .commit(),
+        2
+    );
+    assert_eq!(
+        success(store.register_producer(
+            id(PRODUCER),
+            RegistrationDefinition {
+                label: "writer".into()
+            }
+        ))
+        .commit(),
+        3
+    );
+    store
+}
+
+#[test]
+fn validation_and_exact_retries_do_no_io_and_publication_follows_complete_sync() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    let before = disk.trace();
+    let mut bad = request(10);
+    bad.operations.push(Mutation::Insert {
+        table_id: TABLE.into(),
+        row: vec![Value::Int64(Some(2)), Value::Text(Some("invalid".into()))],
+    });
+    assert_eq!(
+        rejection(store.submit(&id(PRODUCER), 1, bad)),
+        "TYPE_MISMATCH"
+    );
+    assert_eq!(disk.trace(), before);
+    assert_eq!(store.published_commit(), 3);
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let capture = observed.clone();
+    store.set_observer(move |point: CommitPoint, state: &DurableState| {
+        capture.lock().unwrap().push((
+            point,
+            state.commit(),
+            state.database().table_rows(TABLE).unwrap().len(),
+        ))
+    });
+    let receipt = success(store.submit(&id(PRODUCER), 1, request(10)));
+    assert_eq!(receipt.commit(), 4);
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![
+            (CommitPoint::Prepared, 3, 0),
+            (CommitPoint::BeforeAppend, 3, 0),
+            (CommitPoint::Written, 3, 0),
+            (CommitPoint::Synchronized, 3, 0),
+            (CommitPoint::Published, 4, 1)
+        ]
+    );
+    let trace = disk.trace();
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 1, request(10))),
+        receipt
+    );
+    assert_eq!(disk.trace(), trace);
+    assert_eq!(store.snapshot(VIEW).unwrap().commit, 4);
+}
+
+#[test]
+fn lost_response_reopens_and_returns_the_original_receipt_without_a_second_commit() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    let receipt = success(store.submit(&id(PRODUCER), 1, request(10)));
+    drop(store);
+    disk.crash();
+    let mut store = EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), 4);
+    assert_eq!(store.recovery_report().replayed_frames, 4);
+    let trace = disk.trace();
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 1, request(10))),
+        receipt
+    );
+    assert_eq!(store.published_commit(), 4);
+    assert_eq!(disk.trace(), trace);
+    assert_eq!(
+        store
+            .producer_status(&id(PRODUCER))
+            .unwrap()
+            .high_water_sequence,
+        1
+    );
+}
+
+#[test]
+fn sync_failure_faults_the_writer_and_retained_complete_records_resolve_on_recovery() {
+    let reference = ModelFs::new();
+    let mut baseline = ready(reference.clone());
+    let start = reference.trace().len();
+    success(baseline.submit(&id(PRODUCER), 1, request(10)));
+    let phases = reference.trace()[start..].to_vec();
+    drop(baseline);
+    for wanted in [
+        "before:sync:wal/wal-00000000000000000001.log",
+        "after:sync:wal/wal-00000000000000000001.log",
+    ] {
+        let offset = phases.iter().position(|s| s == wanted).unwrap();
+        let disk = ModelFs::new();
+        let mut store = ready(disk.clone());
+        disk.fail_at(disk.trace().len() + offset);
+        assert!(matches!(
+            store.submit(&id(PRODUCER), 1, request(10)),
+            CommitOutcome::Unknown(_)
+        ));
+        assert_eq!(store.lifecycle(), StoreLifecycle::Faulted);
+        assert_eq!(store.published_commit(), 3);
+        assert_eq!(
+            rejection(store.submit(&id(PRODUCER), 1, request(10))),
+            "WRITER_FAULTED"
+        );
+        drop(store);
+        disk.crash();
+        let mut recovered =
+            EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
+        let expected = if wanted.starts_with("after") { 4 } else { 3 };
+        assert_eq!(recovered.published_commit(), expected);
+        assert_eq!(
+            success(recovered.submit(&id(PRODUCER), 1, request(10))).commit(),
+            4
+        );
+        assert_eq!(recovered.published_commit(), 4);
+    }
+}
+
+#[test]
+fn panic_after_sync_fault_stops_before_publication_and_recovery_restores_committed_state() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    store.set_observer(|point: CommitPoint, _: &DurableState| {
+        if point == CommitPoint::Synchronized {
+            panic!("owned synthetic crash after sync");
+        }
+    });
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| store.submit(
+            &id(PRODUCER),
+            1,
+            request(10)
+        )))
+        .is_err()
+    );
+    assert_eq!(store.lifecycle(), StoreLifecycle::Faulted);
+    assert_eq!(store.published_commit(), 3);
+    assert_eq!(
+        rejection(store.submit(&id(PRODUCER), 1, request(10))),
+        "WRITER_FAULTED"
+    );
+    drop(store);
+    disk.crash();
+    let mut store = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), 4);
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 1, request(10))).commit(),
+        4
+    );
+}
+
+#[test]
+fn surviving_complete_unacknowledged_record_is_replayed_and_synchronized() {
+    let disk = ModelFs::new();
+    let store = ready(disk.clone());
+    let mut fresh = DurableState::new(Limits::default());
+    // Obtain a real prepared transition using a private equivalent state,
+    // then place its complete frame in the visible but unsynchronized WAL.
+    let mut file = disk.clone().open_file(StorageFile::Wal(1)).unwrap();
+    file.seek(SeekFrom::Start(202)).unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    rowvane_core::journal::scan_journal(
+        &mut std::io::Cursor::new(bytes),
+        rowvane_core::journal::FrameContext {
+            instance: [
+                0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x84, 0x44, 0x44, 0x44, 0x44, 0x44,
+                0x44, 0x44,
+            ],
+            generation: 1,
+            next_commit: 1,
+        },
+        |frame| fresh.apply_replay(&decode_transition(frame)?, frame.commit),
+    )
+    .unwrap();
+    let DurablePreparation::Pending(candidate) =
+        fresh.prepare_submit(&id(PRODUCER), 1, request(10)).unwrap()
+    else {
+        panic!("pending")
+    };
+    let frame = rowvane_core::journal::Frame {
+        kind: candidate.transition().kind(),
+        instance: [
+            0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x84, 0x44, 0x44, 0x44, 0x44, 0x44,
+            0x44, 0x44,
+        ],
+        generation: 1,
+        commit: 4,
+        previous_commit: 3,
+        payload: encode_transition(candidate.transition()).unwrap(),
+    };
+    let encoded = rowvane_core::journal::encode_frame(&frame, 8 * 1_048_576).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(&encoded).unwrap();
+    drop(file);
+    drop(store);
+    let store = EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), 4);
+    drop(store);
+    disk.crash();
+    assert_eq!(
+        EngineStore::open_with_fs(disk, StoreOptions::default())
+            .unwrap()
+            .published_commit(),
+        4
+    );
+}
+
+#[test]
+fn incomplete_tail_is_quarantined_before_truncation_and_corrupt_complete_tail_is_preserved() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    success(store.submit(&id(PRODUCER), 1, request(10)));
+    drop(store);
+    let old = disk.files()["wal/wal-00000000000000000001.log"].clone();
+    let mut file = disk.clone().open_file(StorageFile::Wal(1)).unwrap();
+    file.seek(SeekFrom::End(0)).unwrap();
+    file.write_all(b"IVMLOG01").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let store = EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), 4);
+    assert_eq!(store.recovery_report().repaired_tail_bytes, 8);
+    assert_eq!(disk.files()["wal/wal-00000000000000000001.log"], old);
+    assert!(
+        disk.files()
+            .iter()
+            .any(|(path, data)| path.starts_with("diagnostics/") && data == b"IVMLOG01")
+    );
+    drop(store);
+    let mut file = disk.clone().open_file(StorageFile::Wal(1)).unwrap();
+    file.seek(SeekFrom::End(-1)).unwrap();
+    file.write_all(b"X").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let before = disk.files();
+    assert_eq!(
+        match EngineStore::open_with_fs(disk.clone(), StoreOptions::default()) {
+            Err(e) => e.code,
+            Ok(_) => panic!("corrupt complete tail accepted"),
+        },
+        "CORRUPT_JOURNAL"
+    );
+    assert_eq!(disk.files(), before);
+}
+
+#[test]
+fn restart_preserves_history_under_tighter_new_write_limits_and_retry_is_still_exact() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    success(store.submit(&id(PRODUCER), 1, request(10)));
+    drop(store);
+    disk.crash();
+    let options = StoreOptions {
+        limits: Limits {
+            max_batch_ops: 0,
+            max_rows_per_table: 0,
+            max_total_rows: 0,
+            max_tables: 0,
+            max_views: 0,
+            max_work: 0,
+            max_groups: 0,
+            max_join_bucket: 0,
+            max_delta_rows: 0,
+            ..Limits::default()
+        },
+        max_payload_bytes: 1,
+        max_wal_bytes: 1,
+        ..StoreOptions::default()
+    };
+    let mut store = EngineStore::open_with_fs(disk.clone(), options).unwrap();
+    assert_eq!(store.published_commit(), 4);
+    let trace = disk.trace();
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 1, request(10))).commit(),
+        4
+    );
+    assert_eq!(disk.trace(), trace);
+    let mut next = request(20);
+    next.expected_commit = None;
+    assert!(matches!(
+        store.submit(&id(PRODUCER), 2, next),
+        CommitOutcome::Rejected(_)
+    ));
+    assert_eq!(store.published_commit(), 4);
+}
+
+#[test]
+fn wal_ceiling_and_advisory_free_space_refuse_before_append_and_allow_later_progress() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    let before = disk.files();
+    disk.free_space(1);
+    assert_eq!(
+        rejection(store.submit(&id(PRODUCER), 1, request(10))),
+        "DISK_BUDGET_EXCEEDED"
+    );
+    assert_eq!(disk.files(), before);
+    assert_eq!(store.lifecycle(), StoreLifecycle::Ready);
+    assert_eq!(store.published_commit(), 3);
+    disk.free_space(u64::MAX);
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 1, request(10))).commit(),
+        4
+    );
+    drop(store);
+    disk.crash();
+    let length = disk.files()["wal/wal-00000000000000000001.log"].len() as u64;
+    let mut store = EngineStore::open_with_fs(
+        disk.clone(),
+        StoreOptions {
+            max_wal_bytes: length,
+            ..StoreOptions::default()
+        },
+    )
+    .unwrap();
+    let mut next = request(20);
+    next.expected_commit = None;
+    let before = disk.files();
+    assert_eq!(
+        rejection(store.submit(&id(PRODUCER), 2, next)),
+        "DISK_BUDGET_EXCEEDED"
+    );
+    assert_eq!(disk.files(), before);
+    assert_eq!(store.published_commit(), 4);
+}
+
+#[test]
+fn inadequate_recovery_memory_preserves_history_and_later_adequate_open_progresses() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    success(store.submit(&id(PRODUCER), 1, request(10)));
+    drop(store);
+    disk.crash();
+    let before = disk.files();
+    let options = StoreOptions {
+        limits: Limits {
+            max_state_bytes: 1,
+            ..Limits::default()
+        },
+        ..StoreOptions::default()
+    };
+    assert_eq!(
+        match EngineStore::open_with_fs(disk.clone(), options) {
+            Err(error) => error.code,
+            Ok(_) => panic!("inadequate resources accepted"),
+        },
+        "RECOVERY_RESOURCE_INCOMPATIBLE"
+    );
+    assert_eq!(disk.files(), before);
+    let mut store = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), 4);
+    let mut next = request(20);
+    next.expected_commit = None;
+    assert_eq!(success(store.submit(&id(PRODUCER), 2, next)).commit(), 5);
+}
+
+#[test]
+fn native_restart_and_simultaneous_same_producer_requests_have_one_accepted_order() {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/coordinator-tests");
+    fs::create_dir_all(&parent).unwrap();
+    let temp = loop {
+        let path = parent.join(format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => break Temp(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("temporary directory: {e}"),
+        }
+    };
+    let root = temp.0.join("db");
+    let mut store = EngineStore::initialize(
+        &root,
+        id("44444444-4444-4444-8444-444444444444"),
+        StoreOptions::default(),
+    )
+    .unwrap();
+    success(store.create_table(id(TABLE), definition()));
+    success(store.register_view(
+        id(VIEW),
+        name("totals"),
+        "SELECT COUNT(*) AS n FROM facts".into(),
+    ));
+    success(store.register_producer(
+        id(PRODUCER),
+        RegistrationDefinition {
+            label: "writer".into(),
+        },
+    ));
+    let shared = Arc::new(Mutex::new(store));
+    let workers = [10, 20].map(|value| {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            shared
+                .lock()
+                .unwrap()
+                .submit(&id(PRODUCER), 1, request(value))
+        })
+    });
+    let outcomes = workers.map(|worker| worker.join().unwrap());
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, CommitOutcome::Committed(_)))
+            .count(),
+        1
+    );
+    assert_eq!(outcomes.iter().filter(|outcome|matches!(outcome,CommitOutcome::Rejected(e) if e.code=="IDEMPOTENCY_CONFLICT")).count(),1);
+    drop(shared);
+    let store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), 4);
+    assert_eq!(
+        store
+            .producer_status(&id(PRODUCER))
+            .unwrap()
+            .high_water_sequence,
+        1
+    );
+    assert_eq!(store.snapshot(VIEW).unwrap().result.rows().len(), 1);
+}

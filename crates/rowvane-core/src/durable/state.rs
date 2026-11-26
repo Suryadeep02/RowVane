@@ -58,6 +58,7 @@ pub struct PreparedTransition {
     receipt: DurableReceipt,
     staged_bytes: u64,
     work_units: u64,
+    state_bytes: u64,
 }
 impl PreparedTransition {
     pub fn transition(&self) -> &Transition {
@@ -71,6 +72,9 @@ impl PreparedTransition {
     }
     pub fn work_units(&self) -> u64 {
         self.work_units
+    }
+    pub fn state_bytes_estimate(&self) -> u64 {
+        self.state_bytes
     }
 }
 #[derive(Debug)]
@@ -96,6 +100,11 @@ impl DurableState {
     }
     pub fn database(&self) -> &Database {
         &self.database
+    }
+    pub(crate) fn state_bytes_estimate(&self) -> u64 {
+        self.database
+            .estimated_bytes()
+            .saturating_add(metadata_bytes(&self.catalog, &self.producers))
     }
     pub fn publish(&mut self, candidate: PreparedTransition) -> Result<DurableReceipt> {
         if candidate.base_commit != self.commit() || !Arc::ptr_eq(&candidate.base_root, &self.root)
@@ -175,6 +184,7 @@ impl DurableState {
             receipt,
             staged_bytes: budget.staged_bytes(),
             work_units: budget.used(),
+            state_bytes: size,
         })))
     }
 }

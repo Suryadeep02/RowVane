@@ -167,6 +167,8 @@ struct Disk {
     chunk: usize,
     syncs: usize,
     sync_lengths: Vec<usize>,
+    sync_marker: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    write_marker: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 impl Disk {
     fn new(fault: Fault) -> Self {
@@ -178,6 +180,8 @@ impl Disk {
             chunk: 3,
             syncs: 0,
             sync_lengths: Vec::new(),
+            sync_marker: None,
+            write_marker: None,
         }
     }
 }
@@ -207,7 +211,11 @@ impl Write for Disk {
             }
             n = n.min(after - self.visible.get_ref().len());
         }
-        self.visible.write(&input[..n])
+        let written = self.visible.write(&input[..n])?;
+        if let Some(marker) = &self.write_marker {
+            marker.fetch_add(written, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -216,6 +224,9 @@ impl Write for Disk {
 impl JournalIo for Disk {
     fn sync_all(&mut self) -> io::Result<()> {
         self.syncs += 1;
+        if let Some(marker) = &self.sync_marker {
+            marker.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.sync_lengths.push(self.visible.get_ref().len());
         if let Fault::Sync { retain } = self.fault {
             if retain {
@@ -230,6 +241,53 @@ impl JournalIo for Disk {
         self.visible.get_mut().truncate(length as usize);
         Ok(())
     }
+}
+
+#[test]
+fn observed_append_boundary_is_after_complete_bytes_and_before_synchronization() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut disk = Disk::new(Fault::None);
+    disk.sync_marker = Some(syncs.clone());
+    disk.write_marker = Some(writes.clone());
+    let mut writer = JournalWriter::new(disk, context(1), 1024).unwrap();
+    let mut observed = false;
+    writer
+        .append_sync_observed(&frame(1), || {
+            assert_eq!(writes.load(Ordering::SeqCst), bytes(1).len());
+            assert_eq!(syncs.load(Ordering::SeqCst), 0);
+            observed = true;
+        })
+        .unwrap();
+    assert!(observed);
+    assert_eq!(syncs.load(Ordering::SeqCst), 1);
+    assert_eq!(scan(&writer.into_inner().durable, 1).last_commit, 1);
+}
+
+#[test]
+fn panic_at_append_observer_faults_writer_with_complete_unsynchronized_bytes() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut writer = JournalWriter::new(Disk::new(Fault::None), context(1), 1024).unwrap();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| writer
+            .append_sync_observed(&frame(1), || panic!(
+                "synthetic append observer failure"
+            ))))
+        .is_err()
+    );
+    assert_eq!(writer.status(), WriterStatus::Faulted);
+    assert_eq!(
+        writer.append_sync(&frame(1)).unwrap_err().code,
+        "WRITER_FAULTED"
+    );
+    let disk = writer.into_inner();
+    assert_eq!(disk.syncs, 0);
+    assert_eq!(scan(disk.visible.get_ref(), 1).last_commit, 1);
+    assert!(disk.durable.is_empty());
 }
 
 #[test]

@@ -163,6 +163,33 @@ impl NativeFs {
 impl StorageFs for NativeFs {
     type File = NativeFile;
     type Lock = NativeLock;
+    fn available_space(&self) -> Result<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let file = File::open(self.checked_dir(StorageDir::Root)?).map_err(|_| io_error())?;
+            let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: file owns a live descriptor and stats points to suitably
+            // aligned writable storage for exactly the platform statvfs type.
+            if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+                return Err(io_error());
+            }
+            // SAFETY: successful fstatvfs initializes the supplied structure.
+            let stats = unsafe { stats.assume_init() };
+            if stats.f_frsize == 0 {
+                return Err(io_error());
+            }
+            let bytes = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
+            Ok(bytes.min(u128::from(u64::MAX)) as u64)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(Error::new(
+                "UNSUPPORTED_PLATFORM",
+                "filesystem capacity requires the Unix storage adapter",
+            ))
+        }
+    }
     fn root_empty(&self) -> Result<bool> {
         if metadata(&self.root)?.is_none() {
             return Ok(true);
