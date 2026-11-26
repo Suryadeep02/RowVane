@@ -15,16 +15,16 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 #[derive(Default)]
-struct Trace {
-    ops: Vec<String>,
-    fail: Option<usize>,
-    short: bool,
-    corrupt_role: Option<&'static str>,
-    corrupted: bool,
-    opaque: bool,
+pub(super) struct Trace {
+    pub(super) ops: Vec<String>,
+    pub(super) fail: Option<usize>,
+    pub(super) short: bool,
+    pub(super) corrupt_role: Option<&'static str>,
+    pub(super) corrupted: bool,
+    pub(super) opaque: bool,
 }
-type Shared = Rc<RefCell<Trace>>;
-fn point(t: &Shared, phase: &str, name: &str) -> io::Result<()> {
+pub(super) type Shared = Rc<RefCell<Trace>>;
+pub(super) fn point(t: &Shared, phase: &str, name: &str) -> io::Result<()> {
     let mut t = t.borrow_mut();
     let i = t.ops.len();
     t.ops.push(format!("{phase}:{name}"));
@@ -34,12 +34,12 @@ fn point(t: &Shared, phase: &str, name: &str) -> io::Result<()> {
         Ok(())
     }
 }
-fn error(_: io::Error) -> Error {
+pub(super) fn error(_: io::Error) -> Error {
     Error::new("BACKUP_IO", "injected backup I/O failure")
 }
-struct FaultRead<R> {
-    inner: R,
-    trace: Shared,
+pub(super) struct FaultRead<R> {
+    pub(super) inner: R,
+    pub(super) trace: Shared,
 }
 impl<R: Read> Read for FaultRead<R> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -54,10 +54,18 @@ impl<R: Read> Read for FaultRead<R> {
         Ok(n)
     }
 }
-struct FaultFile<F> {
-    inner: F,
-    trace: Shared,
-    role: String,
+impl<R: Seek> Seek for FaultRead<R> {
+    fn seek(&mut self, s: SeekFrom) -> io::Result<u64> {
+        point(&self.trace, "before", "readonly-seek")?;
+        let n = self.inner.seek(s)?;
+        point(&self.trace, "after", "readonly-seek")?;
+        Ok(n)
+    }
+}
+pub(super) struct FaultFile<F> {
+    pub(super) inner: F,
+    pub(super) trace: Shared,
+    pub(super) role: String,
 }
 impl<F: Read> Read for FaultFile<F> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -119,9 +127,9 @@ impl<F: JournalIo> JournalIo for FaultFile<F> {
         point(&self.trace, "after", "truncate")
     }
 }
-struct FaultIo {
-    inner: NativeCopyIo,
-    trace: Shared,
+pub(super) struct FaultIo {
+    pub(super) inner: NativeCopyIo,
+    pub(super) trace: Shared,
 }
 impl FaultIo {
     fn op<T>(&mut self, name: &str, f: impl FnOnce(&mut NativeCopyIo) -> Result<T>) -> Result<T> {
@@ -189,9 +197,9 @@ impl CopyIo for FaultIo {
         self.op("inspect-data", |i| i.inspect_data(l))
     }
 }
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let base =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/backup-adapter-tests");
@@ -214,7 +222,7 @@ impl Drop for Temp {
         }
     }
 }
-fn image(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn image(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut out = std::collections::BTreeMap::new();
     for directory in ["", "checkpoints", "wal", "staging", "diagnostics"] {
         for e in fs::read_dir(root.join(directory)).unwrap() {

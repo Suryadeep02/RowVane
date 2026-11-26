@@ -30,7 +30,7 @@ impl Default for StoreOptions {
     }
 }
 impl StoreOptions {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if self.max_payload_bytes > MAX_FRAME_BYTES - 96 {
             return Err(Error::new(
                 "INVALID_CONFIGURATION",
@@ -43,6 +43,7 @@ impl StoreOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreLifecycle {
     Ready,
+    ReconciliationRequired,
     Faulted,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,6 +76,7 @@ pub struct EngineStore<F: StorageFs = NativeFs> {
     pub(super) state: DurableState,
     pub(super) options: StoreOptions,
     report: RecoveryReport,
+    pub(super) restore_status: Option<RestoreStatus>,
     pub(super) faulted: bool,
     pub(super) checkpoint_observer: Option<CheckpointObserver>,
     pub(super) checkpoint_size: crate::checkpoint::CheckpointSize,
@@ -103,7 +105,7 @@ impl<F: StorageFs> EngineStore<F> {
             options,
         )
     }
-    fn recover(mut directory: OwnedDirectory<F>, options: StoreOptions) -> Result<Self> {
+    pub(super) fn recover(mut directory: OwnedDirectory<F>, options: StoreOptions) -> Result<Self> {
         let (state, writer, report, checkpoint_summary) =
             super::recover::recover(&mut directory, &options)?;
         let checkpoint_size =
@@ -118,7 +120,9 @@ impl<F: StorageFs> EngineStore<F> {
                 "checkpoint size metadata exceeds state estimate",
             ));
         }
+        let restore_status = directory.restore_status.clone();
         Ok(Self {
+            restore_status,
             checkpoint_size,
             writer,
             state,
@@ -132,6 +136,9 @@ impl<F: StorageFs> EngineStore<F> {
         })
     }
     pub fn create_table(&mut self, id: Id, definition: TableDefinition) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
         if self.faulted {
             return faulted();
         }
@@ -139,6 +146,9 @@ impl<F: StorageFs> EngineStore<F> {
         self.commit(prepared)
     }
     pub fn register_view(&mut self, id: Id, name: Identifier, sql: String) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
         if self.faulted {
             return faulted();
         }
@@ -150,6 +160,9 @@ impl<F: StorageFs> EngineStore<F> {
         id: Id,
         definition: RegistrationDefinition,
     ) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
         if self.faulted {
             return faulted();
         }
@@ -157,6 +170,9 @@ impl<F: StorageFs> EngineStore<F> {
         self.commit(prepared)
     }
     pub fn submit(&mut self, id: &Id, sequence: u64, request: Request) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
         if self.faulted {
             return faulted();
         }
@@ -263,6 +279,8 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn lifecycle(&self) -> StoreLifecycle {
         if self.faulted {
             StoreLifecycle::Faulted
+        } else if self.restore_status.is_some() {
+            StoreLifecycle::ReconciliationRequired
         } else {
             StoreLifecycle::Ready
         }

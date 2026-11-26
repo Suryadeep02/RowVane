@@ -43,7 +43,7 @@ impl ColdSource<NativeFs> {
 }
 pub use copy::verify_backup;
 
-mod format;
+pub(super) mod format;
 mod path;
 
 fn resource() -> Error {
@@ -58,3 +58,9 @@ mod native;
 
 #[cfg(test)]
 mod fault_tests;
+
+mod restore;
+pub use restore::{RestoreReport, restore_backup, restore_backup_observed};
+
+#[cfg(test)]
+mod restore_fault_tests;

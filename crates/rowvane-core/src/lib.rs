@@ -1,5 +1,8 @@
 //! Deterministic types and relational machinery for RowVane.
 
+#[cfg(test)]
+extern crate self as rowvane_core;
+
 pub mod bag;
 pub mod canonical;
 pub mod checkpoint;

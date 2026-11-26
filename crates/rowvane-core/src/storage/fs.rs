@@ -36,6 +36,7 @@ impl StorageDir {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum StorageFile {
     Lock,
+    RestoreRequired,
     Identity,
     IdentityTemp,
     Manifest,
@@ -77,6 +78,7 @@ impl StorageFile {
         }
         let candidate = match (directory, name) {
             (StorageDir::Root, "LOCK") => Self::Lock,
+            (StorageDir::Root, "RESTORE_REQUIRED") => Self::RestoreRequired,
             (StorageDir::Root, "IDENTITY") => Self::Identity,
             (StorageDir::Root, "IDENTITY.tmp") => Self::IdentityTemp,
             (StorageDir::Root, "MANIFEST") => Self::Manifest,
@@ -127,6 +129,7 @@ impl StorageFile {
     pub fn name(self) -> String {
         match self {
             Self::Lock => "LOCK".into(),
+            Self::RestoreRequired => "RESTORE_REQUIRED".into(),
             Self::Identity => "IDENTITY".into(),
             Self::IdentityTemp => "IDENTITY.tmp".into(),
             Self::Manifest => "MANIFEST".into(),

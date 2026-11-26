@@ -164,7 +164,7 @@ fn child(
     text.push_str(name);
     BackupPath::new(&text, limits)
 }
-fn hash_file(mut reader: impl Read, maximum: u64) -> Result<(u64, String)> {
+pub(super) fn hash_file(mut reader: impl Read, maximum: u64) -> Result<(u64, String)> {
     let mut buffer = [0; 8192];
     let mut bytes = 0u64;
     let mut hash = Sha256::new();
@@ -183,7 +183,7 @@ fn hash_file(mut reader: impl Read, maximum: u64) -> Result<(u64, String)> {
     }
     Ok((bytes, format!("{:x}", hash.finalize())))
 }
-fn copy_file<I: CopyIo>(io: &mut I, path: &BackupPath, expected: u64) -> Result<String> {
+pub(super) fn copy_file<I: CopyIo>(io: &mut I, path: &BackupPath, expected: u64) -> Result<String> {
     let mut reader = io.read(Side::Source, path)?;
     let mut writer = io.create_file(Side::Data, path)?;
     let mut buffer = [0; 8192];
@@ -331,22 +331,25 @@ fn verify_index<I: CopyIo>(
     }
     Ok(())
 }
-pub(super) fn copy_package<I: CopyIo>(
+pub(super) struct TreeCounts {
+    pub files: u64,
+    pub directories: u64,
+    pub bytes: u64,
+}
+pub(super) fn copy_tree<I: CopyIo>(
     io: &mut I,
-    source: &ColdSourceReport,
-    recovery: &Limits,
     limits: &BackupLimits,
-) -> Result<BackupReport> {
+    mut visit: impl FnMut(&mut I, &BackupPath, &TreeEntry, u64) -> Result<()>,
+) -> Result<TreeCounts> {
     if limits.max_staged_bytes < CONTROL.saturating_mul(2) {
         return Err(resource());
     }
-    io.prepare_target()?;
-    let file = io.create_file(Side::Package, &control("INDEX"))?;
-    let mut index = IndexWriter::new(file, &source.instance_id, source.commit, limits)?;
     let mut frames = Vec::new();
     frames.push(list_frame(io, Side::Source, None, 0, limits, 0)?);
     let mut seen = 0u64;
     let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut directories = 0u64;
     while !frames.is_empty() {
         let held = retained(&frames);
         let step = {
@@ -368,7 +371,8 @@ pub(super) fn copy_package<I: CopyIo>(
         }
         if entry.kind == StorageEntryKind::Directory {
             io.create_dir(&path)?;
-            index.append(&IndexEntry::Directory(path.clone()), held)?;
+            directories = directories.checked_add(1).ok_or_else(resource)?;
+            visit(io, &path, &entry, held)?;
             let frame = list_frame(io, Side::Source, Some(path), seen, limits, held)?;
             frames.try_reserve(1).map_err(|_| resource())?;
             frames.push(frame);
@@ -377,18 +381,44 @@ pub(super) fn copy_package<I: CopyIo>(
             if bytes > limits.max_total_bytes {
                 return Err(resource());
             }
-            let sha = copy_file(io, &path, entry.bytes)?;
+            files = files.checked_add(1).ok_or_else(resource)?;
+            visit(io, &path, &entry, held)?;
+        }
+    }
+    drop(frames);
+    Ok(TreeCounts {
+        files,
+        directories,
+        bytes,
+    })
+}
+pub(super) fn copy_package<I: CopyIo>(
+    io: &mut I,
+    source: &ColdSourceReport,
+    recovery: &Limits,
+    limits: &BackupLimits,
+) -> Result<BackupReport> {
+    if limits.max_staged_bytes < CONTROL.saturating_mul(2) {
+        return Err(resource());
+    }
+    io.prepare_target()?;
+    let file = io.create_file(Side::Package, &control("INDEX"))?;
+    let mut index = IndexWriter::new(file, &source.instance_id, source.commit, limits)?;
+    copy_tree(io, limits, |io, path, entry, held| {
+        if entry.kind == StorageEntryKind::Directory {
+            index.append(&IndexEntry::Directory(path.clone()), held)
+        } else {
+            let sha = copy_file(io, path, entry.bytes)?;
             index.append(
                 &IndexEntry::File {
-                    path,
+                    path: path.clone(),
                     bytes: entry.bytes,
                     sha256: sha,
                 },
                 held,
-            )?;
+            )
         }
-    }
-    drop(frames);
+    })?;
     let (mut file, summary) = index.finish()?;
     file.sync_all().map_err(|_| io_error())?;
     drop(file);

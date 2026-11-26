@@ -26,4 +26,10 @@ mod inspect;
 pub use inspect::{ColdSource, ColdSourceReport};
 
 mod backup;
-pub use backup::{BackupLimits, BackupReport, verify_backup};
+pub use backup::{
+    BackupLimits, BackupReport, RestoreReport, restore_backup, restore_backup_observed,
+    verify_backup,
+};
+
+mod restoration;
+pub use restoration::{RestorePoint, RestoreStatus};

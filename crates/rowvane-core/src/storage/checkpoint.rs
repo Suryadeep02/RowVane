@@ -47,6 +47,9 @@ impl<F: StorageFs> EngineStore<F> {
         self.checkpoint_reserved(0)
     }
     pub(super) fn checkpoint_reserved(&mut self, reserved: u64) -> CheckpointOutcome {
+        if self.restore_status.is_some() {
+            return CheckpointOutcome::Rejected(super::restoration::required());
+        }
         let started = Instant::now();
         if self.faulted {
             return CheckpointOutcome::Rejected(Error::new(

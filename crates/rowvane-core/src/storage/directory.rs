@@ -9,6 +9,7 @@ pub struct OwnedDirectory<F: StorageFs = NativeFs> {
     pub(super) metadata: DirectoryAuthority,
     pub(super) wal_header_bytes: u64,
     pub(super) checkpoint_bytes: u64,
+    pub(super) restore_status: Option<RestoreStatus>,
     _lock: F::Lock,
 }
 fn io_error() -> Error {
@@ -133,6 +134,7 @@ impl<F: StorageFs> OwnedDirectory<F> {
             metadata,
             wal_header_bytes,
             checkpoint_bytes,
+            restore_status: None,
             _lock: lock,
         })
     }
@@ -167,6 +169,9 @@ impl<F: StorageFs> OwnedDirectory<F> {
         } else {
             fs.lock_existing()?
         };
+        Self::open_locked(fs, lock, max_staged_bytes)
+    }
+    pub(super) fn open_locked(mut fs: F, lock: F::Lock, max_staged_bytes: u64) -> Result<Self> {
         if !fs.file_exists(StorageFile::Manifest)? {
             return Err(Error::new(
                 "INCOMPLETE_INITIALIZATION",
@@ -238,11 +243,20 @@ impl<F: StorageFs> OwnedDirectory<F> {
             wal_header,
         };
         metadata.validate()?;
+        let restore_status = super::restoration::read_status(&mut fs, max_staged_bytes)?;
+        if restore_status
+            .as_ref()
+            .is_some_and(|s| &s.instance_id != metadata.identity.instance_id())
+        {
+            return Err(super::restoration::corrupt());
+        }
+
         Ok(Self {
             fs,
             metadata,
             wal_header_bytes,
             checkpoint_bytes,
+            restore_status,
             _lock: lock,
         })
     }

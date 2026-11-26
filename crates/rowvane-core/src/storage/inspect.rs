@@ -223,6 +223,15 @@ pub(super) fn inspect_history<F: StorageFs>(
             limits.max_staged_bytes,
         )?;
     }
+    if let Some(status) = &directory.restore_status {
+        super::restoration::validate_state(
+            status,
+            &state,
+            &checkpoint_summary,
+            limits,
+            scan.incomplete_tail.capacity() as u64,
+        )?;
+    }
     Ok(InspectedHistory {
         state,
         checkpoint_summary,

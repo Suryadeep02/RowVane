@@ -39,6 +39,7 @@ pub(super) struct NativeCopyIo {
     source: PathBuf,
     target: PathBuf,
     guard: Option<ColdSource<NativeFs>>,
+    direct_data: bool,
 }
 impl NativeCopyIo {
     pub fn new(source: &Path, target: &Path) -> Result<Self> {
@@ -54,6 +55,7 @@ impl NativeCopyIo {
             source,
             target,
             guard: None,
+            direct_data: false,
         })
     }
     pub fn for_package(target: &Path) -> Result<Self> {
@@ -62,7 +64,21 @@ impl NativeCopyIo {
             source: target.join("data"),
             target,
             guard: None,
+            direct_data: false,
         })
+    }
+    pub fn for_restore(source: &Path, target: &Path) -> Result<Self> {
+        let mut io = Self::new(source, target)?;
+        io.direct_data = true;
+        Ok(io)
+    }
+    pub fn package_path(&self) -> &Path {
+        &self.target
+    }
+    pub fn release_inspected_state(&mut self) -> Result<OwnedDirectory<NativeFs>> {
+        let guard = self.guard.take().ok_or_else(io_error)?;
+        let (directory, _, _) = guard.into_backup_parts();
+        Ok(directory)
     }
     fn root(&self, side: Side) -> Result<PathBuf> {
         let p = match side {
@@ -72,7 +88,11 @@ impl NativeCopyIo {
                 if !m.is_dir() {
                     return Err(unsupported());
                 }
-                self.target.join("data")
+                if self.direct_data {
+                    self.target.clone()
+                } else {
+                    self.target.join("data")
+                }
             }
             Side::Package => self.target.clone(),
         };

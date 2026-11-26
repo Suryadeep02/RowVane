@@ -144,58 +144,14 @@ pub(super) fn encode_complete(v: &BackupComplete, limits: &BackupLimits) -> Resu
         logical_sha256: r.logical_sha256.clone(),
         derived_sha256: r.derived_sha256.clone(),
     };
-    let p = payload(&wire, limits, 2048)?;
-    let mut out = vec![0; 32];
-    out[..8].copy_from_slice(b"RVNBCMP1");
-    out[8..10].copy_from_slice(&1u16.to_le_bytes());
-    out[10..12].copy_from_slice(&32u16.to_le_bytes());
-    out[16..24].copy_from_slice(&(p.len() as u64).to_le_bytes());
-    out[24..28].copy_from_slice(&crc32c::crc32c(&p).to_le_bytes());
-    let crc = crc32c::crc32c(&out[..28]);
-    out[28..32].copy_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&p);
-    out.extend_from_slice(&(p.len() as u64 + 48).to_le_bytes());
-    out.extend_from_slice(b"RVNBEND1");
-    Ok(out)
+    encode_envelope(b"RVNBCMP1", b"RVNBEND1", &wire, limits)
 }
+
 pub(super) fn decode_complete<R: Read>(
     reader: &mut R,
     limits: &BackupLimits,
 ) -> Result<BackupComplete> {
-    let mut h = [0; 32];
-    exact(reader, &mut h)?;
-    if &h[..8] != b"RVNBCMP1" {
-        return Err(corrupt());
-    }
-    if h[8..10] != 1u16.to_le_bytes() {
-        return Err(Error::new(
-            "UNSUPPORTED_BACKUP_FORMAT",
-            "unsupported backup envelope",
-        ));
-    }
-    let n = u64::from_le_bytes(h[16..24].try_into().expect("header"));
-    if h[10..12] != 32u16.to_le_bytes()
-        || h[12..16] != [0; 4]
-        || h[28..32] != crc32c::crc32c(&h[..28]).to_le_bytes()
-        || n > CAP as u64
-    {
-        return Err(corrupt());
-    }
-    if n.saturating_mul(2).saturating_add(512) > available(limits, 0)? {
-        return Err(resource());
-    }
-    let mut p = vec![0; n as usize];
-    exact(reader, &mut p)?;
-    if h[24..28] != crc32c::crc32c(&p).to_le_bytes() {
-        return Err(corrupt());
-    }
-    let mut footer = [0; 16];
-    exact(reader, &mut footer)?;
-    if footer[..8] != (n + 48).to_le_bytes() || &footer[8..] != b"RVNBEND1" {
-        return Err(corrupt());
-    }
-    eof(reader)?;
-    let value = parse(&p, limits, 0)?;
+    let value = decode_envelope(reader, b"RVNBCMP1", b"RVNBEND1", limits)?;
     for (field, code) in [
         ("format_version", "UNSUPPORTED_BACKUP_FORMAT"),
         ("semantic_version", "UNSUPPORTED_SEMANTICS"),
@@ -225,6 +181,67 @@ pub(super) fn decode_complete<R: Read>(
     };
     v.validate(limits)?;
     Ok(v)
+}
+pub(in crate::storage) fn encode_envelope<T: Serialize>(
+    magic: &[u8; 8],
+    end: &[u8; 8],
+    value: &T,
+    limits: &BackupLimits,
+) -> Result<Vec<u8>> {
+    let p = payload(value, limits, 2048)?;
+    let mut out = vec![0; 32];
+    out[..8].copy_from_slice(magic);
+    out[8..10].copy_from_slice(&1u16.to_le_bytes());
+    out[10..12].copy_from_slice(&32u16.to_le_bytes());
+    out[16..24].copy_from_slice(&(p.len() as u64).to_le_bytes());
+    out[24..28].copy_from_slice(&crc32c::crc32c(&p).to_le_bytes());
+    let crc = crc32c::crc32c(&out[..28]);
+    out[28..32].copy_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&p);
+    out.extend_from_slice(&(p.len() as u64 + 48).to_le_bytes());
+    out.extend_from_slice(end);
+    Ok(out)
+}
+pub(in crate::storage) fn decode_envelope<R: Read>(
+    reader: &mut R,
+    magic: &[u8; 8],
+    end: &[u8; 8],
+    limits: &BackupLimits,
+) -> Result<serde_json::Value> {
+    let mut h = [0; 32];
+    exact(reader, &mut h)?;
+    if &h[..8] != magic {
+        return Err(corrupt());
+    }
+    if h[8..10] != 1u16.to_le_bytes() {
+        return Err(Error::new(
+            "UNSUPPORTED_BACKUP_FORMAT",
+            "unsupported backup envelope",
+        ));
+    }
+    let n = u64::from_le_bytes(h[16..24].try_into().expect("header"));
+    if h[10..12] != 32u16.to_le_bytes()
+        || h[12..16] != [0; 4]
+        || h[28..32] != crc32c::crc32c(&h[..28]).to_le_bytes()
+        || n > CAP as u64
+    {
+        return Err(corrupt());
+    }
+    if n.saturating_mul(2).saturating_add(512) > available(limits, 0)? {
+        return Err(resource());
+    }
+    let mut p = vec![0; n as usize];
+    exact(reader, &mut p)?;
+    if h[24..28] != crc32c::crc32c(&p).to_le_bytes() {
+        return Err(corrupt());
+    }
+    let mut footer = [0; 16];
+    exact(reader, &mut footer)?;
+    if footer[..8] != (n + 48).to_le_bytes() || &footer[8..] != end {
+        return Err(corrupt());
+    }
+    eof(reader)?;
+    parse(&p, limits, 0)
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum IndexEntry {
