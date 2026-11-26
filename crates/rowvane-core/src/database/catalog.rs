@@ -37,7 +37,6 @@ impl Database {
         name: Identifier,
         schema: Schema,
     ) -> Result<CatalogReceipt> {
-        valid_id(id)?;
         if let Some(table) = self.tables.get(id) {
             if table.name == name && table.schema == schema {
                 return Ok(table.receipt.clone());
@@ -47,16 +46,27 @@ impl Database {
                 "table ID already has another definition",
             ));
         }
-        if self.views.contains_key(id) || self.name_exists(&name) {
+        let candidate = self.prepare_table(id, name, schema, &self.limits)?;
+        self.publish_catalog(candidate)
+    }
+    pub(crate) fn prepare_table(
+        &self,
+        id: &str,
+        name: Identifier,
+        schema: Schema,
+        limits: &Limits,
+    ) -> Result<PreparedCatalog> {
+        valid_id(id)?;
+        if self.tables.contains_key(id) || self.views.contains_key(id) || self.name_exists(&name) {
             return Err(Error::new(
                 "CATALOG_CONFLICT",
                 "catalog ID or normalized name already exists",
             ));
         }
-        if self.tables.len() >= self.limits.max_tables {
+        if self.tables.len() >= limits.max_tables {
             return Err(Error::new("CATALOG_LIMIT", "table limit exceeded"));
         }
-        let mut budget = self.catalog_budget()?;
+        let mut budget = self.catalog_budget(limits)?;
         budget.charge(schema.columns().len() as u64 * 2)?;
         // Both the keyed table and binder catalog own independent schema/name/ID copies.
         budget.reserve_bytes(
@@ -96,8 +106,14 @@ impl Database {
         next.check_memory()?;
         next.commit = commit;
         next.root = Arc::new(());
-        *self = next;
-        Ok(receipt)
+        Ok(PreparedCatalog {
+            base_commit: self.commit,
+            base_token: self.root.clone(),
+            next,
+            receipt,
+            staged_bytes: budget.staged_bytes(),
+            work_units: budget.used(),
+        })
     }
     pub fn register_view(
         &mut self,
@@ -105,7 +121,6 @@ impl Database {
         name: Identifier,
         sql: &str,
     ) -> Result<CatalogReceipt> {
-        valid_id(id)?;
         if let Some(view) = self.views.get(id) {
             if view.name == name && view.sql == sql {
                 return Ok(view.receipt.clone());
@@ -115,16 +130,27 @@ impl Database {
                 "view ID already has another definition",
             ));
         }
-        if self.tables.contains_key(id) || self.name_exists(&name) {
+        let candidate = self.prepare_view(id, name, sql, &self.limits)?;
+        self.publish_catalog(candidate)
+    }
+    pub(crate) fn prepare_view(
+        &self,
+        id: &str,
+        name: Identifier,
+        sql: &str,
+        limits: &Limits,
+    ) -> Result<PreparedCatalog> {
+        valid_id(id)?;
+        if self.views.contains_key(id) || self.tables.contains_key(id) || self.name_exists(&name) {
             return Err(Error::new(
                 "CATALOG_CONFLICT",
                 "catalog ID or normalized name already exists",
             ));
         }
-        if self.views.len() >= self.limits.max_views {
+        if self.views.len() >= limits.max_views {
             return Err(Error::new("CATALOG_LIMIT", "view limit exceeded"));
         }
-        let mut budget = self.catalog_budget()?;
+        let mut budget = self.catalog_budget(limits)?;
         budget.reserve_bytes(
             (3 * id.len() + name.as_str().len() + sql.len() + std::mem::size_of::<View>() + 64)
                 as u64,
@@ -165,7 +191,7 @@ impl Database {
             .map(|a| a.initial_result(&plan))
             .transpose()?
             .unwrap_or_default();
-        if result.rows().len() > self.limits.max_groups {
+        if result.rows().len() > limits.max_groups {
             return Err(Error::new(
                 "GROUP_LIMIT",
                 "initial result exceeds group budget",
@@ -205,7 +231,23 @@ impl Database {
         next.check_memory()?;
         next.commit = commit;
         next.root = Arc::new(());
-        *self = next;
-        Ok(receipt)
+        Ok(PreparedCatalog {
+            base_commit: self.commit,
+            base_token: self.root.clone(),
+            next,
+            receipt,
+            staged_bytes: budget.staged_bytes(),
+            work_units: budget.used(),
+        })
+    }
+    pub(crate) fn publish_catalog(&mut self, candidate: PreparedCatalog) -> Result<CatalogReceipt> {
+        if candidate.base_commit != self.commit || !Arc::ptr_eq(&candidate.base_token, &self.root) {
+            return Err(Error::new(
+                "CONFLICT",
+                "prepared catalog is based on another published root",
+            ));
+        }
+        *self = candidate.next;
+        Ok(candidate.receipt)
     }
 }

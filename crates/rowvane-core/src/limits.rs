@@ -29,3 +29,20 @@ impl Default for Limits {
         }
     }
 }
+impl Limits {
+    pub(crate) fn recovery(&self) -> Self {
+        Self {
+            max_batch_ops: usize::MAX,
+            max_rows_per_table: usize::MAX,
+            max_total_rows: usize::MAX,
+            max_tables: usize::MAX,
+            max_views: usize::MAX,
+            max_join_bucket: usize::MAX,
+            max_work: u64::MAX,
+            max_delta_rows: usize::MAX,
+            max_groups: usize::MAX,
+            max_state_bytes: self.max_state_bytes,
+            max_staged_bytes: self.max_staged_bytes,
+        }
+    }
+}

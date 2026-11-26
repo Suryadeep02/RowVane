@@ -1,0 +1,180 @@
+use super::{memory::metadata_bytes, producer::Producer, *};
+use crate::{
+    Error, Result,
+    database::{Database, PreparedBatch, PreparedCatalog},
+    limits::Limits,
+    operators::WorkBudget,
+};
+use std::{collections::BTreeMap, sync::Arc};
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DurableReceipt {
+    Catalog(CommitReceipt),
+    Producer(RegistrationReceipt),
+    Data(StableReceipt),
+}
+impl DurableReceipt {
+    pub fn commit(&self) -> u64 {
+        match self {
+            Self::Catalog(r) => r.commit.get(),
+            Self::Producer(r) => r.registration_commit.get(),
+            Self::Data(r) => r.commit.get(),
+        }
+    }
+    pub(super) fn from_transition(t: &Transition) -> Self {
+        match t {
+            Transition::Catalog(p) => Self::Catalog(p.receipt.clone()),
+            Transition::ProducerRegistration(p) => Self::Producer(p.receipt.clone()),
+            Transition::DataBatch(p) => Self::Data(p.receipt.clone()),
+        }
+    }
+}
+#[derive(Debug)]
+pub enum DurablePreparation {
+    Existing(DurableReceipt),
+    Pending(Box<PreparedTransition>),
+}
+#[derive(Debug)]
+pub(super) enum EngineCandidate {
+    Catalog(PreparedCatalog),
+    Data(PreparedBatch),
+}
+impl EngineCandidate {
+    fn database(&self) -> &Database {
+        match self {
+            Self::Catalog(c) => c.database(),
+            Self::Data(c) => c.database(),
+        }
+    }
+}
+#[derive(Debug)]
+pub struct PreparedTransition {
+    base_commit: u64,
+    base_root: Arc<()>,
+    next_root: Arc<()>,
+    engine: EngineCandidate,
+    catalog: BTreeMap<Id, Arc<Transition>>,
+    producers: BTreeMap<Id, Arc<Producer>>,
+    transition: Arc<Transition>,
+    receipt: DurableReceipt,
+    staged_bytes: u64,
+    work_units: u64,
+}
+impl PreparedTransition {
+    pub fn transition(&self) -> &Transition {
+        &self.transition
+    }
+    pub fn receipt(&self) -> &DurableReceipt {
+        &self.receipt
+    }
+    pub fn staged_bytes_estimate(&self) -> u64 {
+        self.staged_bytes
+    }
+    pub fn work_units(&self) -> u64 {
+        self.work_units
+    }
+}
+#[derive(Debug)]
+pub struct DurableState {
+    pub(super) database: Database,
+    pub(super) limits: Limits,
+    pub(super) catalog: BTreeMap<Id, Arc<Transition>>,
+    pub(super) producers: BTreeMap<Id, Arc<Producer>>,
+    root: Arc<()>,
+}
+impl DurableState {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            database: Database::new(limits.clone()),
+            limits,
+            catalog: BTreeMap::new(),
+            producers: BTreeMap::new(),
+            root: Arc::new(()),
+        }
+    }
+    pub fn commit(&self) -> u64 {
+        self.database.commit()
+    }
+    pub fn database(&self) -> &Database {
+        &self.database
+    }
+    pub fn publish(&mut self, candidate: PreparedTransition) -> Result<DurableReceipt> {
+        if candidate.base_commit != self.commit() || !Arc::ptr_eq(&candidate.base_root, &self.root)
+        {
+            return Err(Error::new(
+                "CONFLICT",
+                "durable candidate is based on another published root",
+            ));
+        }
+        match candidate.engine {
+            EngineCandidate::Catalog(c) => {
+                self.database.publish_catalog(c)?;
+            }
+            EngineCandidate::Data(c) => {
+                self.database.publish(c)?;
+            }
+        }
+        self.catalog = candidate.catalog;
+        self.producers = candidate.producers;
+        self.root = candidate.next_root;
+        Ok(candidate.receipt)
+    }
+    pub(super) fn budget(&self, recovery: bool) -> Result<WorkBudget> {
+        let mut budget = WorkBudget::new(&if recovery {
+            self.limits.recovery()
+        } else {
+            self.limits.clone()
+        });
+        budget.charge((1 + self.catalog.len() + self.producers.len()) as u64)?;
+        budget.reserve_bytes((std::mem::size_of::<PreparedTransition>() + 64) as u64)?;
+        budget.reserve_bytes(
+            ((self.catalog.len() + self.producers.len())
+                * (std::mem::size_of::<(Id, Arc<Transition>)>() + 36 + 80)) as u64,
+        )?;
+        Ok(budget)
+    }
+    pub(super) fn core_limits(&self, budget: &WorkBudget, recovery: bool) -> Limits {
+        let mut limits = if recovery {
+            self.limits.recovery()
+        } else {
+            self.limits.clone()
+        };
+        limits.max_staged_bytes = limits
+            .max_staged_bytes
+            .saturating_sub(budget.staged_bytes());
+        limits.max_work = limits.max_work.saturating_sub(budget.used());
+        limits
+    }
+    pub(super) fn finish(
+        &self,
+        engine: EngineCandidate,
+        transition: Arc<Transition>,
+        catalog: BTreeMap<Id, Arc<Transition>>,
+        producers: BTreeMap<Id, Arc<Producer>>,
+        budget: WorkBudget,
+    ) -> Result<DurablePreparation> {
+        transition.validate()?;
+        let size = engine
+            .database()
+            .estimated_bytes()
+            .saturating_add(metadata_bytes(&catalog, &producers));
+        if size > self.limits.max_state_bytes {
+            return Err(Error::new(
+                "MEMORY_LIMIT",
+                "complete durable candidate exceeds state byte estimate",
+            ));
+        }
+        let receipt = DurableReceipt::from_transition(&transition);
+        Ok(DurablePreparation::Pending(Box::new(PreparedTransition {
+            base_commit: self.commit(),
+            base_root: self.root.clone(),
+            next_root: Arc::new(()),
+            engine,
+            catalog,
+            producers,
+            transition,
+            receipt,
+            staged_bytes: budget.staged_bytes(),
+            work_units: budget.used(),
+        })))
+    }
+}

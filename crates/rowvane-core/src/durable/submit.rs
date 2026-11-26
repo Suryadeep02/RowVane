@@ -1,0 +1,182 @@
+use super::{
+    memory,
+    producer::{Latest, Producer},
+    state::EngineCandidate,
+    *,
+};
+use crate::{Error, Result, database::Batch};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{self, Write},
+    sync::Arc,
+};
+struct Counter {
+    bytes: usize,
+    limit: usize,
+}
+impl Write for Counter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > self.limit.saturating_sub(self.bytes) {
+            return Err(io::Error::other("request byte limit"));
+        }
+        self.bytes += data.len();
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn measure(request: &Request, limit: usize) -> Result<usize> {
+    let mut counter = Counter { bytes: 0, limit };
+    serde_json::to_writer(&mut counter, request).map_err(|error| {
+        Error::new(
+            if error.is_io() {
+                "REQUEST_LIMIT"
+            } else {
+                "INVALID_VALUE"
+            },
+            "request violates typed encoding or its byte bound",
+        )
+    })?;
+    Ok(counter.bytes)
+}
+impl DurableState {
+    pub fn prepare_submit(
+        &self,
+        id: &Id,
+        sequence: u64,
+        request: Request,
+    ) -> Result<DurablePreparation> {
+        self.prepare_submit_mode(id, sequence, request, false)
+    }
+    pub(super) fn prepare_submit_mode(
+        &self,
+        id: &Id,
+        sequence: u64,
+        request: Request,
+        recovery: bool,
+    ) -> Result<DurablePreparation> {
+        let producer = self
+            .producers
+            .get(id)
+            .ok_or_else(|| Error::new("UNKNOWN_PRODUCER", "producer is not registered"))?;
+        if sequence == 0 {
+            return Err(Error::new(
+                "INVALID_SEQUENCE",
+                "data sequence starts at one",
+            ));
+        }
+        // Identity resolution intentionally precedes current admission and
+        // expected-commit/schema checks. Exact bytes also guard hash collisions.
+        if sequence == producer.high_water
+            && let Some(latest) = &producer.latest
+        {
+            let length = measure(&request, crate::journal::MAX_FRAME_BYTES - 96)?;
+            if length == latest.bytes.len() {
+                let bytes = request_bytes(&request)?;
+                if bytes.as_slice() == latest.bytes.as_ref()
+                    && format!("{:x}", Sha256::digest(&bytes)) == latest.sha256
+                {
+                    return Ok(DurablePreparation::Existing(DurableReceipt::Data(
+                        latest.receipt.clone(),
+                    )));
+                }
+            }
+            return Err(Error::new(
+                "IDEMPOTENCY_CONFLICT",
+                "latest sequence already has a different canonical request",
+            ));
+        }
+        if sequence < producer.high_water {
+            return Err(Error::new(
+                "SEQUENCE_EXPIRED",
+                "only the latest request receipt is retained",
+            ));
+        }
+        let next = producer
+            .high_water
+            .checked_add(1)
+            .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "producer sequence exhausted"))?;
+        if sequence != next {
+            return Err(Error::new(
+                "SEQUENCE_GAP",
+                "producer sequence must advance by exactly one",
+            ));
+        }
+        let length = measure(
+            &request,
+            if recovery {
+                crate::journal::MAX_FRAME_BYTES - 96
+            } else {
+                1_048_576
+            },
+        )?;
+        let mut budget = self.budget(recovery)?;
+        budget.reserve_bytes(
+            memory::request(&request)
+                .saturating_add((length as u64).saturating_mul(2))
+                .saturating_add((std::mem::size_of::<Producer>() + 256) as u64),
+        )?;
+        let canonical = request_bytes(&request)?;
+        let digest = format!("{:x}", Sha256::digest(&canonical));
+        let batch = Batch {
+            expected_commit: request.expected_commit.map(DecimalU64::get),
+            operations: request.operations,
+        };
+        let candidate =
+            self.database
+                .prepare_policy(&batch, &self.core_limits(&budget, recovery), recovery)?;
+        budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
+        budget.charge(candidate.receipt().work_units)?;
+        budget.reserve_bytes(memory::changes(candidate.changes()))?;
+        let mut changes = Vec::with_capacity(candidate.changes().len());
+        for c in candidate.changes() {
+            changes.push(Change {
+                table_id: Id::new(&c.table_id)?,
+                key: c.key.clone(),
+                before: c.before.clone(),
+                after: c.after.clone(),
+            });
+        }
+        let receipt = StableReceipt {
+            commit: DecimalU64::new(candidate.receipt().commit),
+            operation_count: DecimalU64::new(candidate.receipt().operation_count as u64),
+            changed_key_count: DecimalU64::new(candidate.receipt().changed_key_count as u64),
+        };
+        let request = Request {
+            expected_commit: batch.expected_commit.map(DecimalU64::new),
+            operations: batch.operations,
+        };
+        let transition = Arc::new(Transition::DataBatch(DataPayload {
+            payload_version: "1".into(),
+            semantic_version: "1".into(),
+            producer_id: id.clone(),
+            sequence: DecimalU64::new(sequence),
+            request,
+            request_sha256: digest.clone(),
+            changes,
+            receipt: receipt.clone(),
+        }));
+        let latest = Latest {
+            bytes: Arc::from(canonical),
+            sha256: digest,
+            receipt,
+        };
+        let mut producers = self.producers.clone();
+        producers.insert(
+            id.clone(),
+            Arc::new(Producer {
+                registration: producer.registration.clone(),
+                high_water: sequence,
+                latest: Some(latest),
+            }),
+        );
+        self.finish(
+            EngineCandidate::Data(candidate),
+            transition,
+            self.catalog.clone(),
+            producers,
+            budget,
+        )
+    }
+}

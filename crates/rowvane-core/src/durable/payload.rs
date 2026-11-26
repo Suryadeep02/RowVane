@@ -6,7 +6,7 @@ fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 ) -> std::result::Result<Option<T>, D::Error> {
     Option::<T>::deserialize(deserializer)
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct StoredColumn {
     pub column_id: Id,
@@ -15,14 +15,14 @@ pub struct StoredColumn {
     pub data_type: DataType,
     pub nullable: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TableDefinition {
     pub name: Identifier,
     pub primary_key_column_id: Id,
     pub columns: Vec<StoredColumn>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ResultColumn {
     pub name: Identifier,
@@ -30,7 +30,7 @@ pub struct ResultColumn {
     pub data_type: DataType,
     pub nullable: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ViewDefinition {
     pub name: Identifier,
@@ -39,13 +39,13 @@ pub struct ViewDefinition {
     pub output_schema: Vec<ResultColumn>,
     pub plan_semantic_version: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(untagged)]
 pub enum CatalogDefinition {
     Table(TableDefinition),
     View(ViewDefinition),
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogOperation {
     CreateTable,
@@ -61,17 +61,17 @@ pub struct CatalogPayload {
     pub definition: CatalogDefinition,
     pub receipt: CommitReceipt,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommitReceipt {
     pub commit: DecimalU64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationDefinition {
     pub label: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrationReceipt {
     pub registration_commit: DecimalU64,
@@ -102,7 +102,7 @@ pub struct Change {
     #[serde(deserialize_with = "required_option")]
     pub after: Option<Row>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StableReceipt {
     pub commit: DecimalU64,

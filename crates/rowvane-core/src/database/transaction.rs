@@ -22,26 +22,36 @@ impl Write for RequestBytes {
 
 impl Database {
     pub fn prepare(&self, batch: &Batch) -> Result<PreparedBatch> {
+        self.prepare_policy(batch, &self.limits, false)
+    }
+    pub(crate) fn prepare_policy(
+        &self,
+        batch: &Batch,
+        limits: &Limits,
+        recovery: bool,
+    ) -> Result<PreparedBatch> {
         if batch.expected_commit.is_some_and(|n| n != self.commit) {
             return Err(Error::new(
                 "CONFLICT",
                 "expected commit differs from published root",
             ));
         }
-        if batch.operations.len() > self.limits.max_batch_ops {
+        if batch.operations.len() > limits.max_batch_ops {
             return Err(Error::new("BATCH_LIMIT", "batch operation limit exceeded"));
         }
-        serde_json::to_writer(&mut RequestBytes(0), &batch.operations).map_err(|e| {
-            Error::new(
-                if e.is_io() {
-                    "REQUEST_LIMIT"
-                } else {
-                    "INVALID_VALUE"
-                },
-                e.to_string(),
-            )
-        })?;
-        let mut budget = WorkBudget::new(&self.limits);
+        if !recovery {
+            serde_json::to_writer(&mut RequestBytes(0), &batch.operations).map_err(|e| {
+                Error::new(
+                    if e.is_io() {
+                        "REQUEST_LIMIT"
+                    } else {
+                        "INVALID_VALUE"
+                    },
+                    e.to_string(),
+                )
+            })?;
+        }
+        let mut budget = WorkBudget::new(limits);
         budget.charge(batch.operations.len() as u64)?;
         type Images = (Option<Row>, Option<Row>);
         let mut overlay: BTreeMap<(String, Value), Images> = BTreeMap::new();
@@ -154,7 +164,7 @@ impl Database {
         }
         let mut total = 0_usize;
         for table in next.tables.values() {
-            if table.rows.len() > self.limits.max_rows_per_table {
+            if table.rows.len() > limits.max_rows_per_table {
                 return Err(Error::new(
                     "ROW_LIMIT",
                     "candidate table row limit exceeded",
@@ -164,7 +174,7 @@ impl Database {
                 .checked_add(table.rows.len())
                 .ok_or_else(|| Error::new("ROW_LIMIT", "total row counter overflow"))?;
         }
-        if total > self.limits.max_total_rows {
+        if total > limits.max_total_rows {
             return Err(Error::new(
                 "ROW_LIMIT",
                 "candidate total row limit exceeded",

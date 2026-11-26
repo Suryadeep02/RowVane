@@ -71,11 +71,31 @@ pub struct PreparedBatch {
     changes: Vec<NormalizedChange>,
 }
 impl PreparedBatch {
+    pub(crate) fn database(&self) -> &Database {
+        &self.next
+    }
     pub fn receipt(&self) -> &BatchReceipt {
         &self.receipt
     }
     pub fn changes(&self) -> &[NormalizedChange] {
         &self.changes
+    }
+}
+#[derive(Debug)]
+pub(crate) struct PreparedCatalog {
+    base_commit: u64,
+    base_token: Arc<()>,
+    next: Database,
+    receipt: CatalogReceipt,
+    pub(crate) staged_bytes: u64,
+    pub(crate) work_units: u64,
+}
+impl PreparedCatalog {
+    pub(crate) fn database(&self) -> &Database {
+        &self.next
+    }
+    pub(crate) fn receipt(&self) -> &CatalogReceipt {
+        &self.receipt
     }
 }
 #[derive(Clone, Debug)]
@@ -121,6 +141,12 @@ impl Database {
     }
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+    pub(crate) fn view_plan(&self, id: &str) -> Result<&Plan> {
+        self.views
+            .get(id)
+            .map(|view| &view.plan)
+            .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view not found"))
     }
     pub fn table_rows(&self, id: &str) -> Result<&BTreeMap<Value, Row>> {
         self.tables

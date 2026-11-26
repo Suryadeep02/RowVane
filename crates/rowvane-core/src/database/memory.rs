@@ -1,8 +1,8 @@
 use super::*;
 
 impl Database {
-    pub(super) fn catalog_budget(&self) -> Result<crate::operators::WorkBudget> {
-        let mut budget = crate::operators::WorkBudget::new(&self.limits);
+    pub(super) fn catalog_budget(&self, limits: &Limits) -> Result<crate::operators::WorkBudget> {
+        let mut budget = crate::operators::WorkBudget::new(limits);
         let rows = self
             .tables
             .values()
@@ -13,7 +13,7 @@ impl Database {
         budget.reserve_bytes(self.estimated_bytes())?;
         Ok(budget)
     }
-    pub(super) fn estimated_bytes(&self) -> u64 {
+    pub(crate) fn estimated_bytes(&self) -> u64 {
         let mut bytes = std::mem::size_of::<Self>() as u64;
         for (id, table) in &self.tables {
             bytes = bytes

@@ -1,7 +1,15 @@
+mod catalog;
 mod codec;
+mod memory;
 mod payload;
+mod producer;
+mod replay;
+mod state;
+mod submit;
 mod validate;
 mod wire;
 pub use codec::{decode_transition, encode_transition, request_bytes, request_sha256};
 pub use payload::*;
+pub use producer::ProducerStatus;
+pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use wire::{DecimalU64, Id};

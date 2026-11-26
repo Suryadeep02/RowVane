@@ -1,0 +1,127 @@
+//! Protective owned-allocation estimates; shared immutable bodies are counted
+//! once per published state, not again for every Arc copied during preparation.
+use super::{
+    producer::{Latest, Producer},
+    *,
+};
+use crate::database::{Mutation, NormalizedChange};
+use std::{collections::BTreeMap, mem::size_of, sync::Arc};
+pub(super) fn request(request: &Request) -> u64 {
+    request
+        .operations
+        .iter()
+        .map(|operation| match operation {
+            Mutation::Insert { table_id, row } | Mutation::Upsert { table_id, row } => {
+                crate::memory::row(row).saturating_add(table_id.capacity() as u64)
+            }
+            Mutation::Delete { table_id, key } => {
+                crate::memory::value(key).saturating_add(table_id.capacity() as u64)
+            }
+        })
+        .fold(
+            (size_of::<Request>() + request.operations.capacity() * size_of::<Mutation>()) as u64,
+            u64::saturating_add,
+        )
+}
+pub(super) fn changes(changes: &[NormalizedChange]) -> u64 {
+    changes
+        .iter()
+        .map(|c| {
+            let images = c
+                .before
+                .iter()
+                .chain(c.after.iter())
+                .map(crate::memory::row)
+                .fold(0, u64::saturating_add);
+            images
+                .saturating_add(crate::memory::value(&c.key))
+                .saturating_add((c.table_id.len() + size_of::<Change>()) as u64)
+        })
+        .fold(0, u64::saturating_add)
+}
+pub(super) fn transition(t: &Transition) -> u64 {
+    let extra = match t {
+        Transition::Catalog(p) => {
+            let definition = match &p.definition {
+                CatalogDefinition::Table(d) => {
+                    let mut bytes = (d.name.as_str().len()
+                        + 36
+                        + d.columns.capacity() * size_of::<StoredColumn>())
+                        as u64;
+                    for c in &d.columns {
+                        bytes = bytes.saturating_add((36 + c.name.as_str().len()) as u64);
+                    }
+                    bytes
+                }
+                CatalogDefinition::View(d) => {
+                    let mut bytes = (d.name.as_str().len()
+                        + d.sql.capacity()
+                        + d.plan_semantic_version.capacity()
+                        + d.bound_table_ids.capacity() * size_of::<Id>()
+                        + d.bound_table_ids.len() * 36
+                        + d.output_schema.capacity() * size_of::<ResultColumn>())
+                        as u64;
+                    for c in &d.output_schema {
+                        bytes = bytes.saturating_add(c.name.as_str().len() as u64);
+                    }
+                    bytes
+                }
+            };
+            definition.saturating_add(
+                (p.payload_version.capacity() + p.semantic_version.capacity() + 36) as u64,
+            )
+        }
+        Transition::ProducerRegistration(p) => {
+            (p.definition.label.capacity()
+                + p.payload_version.capacity()
+                + p.semantic_version.capacity()
+                + 36) as u64
+        }
+        Transition::DataBatch(p) => {
+            let mut bytes = request(&p.request).saturating_add(
+                (p.changes.capacity() * size_of::<Change>()
+                    + p.request_sha256.capacity()
+                    + p.payload_version.capacity()
+                    + p.semantic_version.capacity()
+                    + 36) as u64,
+            );
+            for c in &p.changes {
+                bytes = bytes
+                    .saturating_add(crate::memory::value(&c.key))
+                    .saturating_add(36);
+                for r in c.before.iter().chain(c.after.iter()) {
+                    bytes = bytes.saturating_add(crate::memory::row(r));
+                }
+            }
+            bytes
+        }
+    };
+    extra.saturating_add((size_of::<Transition>() + 32) as u64)
+}
+pub(super) fn metadata_bytes(
+    catalog: &BTreeMap<Id, Arc<Transition>>,
+    producers: &BTreeMap<Id, Arc<Producer>>,
+) -> u64 {
+    let mut bytes = (size_of::<DurableState>()
+        + (catalog.len() + producers.len()) * (size_of::<(Id, Arc<Transition>)>() + 36 + 80))
+        as u64;
+    for record in catalog.values() {
+        bytes = bytes.saturating_add(transition(record));
+    }
+    for producer in producers.values() {
+        bytes = bytes
+            .saturating_add(transition(&producer.registration))
+            .saturating_add((size_of::<Producer>() + 32) as u64);
+        if let Some(Latest {
+            bytes: request,
+            sha256,
+            ..
+        }) = &producer.latest
+        {
+            bytes = bytes
+                .saturating_add(request.len() as u64)
+                .saturating_add((sha256.capacity() + 32) as u64);
+        }
+    }
+    bytes
+}
