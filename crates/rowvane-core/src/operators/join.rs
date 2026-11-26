@@ -13,6 +13,41 @@ pub struct Arrangement {
     buckets: BTreeMap<Value, Relation>,
 }
 impl Arrangement {
+    pub(crate) fn restore_row(
+        &mut self,
+        row: &Row,
+        state: &mut super::RebuildBudget,
+    ) -> Result<()> {
+        let key = self.key(row)?;
+        if key.is_null() {
+            return Ok(());
+        }
+        let mut work = state.work();
+        work.reserve_bytes(
+            crate::memory::row(row)
+                .saturating_add(crate::memory::value(key))
+                .saturating_add(160),
+        )?;
+        let bucket = self.buckets.get(key);
+        let extra = if bucket.is_none() {
+            crate::memory::value(key)
+                .saturating_add(std::mem::size_of::<Relation>() as u64)
+                .saturating_add(64)
+        } else {
+            0
+        };
+        state.reserve(extra.saturating_add(
+            if bucket.is_none_or(|r| !r.rows().contains_key(row)) {
+                crate::memory::row(row).saturating_add(80)
+            } else {
+                0
+            },
+        ))?;
+        self.buckets
+            .entry(key.clone())
+            .or_default()
+            .restore_add(row.clone(), 1)
+    }
     pub(crate) fn estimated_bytes(&self) -> u64 {
         self.buckets
             .iter()

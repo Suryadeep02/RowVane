@@ -83,8 +83,22 @@ impl<F: StorageFs> EngineStore<F> {
                 true,
             ));
         }
+        match self.checkpoint_size.bytes(budget.max_staged_bytes) {
+            Ok(bytes) if bytes == summary.bytes => {}
+            Ok(_) => {
+                return CheckpointOutcome::Rejected(Error::new(
+                    "INVARIANT_VIOLATION",
+                    "checkpoint size accounting drift",
+                ));
+            }
+            Err(error) => return CheckpointOutcome::Rejected(error),
+        }
         self.faulted = true;
         self.checkpoint_observe(CheckpointPoint::Frozen);
+        let seal = match self.verify_retained_generation(budget) {
+            Ok(seal) => seal,
+            Err(error) => return CheckpointOutcome::Unknown(error),
+        };
         let reserve = summary
             .bytes
             .saturating_add(self.options.max_payload_bytes as u64)
@@ -104,10 +118,10 @@ impl<F: StorageFs> EngineStore<F> {
         let retire = self
             .directory
             .metadata
-            .previous()
+            .sealed_previous()
             .cloned()
             .map(|previous| (previous, current.checkpoint.commit.get()));
-        match self.publish_checkpoint(&summary, budget) {
+        match self.publish_checkpoint(&summary, budget, seal) {
             Ok(generation) => {
                 self.checkpoint_summary = Some(summary.clone());
                 self.checkpoint_observe(CheckpointPoint::WriterSwitched);
@@ -142,6 +156,7 @@ impl<F: StorageFs> EngineStore<F> {
         &mut self,
         summary: &CheckpointSummary,
         budget: CheckpointBudget,
+        seal: WalSeal,
     ) -> Result<u64> {
         let current = self.directory.metadata.current();
         let cut = self.state.commit();
@@ -221,8 +236,8 @@ impl<F: StorageFs> EngineStore<F> {
         self.checkpoint_observe(CheckpointPoint::WalSynchronized);
         self.directory.fs.sync_dir(StorageDir::Wal)?;
         self.checkpoint_observe(CheckpointPoint::WalDirectorySynchronized);
-        let manifest = MetadataRecord::ManifestV2(CheckpointManifest {
-            format_version: DecimalU64::new(2),
+        let manifest = MetadataRecord::ManifestV3(SealedCheckpointManifest {
+            format_version: DecimalU64::new(3),
             semantic_version: DecimalU64::new(1),
             instance_id: self.directory.instance_id().clone(),
             checkpoint: CheckpointReference {
@@ -236,7 +251,10 @@ impl<F: StorageFs> EngineStore<F> {
                 first_commit: DecimalU64::new(first),
                 header_sha256: super::authority::hash(&encode_metadata(&wal_header)?),
             },
-            previous: Some(current),
+            previous: Some(SealedGenerationReference {
+                generation: current,
+                wal_seal: seal,
+            }),
             exhausted,
         });
         let authority = DirectoryAuthority {
@@ -265,16 +283,68 @@ impl<F: StorageFs> EngineStore<F> {
             generation,
             next_commit: first,
         };
+        let mut hash = sha2::Sha256::new();
+        use sha2::Digest;
+        hash.update(encode_metadata(&authority.wal_header)?);
         let writer = if exhausted {
             JournalWriter::resume_exhausted(file, context, self.options.max_payload_bytes)?
         } else {
             JournalWriter::new(file, context, self.options.max_payload_bytes)?
-        };
+        }
+        .with_verified_prefix(hash, wal_header_bytes)?;
         self.directory.metadata = authority;
         self.directory.wal_header_bytes = wal_header_bytes;
         self.directory.checkpoint_bytes = summary.bytes;
         self.writer = writer;
         Ok(generation)
+    }
+    fn verify_retained_generation(&mut self, budget: CheckpointBudget) -> Result<WalSeal> {
+        let (bytes, end, sha256) = self.writer.verified_prefix().ok_or_else(|| {
+            Error::new(
+                "CORRUPT_JOURNAL",
+                "active writer has no verified prefix proof",
+            )
+        })?;
+        if end != self.state.commit() {
+            return Err(super::authority::corrupt());
+        }
+        for (role, record) in [
+            (
+                StorageFile::Identity,
+                self.directory.metadata.identity.clone(),
+            ),
+            (
+                StorageFile::Manifest,
+                self.directory.metadata.manifest.clone(),
+            ),
+        ] {
+            crate::canonical::metrics::serialized(
+                &record,
+                super::metadata_codec::MAX_METADATA_PAYLOAD,
+                budget.max_staged_bytes,
+            )?;
+            let hash = super::authority::hash(&encode_metadata(&record)?);
+            super::directory::verify_file(&mut self.directory.fs, role, &hash)?;
+        }
+        let current = self.directory.metadata.current();
+        super::directory::verify_file(
+            &mut self.directory.fs,
+            StorageFile::Checkpoint(current.checkpoint.commit.get()),
+            &current.checkpoint.sha256,
+        )?;
+        let observed = super::directory::verify_file(
+            &mut self.directory.fs,
+            StorageFile::Wal(current.wal.generation.get()),
+            &sha256,
+        )?;
+        if observed != bytes {
+            return Err(super::authority::corrupt());
+        }
+        Ok(WalSeal {
+            bytes: DecimalU64::new(bytes),
+            end_commit: DecimalU64::new(end),
+            sha256,
+        })
     }
 }
 fn report(

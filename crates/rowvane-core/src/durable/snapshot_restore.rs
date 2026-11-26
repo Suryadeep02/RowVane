@@ -308,11 +308,12 @@ impl SnapshotBuilder {
         }) {
             return Err(Self::corrupt());
         }
-        let limits = self.working(
+        let mut limits = self.working(
             crate::memory::row(&row)
                 .saturating_add(crate::memory::value(key))
                 .saturating_add(256),
         )?;
+        limits.max_state_bytes = limits.max_state_bytes.saturating_sub(self.metadata_bytes());
         let next = (table_id.clone(), key.clone());
         self.database
             .row(&table_id, row, &limits)
@@ -320,7 +321,66 @@ impl SnapshotBuilder {
         self.last_row = Some(next);
         self.check_memory()
     }
+    fn validate_sparse_history(&self) -> Result<()> {
+        // Each H>0 producer has H-1 unknown submissions strictly between its
+        // registration and retained latest receipt. Occupied catalog, register
+        // and latest positions cannot serve those submissions. Assign sparse
+        // free intervals by earliest deadline, never by iterating the cut.
+        self.working((self.producers.len() as u64).saturating_mul(96))?;
+        let mut active = BTreeMap::<u64, u64>::new();
+        let mut previous = 0u64;
+        for &position in &self.commits {
+            let mut free = position
+                .checked_sub(previous)
+                .and_then(|gap| gap.checked_sub(1))
+                .ok_or_else(Self::corrupt)?;
+            while free > 0 {
+                let Some((&deadline, &needed)) = active.first_key_value() else {
+                    return Err(Self::corrupt());
+                };
+                if deadline < position {
+                    return Err(Self::corrupt());
+                }
+                let consumed = needed.min(free);
+                free -= consumed;
+                if consumed == needed {
+                    active.remove(&deadline);
+                } else {
+                    *active.get_mut(&deadline).expect("active interval") -= consumed;
+                }
+            }
+            if active
+                .first_key_value()
+                .is_some_and(|(deadline, _)| *deadline <= position)
+            {
+                return Err(Self::corrupt());
+            }
+            for producer in self.producers.values() {
+                if producer.registration().receipt.registration_commit.get() == position
+                    && producer.high_water > 1
+                {
+                    let latest = producer.latest.as_ref().ok_or_else(Self::corrupt)?;
+                    if active
+                        .insert(latest.receipt.commit.get(), producer.high_water - 1)
+                        .is_some()
+                    {
+                        return Err(Self::corrupt());
+                    }
+                }
+            }
+            previous = position;
+        }
+        if previous != self.cut || !active.is_empty() {
+            return Err(Self::corrupt());
+        }
+        Ok(())
+    }
     pub(crate) fn finish(self) -> Result<DurableState> {
+        self.finish_with_work().map(|(state, _)| state)
+    }
+    pub(crate) fn finish_with_work(
+        self,
+    ) -> Result<(DurableState, crate::database::ReconstructionWork)> {
         if self.last_row.is_some()
             && self
                 .producers
@@ -354,12 +414,17 @@ impl SnapshotBuilder {
         if count != self.cut {
             return Err(Self::corrupt());
         }
+        self.validate_sparse_history()?;
         self.check_memory()?;
-        Ok(DurableState::reconstructed(
-            self.database.finish(self.cut),
-            self.limits,
-            self.catalog,
-            self.producers,
+        let mut limits = self.working(0)?;
+        limits.max_state_bytes = limits.max_state_bytes.saturating_sub(self.metadata_bytes());
+        let (database, work) = self
+            .database
+            .finish(self.cut, &limits)
+            .map_err(checkpoint_error)?;
+        Ok((
+            DurableState::reconstructed(database, self.limits, self.catalog, self.producers),
+            work,
         ))
     }
 }

@@ -2,9 +2,10 @@ use super::*;
 use crate::{
     Error, Result,
     durable::{DurableState, Id, decode_transition_limited},
-    journal::{FrameContext, JournalIo, JournalWriter, ScanReport, scan_journal_limited},
+    journal::{FrameContext, JournalIo, JournalWriter, ScanReport, scan_journal_limited_observed},
     limits::Limits,
 };
+use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 pub(super) fn instance_bytes(id: &Id) -> [u8; 16] {
@@ -47,6 +48,9 @@ pub(super) fn recover<F: StorageFs>(
         next_commit: manifest.wal.first_commit.get(),
     };
     let header = directory.wal_header_bytes();
+    let mut verified_hash = Sha256::new();
+    verified_hash.update(encode_metadata(&directory.metadata().wal_header)?);
+    let mut checkpoint_work = crate::database::ReconstructionWork::default();
     let (mut state, checkpoint_summary) = if manifest.checkpoint.commit.get() == 0 {
         use sha2::{Digest, Sha256};
         let empty_digest = |domain: &[u8]| {
@@ -72,7 +76,7 @@ pub(super) fn recover<F: StorageFs>(
         let mut file = directory
             .fs
             .open_readonly(StorageFile::Checkpoint(manifest.checkpoint.commit.get()))?;
-        let (state, summary) = crate::checkpoint::read_checkpoint(
+        let (state, summary, work) = crate::checkpoint::read_checkpoint_with_work(
             &mut file,
             directory.instance_id(),
             manifest.checkpoint.commit.get(),
@@ -81,6 +85,7 @@ pub(super) fn recover<F: StorageFs>(
         if summary.file_sha256 != manifest.checkpoint.sha256 {
             return Err(super::authority::corrupt());
         }
+        checkpoint_work = work;
         (state, summary)
     };
     let mut wal = directory.fs.open_file(StorageFile::Wal(generation))?;
@@ -107,7 +112,7 @@ pub(super) fn recover<F: StorageFs>(
             incomplete_tail: Vec::new(),
         }
     } else {
-        scan_journal_limited(
+        scan_journal_limited_observed(
             &mut wal,
             context,
             options.limits.max_staged_bytes,
@@ -124,6 +129,7 @@ pub(super) fn recover<F: StorageFs>(
                     held.saturating_add(sizing.working_bytes()),
                 )
             },
+            |bytes| verified_hash.update(bytes),
         )?
     };
     let cut = header
@@ -160,11 +166,13 @@ pub(super) fn recover<F: StorageFs>(
         JournalWriter::new(wal, resumed, options.max_payload_bytes)?
     } else {
         JournalWriter::resume_exhausted(wal, resumed, options.max_payload_bytes)?
-    };
+    }
+    .with_verified_prefix(verified_hash, cut)?;
     Ok((
         state,
         writer,
         RecoveryReport {
+            checkpoint_work,
             last_commit: scan.last_commit,
             replayed_frames: scan.frames_replayed,
             repaired_tail_bytes: scan.incomplete_tail.len() as u64,

@@ -162,15 +162,24 @@ fn checkpoint_pause_bytes_and_zero_replay_are_measured_on_fixed_synthetic_worklo
             ..StoreOptions::default()
         };
         let (mut store, mut sequence) = setup(&root, rows, config.clone());
+        drop(store);
+        let wal_started = Instant::now();
+        store = EngineStore::open(&root, config.clone()).unwrap();
+        let wal_startup = wal_started.elapsed().as_nanos();
+        let wal_frames = store.recovery_report().replayed_frames;
+        verify(&store, rows, &mut oracle);
         for repetition in 1..=repetitions {
             let captured = Arc::new(Mutex::new(None));
             let capture = captured.clone();
+            let submitted = Instant::now();
             store.set_observer(move |point, state| {
                 if point == CommitPoint::Published {
-                    *capture.lock().unwrap() = Some(
+                    let through_publication = submitted.elapsed().as_nanos();
+                    *capture.lock().unwrap() = Some((
+                        through_publication,
                         measure_checkpoint(&id(INSTANCE), state, CheckpointBudget::default())
                             .unwrap(),
-                    );
+                    ));
                 }
             });
             sequence += 1;
@@ -182,7 +191,7 @@ fn checkpoint_pause_bytes_and_zero_replay_are_measured_on_fixed_synthetic_worklo
                     operations: vec![],
                 },
             ));
-            let measured = captured
+            let (admission, measured) = captured
                 .lock()
                 .unwrap()
                 .take()
@@ -222,7 +231,7 @@ fn checkpoint_pause_bytes_and_zero_replay_are_measured_on_fixed_synthetic_worklo
                 "checkpoint sample facts={rows} repetition={repetition} bytes={} pause_ns={} startup_ns={} replayed=0",
                 report.bytes, report.pause_nanos, startup
             );
-            reports.push(serde_json::json!({"profile":"checkpoint-synchronous-pause","extended":extended,"seed":"facts-v1-amount-null-mod7-or-mod101-minus50-labels-even","fact_rows":rows,"label_rows":rows/2,"total_base_rows":rows+rows/2,"schema":{"facts":["id INT64 PRIMARY KEY","amount INT64 NULL"],"labels":["id INT64 PRIMARY KEY"]},"views":[JOIN_SQL,"SELECT id, amount FROM facts"],"repetition":repetition,"binary_sha256":build,"rustc":rust.trim(),"build_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"filesystem":supervisor::filesystem_name(&root),"limits":{"state_bytes":config.limits.max_state_bytes,"staged_bytes":config.limits.max_staged_bytes,"payload_bytes":config.max_payload_bytes,"wal_bytes":config.max_wal_bytes,"minimum_free_bytes":config.minimum_free_bytes,"checkpoint_wal_bytes":0,"checkpoint_commits":0},"cut":report.cut.to_string(),"checkpoint_bytes":report.bytes,"pause_nanos":report.pause_nanos.to_string(),"outer_call_nanos":wall.to_string(),"startup_nanos":startup.to_string(),"replayed_frames":0,"retired_files":report.retired_files,"oracle":"match","power_loss_validated":false,"production_performance_claim":false}));
+            reports.push(serde_json::json!({"profile":"checkpoint-synchronous-pause","extended":extended,"seed":"facts-v1-amount-null-mod7-or-mod101-minus50-labels-even","fact_rows":rows,"label_rows":rows/2,"total_base_rows":rows+rows/2,"schema":{"facts":["id INT64 PRIMARY KEY","amount INT64 NULL"],"labels":["id INT64 PRIMARY KEY"]},"views":[JOIN_SQL,"SELECT id, amount FROM facts"],"repetition":repetition,"binary_sha256":build,"rustc":rust.trim(),"build_profile":if cfg!(debug_assertions) {"debug"} else {"release"},"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"filesystem":supervisor::filesystem_name(&root),"limits":{"state_bytes":config.limits.max_state_bytes,"staged_bytes":config.limits.max_staged_bytes,"payload_bytes":config.max_payload_bytes,"wal_bytes":config.max_wal_bytes,"minimum_free_bytes":config.minimum_free_bytes,"checkpoint_wal_bytes":0,"checkpoint_commits":0},"cut":report.cut.to_string(),"checkpoint_bytes":report.bytes,"pause_nanos":report.pause_nanos.to_string(),"outer_call_nanos":wall.to_string(),"startup_nanos":startup.to_string(),"empty_commit_through_publication_nanos":admission.to_string(),"wal_only_startup_nanos":wal_startup.to_string(),"wal_only_replayed_frames":wal_frames,"replayed_frames":0,"reconstruction_work":store.recovery_report().checkpoint_work,"retired_files":report.retired_files,"oracle":"match","power_loss_validated":false,"production_performance_claim":false}));
         }
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/checkpoint-artifacts");

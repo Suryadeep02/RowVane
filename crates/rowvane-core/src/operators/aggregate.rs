@@ -103,6 +103,89 @@ pub struct AggregateState {
     outputs: Vec<Output>,
 }
 impl AggregateState {
+    pub(crate) fn restore_row(
+        &mut self,
+        row: &Row,
+        plan: &Plan,
+        state: &mut super::RebuildBudget,
+        work: &mut WorkBudget,
+    ) -> Result<()> {
+        self.check_plan(plan)?;
+        super::validate_input(row, plan, work)?;
+        let key_bytes =
+            plan.group_by
+                .iter()
+                .try_fold(std::mem::size_of::<Row>() as u64, |n, &i| {
+                    row.get(i)
+                        .map(|v| n.saturating_add(crate::memory::value(v)))
+                        .ok_or_else(|| Error::new("ROW_SHAPE", "missing group key"))
+                })?;
+        work.reserve_bytes(key_bytes)?;
+        let key: Row = plan.group_by.iter().map(|&i| row[i].clone()).collect();
+        if !self.groups.contains_key(&key) {
+            state.reserve(key_bytes.saturating_add(
+                (std::mem::size_of::<Group>()
+                    + plan.outputs.len() * std::mem::size_of::<Cell>()
+                    + 64) as u64,
+            ))?;
+        }
+        let group = self
+            .groups
+            .entry(key)
+            .or_insert_with(|| Group::empty(plan.outputs.len()));
+        group.rows = group
+            .rows
+            .checked_add(1)
+            .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "aggregate row count overflow"))?;
+        for (cell, output) in group.cells.iter_mut().zip(&plan.outputs) {
+            let Output::Aggregate { kind, column } = output else {
+                continue;
+            };
+            let value = column
+                .map(|i| {
+                    row.get(i)
+                        .ok_or_else(|| Error::new("ROW_SHAPE", "aggregate argument missing"))
+                })
+                .transpose()?;
+            if value.is_none_or(|v| !v.is_null()) {
+                cell.count = cell
+                    .count
+                    .checked_add(1)
+                    .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "aggregate count overflow"))?;
+            }
+            if *kind == AggregateKind::Sum {
+                let Some(Value::Int64(v)) = value else {
+                    return Err(Error::new("TYPE_MISMATCH", "SUM requires INT64"));
+                };
+                if let Some(v) = v {
+                    cell.sum = cell
+                        .sum
+                        .checked_add(i128::from(*v))
+                        .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "SUM overflow"))?;
+                }
+            }
+        }
+        group.validate()
+    }
+    pub(crate) fn restore_result(
+        &self,
+        plan: &Plan,
+        result: &mut Relation,
+        state: &mut super::RebuildBudget,
+    ) -> Result<()> {
+        self.check_plan(plan)?;
+        for (key, group) in &self.groups {
+            group.validate()?;
+            let mut work = state.work();
+            group.reserve_output(key, plan, &mut work)?;
+            let row = group.output(key, plan)?;
+            if !result.rows().contains_key(&row) {
+                state.reserve(crate::memory::row(&row).saturating_add(80))?;
+            }
+            result.restore_add(row, 1)?;
+        }
+        Ok(())
+    }
     pub(crate) fn initial_estimated_bytes(plan: &Plan) -> u64 {
         let metadata = (std::mem::size_of::<Self>()
             + plan.group_by.len() * std::mem::size_of::<usize>()

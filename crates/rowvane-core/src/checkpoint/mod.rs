@@ -7,9 +7,11 @@ use crate::{
     durable::{DecimalU64, Id},
 };
 pub use decode::read_checkpoint;
-pub(crate) use encode::measure_candidate;
+pub(crate) use decode::read_checkpoint_with_work;
+mod size;
 pub use encode::{measure_checkpoint, write_checkpoint};
 use serde::{Deserialize, Serialize};
+pub(crate) use size::CheckpointSize;
 #[derive(Clone, Copy, Debug)]
 pub struct CheckpointBudget {
     pub max_staged_bytes: u64,

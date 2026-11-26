@@ -27,11 +27,16 @@ fn valid_digest(text: &str) -> bool {
 }
 pub(super) fn validate_record(record: &MetadataRecord) -> Result<()> {
     let (format, semantic) = record.versions();
-    if matches!(record, MetadataRecord::ManifestV2(_)) && format == 2 {
+    if (matches!(record, MetadataRecord::ManifestV2(_)) && format == 2)
+        || (matches!(record, MetadataRecord::ManifestV3(_)) && format == 3)
+    {
         validate_versions(1, semantic)?;
     } else {
         validate_versions(format, semantic)?;
-        if matches!(record, MetadataRecord::ManifestV2(_)) {
+        if matches!(
+            record,
+            MetadataRecord::ManifestV2(_) | MetadataRecord::ManifestV3(_)
+        ) {
             return Err(invalid());
         }
     }
@@ -93,6 +98,29 @@ fn validate_body(record: &MetadataRecord) -> Result<()> {
                 validate_generation(&previous.checkpoint, &previous.wal, false)?;
                 if previous.checkpoint.commit >= p.checkpoint.commit
                     || previous.wal.generation >= p.wal.generation
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        MetadataRecord::ManifestV3(p) => {
+            validate_generation(&p.checkpoint, &p.wal, p.exhausted)?;
+            if let Some(previous) = &p.previous {
+                let old = &previous.generation;
+                validate_generation(&old.checkpoint, &old.wal, false)?;
+                let old_header = MetadataRecord::WalHeader(WalHeaderMetadata {
+                    format_version: DecimalU64::new(1),
+                    semantic_version: DecimalU64::new(1),
+                    instance_id: p.instance_id.clone(),
+                    generation: old.wal.generation,
+                    first_commit: old.wal.first_commit,
+                });
+                if old.checkpoint.commit >= p.checkpoint.commit
+                    || old.wal.generation >= p.wal.generation
+                    || previous.wal_seal.end_commit != p.checkpoint.commit
+                    || previous.wal_seal.bytes.get()
+                        < encode_metadata(&old_header)?.len() as u64 + 96
+                    || !valid_digest(&previous.wal_seal.sha256)
                 {
                     return Err(invalid());
                 }

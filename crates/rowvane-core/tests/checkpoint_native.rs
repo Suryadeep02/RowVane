@@ -91,7 +91,7 @@ fn owned_checkpoint_sigkill_boundaries_preserve_acknowledged_state_previous_gene
         assert_eq!(status.signal(), Some(9));
         let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
         assert_oracle(&store, &mut oracle);
-        let MetadataRecord::ManifestV2(manifest) = decode_metadata(
+        let MetadataRecord::ManifestV3(manifest) = decode_metadata(
             &fs::read(root.join("MANIFEST")).unwrap(),
             MetadataKind::Manifest,
         )
@@ -106,7 +106,7 @@ fn owned_checkpoint_sigkill_boundaries_preserve_acknowledged_state_previous_gene
                 OLD_COMMIT
             }
         );
-        let previous = manifest.previous.unwrap();
+        let previous = manifest.previous.unwrap().generation;
         for role in [
             StorageFile::Checkpoint(previous.checkpoint.commit.get()),
             StorageFile::Wal(previous.wal.generation.get()),

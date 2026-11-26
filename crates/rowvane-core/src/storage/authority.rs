@@ -10,6 +10,9 @@ impl DirectoryAuthority {
     pub fn previous(&self) -> Option<&GenerationReference> {
         match &self.manifest {
             MetadataRecord::ManifestV2(p) => p.previous.as_ref(),
+            MetadataRecord::ManifestV3(p) => {
+                p.previous.as_ref().map(|previous| &previous.generation)
+            }
             _ => None,
         }
     }
@@ -23,11 +26,25 @@ impl DirectoryAuthority {
                 checkpoint: p.checkpoint.clone(),
                 wal: p.wal.clone(),
             },
+            MetadataRecord::ManifestV3(p) => GenerationReference {
+                checkpoint: p.checkpoint.clone(),
+                wal: p.wal.clone(),
+            },
             _ => unreachable!("validated manifest"),
         }
     }
     pub fn exhausted(&self) -> bool {
-        matches!(&self.manifest, MetadataRecord::ManifestV2(p) if p.exhausted)
+        match &self.manifest {
+            MetadataRecord::ManifestV2(p) => p.exhausted,
+            MetadataRecord::ManifestV3(p) => p.exhausted,
+            _ => false,
+        }
+    }
+    pub(super) fn sealed_previous(&self) -> Option<&SealedGenerationReference> {
+        match &self.manifest {
+            MetadataRecord::ManifestV3(p) => p.previous.as_ref(),
+            _ => None,
+        }
     }
     pub(super) fn validate(&self) -> Result<()> {
         for record in [&self.identity, &self.manifest, &self.wal_header] {

@@ -38,7 +38,16 @@ pub(crate) fn scan_journal_limited<R: Read>(
     reader: &mut R,
     context: FrameContext,
     max_staged_bytes: u64,
+    apply: impl FnMut(&Frame) -> Result<()>,
+) -> Result<ScanReport> {
+    scan_journal_limited_observed(reader, context, max_staged_bytes, apply, |_| {})
+}
+pub(crate) fn scan_journal_limited_observed<R: Read>(
+    reader: &mut R,
+    context: FrameContext,
+    max_staged_bytes: u64,
     mut apply: impl FnMut(&Frame) -> Result<()>,
+    mut complete_bytes: impl FnMut(&[u8]),
 ) -> Result<ScanReport> {
     header_total(&[], context)?;
     let mut report = ScanReport {
@@ -93,6 +102,9 @@ pub(crate) fn scan_journal_limited<R: Read>(
                 return Ok(report);
             }
             FrameRead::Complete { frame, consumed } => {
+                // The owner may bind the exact wire bytes to successful typed
+                // replay. No proof is returned if this or a later apply fails.
+                complete_bytes(&bytes[..consumed]);
                 // Only the owned payload must coexist with typed decoding.
                 drop(bytes);
                 apply(&frame)?;

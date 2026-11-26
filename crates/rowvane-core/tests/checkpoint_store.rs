@@ -183,10 +183,19 @@ fn checkpoint_publication_rereads_then_syncs_each_authority_dependency_before_ma
     assert!(files.contains_key(&StorageFile::Checkpoint(0).relative()));
     assert!(files.contains_key(&StorageFile::Wal(1).relative()));
     let manifest = decode_metadata(&files["MANIFEST"], MetadataKind::Manifest).unwrap();
-    let MetadataRecord::ManifestV2(manifest) = manifest else {
+    let MetadataRecord::ManifestV3(manifest) = manifest else {
         panic!("new manifest format");
     };
-    assert_eq!(manifest.previous.unwrap().checkpoint.commit.get(), 0);
+    assert_eq!(
+        manifest
+            .previous
+            .unwrap()
+            .generation
+            .checkpoint
+            .commit
+            .get(),
+        0
+    );
 }
 
 #[test]
@@ -373,7 +382,7 @@ fn terminal_wal_generation_refuses_rotation_without_wrap_or_losing_the_current_t
     completed(store.checkpoint());
     drop(store);
     let mut manifest = decode_metadata(&disk.files()["MANIFEST"], MetadataKind::Manifest).unwrap();
-    let MetadataRecord::ManifestV2(ref mut reference) = manifest else {
+    let MetadataRecord::ManifestV3(ref mut reference) = manifest else {
         unreachable!()
     };
     let wal = MetadataRecord::WalHeader(WalHeaderMetadata {
@@ -446,7 +455,7 @@ fn missing_or_corrupt_current_references_never_fall_back_or_modify_native_eviden
         let path = temp.0.join("MANIFEST");
         let mut manifest =
             decode_metadata(&fs::read(&path).unwrap(), MetadataKind::Manifest).unwrap();
-        let MetadataRecord::ManifestV2(ref mut reference) = manifest else {
+        let MetadataRecord::ManifestV3(ref mut reference) = manifest else {
             unreachable!()
         };
         match variant {
@@ -466,6 +475,7 @@ fn missing_or_corrupt_current_references_never_fall_back_or_modify_native_eviden
                 reference.checkpoint.commit = DecimalU64::new(7);
                 reference.checkpoint.file = StorageFile::Checkpoint(7).name();
                 reference.wal.first_commit = DecimalU64::new(8);
+                reference.previous.as_mut().unwrap().wal_seal.end_commit = DecimalU64::new(7);
                 fs::write(&path, encode_metadata(&manifest).unwrap()).unwrap();
             }
             _ => {

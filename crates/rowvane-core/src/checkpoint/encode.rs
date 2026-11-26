@@ -1,7 +1,7 @@
 use super::{digest::*, format::*, *};
 use crate::{
     Error, Result,
-    durable::{CheckpointSource, DurableState, PreparedTransition},
+    durable::{CheckpointSource, DurableState},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -155,16 +155,4 @@ pub fn measure_checkpoint(
     budget: CheckpointBudget,
 ) -> Result<CheckpointSummary> {
     write_checkpoint(&mut io::sink(), instance, state, budget)
-}
-pub(crate) fn measure_candidate(
-    instance: &Id,
-    candidate: &PreparedTransition,
-    budget: CheckpointBudget,
-) -> Result<CheckpointSummary> {
-    write_source(
-        &mut io::sink(),
-        instance,
-        candidate.checkpoint_source(),
-        budget,
-    )
 }

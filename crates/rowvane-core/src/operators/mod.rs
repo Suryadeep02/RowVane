@@ -4,9 +4,11 @@ pub use join::{Arrangement, join_delta};
 mod predicate;
 pub use aggregate::AggregateState;
 mod projection;
+mod restore;
 use crate::{Error, Result, Row, bag::Delta, limits::Limits};
 pub use predicate::evaluate;
 pub use projection::{filter, project};
+pub(crate) use restore::{RebuildBudget, restore_keep};
 
 fn validate_input(row: &Row, plan: &crate::sql::Plan, budget: &mut WorkBudget) -> Result<()> {
     let width = plan

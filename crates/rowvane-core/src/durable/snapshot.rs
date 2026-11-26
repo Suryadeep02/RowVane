@@ -247,6 +247,8 @@ fn snapshot_input_bytes(snapshot: &StateSnapshot) -> u64 {
     for producer in &snapshot.producers {
         bytes = bytes.saturating_add(
             (1024
+                + producer.registration.payload_version.capacity()
+                + producer.registration.semantic_version.capacity()
                 + producer.registration.definition.label.capacity()
                 + producer
                     .latest_request_json

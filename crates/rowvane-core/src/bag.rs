@@ -49,6 +49,25 @@ impl Delta {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Relation(BTreeMap<Row, i128>);
 impl Relation {
+    // Only for an unpublished reconstruction root. Failure discards that root;
+    // normal transactional maintenance continues to use atomic apply().
+    pub(crate) fn restore_add(&mut self, row: Row, weight: i128) -> Result<()> {
+        if weight <= 0 {
+            return Err(Error::new(
+                "NEGATIVE_MULTIPLICITY",
+                "rebuild requires positive weights",
+            ));
+        }
+        let next = self
+            .0
+            .get(&row)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(weight)
+            .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "rebuild multiplicity overflow"))?;
+        self.0.insert(row, next);
+        Ok(())
+    }
     pub fn apply(&self, delta: &Delta) -> Result<Self> {
         let mut candidate = self.clone();
         for (row, weight) in delta.iter() {

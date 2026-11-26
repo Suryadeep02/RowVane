@@ -35,6 +35,10 @@ fn reference(disk: &ModelFs) -> GenerationReference {
             checkpoint: p.checkpoint,
             wal: p.wal,
         },
+        MetadataRecord::ManifestV3(p) => GenerationReference {
+            checkpoint: p.checkpoint,
+            wal: p.wal,
+        },
         _ => unreachable!(),
     }
 }

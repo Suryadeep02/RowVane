@@ -1,25 +1,44 @@
 //! A private database under reconstruction; errors discard the whole builder.
 use super::*;
 use crate::{
-    bag::Delta,
     durable::{CatalogDefinition, CatalogPayload, Id},
-    operators::WorkBudget,
+    operators::{RebuildBudget, WorkBudget},
+    sql::Output,
 };
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ReconstructionWork {
+    pub base_rows: u64,
+    pub arrangement_rows: u64,
+    pub joined_pairs: u64,
+    pub view_input_rows: u64,
+    pub result_rows: u64,
+}
+fn count(counter: &mut u64) -> Result<()> {
+    *counter = counter
+        .checked_add(1)
+        .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "reconstruction work counter overflow"))?;
+    Ok(())
+}
 pub(crate) struct RestoreDatabase {
     database: Database,
     last_catalog_commit: u64,
+    bytes: u64,
+    work: ReconstructionWork,
 }
 impl RestoreDatabase {
     pub(crate) fn new(limits: Limits) -> Result<Self> {
         let database = Database::new(limits);
         database.check_memory()?;
+        let bytes = database.estimated_bytes();
         Ok(Self {
+            bytes,
+            work: ReconstructionWork::default(),
             database,
             last_catalog_commit: 0,
         })
     }
     pub(crate) fn estimated_bytes(&self) -> u64 {
-        self.database.estimated_bytes()
+        self.bytes
     }
     pub(crate) fn catalog(&mut self, payload: &CatalogPayload, limits: &Limits) -> Result<()> {
         let commit = payload.receipt.commit.get();
@@ -71,6 +90,7 @@ impl RestoreDatabase {
                 ));
             }
         }
+        self.bytes = self.database.estimated_bytes();
         self.last_catalog_commit = commit;
         Ok(())
     }
@@ -88,42 +108,154 @@ impl RestoreDatabase {
                 "duplicate checkpoint primary key",
             ));
         }
-        let mut budget = WorkBudget::new(limits);
-        budget.reserve_bytes(self.database.estimated_bytes())?;
-        budget.reserve_bytes(
-            crate::memory::row(&row)
-                .saturating_add(crate::memory::value(primary))
-                .saturating_add(256),
-        )?;
+        let extra = crate::memory::row(&row)
+            .saturating_add(crate::memory::value(primary))
+            .saturating_add(64);
+        let mut state = RebuildBudget::new(self.bytes, limits)?;
+        state.reserve(extra)?;
+        let mut work = state.work();
+        work.reserve_bytes(crate::memory::value(primary).saturating_add(64))?;
         let key = primary.clone();
-        let mut delta = Delta::default();
-        budget.emit_clone(&mut delta, &row, 1)?;
-        let mut deltas = BTreeMap::new();
-        deltas.insert(table_id.as_str().to_owned(), delta);
         self.database
             .tables
             .get_mut(table_id.as_str())
             .expect("validated table")
             .rows
             .insert(key, row);
-        for view in self.database.views.values_mut() {
-            if view
-                .plan
-                .inputs
-                .iter()
-                .any(|input| input.id == table_id.as_str())
-            {
-                view.maintain(&deltas, &mut budget)?;
-            }
-        }
-        self.database.check_memory()?;
+        self.bytes = state.bytes;
+        count(&mut self.work.base_rows)?;
         Ok(())
     }
-    pub(crate) fn finish(mut self, cut: u64) -> Database {
+    pub(crate) fn finish(
+        mut self,
+        cut: u64,
+        limits: &Limits,
+    ) -> Result<(Database, ReconstructionWork)> {
+        let mut state = RebuildBudget::new(self.bytes, limits)?;
+        for view in self.database.views.values_mut() {
+            // Initial global-aggregate output is replaced once, never per row.
+            view.result = Relation::default();
+            if let Some((left, right)) = &mut view.indexes {
+                for row in self.database.tables[&view.plan.inputs[0].id].rows.values() {
+                    left.restore_row(row, &mut state)?;
+                    if !row[view.plan.join.as_ref().expect("join").left].is_null() {
+                        count(&mut self.work.arrangement_rows)?;
+                    }
+                }
+                for row in self.database.tables[&view.plan.inputs[1].id].rows.values() {
+                    right.restore_row(row, &mut state)?;
+                    let local = view.plan.join.as_ref().expect("join").right
+                        - view.plan.inputs[0].schema.columns().len();
+                    if !row[local].is_null() {
+                        count(&mut self.work.arrangement_rows)?;
+                    }
+                }
+            }
+            let plan = &view.plan;
+            let aggregate = &mut view.aggregate;
+            let result = &mut view.result;
+            let left = &self.database.tables[&plan.inputs[0].id];
+            if let Some(join) = &plan.join {
+                let right = &view.indexes.as_ref().expect("bound join indexes").1;
+                for l in left.rows.values() {
+                    let key = &l[join.left];
+                    if key.is_null() {
+                        continue;
+                    }
+                    if let Some(bucket) = right.bucket(key) {
+                        for (r, weight) in bucket.rows() {
+                            // Base keys make each indexed input row unique.
+                            if *weight != 1 {
+                                return Err(Error::new(
+                                    "INVARIANT_VIOLATION",
+                                    "non-keyed rebuild input",
+                                ));
+                            }
+                            count(&mut self.work.joined_pairs)?;
+                            count(&mut self.work.view_input_rows)?;
+                            let mut work = state.work();
+                            let bytes = l
+                                .iter()
+                                .chain(r)
+                                .map(crate::memory::value)
+                                .fold(std::mem::size_of::<Row>() as u64, u64::saturating_add);
+                            work.reserve_bytes(bytes)?;
+                            let row = l.iter().chain(r).cloned().collect();
+                            restore_output(plan, aggregate, result, &row, &mut state, work)?;
+                        }
+                    }
+                }
+            } else {
+                for row in left.rows.values() {
+                    count(&mut self.work.view_input_rows)?;
+                    let work = state.work();
+                    restore_output(plan, aggregate, result, row, &mut state, work)?;
+                }
+            }
+            if let Some(aggregate) = aggregate {
+                aggregate.restore_result(plan, result, &mut state)?;
+            }
+            self.work.result_rows = self
+                .work
+                .result_rows
+                .checked_add(result.rows().len() as u64)
+                .ok_or_else(|| {
+                    Error::new("COUNTER_OVERFLOW", "reconstruction result count overflow")
+                })?;
+        }
+        // One final cross-check guards the incremental accounting. No row path
+        // traverses or copies the already reconstructed complete state.
+        let actual = self.database.estimated_bytes();
+        if actual > state.bytes {
+            return Err(Error::new(
+                "INVARIANT_VIOLATION",
+                "rebuild allocation estimate drift",
+            ));
+        }
+        self.database.check_memory()?;
         self.database.commit = cut;
         self.database.root = Arc::new(());
-        self.database
+        Ok((self.database, self.work))
     }
+}
+fn restore_output(
+    plan: &Plan,
+    aggregate: &mut Option<AggregateState>,
+    result: &mut Relation,
+    row: &Row,
+    state: &mut RebuildBudget,
+    mut work: WorkBudget,
+) -> Result<()> {
+    if !crate::operators::restore_keep(row, plan, &mut work)? {
+        return Ok(());
+    }
+    if let Some(aggregate) = aggregate {
+        return aggregate.restore_row(row, plan, state, &mut work);
+    }
+    let bytes = plan
+        .outputs
+        .iter()
+        .try_fold(std::mem::size_of::<Row>() as u64, |n, output| {
+            let Output::Column(i) = output else {
+                return Err(Error::new("INVALID_PLAN", "projection contains aggregate"));
+            };
+            row.get(*i)
+                .map(|v| n.saturating_add(crate::memory::value(v)))
+                .ok_or_else(|| Error::new("ROW_SHAPE", "projection missing cell"))
+        })?;
+    work.reserve_bytes(bytes.saturating_add(80))?;
+    let output: Row = plan
+        .outputs
+        .iter()
+        .map(|o| {
+            let Output::Column(i) = o else { unreachable!() };
+            row[*i].clone()
+        })
+        .collect();
+    if !result.rows().contains_key(&output) {
+        state.reserve(crate::memory::row(&output).saturating_add(80))?;
+    }
+    result.restore_add(output, 1)
 }
 impl Database {
     pub(crate) fn checkpoint_views(&self) -> impl Iterator<Item = (&str, &[Column], &Relation)> {

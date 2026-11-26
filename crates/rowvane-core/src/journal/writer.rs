@@ -1,5 +1,6 @@
 use super::{Frame, FrameContext, encode_frame, frame::header_total};
 use crate::{Error, Result};
+use sha2::{Digest, Sha256};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 pub trait JournalIo: Read + Write + Seek {
     fn sync_all(&mut self) -> io::Result<()>;
@@ -18,6 +19,7 @@ pub struct JournalWriter<T: JournalIo> {
     max_payload: usize,
     position: u64,
     faulted: bool,
+    verified_hash: Option<Sha256>,
 }
 impl<T: JournalIo> JournalWriter<T> {
     /// Open only after the owner has verified/repaired the existing complete
@@ -34,6 +36,29 @@ impl<T: JournalIo> JournalWriter<T> {
             max_payload,
             position,
             faulted: false,
+            verified_hash: None,
+        })
+    }
+    pub(crate) fn with_verified_prefix(mut self, hash: Sha256, bytes: u64) -> Result<Self> {
+        if self.position != bytes {
+            return Err(Error::new(
+                "CORRUPT_JOURNAL",
+                "verified prefix length differs from append position",
+            ));
+        }
+        self.verified_hash = Some(hash);
+        Ok(self)
+    }
+    pub(crate) fn verified_prefix(&self) -> Option<(u64, u64, String)> {
+        if self.faulted {
+            return None;
+        }
+        self.verified_hash.as_ref().map(|hash| {
+            (
+                self.position,
+                self.next_commit.map_or(u64::MAX, |next| next - 1),
+                format!("{:x}", hash.clone().finalize()),
+            )
         })
     }
     /// The owner has verified a terminal recovered root and EOF. No next
@@ -98,6 +123,9 @@ impl<T: JournalIo> JournalWriter<T> {
                 "OUTCOME_UNKNOWN",
                 "journal append or synchronization failed; recover and resolve the same request identity",
             ));
+        }
+        if let Some(hash) = &mut self.verified_hash {
+            hash.update(&bytes);
         }
         self.position = position;
         self.next_commit = next.checked_add(1);

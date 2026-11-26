@@ -1,17 +1,19 @@
 use super::*;
-use crate::{
-    Error, Result,
-    durable::decode_transition_limited,
-    journal::{FrameContext, scan_journal_limited},
-};
-use std::io::{Seek, SeekFrom};
+use crate::{Error, Result};
 impl<F: StorageFs> EngineStore<F> {
     pub(super) fn retire_generation(
         &mut self,
-        old: GenerationReference,
+        sealed: SealedGenerationReference,
         end_commit: u64,
         budget: u64,
     ) -> Result<usize> {
+        let SealedGenerationReference {
+            generation: old,
+            wal_seal,
+        } = sealed;
+        if wal_seal.end_commit.get() != end_commit {
+            return Err(super::authority::corrupt());
+        }
         let current = self.directory.metadata.current();
         let previous = self
             .directory
@@ -45,7 +47,7 @@ impl<F: StorageFs> EngineStore<F> {
         // The old manifest bound this exact checkpoint. Validate before either
         // unlink; a corrupt or unknown generation remains diagnostic evidence.
         super::directory::verify_file(&mut self.directory.fs, checkpoint, &old.checkpoint.sha256)?;
-        let (header, bytes) = super::directory::read_record(
+        let (header, _) = super::directory::read_record(
             &mut self.directory.fs,
             wal,
             MetadataKind::WalHeader,
@@ -61,30 +63,14 @@ impl<F: StorageFs> EngineStore<F> {
         {
             return Err(super::authority::corrupt());
         }
-        let mut file = self.directory.fs.open_readonly(wal)?;
-        file.seek(SeekFrom::Start(bytes))
-            .map_err(|_| Error::new("STORAGE_IO", "retired WAL seek failed"))?;
-        let scan = scan_journal_limited(
-            &mut file,
-            FrameContext {
-                instance: super::recover::instance_bytes(self.directory.instance_id()),
-                generation: old.wal.generation.get(),
-                next_commit: old.wal.first_commit.get(),
-            },
-            budget,
-            |frame| {
-                let held = (frame.payload.capacity() + std::mem::size_of_val(frame)) as u64;
-                decode_transition_limited(frame, budget.saturating_sub(held))?;
-                Ok(())
-            },
-        )?;
-        if scan.last_commit != end_commit || !scan.incomplete_tail.is_empty() {
+        let observed =
+            super::directory::verify_file(&mut self.directory.fs, wal, &wal_seal.sha256)?;
+        if observed != wal_seal.bytes.get() {
             return Err(Error::new(
                 "CORRUPT_JOURNAL",
-                "retired WAL is not its complete frozen history; preserve it",
+                "retired WAL differs from its verified sealed prefix; preserve it",
             ));
         }
-        drop(file);
         self.checkpoint_observe(CheckpointPoint::RetirementVerified);
         self.directory.fs.remove_file(checkpoint)?;
         self.checkpoint_observe(CheckpointPoint::RetiredCheckpoint);

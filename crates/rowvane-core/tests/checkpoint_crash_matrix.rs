@@ -83,6 +83,10 @@ fn all_checkpoint_and_retirement_io_crash_cuts_keep_acknowledged_state_and_exact
                 let (checkpoint_cut, previous) = match manifest {
                     MetadataRecord::Manifest(p) => (p.checkpoint.commit.get(), None),
                     MetadataRecord::ManifestV2(p) => (p.checkpoint.commit.get(), p.previous),
+                    MetadataRecord::ManifestV3(p) => (
+                        p.checkpoint.commit.get(),
+                        p.previous.map(|previous| previous.generation),
+                    ),
                     _ => unreachable!(),
                 };
                 if checkpoint_acknowledged {

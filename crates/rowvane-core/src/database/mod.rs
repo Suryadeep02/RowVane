@@ -1,6 +1,7 @@
 mod catalog;
 mod memory;
 mod restore;
+pub use restore::ReconstructionWork;
 pub(crate) use restore::RestoreDatabase;
 mod transaction;
 mod view;

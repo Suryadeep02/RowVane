@@ -30,12 +30,16 @@ fn begin_rows(builder: &mut SnapshotBuilder, tables: &BTreeMap<Id, u64>) -> Resu
     }
     Ok(())
 }
-pub fn read_checkpoint<R: Read>(
+pub(crate) fn read_checkpoint_with_work<R: Read>(
     reader: &mut R,
     expected_instance: &Id,
     expected_cut: u64,
     limits: Limits,
-) -> Result<(DurableState, CheckpointSummary)> {
+) -> Result<(
+    DurableState,
+    CheckpointSummary,
+    crate::database::ReconstructionWork,
+)> {
     read_inner(reader, expected_instance, expected_cut, limits).map_err(|error| {
         if error.code == "STORAGE_IO" {
             error
@@ -49,7 +53,11 @@ fn read_inner<R: Read>(
     instance: &Id,
     cut: u64,
     limits: Limits,
-) -> Result<(DurableState, CheckpointSummary)> {
+) -> Result<(
+    DurableState,
+    CheckpointSummary,
+    crate::database::ReconstructionWork,
+)> {
     let mut input = Input {
         inner: reader,
         hash: Sha256::new(),
@@ -197,7 +205,7 @@ fn read_inner<R: Read>(
     }
     let bytes = input.bytes;
     let file_sha256 = format!("{:x}", input.hash.finalize());
-    let state = builder.finish()?;
+    let (state, work) = builder.finish_with_work()?;
     // Re-encode the reconstructed borrowed logical state into a counting/hash
     // sink. This checks rebuilt state and derived results without a file buffer.
     let measured = super::encode::measure_checkpoint(
@@ -229,5 +237,16 @@ fn read_inner<R: Read>(
             derived_sha256: end.derived_sha256,
             file_sha256,
         },
+        work,
     ))
+}
+
+pub fn read_checkpoint<R: Read>(
+    reader: &mut R,
+    instance: &Id,
+    cut: u64,
+    limits: Limits,
+) -> Result<(DurableState, CheckpointSummary)> {
+    read_checkpoint_with_work(reader, instance, cut, limits)
+        .map(|(state, summary, _)| (state, summary))
 }

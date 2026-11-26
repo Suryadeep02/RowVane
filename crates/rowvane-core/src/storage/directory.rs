@@ -183,6 +183,10 @@ impl<F: StorageFs> OwnedDirectory<F> {
                 checkpoint: p.checkpoint.clone(),
                 wal: p.wal.clone(),
             },
+            MetadataRecord::ManifestV3(p) => GenerationReference {
+                checkpoint: p.checkpoint.clone(),
+                wal: p.wal.clone(),
+            },
             _ => unreachable!(),
         };
         let (identity, _) = read_record(

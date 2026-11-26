@@ -1,4 +1,6 @@
 use rowvane_core::storage::*;
+mod checkpoint_support;
+mod storage_support;
 const GOLDEN: &[u8] = include_bytes!("fixtures/checkpoint/manifest-v2.bin");
 fn envelope(value: &serde_json::Value) -> Vec<u8> {
     let payload = serde_json::to_vec(value).unwrap();
@@ -61,4 +63,108 @@ fn manifest_two_requires_nullable_previous_and_checks_versions_paths_cuts_and_ex
     let mut value = value();
     value["previous"] = serde_json::Value::Null;
     decode_metadata(&envelope(&value), MetadataKind::Manifest).unwrap();
+}
+#[test]
+fn manifest_three_seals_exact_owned_validated_history_and_matches_independent_bytes() {
+    use checkpoint_support::*;
+    use rowvane_core::durable::*;
+    let snapshot = fixture().snapshot_state().unwrap();
+    let disk = storage_support::ModelFs::new();
+    let mut store =
+        EngineStore::initialize_with_fs(disk.clone(), id(INSTANCE), StoreOptions::default())
+            .unwrap();
+    let Transition::Catalog(table) = &snapshot.catalog[0] else {
+        panic!()
+    };
+    let CatalogDefinition::Table(definition) = &table.definition else {
+        panic!()
+    };
+    assert!(matches!(
+        store.create_table(table.catalog_id.clone(), definition.clone()),
+        CommitOutcome::Committed(_)
+    ));
+    let producer = &snapshot.producers[0];
+    assert!(matches!(
+        store.register_producer(
+            producer.producer_id.clone(),
+            producer.registration.definition.clone()
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    let Transition::Catalog(view) = &snapshot.catalog[1] else {
+        panic!()
+    };
+    let CatalogDefinition::View(definition) = &view.definition else {
+        panic!()
+    };
+    assert!(matches!(
+        store.register_view(
+            view.catalog_id.clone(),
+            definition.name.clone(),
+            definition.sql.clone()
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    let request = serde_json::from_str(producer.latest_request_json.as_ref().unwrap()).unwrap();
+    assert!(matches!(
+        store.submit(&producer.producer_id, 1, request),
+        CommitOutcome::Committed(_)
+    ));
+    assert_eq!(
+        disk.files()[&StorageFile::Wal(1).relative()],
+        include_bytes!("fixtures/checkpoint/sealed-wal-v1.bin")
+    );
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    let golden = include_bytes!("fixtures/checkpoint/manifest-v3.bin");
+    assert_eq!(&disk.files()["MANIFEST"], golden);
+    let record = decode_metadata(golden, MetadataKind::Manifest).unwrap();
+    assert_eq!(encode_metadata(&record).unwrap(), golden);
+    let MetadataRecord::ManifestV3(manifest) = record else {
+        panic!()
+    };
+    let seal = manifest.previous.unwrap().wal_seal;
+    assert_eq!(seal.end_commit.get(), 4);
+    assert_eq!(
+        seal.bytes.get(),
+        include_bytes!("fixtures/checkpoint/sealed-wal-v1.bin").len() as u64
+    );
+}
+#[test]
+fn manifest_three_requires_and_validates_the_complete_seal_and_preserves_old_tags() {
+    let golden = include_bytes!("fixtures/checkpoint/manifest-v3.bin");
+    let original: serde_json::Value =
+        serde_json::from_slice(&golden[32..golden.len() - 16]).unwrap();
+    for variant in 0..9 {
+        let mut v = original.clone();
+        match variant {
+            0 => {
+                v.as_object_mut().unwrap().remove("previous");
+            }
+            1 => {
+                v["previous"].as_object_mut().unwrap().remove("wal_seal");
+            }
+            2 => v["previous"]["wal_seal"]["bytes"] = serde_json::json!("0"),
+            3 => v["previous"]["wal_seal"]["end_commit"] = serde_json::json!("3"),
+            4 => v["previous"]["wal_seal"]["sha256"] = serde_json::json!("A".repeat(64)),
+            5 => {
+                v["previous"]["wal_seal"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("sha256");
+            }
+            6 => v["format_version"] = serde_json::json!("2"),
+            7 => v["semantic_version"] = serde_json::json!("2"),
+            _ => v["format_version"] = serde_json::json!("4"),
+        }
+        assert!(
+            decode_metadata(&envelope(&v), MetadataKind::Manifest).is_err(),
+            "variant={variant}"
+        );
+    }
+    let mut nullable = original;
+    nullable["previous"] = serde_json::Value::Null;
+    decode_metadata(&envelope(&nullable), MetadataKind::Manifest).unwrap();
 }

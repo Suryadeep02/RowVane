@@ -61,6 +61,7 @@ pub enum CommitOutcome {
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RecoveryReport {
+    pub checkpoint_work: crate::database::ReconstructionWork,
     pub last_commit: u64,
     pub replayed_frames: u64,
     pub repaired_tail_bytes: u64,
@@ -76,6 +77,7 @@ pub struct EngineStore<F: StorageFs = NativeFs> {
     report: RecoveryReport,
     pub(super) faulted: bool,
     pub(super) checkpoint_observer: Option<CheckpointObserver>,
+    pub(super) checkpoint_size: crate::checkpoint::CheckpointSize,
     pub(super) checkpoint_summary: Option<crate::checkpoint::CheckpointSummary>,
     observer: Option<Observer>,
     pub(super) directory: OwnedDirectory<F>,
@@ -104,7 +106,20 @@ impl<F: StorageFs> EngineStore<F> {
     fn recover(mut directory: OwnedDirectory<F>, options: StoreOptions) -> Result<Self> {
         let (state, writer, report, checkpoint_summary) =
             super::recover::recover(&mut directory, &options)?;
+        let checkpoint_size =
+            crate::checkpoint::CheckpointSize::new(&state, options.limits.max_staged_bytes)?;
+        if state
+            .state_bytes_estimate()
+            .saturating_add(checkpoint_size.estimated_bytes())
+            > options.limits.max_state_bytes
+        {
+            return Err(Error::new(
+                "RECOVERY_RESOURCE_INCOMPATIBLE",
+                "checkpoint size metadata exceeds state estimate",
+            ));
+        }
         Ok(Self {
+            checkpoint_size,
             writer,
             state,
             options,
@@ -204,9 +219,10 @@ impl<F: StorageFs> EngineStore<F> {
             Ok(frame) => frame,
             Err(error) => return CommitOutcome::Rejected(error),
         };
-        if let Err(error) = self.maintain_before_append(&candidate, &mut frame) {
-            return CommitOutcome::Rejected(error);
-        }
+        let future_size = match self.maintain_before_append(&candidate, &mut frame) {
+            Ok(size) => size,
+            Err(error) => return CommitOutcome::Rejected(error),
+        };
         self.observe(CommitPoint::BeforeAppend);
         // Remains armed if a callback or publication unwinds after append begins.
         self.faulted = true;
@@ -233,6 +249,7 @@ impl<F: StorageFs> EngineStore<F> {
                 ));
             }
         };
+        self.checkpoint_size = future_size;
         self.faulted = false;
         self.observe(CommitPoint::Published);
         CommitOutcome::Committed(receipt)

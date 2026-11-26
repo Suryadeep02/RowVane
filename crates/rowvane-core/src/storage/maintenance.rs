@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Error, Result,
-    checkpoint::{CheckpointBudget, measure_candidate, measure_checkpoint},
+    checkpoint::{CheckpointBudget, CheckpointSize},
     durable::PreparedTransition,
     journal::Frame,
 };
@@ -10,13 +10,14 @@ impl<F: StorageFs> EngineStore<F> {
         &mut self,
         candidate: &PreparedTransition,
         frame: &mut Frame,
-    ) -> Result<()> {
+    ) -> Result<CheckpointSize> {
         // The prepared private root and canonical payload remain owned while
         // checkpointing the unchanged published root. They are not free space.
         let retained = candidate
             .staged_bytes_estimate()
             .saturating_add(frame.payload.capacity() as u64)
-            .saturating_add(256);
+            .saturating_add(256)
+            .saturating_add(self.checkpoint_size.estimated_bytes().saturating_mul(2));
         let budget = CheckpointBudget {
             max_staged_bytes: self
                 .options
@@ -25,7 +26,20 @@ impl<F: StorageFs> EngineStore<F> {
                 .saturating_sub(retained)
                 .saturating_sub(8192),
         };
-        let future = measure_candidate(self.directory.instance_id(), candidate, budget)?;
+        let future = self
+            .checkpoint_size
+            .candidate(candidate, budget.max_staged_bytes)?;
+        let future_bytes = future.bytes(budget.max_staged_bytes)?;
+        if candidate
+            .state_bytes_estimate()
+            .saturating_add(future.estimated_bytes())
+            > self.options.limits.max_state_bytes
+        {
+            return Err(Error::new(
+                "MEMORY_LIMIT",
+                "checkpoint size metadata exceeds candidate state estimate",
+            ));
+        }
         let current = self.directory.metadata.current();
         let frame_bytes = (frame.payload.len() as u64).saturating_add(96);
         let over_ceiling = self
@@ -51,10 +65,9 @@ impl<F: StorageFs> EngineStore<F> {
                     .saturating_sub(current.checkpoint.commit.get())
                     >= self.options.checkpoint_commits)
             || over_ceiling;
-        let mut needed = future.bytes;
+        let mut needed = future_bytes;
         if due && self.state.commit() != current.checkpoint.commit.get() {
-            needed = needed
-                .max(measure_checkpoint(self.directory.instance_id(), &self.state, budget)?.bytes);
+            needed = needed.max(self.checkpoint_size.bytes(budget.max_staged_bytes)?);
         }
         let reserve = needed
             .saturating_add(self.options.max_payload_bytes as u64)
@@ -77,6 +90,16 @@ impl<F: StorageFs> EngineStore<F> {
                     ));
                 }
             }
+            // Rotation consumed checkpoint/header/manifest bytes. The new
+            // request still needs the future-root reserve before its append;
+            // the earlier advisory sample cannot be reused after those writes.
+            let future_reserve = future_bytes
+                .saturating_add(self.options.max_payload_bytes as u64)
+                .saturating_add(96)
+                .max(self.options.minimum_free_bytes);
+            if self.directory.fs.available_space()? < future_reserve {
+                return Err(capacity());
+            }
         }
         if self
             .writer
@@ -87,7 +110,7 @@ impl<F: StorageFs> EngineStore<F> {
             return Err(capacity());
         }
         frame.generation = self.directory.metadata.current().wal.generation.get();
-        Ok(())
+        Ok(future)
     }
 }
 fn capacity() -> Error {
