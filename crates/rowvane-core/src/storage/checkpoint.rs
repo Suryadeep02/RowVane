@@ -1,0 +1,266 @@
+use super::*;
+use crate::{
+    Error, Result,
+    checkpoint::{CheckpointBudget, CheckpointSummary, measure_checkpoint, write_checkpoint},
+    durable::{DecimalU64, DurableState},
+    journal::{FrameContext, JournalIo, JournalWriter},
+};
+use std::time::Instant;
+#[derive(Debug)]
+pub enum CheckpointOutcome {
+    Rejected(Error),
+    Completed(CheckpointReport),
+    Unknown(Error),
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointReport {
+    pub cut: u64,
+    pub generation: u64,
+    pub bytes: u64,
+    pub logical_sha256: String,
+    pub derived_sha256: String,
+    pub pause_nanos: u128,
+    pub retired_files: usize,
+    pub already_current: bool,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckpointPoint {
+    Frozen,
+    CheckpointWritten,
+    CheckpointVerified,
+    CheckpointSynchronized,
+    CheckpointRenamed,
+    CheckpointsSynchronized,
+    WalSynchronized,
+    WalDirectorySynchronized,
+    ManifestSynchronized,
+    ManifestReplaced,
+    RootSynchronized,
+    WriterSwitched,
+}
+impl<F: StorageFs> EngineStore<F> {
+    pub fn checkpoint(&mut self) -> CheckpointOutcome {
+        let started = Instant::now();
+        if self.faulted {
+            return CheckpointOutcome::Rejected(Error::new(
+                "WRITER_FAULTED",
+                "recovery is required before checkpointing",
+            ));
+        }
+        let current = self.directory.metadata.current();
+        let budget = CheckpointBudget {
+            max_staged_bytes: self.options.limits.max_staged_bytes.saturating_sub(8192),
+        };
+        let summary = match self
+            .checkpoint_summary
+            .as_ref()
+            .filter(|summary| summary.cut == self.state.commit())
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| {
+                measure_checkpoint(self.directory.instance_id(), &self.state, budget)
+            }) {
+            Ok(summary) => summary,
+            Err(error) => return CheckpointOutcome::Rejected(error),
+        };
+        if current.checkpoint.commit.get() == self.state.commit() {
+            return CheckpointOutcome::Completed(report(
+                &summary,
+                current.wal.generation.get(),
+                started,
+                true,
+            ));
+        }
+        self.faulted = true;
+        self.checkpoint_observe(CheckpointPoint::Frozen);
+        match self.publish_checkpoint(&summary, budget) {
+            Ok(generation) => {
+                self.checkpoint_summary = Some(summary.clone());
+                self.checkpoint_observe(CheckpointPoint::WriterSwitched);
+                self.faulted = false;
+                CheckpointOutcome::Completed(report(&summary, generation, started, false))
+            }
+            Err(error) => CheckpointOutcome::Unknown(error),
+        }
+    }
+    pub fn set_checkpoint_observer(
+        &mut self,
+        observer: impl FnMut(CheckpointPoint, &DurableState) + Send + 'static,
+    ) {
+        self.checkpoint_observer = Some(Box::new(observer));
+    }
+    fn checkpoint_observe(&mut self, point: CheckpointPoint) {
+        if let Some(observer) = &mut self.checkpoint_observer {
+            observer(point, &self.state);
+        }
+    }
+    fn publish_checkpoint(
+        &mut self,
+        summary: &CheckpointSummary,
+        budget: CheckpointBudget,
+    ) -> Result<u64> {
+        let current = self.directory.metadata.current();
+        let cut = self.state.commit();
+        let exhausted = cut == u64::MAX;
+        let first = cut.saturating_add(1);
+        let final_path = StorageFile::Checkpoint(cut);
+        if self.directory.fs.file_exists(final_path)? {
+            let bytes = super::directory::verify_file(
+                &mut self.directory.fs,
+                final_path,
+                &summary.file_sha256,
+            )?;
+            if bytes != summary.bytes {
+                return Err(super::authority::corrupt());
+            }
+            self.checkpoint_observe(CheckpointPoint::CheckpointVerified);
+            self.directory.fs.sync_existing(final_path)?;
+            self.checkpoint_observe(CheckpointPoint::CheckpointSynchronized);
+        } else {
+            let temp = available_slot(&mut self.directory.fs, |slot| {
+                StorageFile::CheckpointAttempt { cut, slot }
+            })?;
+            let mut file = self.directory.fs.create_file(temp)?;
+            let written =
+                write_checkpoint(&mut file, self.directory.instance_id(), &self.state, budget)?;
+            if written != *summary {
+                return Err(super::authority::corrupt());
+            }
+            self.checkpoint_observe(CheckpointPoint::CheckpointWritten);
+            let bytes =
+                super::directory::verify_file(&mut self.directory.fs, temp, &summary.file_sha256)?;
+            if bytes != summary.bytes {
+                return Err(super::authority::corrupt());
+            }
+            self.checkpoint_observe(CheckpointPoint::CheckpointVerified);
+            file.sync_all().map_err(|_| io_error())?;
+            self.checkpoint_observe(CheckpointPoint::CheckpointSynchronized);
+            drop(file);
+            self.directory.fs.rename(temp, final_path)?;
+            self.checkpoint_observe(CheckpointPoint::CheckpointRenamed);
+        }
+        self.directory.fs.sync_dir(StorageDir::Checkpoints)?;
+        self.checkpoint_observe(CheckpointPoint::CheckpointsSynchronized);
+        let mut generation = current.wal.generation.get();
+        let mut selected = None;
+        for _ in 0..1024 {
+            generation = generation
+                .checked_add(1)
+                .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "WAL generation exhausted"))?;
+            if !self
+                .directory
+                .fs
+                .file_exists(StorageFile::Wal(generation))?
+            {
+                selected = Some(generation);
+                break;
+            }
+        }
+        let generation = selected.ok_or_else(slots_exhausted)?;
+        let wal_header = MetadataRecord::WalHeader(WalHeaderMetadata {
+            format_version: DecimalU64::new(1),
+            semantic_version: DecimalU64::new(1),
+            instance_id: self.directory.instance_id().clone(),
+            generation: DecimalU64::new(generation),
+            first_commit: DecimalU64::new(first),
+        });
+        let wal_header_bytes = super::directory::write_record(
+            &mut self.directory.fs,
+            StorageFile::Wal(generation),
+            &wal_header,
+        )?;
+        self.checkpoint_observe(CheckpointPoint::WalSynchronized);
+        self.directory.fs.sync_dir(StorageDir::Wal)?;
+        self.checkpoint_observe(CheckpointPoint::WalDirectorySynchronized);
+        let manifest = MetadataRecord::ManifestV2(CheckpointManifest {
+            format_version: DecimalU64::new(2),
+            semantic_version: DecimalU64::new(1),
+            instance_id: self.directory.instance_id().clone(),
+            checkpoint: CheckpointReference {
+                file: final_path.name(),
+                commit: DecimalU64::new(cut),
+                sha256: summary.file_sha256.clone(),
+            },
+            wal: WalReference {
+                file: StorageFile::Wal(generation).name(),
+                generation: DecimalU64::new(generation),
+                first_commit: DecimalU64::new(first),
+                header_sha256: super::authority::hash(&encode_metadata(&wal_header)?),
+            },
+            previous: Some(current),
+            exhausted,
+        });
+        let authority = DirectoryAuthority {
+            identity: self.directory.metadata.identity.clone(),
+            manifest,
+            wal_header,
+        };
+        authority.validate()?;
+        let temp = available_slot(&mut self.directory.fs, |slot| {
+            StorageFile::ManifestAttempt { generation, slot }
+        })?;
+        super::directory::write_record(&mut self.directory.fs, temp, &authority.manifest)?;
+        self.checkpoint_observe(CheckpointPoint::ManifestSynchronized);
+        self.directory.fs.rename(temp, StorageFile::Manifest)?;
+        self.checkpoint_observe(CheckpointPoint::ManifestReplaced);
+        self.directory.fs.sync_dir(StorageDir::Root)?;
+        self.checkpoint_observe(CheckpointPoint::RootSynchronized);
+        let file = self.directory.fs.open_file(StorageFile::Wal(generation))?;
+        let context = FrameContext {
+            instance: super::recover::instance_bytes(self.directory.instance_id()),
+            generation,
+            next_commit: first,
+        };
+        let writer = if exhausted {
+            JournalWriter::resume_exhausted(file, context, self.options.max_payload_bytes)?
+        } else {
+            JournalWriter::new(file, context, self.options.max_payload_bytes)?
+        };
+        self.directory.metadata = authority;
+        self.directory.wal_header_bytes = wal_header_bytes;
+        self.directory.checkpoint_bytes = summary.bytes;
+        self.writer = writer;
+        Ok(generation)
+    }
+}
+fn report(
+    summary: &CheckpointSummary,
+    generation: u64,
+    started: Instant,
+    already_current: bool,
+) -> CheckpointReport {
+    CheckpointReport {
+        cut: summary.cut,
+        generation,
+        bytes: summary.bytes,
+        logical_sha256: summary.logical_sha256.clone(),
+        derived_sha256: summary.derived_sha256.clone(),
+        pause_nanos: started.elapsed().as_nanos(),
+        retired_files: 0,
+        already_current,
+    }
+}
+fn available_slot<F: StorageFs>(
+    fs: &mut F,
+    role: impl Fn(u64) -> StorageFile,
+) -> Result<StorageFile> {
+    for slot in 0..1024 {
+        let path = role(slot);
+        if !fs.file_exists(path)? {
+            return Ok(path);
+        }
+    }
+    Err(slots_exhausted())
+}
+fn slots_exhausted() -> Error {
+    Error::new(
+        "CHECKPOINT_RESOURCE_LIMIT",
+        "checkpoint attempt slots exhausted; preserve partial evidence for diagnosis",
+    )
+}
+fn io_error() -> Error {
+    Error::new(
+        "STORAGE_IO",
+        "checkpoint synchronization failed; reopen before further writes",
+    )
+}

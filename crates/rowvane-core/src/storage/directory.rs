@@ -6,8 +6,9 @@ use std::{
 };
 pub struct OwnedDirectory<F: StorageFs = NativeFs> {
     pub(super) fs: F,
-    metadata: InitialMetadata,
-    wal_header_bytes: u64,
+    pub(super) metadata: DirectoryAuthority,
+    pub(super) wal_header_bytes: u64,
+    pub(super) checkpoint_bytes: u64,
     _lock: F::Lock,
 }
 fn io_error() -> Error {
@@ -16,7 +17,7 @@ fn io_error() -> Error {
         "metadata write or synchronization failed; preserve the directory and reopen for diagnosis",
     )
 }
-fn write_record<F: StorageFs>(
+pub(super) fn write_record<F: StorageFs>(
     fs: &mut F,
     path: StorageFile,
     record: &MetadataRecord,
@@ -27,13 +28,13 @@ fn write_record<F: StorageFs>(
     file.sync_all().map_err(|_| io_error())?;
     Ok(bytes.len() as u64)
 }
-fn read_record<F: StorageFs>(
+pub(super) fn read_record<F: StorageFs>(
     fs: &mut F,
     path: StorageFile,
     kind: MetadataKind,
     max_staged_bytes: u64,
 ) -> Result<(MetadataRecord, u64)> {
-    let mut file = fs.open_file(path)?;
+    let mut file = fs.open_readonly(path)?;
     let length = file.seek(SeekFrom::End(0)).map_err(|_| io_error())?;
     file.seek(SeekFrom::Start(0)).map_err(|_| io_error())?;
     let mut header = [0u8; 32];
@@ -110,7 +111,7 @@ impl<F: StorageFs> OwnedDirectory<F> {
         write_record(&mut fs, StorageFile::IdentityTemp, &metadata.identity)?;
         fs.rename(StorageFile::IdentityTemp, StorageFile::Identity)?;
         fs.sync_dir(StorageDir::Root)?;
-        write_record(
+        let checkpoint_bytes = write_record(
             &mut fs,
             StorageFile::CheckpointTemp(0),
             &metadata.checkpoint,
@@ -122,10 +123,16 @@ impl<F: StorageFs> OwnedDirectory<F> {
         write_record(&mut fs, StorageFile::ManifestTemp, &metadata.manifest)?;
         fs.rename(StorageFile::ManifestTemp, StorageFile::Manifest)?;
         fs.sync_dir(StorageDir::Root)?;
+        let metadata = DirectoryAuthority {
+            identity: metadata.identity,
+            manifest: metadata.manifest,
+            wal_header: metadata.wal_header,
+        };
         Ok(Self {
             fs,
             metadata,
             wal_header_bytes,
+            checkpoint_bytes,
             _lock: lock,
         })
     }
@@ -167,63 +174,105 @@ impl<F: StorageFs> OwnedDirectory<F> {
             MetadataKind::Manifest,
             max_staged_bytes,
         )?;
-        let MetadataRecord::Manifest(reference) = &manifest else {
-            unreachable!()
+        let reference = match &manifest {
+            MetadataRecord::Manifest(p) => GenerationReference {
+                checkpoint: p.checkpoint.clone(),
+                wal: p.wal.clone(),
+            },
+            MetadataRecord::ManifestV2(p) => GenerationReference {
+                checkpoint: p.checkpoint.clone(),
+                wal: p.wal.clone(),
+            },
+            _ => unreachable!(),
         };
-        if reference.checkpoint.commit.get() != 0 {
-            return Err(Error::new(
-                "UNSUPPORTED_CHECKPOINT",
-                "this loader requires the checkpoint-zero format",
-            ));
-        }
         let (identity, _) = read_record(
             &mut fs,
             StorageFile::Identity,
             MetadataKind::Identity,
             max_staged_bytes,
         )?;
-        let (checkpoint, _) = read_record(
-            &mut fs,
-            StorageFile::Checkpoint(reference.checkpoint.commit.get()),
-            MetadataKind::CheckpointZero,
-            max_staged_bytes,
-        )?;
+        let checkpoint_bytes = if reference.checkpoint.commit.get() == 0 {
+            let (checkpoint, bytes) = read_record(
+                &mut fs,
+                StorageFile::Checkpoint(0),
+                MetadataKind::CheckpointZero,
+                max_staged_bytes,
+            )?;
+            if checkpoint.instance_id() != identity.instance_id()
+                || super::authority::hash(&encode_metadata(&checkpoint)?)
+                    != reference.checkpoint.sha256
+            {
+                return Err(super::authority::corrupt());
+            }
+            bytes
+        } else {
+            verify_file(
+                &mut fs,
+                StorageFile::Checkpoint(reference.checkpoint.commit.get()),
+                &reference.checkpoint.sha256,
+            )?
+        };
         let (wal_header, wal_header_bytes) = read_record(
             &mut fs,
             StorageFile::Wal(reference.wal.generation.get()),
             MetadataKind::WalHeader,
             max_staged_bytes,
         )?;
-        let metadata = InitialMetadata {
+        let metadata = DirectoryAuthority {
             identity,
             manifest,
-            checkpoint,
             wal_header,
         };
-        validate_metadata_set(&metadata)?;
+        metadata.validate()?;
         Ok(Self {
             fs,
             metadata,
             wal_header_bytes,
+            checkpoint_bytes,
             _lock: lock,
         })
     }
     pub fn instance_id(&self) -> &Id {
         self.metadata.identity.instance_id()
     }
-    pub fn metadata(&self) -> &InitialMetadata {
+    pub fn metadata(&self) -> &DirectoryAuthority {
         &self.metadata
     }
     pub fn wal_header_bytes(&self) -> u64 {
         self.wal_header_bytes
     }
     pub fn wal_size(&mut self) -> Result<u64> {
-        let MetadataRecord::Manifest(manifest) = &self.metadata.manifest else {
-            unreachable!()
-        };
+        let manifest = self.metadata.current();
         self.fs
             .open_file(StorageFile::Wal(manifest.wal.generation.get()))?
             .seek(SeekFrom::End(0))
             .map_err(|_| io_error())
     }
+}
+pub(super) fn verify_file<F: StorageFs>(
+    fs: &mut F,
+    path: StorageFile,
+    expected: &str,
+) -> Result<u64> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs.open_readonly(path)?;
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let mut buffer = [0; 8192];
+    loop {
+        let length = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(io_error()),
+        };
+        bytes = bytes
+            .checked_add(length as u64)
+            .ok_or_else(super::authority::corrupt)?;
+        hash.update(&buffer[..length]);
+    }
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err(super::authority::corrupt());
+    }
+    Ok(bytes)
 }

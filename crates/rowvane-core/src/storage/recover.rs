@@ -2,10 +2,10 @@ use super::*;
 use crate::{
     Error, Result,
     durable::{DurableState, Id, decode_transition_limited},
-    journal::{FrameContext, JournalIo, JournalWriter, scan_journal_limited},
+    journal::{FrameContext, JournalIo, JournalWriter, ScanReport, scan_journal_limited},
     limits::Limits,
 };
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 pub(super) fn instance_bytes(id: &Id) -> [u8; 16] {
     // Id already guarantees the lowercase UUIDv4 representation.
@@ -33,14 +33,13 @@ type Recovered<F> = (
     DurableState,
     JournalWriter<<F as StorageFs>::File>,
     RecoveryReport,
+    crate::checkpoint::CheckpointSummary,
 );
 pub(super) fn recover<F: StorageFs>(
     directory: &mut OwnedDirectory<F>,
     options: &StoreOptions,
 ) -> Result<Recovered<F>> {
-    let MetadataRecord::Manifest(manifest) = &directory.metadata().manifest else {
-        unreachable!()
-    };
+    let manifest = directory.metadata().current();
     let generation = manifest.wal.generation.get();
     let context = FrameContext {
         instance: instance_bytes(directory.instance_id()),
@@ -48,26 +47,85 @@ pub(super) fn recover<F: StorageFs>(
         next_commit: manifest.wal.first_commit.get(),
     };
     let header = directory.wal_header_bytes();
-    let mut state = empty_state(&options.limits)?;
+    let (mut state, checkpoint_summary) = if manifest.checkpoint.commit.get() == 0 {
+        use sha2::{Digest, Sha256};
+        let empty_digest = |domain: &[u8]| {
+            let mut hash = Sha256::new();
+            hash.update(domain);
+            hash.update(instance_bytes(directory.instance_id()));
+            hash.update(0u64.to_le_bytes());
+            format!("{:x}", hash.finalize())
+        };
+        (
+            empty_state(&options.limits)?,
+            crate::checkpoint::CheckpointSummary {
+                cut: 0,
+                bytes: directory.checkpoint_bytes,
+                records: 0,
+                rows: 0,
+                logical_sha256: empty_digest(b"rowvane-logical-state-v1\0"),
+                derived_sha256: empty_digest(b"rowvane-derived-state-v1\0"),
+                file_sha256: manifest.checkpoint.sha256.clone(),
+            },
+        )
+    } else {
+        let mut file = directory
+            .fs
+            .open_readonly(StorageFile::Checkpoint(manifest.checkpoint.commit.get()))?;
+        let (state, summary) = crate::checkpoint::read_checkpoint(
+            &mut file,
+            directory.instance_id(),
+            manifest.checkpoint.commit.get(),
+            options.limits.clone(),
+        )?;
+        if summary.file_sha256 != manifest.checkpoint.sha256 {
+            return Err(super::authority::corrupt());
+        }
+        (state, summary)
+    };
     let mut wal = directory.fs.open_file(StorageFile::Wal(generation))?;
     wal.seek(SeekFrom::Start(header)).map_err(|_| io_error())?;
-    let scan = scan_journal_limited(
-        &mut wal,
-        context,
-        options.limits.max_staged_bytes,
-        |frame| {
-            let held = (frame.payload.capacity() + std::mem::size_of_val(frame)) as u64;
-            let available = options.limits.max_staged_bytes.saturating_sub(held);
-            let sizing = crate::canonical::metrics::input(&frame.payload, available)
-                .map_err(resource_error)?;
-            let transition = decode_transition_limited(frame, available).map_err(resource_error)?;
-            state.apply_replay_reserved(
-                &transition,
-                frame.commit,
-                held.saturating_add(sizing.working_bytes()),
-            )
-        },
-    )?;
+    let scan = if directory.metadata().exhausted() {
+        let mut byte = [0; 1];
+        loop {
+            match wal.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(Error::new(
+                        "CORRUPT_JOURNAL",
+                        "bytes follow an exhausted checkpoint root",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(io_error()),
+            }
+        }
+        ScanReport {
+            last_commit: u64::MAX,
+            valid_bytes: 0,
+            frames_replayed: 0,
+            incomplete_tail: Vec::new(),
+        }
+    } else {
+        scan_journal_limited(
+            &mut wal,
+            context,
+            options.limits.max_staged_bytes,
+            |frame| {
+                let held = (frame.payload.capacity() + std::mem::size_of_val(frame)) as u64;
+                let available = options.limits.max_staged_bytes.saturating_sub(held);
+                let sizing = crate::canonical::metrics::input(&frame.payload, available)
+                    .map_err(resource_error)?;
+                let transition =
+                    decode_transition_limited(frame, available).map_err(resource_error)?;
+                state.apply_replay_reserved(
+                    &transition,
+                    frame.commit,
+                    held.saturating_add(sizing.working_bytes()),
+                )
+            },
+        )?
+    };
     let cut = header
         .checked_add(scan.valid_bytes)
         .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "WAL size exhausted"))?;
@@ -93,18 +151,16 @@ pub(super) fn recover<F: StorageFs>(
     // Complete unacknowledged surviving records are durable before READY too.
     wal.sync_all().map_err(|_| io_error())?;
     directory.fs.sync_dir(StorageDir::Root)?;
-    let next_commit = scan
-        .last_commit
-        .checked_add(1)
-        .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "recovered commit counter is exhausted"))?;
-    let writer = JournalWriter::new(
-        wal,
-        FrameContext {
-            next_commit,
-            ..context
-        },
-        options.max_payload_bytes,
-    )?;
+    let next = scan.last_commit.checked_add(1);
+    let resumed = FrameContext {
+        next_commit: next.unwrap_or(u64::MAX),
+        ..context
+    };
+    let writer = if next.is_some() {
+        JournalWriter::new(wal, resumed, options.max_payload_bytes)?
+    } else {
+        JournalWriter::resume_exhausted(wal, resumed, options.max_payload_bytes)?
+    };
     Ok((
         state,
         writer,
@@ -114,6 +170,7 @@ pub(super) fn recover<F: StorageFs>(
             repaired_tail_bytes: scan.incomplete_tail.len() as u64,
             quarantine_file,
         },
+        checkpoint_summary,
     ))
 }
 fn validate_tail_payload(

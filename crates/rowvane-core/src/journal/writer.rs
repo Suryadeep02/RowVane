@@ -36,6 +36,23 @@ impl<T: JournalIo> JournalWriter<T> {
             faulted: false,
         })
     }
+    /// The owner has verified a terminal recovered root and EOF. No next
+    /// record exists; context's MAX value is an explicit exhausted sentinel.
+    pub(crate) fn resume_exhausted(
+        io: T,
+        context: FrameContext,
+        max_payload: usize,
+    ) -> Result<Self> {
+        if context.next_commit != u64::MAX {
+            return Err(Error::new(
+                "CORRUPT_JOURNAL",
+                "invalid exhausted writer sentinel",
+            ));
+        }
+        let mut writer = Self::new(io, context, max_payload)?;
+        writer.next_commit = None;
+        Ok(writer)
+    }
     /// A successful return establishes synchronized bytes only. The owning
     /// coordinator must still publish its prepared state before acknowledging.
     pub fn append_sync(&mut self, frame: &Frame) -> Result<()> {

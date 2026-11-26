@@ -1,9 +1,13 @@
+mod authority;
+mod checkpoint;
 mod coordinator;
 mod directory;
 mod fs;
 mod metadata;
 mod native;
 mod recover;
+pub use authority::DirectoryAuthority;
+pub use checkpoint::{CheckpointOutcome, CheckpointPoint, CheckpointReport};
 pub use coordinator::{
     CommitOutcome, CommitPoint, EngineStore, RecoveryReport, StoreLifecycle, StoreOptions,
 };

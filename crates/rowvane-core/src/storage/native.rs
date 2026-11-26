@@ -56,6 +56,19 @@ pub struct NativeFs {
 pub struct NativeFile {
     file: File,
 }
+pub struct NativeReadFile {
+    file: File,
+}
+impl Read for NativeReadFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.file.read(bytes)
+    }
+}
+impl Seek for NativeReadFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
 pub struct NativeLock {
     _file: File,
 }
@@ -176,6 +189,7 @@ impl NativeFs {
 }
 impl StorageFs for NativeFs {
     type File = NativeFile;
+    type ReadFile = NativeReadFile;
     type Lock = NativeLock;
     fn available_space(&self) -> Result<u64> {
         #[cfg(unix)]
@@ -320,5 +334,20 @@ impl StorageFs for NativeFs {
             ));
         }
         fs::rename(from, to_path).map_err(|_| io_error())
+    }
+    fn open_readonly(&mut self, file: StorageFile) -> Result<NativeReadFile> {
+        let path = self.file_path(file)?;
+        if metadata(&path)?.is_none() {
+            return Err(missing());
+        }
+        Ok(NativeReadFile {
+            file: File::open(path).map_err(|_| io_error())?,
+        })
+    }
+    fn sync_existing(&mut self, file: StorageFile) -> Result<()> {
+        self.open_readonly(file)?
+            .file
+            .sync_all()
+            .map_err(|_| io_error())
     }
 }

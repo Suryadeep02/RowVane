@@ -36,6 +36,17 @@ pub struct ModelFile {
     position: u64,
     name: String,
 }
+pub struct ModelReadFile(ModelFile);
+impl Read for ModelReadFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.0.read(bytes)
+    }
+}
+impl Seek for ModelReadFile {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.0.seek(to)
+    }
+}
 pub struct ModelLock {
     disk: ModelFs,
     node: usize,
@@ -160,6 +171,7 @@ fn file(d: &Disk, role: StorageFile) -> Result<Option<usize>> {
 }
 impl StorageFs for ModelFs {
     type File = ModelFile;
+    type ReadFile = ModelReadFile;
     type Lock = ModelLock;
     fn available_space(&self) -> Result<u64> {
         self.op("available-space", |d| Ok(d.free_bytes.unwrap_or(u64::MAX)))
@@ -287,6 +299,20 @@ impl StorageFs for ModelFs {
             d.visible.insert(to.relative(), node);
             Ok(())
         })
+    }
+    fn open_readonly(&mut self, role: StorageFile) -> Result<ModelReadFile> {
+        let node = self.op(&format!("open-readonly:{role:?}"), |d| {
+            file(d, role)?.ok_or_else(missing)
+        })?;
+        Ok(ModelReadFile(ModelFile {
+            disk: self.clone(),
+            node,
+            position: 0,
+            name: role.relative(),
+        }))
+    }
+    fn sync_existing(&mut self, role: StorageFile) -> Result<()> {
+        self.open_file(role)?.sync_all().map_err(|_| io())
     }
 }
 impl Read for ModelFile {

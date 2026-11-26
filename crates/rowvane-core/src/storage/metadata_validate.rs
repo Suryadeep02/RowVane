@@ -27,7 +27,14 @@ fn valid_digest(text: &str) -> bool {
 }
 pub(super) fn validate_record(record: &MetadataRecord) -> Result<()> {
     let (format, semantic) = record.versions();
-    validate_versions(format, semantic)?;
+    if matches!(record, MetadataRecord::ManifestV2(_)) && format == 2 {
+        validate_versions(1, semantic)?;
+    } else {
+        validate_versions(format, semantic)?;
+        if matches!(record, MetadataRecord::ManifestV2(_)) {
+            return Err(invalid());
+        }
+    }
     validate_body(record)
 }
 pub(super) fn validate_versions(format: u64, semantic: u64) -> Result<()> {
@@ -80,6 +87,35 @@ fn validate_body(record: &MetadataRecord) -> Result<()> {
                 return Err(invalid());
             }
         }
+        MetadataRecord::ManifestV2(p) => {
+            validate_generation(&p.checkpoint, &p.wal, p.exhausted)?;
+            if let Some(previous) = &p.previous {
+                validate_generation(&previous.checkpoint, &previous.wal, false)?;
+                if previous.checkpoint.commit >= p.checkpoint.commit
+                    || previous.wal.generation >= p.wal.generation
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn validate_generation(
+    checkpoint: &CheckpointReference,
+    wal: &WalReference,
+    exhausted: bool,
+) -> Result<()> {
+    let next = checkpoint.commit.get().checked_add(1);
+    if checkpoint.file != checkpoint_file(checkpoint.commit.get())
+        || wal.file != wal_file(wal.generation.get())
+        || wal.generation.get() == 0
+        || exhausted != next.is_none()
+        || wal.first_commit.get() != next.unwrap_or(u64::MAX)
+        || !valid_digest(&checkpoint.sha256)
+        || !valid_digest(&wal.header_sha256)
+    {
+        return Err(invalid());
     }
     Ok(())
 }

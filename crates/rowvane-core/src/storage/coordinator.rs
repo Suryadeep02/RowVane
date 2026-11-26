@@ -63,15 +63,18 @@ pub struct RecoveryReport {
     pub quarantine_file: Option<StorageFile>,
 }
 type Observer = Box<dyn FnMut(CommitPoint, &DurableState) + Send>;
+pub(super) type CheckpointObserver = Box<dyn FnMut(CheckpointPoint, &DurableState) + Send>;
 /// A single owner serializes all mutations. The writer drops before the lock.
 pub struct EngineStore<F: StorageFs = NativeFs> {
-    writer: JournalWriter<F::File>,
-    state: DurableState,
-    options: StoreOptions,
+    pub(super) writer: JournalWriter<F::File>,
+    pub(super) state: DurableState,
+    pub(super) options: StoreOptions,
     report: RecoveryReport,
-    faulted: bool,
+    pub(super) faulted: bool,
+    pub(super) checkpoint_observer: Option<CheckpointObserver>,
+    pub(super) checkpoint_summary: Option<crate::checkpoint::CheckpointSummary>,
     observer: Option<Observer>,
-    directory: OwnedDirectory<F>,
+    pub(super) directory: OwnedDirectory<F>,
 }
 impl EngineStore<NativeFs> {
     pub fn initialize(path: impl AsRef<Path>, instance: Id, options: StoreOptions) -> Result<Self> {
@@ -95,7 +98,8 @@ impl<F: StorageFs> EngineStore<F> {
         )
     }
     fn recover(mut directory: OwnedDirectory<F>, options: StoreOptions) -> Result<Self> {
-        let (state, writer, report) = super::recover::recover(&mut directory, &options)?;
+        let (state, writer, report, checkpoint_summary) =
+            super::recover::recover(&mut directory, &options)?;
         Ok(Self {
             writer,
             state,
@@ -103,6 +107,8 @@ impl<F: StorageFs> EngineStore<F> {
             report,
             faulted: false,
             observer: None,
+            checkpoint_observer: None,
+            checkpoint_summary: Some(checkpoint_summary),
             directory,
         })
     }
@@ -198,9 +204,7 @@ impl<F: StorageFs> EngineStore<F> {
                 "insufficient advisory space for checkpoint and largest frame",
             ));
         }
-        let MetadataRecord::Manifest(manifest) = &self.directory.metadata().manifest else {
-            unreachable!()
-        };
+        let manifest = self.directory.metadata().current();
         Ok(Frame {
             kind: candidate.transition().kind(),
             instance: super::recover::instance_bytes(self.directory.instance_id()),

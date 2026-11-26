@@ -83,7 +83,11 @@ pub fn decode_metadata(bytes: &[u8], kind: MetadataKind) -> Result<MetadataRecor
     let semantic: DecimalU64 =
         serde_json::from_value(value.get("semantic_version").cloned().ok_or_else(corrupt)?)
             .map_err(|_| corrupt())?;
-    validate_versions(format.get(), semantic.get())?;
+    if kind == MetadataKind::Manifest && format.get() == 2 {
+        validate_versions(1, semantic.get())?;
+    } else {
+        validate_versions(format.get(), semantic.get())?;
+    }
     let record: MetadataRecord = serde_json::from_value(value).map_err(|_| corrupt())?;
     if record.kind() != kind {
         return Err(corrupt());
