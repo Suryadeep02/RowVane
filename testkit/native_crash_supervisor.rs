@@ -1,4 +1,5 @@
 //! Test-only supervisor: owns each child and kills only that Child handle.
+#![allow(dead_code)] // Each integration binary runs one enumerated profile.
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
@@ -16,6 +17,99 @@ pub enum Phase {
     Synchronized,
     Published,
     Response,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckpointPhase {
+    Frozen,
+    Written,
+    Verified,
+    Synchronized,
+    Renamed,
+    CheckpointsDirectory,
+    WalSynchronized,
+    WalDirectory,
+    ManifestSynchronized,
+    ManifestReplaced,
+    RootSynchronized,
+    WriterSwitched,
+    RetirementVerified,
+    RetiredCheckpoint,
+    RetiredWal,
+    RetirementSynchronized,
+    Response,
+}
+impl CheckpointPhase {
+    pub const ALL: [Self; 17] = [
+        Self::Frozen,
+        Self::Written,
+        Self::Verified,
+        Self::Synchronized,
+        Self::Renamed,
+        Self::CheckpointsDirectory,
+        Self::WalSynchronized,
+        Self::WalDirectory,
+        Self::ManifestSynchronized,
+        Self::ManifestReplaced,
+        Self::RootSynchronized,
+        Self::WriterSwitched,
+        Self::RetirementVerified,
+        Self::RetiredCheckpoint,
+        Self::RetiredWal,
+        Self::RetirementSynchronized,
+        Self::Response,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Frozen => "cp_frozen",
+            Self::Written => "cp_written",
+            Self::Verified => "cp_verified",
+            Self::Synchronized => "cp_synchronized",
+            Self::Renamed => "cp_renamed",
+            Self::CheckpointsDirectory => "cp_directory",
+            Self::WalSynchronized => "cp_wal_synchronized",
+            Self::WalDirectory => "cp_wal_directory",
+            Self::ManifestSynchronized => "cp_manifest_synchronized",
+            Self::ManifestReplaced => "cp_manifest_replaced",
+            Self::RootSynchronized => "cp_root_synchronized",
+            Self::WriterSwitched => "cp_writer_switched",
+            Self::RetirementVerified => "cp_retirement_verified",
+            Self::RetiredCheckpoint => "cp_retired_checkpoint",
+            Self::RetiredWal => "cp_retired_wal",
+            Self::RetirementSynchronized => "cp_retirement_synchronized",
+            Self::Response => "cp_response",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|phase| phase.name() == value)
+    }
+    pub fn from_point(point: rowvane_core::storage::CheckpointPoint) -> Self {
+        use rowvane_core::storage::CheckpointPoint as P;
+        match point {
+            P::Frozen => Self::Frozen,
+            P::CheckpointWritten => Self::Written,
+            P::CheckpointVerified => Self::Verified,
+            P::CheckpointSynchronized => Self::Synchronized,
+            P::CheckpointRenamed => Self::Renamed,
+            P::CheckpointsSynchronized => Self::CheckpointsDirectory,
+            P::WalSynchronized => Self::WalSynchronized,
+            P::WalDirectorySynchronized => Self::WalDirectory,
+            P::ManifestSynchronized => Self::ManifestSynchronized,
+            P::ManifestReplaced => Self::ManifestReplaced,
+            P::RootSynchronized => Self::RootSynchronized,
+            P::WriterSwitched => Self::WriterSwitched,
+            P::RetirementVerified => Self::RetirementVerified,
+            P::RetiredCheckpoint => Self::RetiredCheckpoint,
+            P::RetiredWal => Self::RetiredWal,
+            P::RetirementSynchronized => Self::RetirementSynchronized,
+        }
+    }
+    pub fn manifest_replaced(self) -> bool {
+        Self::ALL.iter().position(|phase| *phase == self).unwrap()
+            >= Self::ALL
+                .iter()
+                .position(|phase| *phase == Self::ManifestReplaced)
+                .unwrap()
+    }
 }
 
 pub fn filesystem_name(path: &Path) -> String {
@@ -84,13 +178,49 @@ pub struct Supervisor {
     stopped: bool,
 }
 impl Supervisor {
+    pub fn launch_checkpoint(
+        executable: &Path,
+        root: &Path,
+        phase: CheckpointPhase,
+        stderr: &Path,
+    ) -> Self {
+        Self::launch_controlled(
+            executable,
+            root,
+            "owned_checkpoint_child",
+            phase.name(),
+            7,
+            stderr,
+        )
+    }
     pub fn launch(executable: &Path, root: &Path, phase: Phase, stderr: &Path) -> Self {
+        Self::launch_controlled(
+            executable,
+            root,
+            "owned_crash_child",
+            phase.name(),
+            if matches!(phase, Phase::Published | Phase::Response) {
+                7
+            } else {
+                6
+            },
+            stderr,
+        )
+    }
+    fn launch_controlled(
+        executable: &Path,
+        root: &Path,
+        child_test: &str,
+        phase: &str,
+        commit: u64,
+        stderr: &Path,
+    ) -> Self {
         let mut child = Command::new(executable)
-            .args(["--exact", "owned_crash_child", "--nocapture"])
+            .args(["--exact", child_test, "--nocapture"])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("ROWVANE_CRASH_CHILD_ROOT", root)
-            .env("ROWVANE_CRASH_CHILD_PHASE", phase.name())
+            .env("ROWVANE_CRASH_CHILD_PHASE", phase)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(File::create(stderr).unwrap())
@@ -132,15 +262,8 @@ impl Supervisor {
             .recv_timeout(Duration::from_secs(15))
             .expect("owned child boundary timed out")
             .expect("child did not reach requested boundary");
-        assert_eq!(message["phase"], phase.name());
-        assert_eq!(
-            message["commit"],
-            if matches!(phase, Phase::Published | Phase::Response) {
-                7
-            } else {
-                6
-            }
-        );
+        assert_eq!(message["phase"], phase);
+        assert_eq!(message["commit"], commit);
         supervisor
     }
     pub fn kill_and_wait(&mut self) -> ExitStatus {

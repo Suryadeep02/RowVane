@@ -1,0 +1,158 @@
+mod crash_support;
+#[allow(dead_code)]
+mod oracle_support;
+#[path = "../../../testkit/native_crash_supervisor.rs"]
+mod supervisor;
+use crash_support::*;
+use rowvane_core::{Value, database::Mutation, durable::*, storage::*};
+use sha2::{Digest, Sha256};
+use std::{fs, io::Write, path::PathBuf};
+use supervisor::{CheckpointPhase as Phase, Supervisor};
+fn completed(outcome: CheckpointOutcome) -> CheckpointReport {
+    match outcome {
+        CheckpointOutcome::Completed(report) => report,
+        other => panic!("{other:?}"),
+    }
+}
+fn pause(phase: Phase, cut: u64) -> ! {
+    println!(
+        "ROWVANE_PHASE {}",
+        serde_json::json!({"phase":phase.name(),"commit":cut})
+    );
+    std::io::stdout().flush().unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+#[test]
+fn owned_checkpoint_child() {
+    let Some(root) = std::env::var_os("ROWVANE_CRASH_CHILD_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root).canonicalize().unwrap();
+    let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tools/native-crash-tests")
+        .canonicalize()
+        .unwrap();
+    assert!(root.starts_with(parent));
+    assert_eq!(
+        fs::read(root.parent().unwrap().join("OWNED_TEST_DIRECTORY")).unwrap(),
+        b"rowvane disposable native crash test"
+    );
+    let phase = Phase::parse(&std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap())
+        .expect("enumerated checkpoint point");
+    let mut store = EngineStore::open(root, StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), NEW_COMMIT);
+    store.set_checkpoint_observer(move |point, state| {
+        if Phase::from_point(point) == phase {
+            pause(phase, state.commit());
+        }
+    });
+    let report = completed(store.checkpoint());
+    assert_eq!(report.cut, NEW_COMMIT);
+    assert_eq!(report.retired_files, 2);
+    assert_eq!(phase, Phase::Response);
+    pause(Phase::Response, report.cut);
+}
+#[test]
+fn owned_checkpoint_sigkill_boundaries_preserve_acknowledged_state_previous_generation_and_progress()
+ {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    let exe = std::env::current_exe().unwrap();
+    let build = format!("{:x}", Sha256::digest(fs::read(&exe).unwrap()));
+    let mut oracle = oracle_support::OracleClient::new().unwrap();
+    let mut reports = Vec::new();
+    for phase in Phase::ALL {
+        let temp = Temp::new();
+        fs::write(
+            temp.0.join("OWNED_TEST_DIRECTORY"),
+            b"rowvane disposable native crash test",
+        )
+        .unwrap();
+        let root = temp.0.join("db");
+        let mut store =
+            EngineStore::initialize(&root, id(INSTANCE), StoreOptions::default()).unwrap();
+        populate(&mut store);
+        completed(store.checkpoint());
+        assert_eq!(
+            success(store.submit(&id(PRODUCER), 2, request())).commit(),
+            NEW_COMMIT
+        );
+        drop(store);
+        let mut ledger = fs::File::create(temp.0.join("acknowledged.json")).unwrap();
+        ledger.write_all(&serde_json::to_vec(&serde_json::json!({"producer":PRODUCER,"sequence":"2","request":request(),"acknowledged_cut":"7"})).unwrap()).unwrap();
+        ledger.sync_all().unwrap();
+        drop(ledger);
+        let mut child =
+            Supervisor::launch_checkpoint(&exe, &root, phase, &temp.0.join("child-stderr.log"));
+        let status = child.kill_and_wait();
+        #[cfg(unix)]
+        assert_eq!(status.signal(), Some(9));
+        let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+        assert_oracle(&store, &mut oracle);
+        let MetadataRecord::ManifestV2(manifest) = decode_metadata(
+            &fs::read(root.join("MANIFEST")).unwrap(),
+            MetadataKind::Manifest,
+        )
+        .unwrap() else {
+            panic!("checkpoint authority");
+        };
+        assert_eq!(
+            manifest.checkpoint.commit.get(),
+            if phase.manifest_replaced() {
+                NEW_COMMIT
+            } else {
+                OLD_COMMIT
+            }
+        );
+        let previous = manifest.previous.unwrap();
+        for role in [
+            StorageFile::Checkpoint(previous.checkpoint.commit.get()),
+            StorageFile::Wal(previous.wal.generation.get()),
+        ] {
+            assert!(root.join(role.relative()).is_file());
+        }
+        assert_eq!(
+            success(store.submit(&id(PRODUCER), 2, request())).commit(),
+            NEW_COMMIT
+        );
+        let next = Request {
+            expected_commit: Some(DecimalU64::new(NEW_COMMIT)),
+            operations: vec![Mutation::Upsert {
+                table_id: TABLE.into(),
+                row: row(3, None),
+            }],
+        };
+        assert_eq!(
+            success(store.submit(&id(PRODUCER), 3, next.clone())).commit(),
+            8
+        );
+        let bases = store.base_snapshot();
+        assert_eq!(bases[0].rows, vec![row(1, Some(20)), row(3, None)]);
+        assert_eq!(bases[1].rows, expected_labels(NEW_COMMIT));
+        let bag = store.snapshot(VIEW).unwrap().result;
+        assert_eq!(
+            bag.rows(),
+            &std::collections::BTreeMap::from([(
+                vec![Value::Int128(Some(1)), Value::Int128(None)],
+                1
+            )])
+        );
+        drop(store);
+        let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(store.published_commit(), 8);
+        assert_eq!(store.base_snapshot(), bases);
+        assert_eq!(store.snapshot(VIEW).unwrap().result, bag);
+        assert_eq!(success(store.submit(&id(PRODUCER), 3, next)).commit(), 8);
+        reports.push(serde_json::json!({"profile":"checkpoint-native-process-crash","seed":"two-table-retirement-v1","binary_sha256":build,"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"filesystem":supervisor::filesystem_name(&root),"phase":phase.name(),"acknowledged_cut":"7","recovered_cut":"7","checkpoint_cut":manifest.checkpoint.commit.get().to_string(),"checkpoint_acknowledged":phase==Phase::Response,"oracle":"match","next_mutation_commit":"8","next_sum_is_null":true,"power_loss_validated":false}));
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/checkpoint-artifacts");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join(format!("native-{}-{build}.json", std::process::id()));
+    fs::write(&path, serde_json::to_vec_pretty(&reports).unwrap()).unwrap();
+    eprintln!(
+        "checkpoint native owned SIGKILL boundaries:17; report {}",
+        path.display()
+    );
+}

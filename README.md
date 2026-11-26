@@ -25,3 +25,6 @@ An existing environment can be selected with an absolute `ROWVANE_ORACLE_PYTHON`
 The supplied blueprint is a preserved local design input. [Foundation decisions](docs/adr/0001-foundation.md), [dependency inventory](docs/dependencies.md) and the active packet plans describe the implementation boundary. Normal query execution uses owned operators; DuckDB is an independent test oracle only.
 
 Run `scripts/check-crashes` for the explicit modeled persistence and owned-child process-kill profile. Test-only disposable directories and JSON reports remain in ignored `.tools/`; failed native cases are retained for reproduction. See [recovery evidence](docs/evidence/a5-a6-recovery.md) for checked boundaries, assumptions and exclusions.
+
+
+Run `scripts/check-checkpoints` for the checkpoint publication/retirement crash matrix and explicit synchronous-pause profile. It includes three samples at1,000 and10,000 fact rows plus their label tables. The current debug10,000-row rebuild takes130–133 seconds per sample, so the explicit profile takes several minutes; the ordinary workspace test uses a32-row smoke case. See [checkpoint evidence](docs/evidence/a7a-checkpoints.md) for bytes, pause/startup costs, current limits and independent-review status. A checkpoint is internal recovery state; cold backup/restore remains the next packet.
