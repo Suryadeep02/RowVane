@@ -25,11 +25,11 @@ pub use metadata_validate::validate_metadata_set;
 mod inspect;
 pub use inspect::{ColdSource, ColdSourceReport};
 
+#[cfg_attr(not(unix), allow(dead_code))]
 mod backup;
-pub use backup::{
-    BackupLimits, BackupPoint, BackupReport, RestoreReport, restore_backup,
-    restore_backup_observed, verify_backup,
-};
+pub use backup::{BackupLimits, BackupPoint, BackupReport};
+#[cfg(unix)]
+pub use backup::{RestoreReport, restore_backup, restore_backup_observed, verify_backup};
 
 mod restoration;
 pub use restoration::{RestorePoint, RestoreStatus};

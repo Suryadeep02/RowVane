@@ -35,6 +35,8 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 fn private(meta: &fs::Metadata) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = meta;
     #[cfg(unix)]
     if meta.permissions().mode() & 0o077 != 0 {
         return Err(Error::new(
@@ -52,6 +54,7 @@ fn private(meta: &fs::Metadata) -> Result<()> {
 /// ```
 pub struct NativeFs {
     root: PathBuf,
+    manifest_overlay: bool,
 }
 pub struct NativeFile {
     file: File,
@@ -112,6 +115,22 @@ impl JournalIo for NativeFile {
     }
 }
 impl NativeFs {
+    #[cfg(unix)]
+    pub(super) fn for_packaged_read(path: impl AsRef<Path>) -> Result<Self> {
+        let mut fs = Self::new(path)?;
+        fs.manifest_overlay = true;
+        Ok(fs)
+    }
+    fn writable(&self) -> Result<()> {
+        if self.manifest_overlay {
+            return Err(Error::new(
+                "BACKUP_READ_ONLY",
+                "package inspection has no writable storage capability",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
     pub(super) fn root_path(&self) -> &Path {
         &self.root
     }
@@ -147,7 +166,10 @@ impl NativeFs {
                 "selected storage root is not a directory",
             ));
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            manifest_overlay: false,
+        })
     }
     fn dir_path(&self, directory: StorageDir) -> PathBuf {
         self.root.join(directory.relative())
@@ -167,7 +189,14 @@ impl NativeFs {
     fn file_path(&self, file: StorageFile) -> Result<PathBuf> {
         self.checked_dir(StorageDir::Root)?;
         let directory = self.checked_dir(file.directory())?;
-        let path = directory.join(file.name());
+        let path = if self.manifest_overlay && file == StorageFile::Manifest {
+            self.root
+                .parent()
+                .ok_or_else(io_error)?
+                .join("ENGINE_MANIFEST")
+        } else {
+            directory.join(file.name())
+        };
         if let Some(meta) = metadata(&path)? {
             if !meta.is_file() {
                 return Err(Error::new(
@@ -232,6 +261,7 @@ impl StorageFs for NativeFs {
         }
     }
     fn prepare_root(&mut self) -> Result<()> {
+        self.writable()?;
         if !self.root_empty()? {
             return Err(Error::new(
                 "DIRECTORY_NOT_EMPTY",
@@ -239,7 +269,9 @@ impl StorageFs for NativeFs {
             ));
         }
         if metadata(&self.root)?.is_none() {
-            let mut builder = fs::DirBuilder::new();
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let mut builder = builder;
             #[cfg(unix)]
             builder.mode(0o700);
             builder.create(&self.root).map_err(|_| io_error())?;
@@ -251,11 +283,13 @@ impl StorageFs for NativeFs {
         Ok(())
     }
     fn sync_parent(&mut self) -> Result<()> {
+        self.writable()?;
         File::open(self.root.parent().ok_or_else(io_error)?)
             .and_then(|f| f.sync_all())
             .map_err(|_| io_error())
     }
     fn create_dir(&mut self, directory: StorageDir) -> Result<()> {
+        self.writable()?;
         self.checked_dir(StorageDir::Root)?;
         if directory == StorageDir::Root {
             return Err(Error::new(
@@ -270,12 +304,15 @@ impl StorageFs for NativeFs {
                 "exclusive directory target already exists",
             ));
         }
-        let mut builder = fs::DirBuilder::new();
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let mut builder = builder;
         #[cfg(unix)]
         builder.mode(0o700);
         builder.create(path).map_err(|_| io_error())
     }
     fn sync_dir(&mut self, directory: StorageDir) -> Result<()> {
+        self.writable()?;
         File::open(self.checked_dir(directory)?)
             .and_then(|f| f.sync_all())
             .map_err(|_| io_error())
@@ -301,6 +338,7 @@ impl StorageFs for NativeFs {
         Self::acquire(NativeFile { file: reader.file })
     }
     fn create_file(&mut self, file: StorageFile) -> Result<NativeFile> {
+        self.writable()?;
         let path = self.file_path(file)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
@@ -319,6 +357,7 @@ impl StorageFs for NativeFs {
         Ok(NativeFile { file })
     }
     fn open_file(&mut self, file: StorageFile) -> Result<NativeFile> {
+        self.writable()?;
         let path = self.file_path(file)?;
         if metadata(&path)?.is_none() {
             return Err(missing());
@@ -332,6 +371,7 @@ impl StorageFs for NativeFs {
         })
     }
     fn rename(&mut self, from: StorageFile, to: StorageFile) -> Result<()> {
+        self.writable()?;
         let from = self.file_path(from)?;
         let to_path = self.file_path(to)?;
         if to != StorageFile::Manifest && metadata(&to_path)?.is_some() {
@@ -386,6 +426,7 @@ impl StorageFs for NativeFs {
         Ok(entries)
     }
     fn remove_file(&mut self, role: StorageFile) -> Result<()> {
+        self.writable()?;
         let path = self.file_path(role)?;
         if metadata(&path)?.is_none() {
             return Err(missing());

@@ -113,12 +113,22 @@ pub struct SealedCheckpointManifest {
     pub exhausted: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreManifest {
+    pub format_version: DecimalU64,
+    pub semantic_version: DecimalU64,
+    pub instance_id: Id,
+    pub source_manifest: Box<MetadataRecord>,
+    pub restore_marker_sha256: String,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MetadataRecord {
     Identity(IdentityMetadata),
     Manifest(ManifestMetadata),
     ManifestV2(CheckpointManifest),
     ManifestV3(SealedCheckpointManifest),
+    ManifestV4(RestoreManifest),
     CheckpointZero(ZeroCheckpointMetadata),
     WalHeader(WalHeaderMetadata),
 }
@@ -140,12 +150,20 @@ impl MetadataKind {
     }
 }
 impl MetadataRecord {
+    pub(super) fn base_manifest(&self) -> &Self {
+        match self {
+            Self::ManifestV4(p) => &p.source_manifest,
+            _ => self,
+        }
+    }
+
     pub fn kind(&self) -> MetadataKind {
         match self {
             Self::Identity(_) => MetadataKind::Identity,
             Self::Manifest(_) => MetadataKind::Manifest,
             Self::ManifestV2(_) => MetadataKind::Manifest,
             Self::ManifestV3(_) => MetadataKind::Manifest,
+            Self::ManifestV4(_) => MetadataKind::Manifest,
             Self::CheckpointZero(_) => MetadataKind::CheckpointZero,
             Self::WalHeader(_) => MetadataKind::WalHeader,
         }
@@ -156,6 +174,7 @@ impl MetadataRecord {
             Self::Manifest(p) => &p.instance_id,
             Self::ManifestV2(p) => &p.instance_id,
             Self::ManifestV3(p) => &p.instance_id,
+            Self::ManifestV4(p) => &p.instance_id,
             Self::CheckpointZero(p) => &p.instance_id,
             Self::WalHeader(p) => &p.instance_id,
         }
@@ -166,6 +185,7 @@ impl MetadataRecord {
             Self::Manifest(p) => (p.format_version.get(), p.semantic_version.get()),
             Self::ManifestV2(p) => (p.format_version.get(), p.semantic_version.get()),
             Self::ManifestV3(p) => (p.format_version.get(), p.semantic_version.get()),
+            Self::ManifestV4(p) => (p.format_version.get(), p.semantic_version.get()),
             Self::CheckpointZero(p) => (p.format_version.get(), p.semantic_version.get()),
             Self::WalHeader(p) => (p.format_version.get(), p.semantic_version.get()),
         }

@@ -132,7 +132,7 @@ pub(super) fn encode_complete(v: &BackupComplete, limits: &BackupLimits) -> Resu
     let r = &v.report;
     let wire = CompleteWire {
         kind: "backup_complete".into(),
-        format_version: "1".into(),
+        format_version: "2".into(),
         semantic_version: "1".into(),
         instance_id: r.instance_id.clone(),
         commit: DecimalU64::new(r.commit),
@@ -144,20 +144,20 @@ pub(super) fn encode_complete(v: &BackupComplete, limits: &BackupLimits) -> Resu
         logical_sha256: r.logical_sha256.clone(),
         derived_sha256: r.derived_sha256.clone(),
     };
-    encode_envelope(b"RVNBCMP1", b"RVNBEND1", &wire, limits)
+    encode_envelope(b"RVNBCMP2", b"RVNBEND1", &wire, limits)
 }
 
 pub(super) fn decode_complete<R: Read>(
     reader: &mut R,
     limits: &BackupLimits,
 ) -> Result<BackupComplete> {
-    let value = decode_envelope(reader, b"RVNBCMP1", b"RVNBEND1", limits)?;
-    for (field, code) in [
-        ("format_version", "UNSUPPORTED_BACKUP_FORMAT"),
-        ("semantic_version", "UNSUPPORTED_SEMANTICS"),
+    let value = decode_envelope(reader, b"RVNBCMP2", b"RVNBEND1", limits)?;
+    for (field, expected, code) in [
+        ("format_version", "2", "UNSUPPORTED_BACKUP_FORMAT"),
+        ("semantic_version", "1", "UNSUPPORTED_SEMANTICS"),
     ] {
         if let Some(version) = value.get(field).and_then(|v| v.as_str())
-            && version != "1"
+            && version != expected
         {
             return Err(Error::new(code, "unsupported backup payload version"));
         }
@@ -210,6 +210,12 @@ pub(in crate::storage) fn decode_envelope<R: Read>(
 ) -> Result<serde_json::Value> {
     let mut h = [0; 32];
     exact(reader, &mut h)?;
+    if magic == b"RVNBCMP2" && &h[..8] == b"RVNBCMP1" {
+        return Err(Error::new(
+            "UNSUPPORTED_BACKUP_FORMAT",
+            "unprotected pre-release backup format1 is not accepted; preserve it",
+        ));
+    }
     if &h[..8] != magic {
         return Err(corrupt());
     }
@@ -345,8 +351,8 @@ impl Order {
 }
 fn index_header(instance: &Id, cut: u64) -> [u8; 64] {
     let mut h = [0; 64];
-    h[..8].copy_from_slice(b"RVNBIDX1");
-    h[8..10].copy_from_slice(&1u16.to_le_bytes());
+    h[..8].copy_from_slice(b"RVNBIDX2");
+    h[8..10].copy_from_slice(&2u16.to_le_bytes());
     h[10..12].copy_from_slice(&64u16.to_le_bytes());
     h[16..32].copy_from_slice(&uuid(instance));
     h[32..40].copy_from_slice(&cut.to_le_bytes());
@@ -471,10 +477,16 @@ pub(super) fn read_index<R: Read>(
     };
     let mut h = [0; 64];
     exact(&mut input, &mut h)?;
-    if &h[..8] != b"RVNBIDX1" {
+    if &h[..8] == b"RVNBIDX1" {
+        return Err(Error::new(
+            "UNSUPPORTED_BACKUP_FORMAT",
+            "unprotected pre-release backup index1 is not accepted; preserve it",
+        ));
+    }
+    if &h[..8] != b"RVNBIDX2" {
         return Err(corrupt());
     }
-    if h[8..10] != 1u16.to_le_bytes() {
+    if h[8..10] != 2u16.to_le_bytes() {
         return Err(Error::new(
             "UNSUPPORTED_BACKUP_FORMAT",
             "unsupported backup index",
@@ -614,8 +626,8 @@ impl<W: Write> IndexWriter<W> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    const INDEX: &[u8] = include_bytes!("../../../tests/fixtures/backup/INDEX-v1.bin");
-    const COMPLETE: &[u8] = include_bytes!("../../../tests/fixtures/backup/COMPLETE-v1.bin");
+    const INDEX: &[u8] = include_bytes!("../../../tests/fixtures/backup/INDEX-v2.bin");
+    const COMPLETE: &[u8] = include_bytes!("../../../tests/fixtures/backup/COMPLETE-v2.bin");
     fn expected() -> BackupComplete {
         BackupComplete {
             index_bytes: 1282,
@@ -625,7 +637,7 @@ mod tests {
                 files: 5,
                 directories: 4,
                 bytes: 1087,
-                index_sha256: "00a77aa8664e127f21be7fc61e37df71e774082a343e43ffba75571f7d118ccc"
+                index_sha256: "4b8e39e19270b78325da2019923aba2deb393d65310d05b19386b977666998c0"
                     .into(),
                 logical_sha256: "73200de24bf552af70f2a0f9579d26acfb51f71eea7c6825d6124d1c4af37b8f"
                     .into(),
@@ -725,8 +737,8 @@ mod tests {
 mod hostile_tests {
     use super::*;
     use std::io::Cursor;
-    const INDEX: &[u8] = include_bytes!("../../../tests/fixtures/backup/INDEX-v1.bin");
-    const COMPLETE: &[u8] = include_bytes!("../../../tests/fixtures/backup/COMPLETE-v1.bin");
+    const INDEX: &[u8] = include_bytes!("../../../tests/fixtures/backup/INDEX-v2.bin");
+    const COMPLETE: &[u8] = include_bytes!("../../../tests/fixtures/backup/COMPLETE-v2.bin");
     fn id() -> Id {
         Id::new("11111111-1111-4111-8111-111111111111").unwrap()
     }
@@ -821,7 +833,7 @@ mod hostile_tests {
             .is_err()
         );
         for (offset, value, code) in [
-            (8, 2u32, "UNSUPPORTED_BACKUP_FORMAT"),
+            (8, 3u32, "UNSUPPORTED_BACKUP_FORMAT"),
             (40, 2, "UNSUPPORTED_SEMANTICS"),
         ] {
             let mut b = INDEX.to_vec();
@@ -985,5 +997,27 @@ mod hostile_tests {
             .code,
             "BACKUP_RESOURCE_LIMIT"
         );
+    }
+}
+
+#[cfg(test)]
+mod protected_compat_tests {
+    use super::*;
+    #[test]
+    fn unsafe_v1_package_format_is_explicitly_unsupported_and_evidence_is_untouched() {
+        let legacy = include_bytes!("../../../tests/fixtures/backup/COMPLETE-v1.bin");
+        let e = decode_complete(&mut std::io::Cursor::new(legacy), &BackupLimits::default())
+            .unwrap_err();
+        assert_eq!(e.code, "UNSUPPORTED_BACKUP_FORMAT");
+        let legacy = include_bytes!("../../../tests/fixtures/backup/INDEX-v1.bin");
+        let e = read_index(
+            &mut std::io::Cursor::new(legacy),
+            &Id::new("11111111-1111-4111-8111-111111111111").unwrap(),
+            0,
+            &BackupLimits::default(),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "UNSUPPORTED_BACKUP_FORMAT");
     }
 }

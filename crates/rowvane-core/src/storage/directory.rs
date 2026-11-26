@@ -189,7 +189,7 @@ impl<F: StorageFs> OwnedDirectory<F> {
             MetadataKind::Manifest,
             max_staged_bytes,
         )?;
-        let reference = match &manifest {
+        let reference = match manifest.base_manifest() {
             MetadataRecord::Manifest(p) => GenerationReference {
                 checkpoint: p.checkpoint.clone(),
                 wal: p.wal.clone(),
@@ -244,6 +244,16 @@ impl<F: StorageFs> OwnedDirectory<F> {
         };
         metadata.validate()?;
         let restore_status = super::restoration::read_status(&mut fs, max_staged_bytes)?;
+        if let MetadataRecord::ManifestV4(p) = &metadata.manifest {
+            let status = restore_status
+                .as_ref()
+                .ok_or_else(super::restoration::corrupt)?;
+            let marker = super::restoration::encode_marker(status, max_staged_bytes)?;
+            if super::authority::hash(&marker) != p.restore_marker_sha256 {
+                return Err(super::restoration::corrupt());
+            }
+        }
+
         if restore_status
             .as_ref()
             .is_some_and(|s| &s.instance_id != metadata.identity.instance_id())

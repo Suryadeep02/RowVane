@@ -33,7 +33,7 @@ fn copy_lock<I: CopyIo, F: StorageFs>(
     path: &BackupPath,
     bytes: u64,
     target: &mut F,
-) -> Result<()> {
+) -> Result<String> {
     // Write only the inode already held by the restore coordinator. Replacing
     // LOCK would separate the process guard from the installed directory.
     let mut reader = io.read(Side::Source, path)?;
@@ -64,8 +64,27 @@ fn copy_lock<I: CopyIo, F: StorageFs>(
     file.sync_all().map_err(|_| io_error())?;
     drop(file);
     let (readback, sha) = copy::hash_file(io.read(Side::Data, path)?, bytes)?;
-    if readback != bytes || sha != format!("{:x}", hash.finalize()) {
+    let expected = format!("{:x}", hash.finalize());
+    if readback != bytes || sha != expected {
         return Err(corrupt());
+    }
+    Ok(expected)
+}
+fn reject_engine_ancestors(destination: &Path) -> Result<()> {
+    fn present(path: &Path) -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(io_error()),
+        }
+    }
+    for ancestor in destination.ancestors().skip(1) {
+        if present(&ancestor.join("IDENTITY"))? && present(&ancestor.join("LOCK"))? {
+            return Err(Error::new(
+                "BACKUP_PATH_OVERLAP",
+                "restore destination is inside a recognizable engine root; select a separate new directory",
+            ));
+        }
     }
     Ok(())
 }
@@ -95,6 +114,7 @@ pub fn restore_backup_observed(
             "restore destination and immutable package must be disjoint",
         ));
     }
+    reject_engine_ancestors(&destination)?;
     let backup = copy::verify_package(&mut source, &options.limits, &limits)?;
     observe(RestorePoint::PackageVerified);
     // Keep the package OS guard, release its reconstructed root before the
@@ -125,25 +145,136 @@ pub(super) fn restore_to<I: CopyIo, F: StorageFs>(
         options.limits.max_staged_bytes.min(limits.max_staged_bytes),
         observe,
     )?;
-    let counts = copy::copy_tree(io, &limits, |io, path, entry, _| {
-        if entry.kind == StorageEntryKind::Directory {
-            return Ok(());
-        }
-        match path.as_str() {
-            "LOCK" => copy_lock(io, path, entry.bytes, &mut target.fs),
-            "RESTORE_REQUIRED" => Ok(()), // prior guard stays in the package
-            _ => {
-                copy::copy_file(io, path, entry.bytes)?;
-                Ok(())
+    use super::format::{IndexEntry, read_index};
+    let mut source_manifest = None;
+    let mut index = io.read_source_index()?;
+    let mut index_limits = limits.clone();
+    index_limits.max_staged_bytes = limits.max_staged_bytes / 2;
+    let mut tree_limits = limits.clone();
+    tree_limits.max_staged_bytes = limits.max_staged_bytes - index_limits.max_staged_bytes;
+    let mut walk = copy::TreeWalk::new(io, Side::Source, &tree_limits)?;
+    let mut directories: Vec<BackupPath> = Vec::new();
+    let summary = read_index(
+        &mut index,
+        &backup.instance_id,
+        backup.commit,
+        &index_limits,
+        |entry| {
+            let (path, physical) = walk
+                .next(io, Side::Source, &tree_limits)?
+                .ok_or_else(corrupt)?;
+            while directories.last().is_some_and(|p| {
+                !path
+                    .as_str()
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|tail| tail.starts_with('/'))
+            }) {
+                let dir = directories.pop().expect("directory");
+                io.sync_dir(Side::Data, Some(&dir))?;
             }
-        }
-    })?;
-    if counts.files != backup.files
-        || counts.directories != backup.directories
-        || counts.bytes != backup.bytes
+            match entry {
+                IndexEntry::Directory(expected) => {
+                    if path != *expected || physical.kind != StorageEntryKind::Directory {
+                        return Err(corrupt());
+                    }
+                    io.create_dir(&path)?;
+                    directories.try_reserve(1).map_err(|_| resource())?;
+                    directories.push(path);
+                }
+                IndexEntry::File {
+                    path: expected,
+                    bytes,
+                    sha256,
+                } => {
+                    if path != *expected
+                        || physical.kind != StorageEntryKind::File
+                        || physical.bytes != *bytes
+                    {
+                        return Err(corrupt());
+                    }
+                    let actual = match path.as_str() {
+                        "MANIFEST" => {
+                            let reserve = bytes.saturating_mul(16).saturating_add(32768);
+                            let next_tree = limits
+                                .max_staged_bytes
+                                .checked_sub(index_limits.max_staged_bytes)
+                                .and_then(|n| n.checked_sub(reserve))
+                                .ok_or_else(resource)?;
+                            if walk.workspace() > next_tree {
+                                return Err(resource());
+                            }
+                            tree_limits.max_staged_bytes = next_tree;
+
+                            if *bytes
+                                > super::super::metadata_codec::MAX_METADATA_PAYLOAD as u64 + 48
+                                || bytes.saturating_mul(8)
+                                    > limits.max_staged_bytes.min(options.limits.max_staged_bytes)
+                            {
+                                return Err(resource());
+                            }
+                            let mut content = Vec::new();
+                            content
+                                .try_reserve_exact(*bytes as usize)
+                                .map_err(|_| resource())?;
+                            content.resize(*bytes as usize, 0);
+                            let mut reader = io.read(Side::Source, &path)?;
+                            reader.read_exact(&mut content).map_err(|_| io_error())?;
+                            if reader.read(&mut [0; 1]).map_err(|_| io_error())? != 0 {
+                                return Err(corrupt());
+                            }
+                            let hash = super::super::authority::hash(&content);
+                            source_manifest =
+                                Some(decode_metadata(&content, MetadataKind::Manifest)?);
+                            hash
+                        }
+                        "LOCK" => copy_lock(io, &path, *bytes, &mut target.fs)?,
+                        "RESTORE_REQUIRED" => {
+                            let (n, sha) = copy::hash_file(io.read(Side::Source, &path)?, *bytes)?;
+                            if n != *bytes {
+                                return Err(corrupt());
+                            }
+                            sha
+                        }
+                        _ => copy::copy_file(io, &path, *bytes)?,
+                    };
+                    if actual != *sha256 {
+                        return Err(corrupt());
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if walk.next(io, Side::Source, &tree_limits)?.is_some()
+        || summary.index_sha256 != backup.index_sha256
+        || summary.files != backup.files
+        || summary.directories != backup.directories
+        || summary.bytes != backup.bytes
     {
         return Err(corrupt());
     }
+    while let Some(dir) = directories.pop() {
+        io.sync_dir(Side::Data, Some(&dir))?;
+    }
+    io.sync_dir(Side::Data, None)?;
+    let source_manifest = source_manifest.ok_or_else(corrupt)?;
+    let marker = super::super::restoration::encode_marker(
+        &status,
+        options.limits.max_staged_bytes.min(limits.max_staged_bytes),
+    )?;
+    let manifest = MetadataRecord::ManifestV4(RestoreManifest {
+        format_version: crate::durable::DecimalU64::new(4),
+        semantic_version: crate::durable::DecimalU64::new(1),
+        instance_id: backup.instance_id.clone(),
+        source_manifest: Box::new(source_manifest.base_manifest().clone()),
+        restore_marker_sha256: super::super::authority::hash(&marker),
+    });
+    let bytes = encode_metadata(&manifest)?;
+    let mut file = target.fs.create_file(StorageFile::Manifest)?;
+    file.write_all(&bytes).map_err(|_| io_error())?;
+    file.sync_all().map_err(|_| io_error())?;
+    drop(file);
+    target.fs.sync_dir(StorageDir::Root)?;
     observe(RestorePoint::FilesCopied);
     let store = target.recover(options.clone())?;
     observe(RestorePoint::Recovered);

@@ -40,6 +40,8 @@ pub(super) struct NativeCopyIo {
     target: PathBuf,
     guard: Option<ColdSource<NativeFs>>,
     direct_data: bool,
+    source_packaged: bool,
+    data_packaged: bool,
 }
 impl NativeCopyIo {
     pub fn new(source: &Path, target: &Path) -> Result<Self> {
@@ -56,6 +58,8 @@ impl NativeCopyIo {
             target,
             guard: None,
             direct_data: false,
+            source_packaged: false,
+            data_packaged: true,
         })
     }
     pub fn for_package(target: &Path) -> Result<Self> {
@@ -65,11 +69,15 @@ impl NativeCopyIo {
             target,
             guard: None,
             direct_data: false,
+            source_packaged: false,
+            data_packaged: true,
         })
     }
     pub fn for_restore(source: &Path, target: &Path) -> Result<Self> {
         let mut io = Self::new(source, target)?;
         io.direct_data = true;
+        io.source_packaged = true;
+        io.data_packaged = false;
         Ok(io)
     }
     pub fn package_path(&self) -> &Path {
@@ -103,6 +111,24 @@ impl NativeCopyIo {
     }
     fn path(&self, side: Side, path: Option<&BackupPath>, missing_leaf: bool) -> Result<PathBuf> {
         let mut p = self.root(side)?;
+        let packaged = match side {
+            Side::Source => self.source_packaged,
+            Side::Data => self.data_packaged,
+            Side::Package => false,
+        };
+        if packaged && path.is_some_and(|p| p.as_str() == "MANIFEST") {
+            let p = p.parent().ok_or_else(io_error)?.join("ENGINE_MANIFEST");
+            match fs::symlink_metadata(&p) {
+                Ok(_) => {
+                    if !info(&p)?.is_file() {
+                        return Err(unsupported());
+                    }
+                }
+                Err(e) if missing_leaf && e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(io_error()),
+            }
+            return Ok(p);
+        }
         if let Some(path) = path {
             let mut components = path.as_str().split('/').peekable();
             while let Some(c) = components.next() {
@@ -190,9 +216,36 @@ impl CopyIo for NativeCopyIo {
         }
         let mut out = Vec::new();
         let mut bytes = 256u64;
+        let packaged = match side {
+            Side::Source => self.source_packaged,
+            Side::Data => self.data_packaged,
+            Side::Package => false,
+        };
+        if packaged && path.is_none() {
+            let m = info(&dir.parent().ok_or_else(io_error)?.join("ENGINE_MANIFEST"))?;
+            bytes = bytes.saturating_add((8 + 4 * std::mem::size_of::<TreeEntry>()) as u64);
+            if !m.is_file() {
+                return Err(unsupported());
+            }
+            if max_entries == 0 || bytes > max_bytes {
+                return Err(resource());
+            }
+            out.try_reserve(1).map_err(|_| resource())?;
+            out.push(TreeEntry {
+                name: "MANIFEST".into(),
+                kind: StorageEntryKind::File,
+                bytes: m.len(),
+            });
+        }
         for e in fs::read_dir(dir).map_err(|_| io_error())? {
             let e = e.map_err(|_| io_error())?;
             let name = e.file_name();
+            if packaged && path.is_none() && name == "MANIFEST" {
+                return Err(Error::new(
+                    "CORRUPT_BACKUP",
+                    "protected payload contains ordinary engine authority",
+                ));
+            }
             if name.to_str().is_none() {
                 return Err(unsupported());
             }
@@ -237,6 +290,26 @@ impl CopyIo for NativeCopyIo {
             return Err(unsupported());
         }
         Ok(BackupRead(file))
+    }
+    fn read_source_index(&mut self) -> Result<Self::Reader> {
+        if !self.source_packaged {
+            return Err(unsupported());
+        }
+        let parent = self.source.parent().ok_or_else(io_error)?;
+        if !info(parent)?.is_dir() {
+            return Err(unsupported());
+        }
+        let path = parent.join("INDEX");
+        if !info(&path)?.is_file() {
+            return Err(unsupported());
+        }
+        Ok(BackupRead(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .map_err(|_| io_error())?,
+        ))
     }
     fn create_dir(&mut self, path: &BackupPath) -> Result<()> {
         let path = self.path(Side::Data, Some(path), true)?;
@@ -288,7 +361,13 @@ impl CopyIo for NativeCopyIo {
     }
     fn inspect_data(&mut self, limits: &Limits) -> Result<ColdSourceReport> {
         if self.guard.is_none() {
-            self.guard = Some(ColdSource::open(self.root(Side::Data)?, limits.clone())?);
+            let root = self.root(Side::Data)?;
+            let fs = if self.data_packaged {
+                NativeFs::for_packaged_read(root)?
+            } else {
+                NativeFs::new(root)?
+            };
+            self.guard = Some(ColdSource::open_with_fs(fs, limits.clone())?);
         }
         Ok(self.guard.as_ref().expect("inspected").report().clone())
     }

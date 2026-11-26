@@ -22,6 +22,7 @@ pub(super) struct Trace {
     pub(super) corrupt_role: Option<&'static str>,
     pub(super) corrupted: bool,
     pub(super) opaque: bool,
+    pub(super) omit_source_once: Option<String>,
     pub(super) bytes_read: std::collections::BTreeMap<String, u64>,
     pub(super) bytes_written: std::collections::BTreeMap<String, u64>,
 }
@@ -168,6 +169,12 @@ impl CopyIo for FaultIo {
         b: u64,
     ) -> Result<Vec<TreeEntry>> {
         let mut entries = self.op("list", |i| i.list(s, p, n, b))?;
+        if s == Side::Source
+            && p.is_none()
+            && let Some(name) = self.trace.borrow_mut().omit_source_once.take()
+        {
+            entries.retain(|e| e.name != std::ffi::OsStr::new(&name));
+        }
         if self.trace.borrow().opaque && s == Side::Source && p.is_none() {
             use std::os::unix::ffi::OsStringExt;
             entries.push(TreeEntry {
@@ -187,6 +194,14 @@ impl CopyIo for FaultIo {
             inner,
             trace: self.trace.clone(),
             role: format!("{s:?}:{}", p.as_str()),
+        })
+    }
+    fn read_source_index(&mut self) -> Result<Self::Reader> {
+        let inner = self.op("source-index", |i| i.read_source_index())?;
+        Ok(FaultRead {
+            inner,
+            trace: self.trace.clone(),
+            role: "SourceIndex".into(),
         })
     }
     fn create_dir(&mut self, p: &BackupPath) -> Result<()> {
@@ -285,11 +300,11 @@ fn every_copy_io_failure_preserves_source_and_only_valid_complete_packages_are_u
         assert_eq!(report.bytes, 1087);
         assert_eq!(
             fs::read(baseline.join("INDEX")).unwrap(),
-            include_bytes!("../../../tests/fixtures/backup/INDEX-v1.bin")
+            include_bytes!("../../../tests/fixtures/backup/INDEX-v2.bin")
         );
         assert_eq!(
             fs::read(baseline.join("COMPLETE")).unwrap(),
-            include_bytes!("../../../tests/fixtures/backup/COMPLETE-v1.bin")
+            include_bytes!("../../../tests/fixtures/backup/COMPLETE-v2.bin")
         );
         let cases = trace.borrow().ops.len();
         drop(io);
@@ -443,7 +458,7 @@ fn fixed_cold_copy_readback_and_restore_measurements_are_actual_local_calls() {
             .filter(|(p, _)| p.starts_with("Data:"))
             .map(|(_, n)| n)
             .sum();
-        assert_eq!(source_read, actual.bytes);
+        assert_eq!(source_read, actual.bytes * 2);
         assert_eq!(data_written, actual.bytes);
         assert_eq!(data_read, actual.bytes * 2);
         let start = std::time::Instant::now();
@@ -463,11 +478,51 @@ fn fixed_cold_copy_readback_and_restore_measurements_are_actual_local_calls() {
         let exe = std::env::current_exe().unwrap();
         use sha2::{Digest, Sha256};
         let binary_sha = format!("{:x}", Sha256::digest(fs::read(exe).unwrap()));
-        samples.push(serde_json::json!({"profile":"cold-fixed-cut7-opaque100000-v1","repetition":repetition,"binary_sha256":binary_sha,"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"commit":"7","files":actual.files,"directories":actual.directories,"copied_file_bytes":actual.bytes,"actual_source_stream_read_bytes":source_read,"actual_data_write_bytes":data_written,"actual_data_readback_bytes":data_read,"readback_passes":2,"history_inspection_reads_included_in_counters":false,"inspection_ns":inspection_ns,"copy_through_completion_ns":copy_ns,"restore_including_package_validation_ns":restore_ns,"limits":{"entries":100000,"depth":32,"path_utf8_bytes":4096,"aggregate_file_bytes":"1099511627776","staged_bytes":"268435456"},"oracle":"match","source_unchanged":true,"restored_guarded":true,"rss_measured":false,"production_slo_validated":false,"power_loss_validated":false}));
+        samples.push(serde_json::json!({"profile":"cold-fixed-cut7-opaque100000-v1","repetition":repetition,"binary_sha256":binary_sha,"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"commit":"7","files":actual.files,"directories":actual.directories,"copied_file_bytes":actual.bytes,"actual_source_stream_read_bytes":source_read,"source_read_passes":2,"actual_data_write_bytes":data_written,"actual_data_readback_bytes":data_read,"readback_passes":2,"history_inspection_reads_included_in_counters":false,"inspection_ns":inspection_ns,"copy_through_completion_ns":copy_ns,"restore_including_package_validation_ns":restore_ns,"limits":{"entries":100000,"depth":32,"path_utf8_bytes":4096,"aggregate_file_bytes":"1099511627776","staged_bytes":"268435456"},"oracle":"match","source_unchanged":true,"restored_guarded":true,"rss_measured":false,"production_slo_validated":false,"power_loss_validated":false}));
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/backup-artifacts");
     fs::create_dir_all(&root).unwrap();
     let path = root.join(format!("measurements-{}.json", std::process::id()));
     fs::write(&path, serde_json::to_vec_pretty(&samples).unwrap()).unwrap();
     eprintln!("cold measured samples:3; report {}", path.display());
+}
+
+#[test]
+fn one_time_successful_source_listing_omission_cannot_earn_complete() {
+    for omitted in ["Evidence", "empty"] {
+        let temp = Temp::new();
+        let source = temp.0.join("source");
+        drop(
+            EngineStore::initialize(
+                &source,
+                Id::new("11111111-1111-4111-8111-111111111111").unwrap(),
+                StoreOptions::default(),
+            )
+            .unwrap(),
+        );
+        fs::write(source.join("Evidence"), b"AAAA").unwrap();
+        fs::create_dir(source.join("empty")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(source.join("Evidence"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(source.join("empty"), fs::Permissions::from_mode(0o700)).unwrap();
+        let before = image(&source);
+        let cold = ColdSource::open(&source, Limits::default()).unwrap();
+        let (_guard, report, recovery) = cold.into_backup_parts();
+        let package = temp.0.join("package");
+        let trace = Rc::new(RefCell::new(Trace {
+            omit_source_once: Some(omitted.into()),
+            ..Trace::default()
+        }));
+        let mut io = FaultIo {
+            inner: NativeCopyIo::new(&source, &package).unwrap(),
+            trace,
+        };
+        let result = copy_package(&mut io, &report, &recovery, &BackupLimits::default());
+        assert!(
+            result.is_err(),
+            "omitted {omitted} earned completion: {result:?}"
+        );
+        assert!(!package.join("COMPLETE").exists());
+        assert_eq!(image(&source), before);
+    }
 }

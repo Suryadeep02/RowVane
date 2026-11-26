@@ -41,6 +41,15 @@ fn tree(root: &Path) -> BTreeMap<String, Image> {
     visit(root, root, &mut out);
     out
 }
+fn packaged_tree(package: &Path) -> BTreeMap<String, Image> {
+    assert!(!package.join("data/MANIFEST").exists());
+    let mut tree = tree(&package.join("data"));
+    tree.insert(
+        "MANIFEST".into(),
+        Image::File(fs::read(package.join("ENGINE_MANIFEST")).unwrap()),
+    );
+    tree
+}
 fn private_file(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -94,7 +103,7 @@ fn cold_package_copies_every_regular_file_and_empty_directory_without_shared_ino
         report
     );
     assert_eq!(tree(&root), before);
-    assert_eq!(tree(&destination.join("data")), before);
+    assert_eq!(packaged_tree(&destination), before);
     assert!(destination.join("COMPLETE").is_file());
     assert!(destination.join("INDEX").is_file());
     let files = before
@@ -105,7 +114,11 @@ fn cold_package_copies_every_regular_file_and_empty_directory_without_shared_ino
     assert_eq!(report.directories, before.len() as u64 - files);
     for (path, item) in &before {
         if let Image::File(bytes) = item {
-            let copied = destination.join("data").join(path);
+            let copied = if path == "MANIFEST" {
+                destination.join("ENGINE_MANIFEST")
+            } else {
+                destination.join("data").join(path)
+            };
             assert_eq!(fs::metadata(&copied).unwrap().len(), bytes.len() as u64);
             assert_ne!(
                 (
@@ -270,7 +283,7 @@ fn cold_copy_keeps_valid_incomplete_eof_in_both_source_and_package_without_repai
     let report = cold.backup_to(&package, BackupLimits::default()).unwrap();
     assert_eq!(report.commit, NEW_COMMIT);
     assert_eq!(tree(&root), before);
-    assert_eq!(tree(&package.join("data")), before);
+    assert_eq!(packaged_tree(&package), before);
     assert_eq!(
         verify_backup(&package, Limits::default(), BackupLimits::default()).unwrap(),
         report

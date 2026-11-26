@@ -251,10 +251,12 @@ pub enum RestorePoint {
     Recovered,
     Verified,
 }
+#[cfg(unix)]
 pub(super) struct RestoreTarget<F: StorageFs> {
     pub fs: F,
     pub lock: F::Lock,
 }
+#[cfg(unix)]
 impl<F: StorageFs> RestoreTarget<F> {
     pub fn begin(
         mut fs: F,
@@ -298,7 +300,7 @@ impl<F: StorageFs> RestoreTarget<F> {
 }
 #[cfg(test)]
 use crate::storage_model as model;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod barrier_tests {
     use super::*;
     #[test]

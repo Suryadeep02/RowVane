@@ -11,7 +11,7 @@ use std::{
     rc::Rc,
 };
 #[derive(Clone, Default)]
-pub struct ModelFs(Rc<RefCell<Disk>>);
+pub struct ModelFs(Rc<RefCell<Disk>>, Option<Rc<RefCell<Disk>>>);
 #[derive(Clone, Default)]
 struct Disk {
     root_live: bool,
@@ -60,13 +60,16 @@ fn missing() -> Error {
     Error::new("MISSING_REFERENCED_FILE", "modeled file is absent")
 }
 impl ModelFs {
+    pub fn packaged_read(&self, package: &Self) -> Self {
+        Self(self.0.clone(), Some(package.0.clone()))
+    }
     pub fn fork(&self) -> Self {
         let mut disk = self.0.borrow().clone();
         assert!(!disk.locked);
         disk.events = None;
         disk.trace.clear();
         disk.fail_at = None;
-        Self(Rc::new(RefCell::new(disk)))
+        Self(Rc::new(RefCell::new(disk)), None)
     }
     pub fn free_space(&self, bytes: u64) {
         self.0.borrow_mut().free_bytes = Some(bytes);
@@ -260,6 +263,17 @@ impl StorageFs for ModelFs {
         })
     }
     fn file_exists(&self, role: StorageFile) -> Result<bool> {
+        if role == StorageFile::Manifest
+            && let Some(package) = &self.1
+        {
+            let package = Self(package.clone(), None);
+            return match package.kind_path("ENGINE_MANIFEST") {
+                Ok(StorageEntryKind::File) => Ok(true),
+                Ok(_) => Err(io()),
+                Err(e) if e.code == "MISSING_REFERENCED_FILE" => Ok(false),
+                Err(e) => Err(e),
+            };
+        }
         self.op(&format!("file-exists:{role:?}"), |d| {
             Ok(file(d, role)?.is_some())
         })
@@ -319,6 +333,11 @@ impl StorageFs for ModelFs {
         })
     }
     fn open_readonly(&mut self, role: StorageFile) -> Result<ModelReadFile> {
+        if role == StorageFile::Manifest
+            && let Some(package) = &self.1
+        {
+            return Self(package.clone(), None).read_path("ENGINE_MANIFEST");
+        }
         let node = self.op(&format!("open-readonly:{role:?}"), |d| {
             file(d, role)?.ok_or_else(missing)
         })?;

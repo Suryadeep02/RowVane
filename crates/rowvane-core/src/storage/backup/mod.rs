@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Error, Result, durable::Id};
+#[cfg(unix)]
 use std::path::Path;
 #[derive(Clone, Debug)]
 pub struct BackupLimits {
@@ -46,6 +47,7 @@ pub enum BackupPoint {
     RootSynchronized,
     ParentSynchronized,
 }
+#[cfg(unix)]
 impl ColdSource<NativeFs> {
     pub fn backup_to(self, path: impl AsRef<Path>, limits: BackupLimits) -> Result<BackupReport> {
         self.backup_to_observed(path, limits, |_| {})
@@ -62,6 +64,7 @@ impl ColdSource<NativeFs> {
         copy::copy_package_observed(&mut io, &report, &recovery, &limits, &mut observe)
     }
 }
+#[cfg(unix)]
 pub use copy::verify_backup;
 
 pub(super) mod format;
@@ -75,16 +78,19 @@ fn resource() -> Error {
 }
 
 mod copy;
+#[cfg(unix)]
 mod native;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod fault_tests;
 
+#[cfg(unix)]
 mod restore;
+#[cfg(unix)]
 pub use restore::{RestoreReport, restore_backup, restore_backup_observed};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod restore_fault_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod model_tests;

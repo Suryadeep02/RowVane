@@ -12,8 +12,17 @@ struct ModelCopy {
     data: ModelFs,
     package: ModelFs,
     guard: Option<ColdSource<ModelFs>>,
+    packaged_source: bool,
+    packaged_data: bool,
 }
 impl ModelCopy {
+    fn packaged(&self, side: Side) -> bool {
+        match side {
+            Side::Source => self.packaged_source,
+            Side::Data => self.packaged_data,
+            Side::Package => false,
+        }
+    }
     fn disk(&self, side: Side) -> &ModelFs {
         match side {
             Side::Source => &self.source,
@@ -38,7 +47,7 @@ impl CopyIo for ModelCopy {
         n: usize,
         _bytes: u64,
     ) -> Result<Vec<TreeEntry>> {
-        Ok(self
+        let mut entries = self
             .disk(side)
             .list_path(path.map_or("", BackupPath::as_str), n)?
             .into_iter()
@@ -47,19 +56,57 @@ impl CopyIo for ModelCopy {
                 kind,
                 bytes,
             })
-            .collect())
+            .collect::<Vec<_>>();
+        if self.packaged(side) && path.is_none() {
+            if entries.iter().any(|e| e.name == "MANIFEST") {
+                return Err(Error::new(
+                    "CORRUPT_BACKUP",
+                    "ordinary authority in protected data",
+                ));
+            }
+            let (_, kind, bytes) = self
+                .package
+                .list_path("", 4)?
+                .into_iter()
+                .find(|(n, _, _)| n == "ENGINE_MANIFEST")
+                .ok_or_else(|| Error::new("MISSING_REFERENCED_FILE", "package authority absent"))?;
+            if entries.len() >= n {
+                return Err(resource());
+            }
+            entries.push(TreeEntry {
+                name: "MANIFEST".into(),
+                kind,
+                bytes,
+            });
+        }
+        Ok(entries)
     }
     fn kind(&mut self, side: Side, path: &BackupPath) -> Result<StorageEntryKind> {
-        self.disk(side).kind_path(path.as_str())
+        if self.packaged(side) && path.as_str() == "MANIFEST" {
+            self.package.kind_path("ENGINE_MANIFEST")
+        } else {
+            self.disk(side).kind_path(path.as_str())
+        }
     }
     fn read(&mut self, side: Side, path: &BackupPath) -> Result<Self::Reader> {
-        self.disk(side).read_path(path.as_str())
+        if self.packaged(side) && path.as_str() == "MANIFEST" {
+            self.package.read_path("ENGINE_MANIFEST")
+        } else {
+            self.disk(side).read_path(path.as_str())
+        }
+    }
+    fn read_source_index(&mut self) -> Result<Self::Reader> {
+        self.package.read_path("INDEX")
     }
     fn create_dir(&mut self, path: &BackupPath) -> Result<()> {
         self.data.create_dir_path(path.as_str())
     }
     fn create_file(&mut self, side: Side, path: &BackupPath) -> Result<Self::File> {
-        self.disk(side).create_path(path.as_str())
+        if self.packaged(side) && path.as_str() == "MANIFEST" {
+            self.package.create_path("ENGINE_MANIFEST")
+        } else {
+            self.disk(side).create_path(path.as_str())
+        }
     }
     fn sync_dir(&mut self, side: Side, path: Option<&BackupPath>) -> Result<()> {
         self.disk(side)
@@ -77,7 +124,14 @@ impl CopyIo for ModelCopy {
     }
     fn inspect_data(&mut self, limits: &Limits) -> Result<ColdSourceReport> {
         if self.guard.is_none() {
-            self.guard = Some(ColdSource::open_with_fs(self.data.clone(), limits.clone())?);
+            self.guard = Some(ColdSource::open_with_fs(
+                if self.packaged_data {
+                    self.data.packaged_read(&self.package)
+                } else {
+                    self.data.clone()
+                },
+                limits.clone(),
+            )?);
         }
         Ok(self.guard.as_ref().unwrap().report().clone())
     }
@@ -113,6 +167,8 @@ fn run_backup(source: &ModelFs, data: &ModelFs, package: &ModelFs) -> Result<Bac
             data: data.clone(),
             package: package.clone(),
             guard: None,
+            packaged_source: false,
+            packaged_data: true,
         },
         &report,
         &limits,
@@ -125,6 +181,8 @@ fn run_restore(data: &ModelFs, package: &ModelFs, target: &ModelFs) -> Result<Re
         data: data.clone(),
         package: package.clone(),
         guard: None,
+        packaged_source: false,
+        packaged_data: true,
     };
     let report = copy::verify_package(&mut verify, &Limits::default(), &BackupLimits::default())?;
     let cold = verify.guard.take().unwrap();
@@ -135,6 +193,8 @@ fn run_restore(data: &ModelFs, package: &ModelFs, target: &ModelFs) -> Result<Re
         data: target.clone(),
         package: package.clone(),
         guard: None,
+        packaged_source: true,
+        packaged_data: false,
     };
     super::restore::restore_to(
         &mut install,
@@ -227,6 +287,8 @@ fn modeled_dropped_unsynchronized_backup_and_restore_cuts_preserve_source_and_gu
                     data: data.clone(),
                     package: package.clone(),
                     guard: None,
+                    packaged_source: false,
+                    packaged_data: true,
                 };
                 match copy::verify_package(
                     &mut verify,
@@ -236,9 +298,14 @@ fn modeled_dropped_unsynchronized_backup_and_restore_cuts_preserve_source_and_gu
                     Ok(actual) => {
                         assert_eq!(actual, expected, "{seed}");
                         drop(verify);
-                        let store =
+                        assert!(
                             EngineStore::open_with_fs(data.clone(), StoreOptions::default())
-                                .unwrap();
+                                .is_err()
+                        );
+                        let target = ModelFs::new();
+                        run_restore(&data, &package, &target).unwrap();
+                        let store =
+                            EngineStore::open_with_fs(target, StoreOptions::default()).unwrap();
                         assert_oracle(&store, &mut oracle);
                     }
                     Err(_) => assert!(

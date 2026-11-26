@@ -8,7 +8,7 @@ pub struct DirectoryAuthority {
 }
 impl DirectoryAuthority {
     pub fn previous(&self) -> Option<&GenerationReference> {
-        match &self.manifest {
+        match self.manifest.base_manifest() {
             MetadataRecord::ManifestV2(p) => p.previous.as_ref(),
             MetadataRecord::ManifestV3(p) => {
                 p.previous.as_ref().map(|previous| &previous.generation)
@@ -17,7 +17,7 @@ impl DirectoryAuthority {
         }
     }
     pub fn current(&self) -> GenerationReference {
-        match &self.manifest {
+        match self.manifest.base_manifest() {
             MetadataRecord::Manifest(p) => GenerationReference {
                 checkpoint: p.checkpoint.clone(),
                 wal: p.wal.clone(),
@@ -34,14 +34,14 @@ impl DirectoryAuthority {
         }
     }
     pub fn exhausted(&self) -> bool {
-        match &self.manifest {
+        match self.manifest.base_manifest() {
             MetadataRecord::ManifestV2(p) => p.exhausted,
             MetadataRecord::ManifestV3(p) => p.exhausted,
             _ => false,
         }
     }
     pub(super) fn sealed_previous(&self) -> Option<&SealedGenerationReference> {
-        match &self.manifest {
+        match self.manifest.base_manifest() {
             MetadataRecord::ManifestV3(p) => p.previous.as_ref(),
             _ => None,
         }

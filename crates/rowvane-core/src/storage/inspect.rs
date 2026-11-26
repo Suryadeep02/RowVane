@@ -27,6 +27,7 @@ pub struct ColdSource<F: StorageFs = NativeFs> {
     directory: OwnedDirectory<F>,
     state: DurableState,
     report: ColdSourceReport,
+    #[cfg_attr(not(unix), allow(dead_code))]
     limits: Limits,
 }
 fn io_error() -> Error {
@@ -41,6 +42,7 @@ impl ColdSource<NativeFs> {
     }
 }
 impl<F: StorageFs> ColdSource<F> {
+    #[cfg(unix)]
     pub(super) fn into_backup_parts(self) -> (OwnedDirectory<F>, ColdSourceReport, Limits) {
         drop(self.state);
         (self.directory, self.report, self.limits)

@@ -170,7 +170,13 @@ fn owned_cold_sigkill_boundaries_preserve_source_completion_and_guarded_replacem
             );
             if let Ok(report) = &verified {
                 assert_eq!(report.commit, 7);
-                assert_eq!(image(&package.join("data")), before);
+                let mut logical = image(&package.join("data"));
+                assert!(!logical.contains_key("MANIFEST"));
+                logical.insert(
+                    "MANIFEST".into(),
+                    Some(fs::read(package.join("ENGINE_MANIFEST")).unwrap()),
+                );
+                assert_eq!(logical, before);
             }
         } else {
             assert_eq!(

@@ -27,6 +27,7 @@ pub(super) trait CopyIo {
     ) -> Result<Vec<TreeEntry>>;
     fn kind(&mut self, side: Side, path: &BackupPath) -> Result<StorageEntryKind>;
     fn read(&mut self, side: Side, path: &BackupPath) -> Result<Self::Reader>;
+    fn read_source_index(&mut self) -> Result<Self::Reader>;
     fn create_dir(&mut self, path: &BackupPath) -> Result<()>;
     fn create_file(&mut self, side: Side, path: &BackupPath) -> Result<Self::File>;
     fn sync_dir(&mut self, side: Side, path: Option<&BackupPath>) -> Result<()>;
@@ -36,13 +37,12 @@ pub(super) trait CopyIo {
     // verification and publication cannot race a normal engine writer.
     fn inspect_data(&mut self, limits: &Limits) -> Result<ColdSourceReport>;
 }
-use super::{
-    format::{
-        BackupComplete, IndexEntry, IndexSummary, IndexWriter, decode_complete, encode_complete,
-        read_index,
-    },
-    native::NativeCopyIo,
+use super::format::{
+    BackupComplete, IndexEntry, IndexSummary, IndexWriter, decode_complete, encode_complete,
+    read_index,
 };
+#[cfg(unix)]
+use super::native::NativeCopyIo;
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 const CONTROL: u64 = 32768;
@@ -251,21 +251,81 @@ fn check_history<I: CopyIo>(
     }
     Ok(())
 }
-fn verify_index<I: CopyIo>(
+pub(super) struct TreeWalk {
+    frames: Vec<Frame>,
+    seen: u64,
+    bytes: u64,
+}
+impl TreeWalk {
+    pub(super) fn new<I: CopyIo>(io: &mut I, side: Side, limits: &BackupLimits) -> Result<Self> {
+        Ok(Self {
+            frames: vec![list_frame(io, side, None, 0, limits, 0)?],
+            seen: 0,
+            bytes: 0,
+        })
+    }
+    pub(super) fn workspace(&self) -> u64 {
+        retained(&self.frames)
+    }
+    pub(super) fn next<I: CopyIo>(
+        &mut self,
+        io: &mut I,
+        side: Side,
+        limits: &BackupLimits,
+    ) -> Result<Option<(BackupPath, TreeEntry)>> {
+        loop {
+            let held = retained(&self.frames);
+            let Some(frame) = self.frames.last_mut() else {
+                return Ok(None);
+            };
+            let Some(entry) = frame.entries.next() else {
+                self.frames.pop();
+                continue;
+            };
+            let path = child(frame.path.as_ref(), &entry.name, limits, held)?;
+            self.seen = self.seen.checked_add(1).ok_or_else(resource)?;
+            if self.seen > limits.max_entries as u64 {
+                return Err(resource());
+            }
+            if entry.kind == StorageEntryKind::Directory {
+                let frame = list_frame(io, side, Some(path.clone()), self.seen, limits, held)?;
+                self.frames.try_reserve(1).map_err(|_| resource())?;
+                self.frames.push(frame);
+            } else {
+                self.bytes = self.bytes.checked_add(entry.bytes).ok_or_else(resource)?;
+                if self.bytes > limits.max_total_bytes {
+                    return Err(resource());
+                }
+            }
+            return Ok(Some((path, entry)));
+        }
+    }
+}
+fn verify_index_side<I: CopyIo>(
     io: &mut I,
     complete: &BackupComplete,
     limits: &BackupLimits,
+    side: Side,
 ) -> Result<()> {
     let mut reader = io.read(Side::Package, &control("INDEX"))?;
+    let mut index_limits = limits.clone();
+    index_limits.max_staged_bytes = limits.max_staged_bytes / 2;
+    let mut tree_limits = limits.clone();
+    tree_limits.max_staged_bytes = limits.max_staged_bytes - index_limits.max_staged_bytes;
+    let mut walk = TreeWalk::new(io, side, &tree_limits)?;
     let summary = read_index(
         &mut reader,
         &complete.report.instance_id,
         complete.report.commit,
-        limits,
-        |entry| {
-            match entry {
+        &index_limits,
+        |indexed| {
+            let (physical, entry) = walk.next(io, side, &tree_limits)?.ok_or_else(corrupt)?;
+            match indexed {
                 IndexEntry::Directory(path) => {
-                    if io.kind(Side::Data, path)? != StorageEntryKind::Directory {
+                    if physical != *path
+                        || entry.kind != StorageEntryKind::Directory
+                        || io.kind(side, path)? != StorageEntryKind::Directory
+                    {
                         return Err(corrupt());
                     }
                 }
@@ -274,7 +334,13 @@ fn verify_index<I: CopyIo>(
                     bytes,
                     sha256,
                 } => {
-                    let (n, sha) = hash_file(io.read(Side::Data, path)?, *bytes)?;
+                    if physical != *path
+                        || entry.kind != StorageEntryKind::File
+                        || entry.bytes != *bytes
+                    {
+                        return Err(corrupt());
+                    }
+                    let (n, sha) = hash_file(io.read(side, path)?, *bytes)?;
                     if n != *bytes || sha != *sha256 {
                         return Err(corrupt());
                     }
@@ -283,64 +349,23 @@ fn verify_index<I: CopyIo>(
             Ok(())
         },
     )?;
-    check_summary(&summary, complete)?;
-    // Each unique indexed path exists with its declared type/content. Independent
-    // tree counts then detect any extra unindexed directory or regular file.
-    let mut frames = Vec::new();
-    frames.push(list_frame(io, Side::Data, None, 0, limits, 0)?);
-    let mut seen = 0u64;
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    let mut bytes = 0u64;
-    while !frames.is_empty() {
-        let held = retained(&frames);
-        let step = {
-            let frame = frames.last_mut().expect("frame");
-            frame
-                .entries
-                .next()
-                .map(|entry| (entry, frame.path.as_ref()))
-        };
-        let Some((entry, parent)) = step else {
-            frames.pop();
-            continue;
-        };
-        let path = child(parent, &entry.name, limits, held)?;
-        seen = seen.checked_add(1).ok_or_else(resource)?;
-        if seen > limits.max_entries as u64 {
-            return Err(resource());
-        }
-        if entry.kind == StorageEntryKind::Directory {
-            dirs = dirs.checked_add(1).ok_or_else(resource)?;
-            let frame = list_frame(io, Side::Data, Some(path), seen, limits, held)?;
-            frames.try_reserve(1).map_err(|_| resource())?;
-            frames.push(frame);
-        } else {
-            files = files.checked_add(1).ok_or_else(resource)?;
-            bytes = bytes.checked_add(entry.bytes).ok_or_else(resource)?;
-            if bytes > limits.max_total_bytes {
-                return Err(resource());
-            }
-        }
-    }
-    if files != complete.report.files
-        || dirs != complete.report.directories
-        || bytes != complete.report.bytes
-    {
+    if walk.next(io, side, &tree_limits)?.is_some() {
         return Err(corrupt());
     }
-    Ok(())
+    check_summary(&summary, complete)
 }
-pub(super) struct TreeCounts {
-    pub files: u64,
-    pub directories: u64,
-    pub bytes: u64,
+fn verify_index<I: CopyIo>(
+    io: &mut I,
+    complete: &BackupComplete,
+    limits: &BackupLimits,
+) -> Result<()> {
+    verify_index_side(io, complete, limits, Side::Data)
 }
 pub(super) fn copy_tree<I: CopyIo>(
     io: &mut I,
     limits: &BackupLimits,
     mut visit: impl FnMut(&mut I, &BackupPath, &TreeEntry, u64) -> Result<()>,
-) -> Result<TreeCounts> {
+) -> Result<()> {
     if limits.max_staged_bytes < CONTROL.saturating_mul(2) {
         return Err(resource());
     }
@@ -348,8 +373,6 @@ pub(super) fn copy_tree<I: CopyIo>(
     frames.push(list_frame(io, Side::Source, None, 0, limits, 0)?);
     let mut seen = 0u64;
     let mut bytes = 0u64;
-    let mut files = 0u64;
-    let mut directories = 0u64;
     while !frames.is_empty() {
         let held = retained(&frames);
         let step = {
@@ -371,7 +394,6 @@ pub(super) fn copy_tree<I: CopyIo>(
         }
         if entry.kind == StorageEntryKind::Directory {
             io.create_dir(&path)?;
-            directories = directories.checked_add(1).ok_or_else(resource)?;
             visit(io, &path, &entry, held)?;
             let frame = list_frame(io, Side::Source, Some(path), seen, limits, held)?;
             frames.try_reserve(1).map_err(|_| resource())?;
@@ -381,16 +403,11 @@ pub(super) fn copy_tree<I: CopyIo>(
             if bytes > limits.max_total_bytes {
                 return Err(resource());
             }
-            files = files.checked_add(1).ok_or_else(resource)?;
             visit(io, &path, &entry, held)?;
         }
     }
     drop(frames);
-    Ok(TreeCounts {
-        files,
-        directories,
-        bytes,
-    })
+    Ok(())
 }
 #[cfg(test)]
 pub(super) fn copy_package<I: CopyIo>(
@@ -451,6 +468,7 @@ pub(super) fn copy_package_observed<I: CopyIo>(
     };
     check_history(io, &report, recovery, limits)?;
     observe(BackupPoint::HistoryVerified);
+    verify_index_side(io, &complete, limits, Side::Source)?;
     verify_index(io, &complete, limits)?;
     observe(BackupPoint::IndexVerified);
     // Flush dependency names (INDEX/data) before publishing completion authority.
@@ -504,12 +522,15 @@ pub(super) fn verify_package<I: CopyIo>(
         4,
         limits.max_staged_bytes.saturating_sub(CONTROL),
     )?;
-    if root.len() != 3
+    if root.len() != 4
         || !root.iter().all(|e| {
             matches!(
                 (e.name.to_str(), e.kind),
                 (Some("data"), StorageEntryKind::Directory)
-                    | (Some("INDEX" | "COMPLETE"), StorageEntryKind::File)
+                    | (
+                        Some("INDEX" | "COMPLETE" | "ENGINE_MANIFEST"),
+                        StorageEntryKind::File
+                    )
             )
         })
     {
@@ -517,6 +538,7 @@ pub(super) fn verify_package<I: CopyIo>(
     }
     Ok(complete.report)
 }
+#[cfg(unix)]
 pub fn verify_backup(
     path: impl AsRef<std::path::Path>,
     recovery: Limits,

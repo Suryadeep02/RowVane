@@ -29,13 +29,16 @@ pub(super) fn validate_record(record: &MetadataRecord) -> Result<()> {
     let (format, semantic) = record.versions();
     if (matches!(record, MetadataRecord::ManifestV2(_)) && format == 2)
         || (matches!(record, MetadataRecord::ManifestV3(_)) && format == 3)
+        || (matches!(record, MetadataRecord::ManifestV4(_)) && format == 4)
     {
         validate_versions(1, semantic)?;
     } else {
         validate_versions(format, semantic)?;
         if matches!(
             record,
-            MetadataRecord::ManifestV2(_) | MetadataRecord::ManifestV3(_)
+            MetadataRecord::ManifestV2(_)
+                | MetadataRecord::ManifestV3(_)
+                | MetadataRecord::ManifestV4(_)
         ) {
             return Err(invalid());
         }
@@ -59,6 +62,19 @@ pub(super) fn validate_versions(format: u64, semantic: u64) -> Result<()> {
 }
 fn validate_body(record: &MetadataRecord) -> Result<()> {
     match record {
+        MetadataRecord::ManifestV4(p) => {
+            if !matches!(
+                p.source_manifest.as_ref(),
+                MetadataRecord::Manifest(_)
+                    | MetadataRecord::ManifestV2(_)
+                    | MetadataRecord::ManifestV3(_)
+            ) || p.source_manifest.instance_id() != &p.instance_id
+                || !valid_digest(&p.restore_marker_sha256)
+            {
+                return Err(invalid());
+            }
+            validate_record(&p.source_manifest)?;
+        }
         MetadataRecord::Identity(p) => {
             if p.family != "rowvane" {
                 return Err(invalid());
