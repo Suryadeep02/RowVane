@@ -1,0 +1,233 @@
+use super::{digest::*, format::*, *};
+use crate::{
+    Error, Result, canonical,
+    durable::{CatalogDefinition, DurableState, ProducerSnapshot, SnapshotBuilder, Transition},
+    limits::Limits,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    io::{ErrorKind, Read},
+};
+fn versions(value: &serde_json::Value) -> Result<()> {
+    for (key, code) in [
+        ("payload_version", "UNSUPPORTED_PAYLOAD_VERSION"),
+        ("semantic_version", "UNSUPPORTED_SEMANTICS"),
+    ] {
+        if value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|version| version != "1")
+        {
+            return Err(Error::new(code, "unsupported checkpoint record semantics"));
+        }
+    }
+    Ok(())
+}
+fn begin_rows(builder: &mut SnapshotBuilder, tables: &BTreeMap<Id, u64>) -> Result<()> {
+    for id in tables.keys() {
+        builder.table(id)?;
+    }
+    Ok(())
+}
+pub fn read_checkpoint<R: Read>(
+    reader: &mut R,
+    expected_instance: &Id,
+    expected_cut: u64,
+    limits: Limits,
+) -> Result<(DurableState, CheckpointSummary)> {
+    read_inner(reader, expected_instance, expected_cut, limits).map_err(|error| {
+        if error.code == "STORAGE_IO" {
+            error
+        } else {
+            map_error(error)
+        }
+    })
+}
+fn read_inner<R: Read>(
+    reader: &mut R,
+    instance: &Id,
+    cut: u64,
+    limits: Limits,
+) -> Result<(DurableState, CheckpointSummary)> {
+    let mut input = Input {
+        inner: reader,
+        hash: Sha256::new(),
+        bytes: 0,
+    };
+    let mut file_header = [0; 64];
+    exact(&mut input, &mut file_header)?;
+    validate_header(&file_header, instance, cut)?;
+    if limits.max_staged_bytes < 4096 {
+        return Err(resource());
+    }
+    let mut builder = SnapshotBuilder::new(cut, limits.clone())?;
+    let mut logical = seed(b"rowvane-logical-state-v1\0", instance, cut);
+    let mut tables = BTreeMap::<Id, u64>::new();
+    let mut ordinal = 0u64;
+    let mut catalogs = 0u64;
+    let mut producers = 0u64;
+    let mut rows = 0u64;
+    let mut phase = 0;
+    let end = loop {
+        ordinal = ordinal.checked_add(1).ok_or_else(corrupt)?;
+        let mut header = [0; 32];
+        exact(&mut input, &mut header)?;
+        let (kind, length) = record_length(&header, ordinal)?;
+        let control = 4096u64.saturating_add((tables.len() as u64).saturating_mul(256));
+        let available = limits.max_staged_bytes.saturating_sub(control);
+        if (length as u64).saturating_mul(2).saturating_add(512) > available {
+            return Err(resource());
+        }
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(length).map_err(|_| resource())?;
+        payload.resize(length, 0);
+        exact(&mut input, &mut payload)?;
+        let mut footer_bytes = [0; 16];
+        exact(&mut input, &mut footer_bytes)?;
+        if footer_bytes != footer(&payload) {
+            return Err(corrupt());
+        }
+        let held = (payload.capacity() + 48) as u64;
+        let sizing = canonical::metrics::input(&payload, available.saturating_sub(held))?;
+        let text = std::str::from_utf8(&payload).map_err(|_| corrupt())?;
+        let value = canonical::parse_journal(text)?;
+        if canonical::encode_journal(&value)? != payload {
+            return Err(corrupt());
+        }
+        builder.reserve_input(
+            control
+                .saturating_add(held)
+                .saturating_add(sizing.working_bytes()),
+        )?;
+        if kind != 4 {
+            logical_record(&mut logical, kind, &payload);
+        }
+        match kind {
+            1 => {
+                if phase != 0 {
+                    return Err(corrupt());
+                }
+                versions(&value)?;
+                let record: Transition = serde_json::from_value(value).map_err(|_| corrupt())?;
+                if let Transition::Catalog(catalog) = &record {
+                    if matches!(&catalog.definition, CatalogDefinition::Table(_)) {
+                        if control
+                            .saturating_add(256)
+                            .saturating_add(held)
+                            .saturating_add(sizing.working_bytes())
+                            > limits.max_staged_bytes
+                        {
+                            return Err(resource());
+                        }
+                        builder.reserve_input(
+                            control
+                                .saturating_add(256)
+                                .saturating_add(held)
+                                .saturating_add(sizing.working_bytes()),
+                        )?;
+                        if tables.insert(catalog.catalog_id.clone(), 0).is_some() {
+                            return Err(corrupt());
+                        }
+                    }
+                } else {
+                    return Err(corrupt());
+                }
+                builder.catalog(record)?;
+                catalogs = catalogs.checked_add(1).ok_or_else(corrupt)?;
+            }
+            2 => {
+                if phase > 1 {
+                    return Err(corrupt());
+                }
+                phase = 1;
+                if let Some(registration) = value.get("registration") {
+                    versions(registration)?;
+                }
+                let producer: ProducerSnapshot =
+                    serde_json::from_value(value).map_err(|_| corrupt())?;
+                builder.producer(producer)?;
+                producers = producers.checked_add(1).ok_or_else(corrupt)?;
+            }
+            3 => {
+                if phase < 2 {
+                    begin_rows(&mut builder, &tables)?;
+                    phase = 2;
+                }
+                let row: StoredRow = serde_json::from_value(value).map_err(|_| corrupt())?;
+                let count = tables.get_mut(&row.table_id).ok_or_else(corrupt)?;
+                *count = count.checked_add(1).ok_or_else(corrupt)?;
+                builder.keyed_row(row.table_id, row.key, row.values)?;
+                rows = rows.checked_add(1).ok_or_else(corrupt)?;
+            }
+            4 => {
+                if phase < 2 {
+                    begin_rows(&mut builder, &tables)?;
+                }
+                let end: End = serde_json::from_value(value).map_err(|_| corrupt())?;
+                break end;
+            }
+            _ => return Err(corrupt()),
+        }
+    };
+    let logical_sha256 = format!("{:x}", logical.finalize());
+    if end.commit.get() != cut
+        || end.catalog_records.get() != catalogs
+        || end.producer_records.get() != producers
+        || end.row_records.get() != rows
+        || end.records.get() != ordinal
+        || end.logical_sha256 != logical_sha256
+        || end.table_rows.len() != tables.len()
+        || !end
+            .table_rows
+            .iter()
+            .zip(tables.iter())
+            .all(|(stored, (id, count))| stored.table_id == *id && stored.rows.get() == *count)
+    {
+        return Err(corrupt());
+    }
+    let mut trailing = [0; 1];
+    loop {
+        match input.read(&mut trailing) {
+            Ok(0) => break,
+            Ok(_) => return Err(corrupt()),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(io_error()),
+        }
+    }
+    let bytes = input.bytes;
+    let file_sha256 = format!("{:x}", input.hash.finalize());
+    let state = builder.finish()?;
+    // Re-encode the reconstructed borrowed logical state into a counting/hash
+    // sink. This checks rebuilt state and derived results without a file buffer.
+    let measured = super::encode::measure_checkpoint(
+        instance,
+        &state,
+        CheckpointBudget {
+            max_staged_bytes: limits
+                .max_staged_bytes
+                .saturating_sub(4096 + (tables.len() as u64) * 256),
+        },
+    )?;
+    if measured.bytes != bytes
+        || measured.records != ordinal
+        || measured.rows != rows
+        || measured.logical_sha256 != logical_sha256
+        || measured.derived_sha256 != end.derived_sha256
+        || measured.file_sha256 != file_sha256
+    {
+        return Err(corrupt());
+    }
+    Ok((
+        state,
+        CheckpointSummary {
+            cut,
+            bytes,
+            records: ordinal,
+            rows,
+            logical_sha256,
+            derived_sha256: end.derived_sha256,
+            file_sha256,
+        },
+    ))
+}

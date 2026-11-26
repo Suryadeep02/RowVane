@@ -1,0 +1,147 @@
+use super::{digest::*, format::*, *};
+use crate::{Error, Result, durable::DurableState};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::io::{self, Write};
+fn memory() -> Error {
+    Error::new(
+        "MEMORY_LIMIT",
+        "checkpoint encoding exceeds configured staging estimate",
+    )
+}
+struct Records<'a, W: Write> {
+    out: Output<'a, W>,
+    logical: Sha256,
+    records: u64,
+    budget: u64,
+}
+impl<W: Write> Records<'_, W> {
+    fn append<T: Serialize + ?Sized>(&mut self, kind: u16, value: &T) -> Result<()> {
+        let payload = canonical_payload(value, self.budget)?;
+        let next = self
+            .records
+            .checked_add(1)
+            .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "checkpoint ordinal exhausted"))?;
+        let header = record_header(kind, next, payload.len())?;
+        self.out
+            .write_all(&header)
+            .and_then(|_| self.out.write_all(&payload))
+            .and_then(|_| self.out.write_all(&footer(&payload)))
+            .map_err(|_| io_error())?;
+        if kind != 4 {
+            logical_record(&mut self.logical, kind, &payload);
+        }
+        self.records = next;
+        Ok(())
+    }
+}
+pub fn write_checkpoint<W: Write>(
+    writer: &mut W,
+    instance: &Id,
+    state: &DurableState,
+    budget: CheckpointBudget,
+) -> Result<CheckpointSummary> {
+    let tables = state.checkpoint_tables().count();
+    let control = 4096u64.saturating_add((tables as u64).saturating_mul(256));
+    if control > budget.max_staged_bytes {
+        return Err(memory());
+    }
+    let catalog = state
+        .checkpoint_catalog(budget.max_staged_bytes - control)
+        .map_err(|error| {
+            if error.code == "RECOVERY_RESOURCE_INCOMPATIBLE" {
+                memory()
+            } else {
+                error
+            }
+        })?;
+    let retained = control.saturating_add(
+        (catalog.capacity() * std::mem::size_of::<&crate::durable::Transition>()) as u64,
+    );
+    let available = budget
+        .max_staged_bytes
+        .checked_sub(retained)
+        .ok_or_else(memory)?;
+    let derived_sha256 = derived(instance, state, available)?;
+    let mut records = Records {
+        out: Output {
+            inner: writer,
+            hash: Sha256::new(),
+            bytes: 0,
+        },
+        logical: seed(b"rowvane-logical-state-v1\0", instance, state.commit()),
+        records: 0,
+        budget: available,
+    };
+    records
+        .out
+        .write_all(&header(instance, state.commit()))
+        .map_err(|_| io_error())?;
+    let catalog_records = catalog.len() as u64;
+    for record in catalog {
+        records.append(1, record)?;
+    }
+    let mut producer_records = 0u64;
+    for producer in state.checkpoint_producers() {
+        records.append(2, &producer)?;
+        producer_records = producer_records
+            .checked_add(1)
+            .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "producer count exhausted"))?;
+    }
+    let mut rows = 0u64;
+    let mut table_rows = Vec::with_capacity(tables);
+    for (table, values) in state.checkpoint_tables() {
+        let table_id = Id::new(table)?;
+        for (key, row) in values {
+            records.append(
+                3,
+                &RowRef {
+                    table_id: &table_id,
+                    key,
+                    values: row,
+                },
+            )?;
+            rows = rows
+                .checked_add(1)
+                .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "checkpoint row count exhausted"))?;
+        }
+        table_rows.push(TableRows {
+            table_id,
+            rows: DecimalU64::new(values.len() as u64),
+        });
+    }
+    let logical_sha256 = format!("{:x}", records.logical.clone().finalize());
+    let total = records
+        .records
+        .checked_add(1)
+        .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "checkpoint ordinal exhausted"))?;
+    records.append(
+        4,
+        &End {
+            commit: DecimalU64::new(state.commit()),
+            catalog_records: DecimalU64::new(catalog_records),
+            producer_records: DecimalU64::new(producer_records),
+            row_records: DecimalU64::new(rows),
+            records: DecimalU64::new(total),
+            table_rows,
+            logical_sha256: logical_sha256.clone(),
+            derived_sha256: derived_sha256.clone(),
+        },
+    )?;
+    Ok(CheckpointSummary {
+        cut: state.commit(),
+        bytes: records.out.bytes,
+        records: records.records,
+        rows,
+        logical_sha256,
+        derived_sha256,
+        file_sha256: format!("{:x}", records.out.hash.finalize()),
+    })
+}
+pub fn measure_checkpoint(
+    instance: &Id,
+    state: &DurableState,
+    budget: CheckpointBudget,
+) -> Result<CheckpointSummary> {
+    write_checkpoint(&mut io::sink(), instance, state, budget)
+}

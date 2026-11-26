@@ -126,6 +126,15 @@ impl RestoreDatabase {
     }
 }
 impl Database {
+    pub(crate) fn checkpoint_views(&self) -> impl Iterator<Item = (&str, &[Column], &Relation)> {
+        self.views.iter().map(|(id, view)| {
+            (
+                id.as_str(),
+                view.plan.output_schema.as_slice(),
+                &view.result,
+            )
+        })
+    }
     pub(crate) fn checkpoint_tables(&self) -> impl Iterator<Item = (&str, &BTreeMap<Value, Row>)> {
         self.tables
             .iter()

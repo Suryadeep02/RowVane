@@ -1,0 +1,31 @@
+{
+  "empty": {
+    "bytes": 387,
+    "catalog_records": "0",
+    "commit": "0",
+    "derived_sha256": "6d666ad94049dbc137396485b65302f6fd78f7a92203ee129a46a5b05f427a8a",
+    "file_sha256": "017dae08d42d1281e655f1dfcc4bcb363dff59b860864c711711cd4b60354daa",
+    "logical_sha256": "d2c6ad3f96bfa9ee200c08963cbfb66ac2974ebdefc929c3c4a808b7a49edb59",
+    "producer_records": "0",
+    "records": "1",
+    "row_records": "0",
+    "table_rows": []
+  },
+  "state": {
+    "bytes": 2861,
+    "catalog_records": "2",
+    "commit": "4",
+    "derived_sha256": "23b29e055c7d9555428a5a15181d2b4974ee451f8fb77f14d7722f7c052d61e5",
+    "file_sha256": "251e7c64b6448a8b530b2633f94abbe46f594015b38a1c49296441e7db03b139",
+    "logical_sha256": "ba8e268656e3c68e3e81b96f653a2210ba7300ac5f2d4abffc598d318198c3f4",
+    "producer_records": "1",
+    "records": "6",
+    "row_records": "2",
+    "table_rows": [
+      {
+        "rows": "2",
+        "table_id": "11111111-1111-4111-8111-111111111111"
+      }
+    ]
+  }
+}

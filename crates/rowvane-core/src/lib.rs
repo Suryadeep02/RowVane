@@ -2,6 +2,7 @@
 
 pub mod bag;
 pub mod canonical;
+pub mod checkpoint;
 pub mod database;
 pub mod durable;
 pub mod error;

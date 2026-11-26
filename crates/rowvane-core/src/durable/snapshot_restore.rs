@@ -22,6 +22,24 @@ pub(crate) struct SnapshotBuilder {
     reserved_input: u64,
 }
 impl SnapshotBuilder {
+    pub(crate) fn keyed_row(&mut self, table_id: Id, key: Value, row: Row) -> Result<()> {
+        let Some(Transition::Catalog(CatalogPayload {
+            definition: CatalogDefinition::Table(table),
+            ..
+        })) = self.catalog.get(&table_id).map(Arc::as_ref)
+        else {
+            return Err(Self::corrupt());
+        };
+        let primary = table
+            .columns
+            .iter()
+            .position(|column| column.column_id == table.primary_key_column_id)
+            .ok_or_else(Self::corrupt)?;
+        if row.get(primary) != Some(&key) {
+            return Err(Self::corrupt());
+        }
+        self.row(table_id, row)
+    }
     fn validate_latest_request(&self, request: &Request, receipt: &StableReceipt) -> Result<()> {
         use crate::database::Mutation;
         if request
