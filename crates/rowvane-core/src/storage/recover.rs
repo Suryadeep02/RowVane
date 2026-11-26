@@ -2,11 +2,10 @@ use super::*;
 use crate::{
     Error, Result,
     durable::{DurableState, Id, decode_transition_limited},
-    journal::{FrameContext, JournalIo, JournalWriter, ScanReport, scan_journal_limited_observed},
+    journal::{FrameContext, JournalIo, JournalWriter},
     limits::Limits,
 };
-use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{SeekFrom, Write};
 
 pub(super) fn instance_bytes(id: &Id) -> [u8; 16] {
     // Id already guarantees the lowercase UUIDv4 representation.
@@ -47,109 +46,18 @@ pub(super) fn recover<F: StorageFs>(
         generation,
         next_commit: manifest.wal.first_commit.get(),
     };
-    let header = directory.wal_header_bytes();
-    let mut verified_hash = Sha256::new();
-    verified_hash.update(encode_metadata(&directory.metadata().wal_header)?);
-    let mut checkpoint_work = crate::database::ReconstructionWork::default();
-    let (mut state, checkpoint_summary) = if manifest.checkpoint.commit.get() == 0 {
-        use sha2::{Digest, Sha256};
-        let empty_digest = |domain: &[u8]| {
-            let mut hash = Sha256::new();
-            hash.update(domain);
-            hash.update(instance_bytes(directory.instance_id()));
-            hash.update(0u64.to_le_bytes());
-            format!("{:x}", hash.finalize())
-        };
-        (
-            empty_state(&options.limits)?,
-            crate::checkpoint::CheckpointSummary {
-                cut: 0,
-                bytes: directory.checkpoint_bytes,
-                records: 0,
-                rows: 0,
-                logical_sha256: empty_digest(b"rowvane-logical-state-v1\0"),
-                derived_sha256: empty_digest(b"rowvane-derived-state-v1\0"),
-                file_sha256: manifest.checkpoint.sha256.clone(),
-            },
-        )
-    } else {
-        let mut file = directory
-            .fs
-            .open_readonly(StorageFile::Checkpoint(manifest.checkpoint.commit.get()))?;
-        let (state, summary, work) = crate::checkpoint::read_checkpoint_with_work(
-            &mut file,
-            directory.instance_id(),
-            manifest.checkpoint.commit.get(),
-            options.limits.clone(),
-        )?;
-        if summary.file_sha256 != manifest.checkpoint.sha256 {
-            return Err(super::authority::corrupt());
-        }
-        checkpoint_work = work;
-        (state, summary)
-    };
+    let super::inspect::InspectedHistory {
+        state,
+        checkpoint_summary,
+        checkpoint_work,
+        scan,
+        wal_cut: cut,
+        verified_hash,
+    } = super::inspect::inspect_history(directory, &options.limits)?;
     let mut wal = directory.fs.open_file(StorageFile::Wal(generation))?;
-    wal.seek(SeekFrom::Start(header)).map_err(|_| io_error())?;
-    let scan = if directory.metadata().exhausted() {
-        let mut byte = [0; 1];
-        loop {
-            match wal.read(&mut byte) {
-                Ok(0) => break,
-                Ok(_) => {
-                    return Err(Error::new(
-                        "CORRUPT_JOURNAL",
-                        "bytes follow an exhausted checkpoint root",
-                    ));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(io_error()),
-            }
-        }
-        ScanReport {
-            last_commit: u64::MAX,
-            valid_bytes: 0,
-            frames_replayed: 0,
-            incomplete_tail: Vec::new(),
-        }
-    } else {
-        scan_journal_limited_observed(
-            &mut wal,
-            context,
-            options.limits.max_staged_bytes,
-            |frame| {
-                let held = (frame.payload.capacity() + std::mem::size_of_val(frame)) as u64;
-                let available = options.limits.max_staged_bytes.saturating_sub(held);
-                let sizing = crate::canonical::metrics::input(&frame.payload, available)
-                    .map_err(resource_error)?;
-                let transition =
-                    decode_transition_limited(frame, available).map_err(resource_error)?;
-                state.apply_replay_reserved(
-                    &transition,
-                    frame.commit,
-                    held.saturating_add(sizing.working_bytes()),
-                )
-            },
-            |bytes| verified_hash.update(bytes),
-        )?
-    };
-    let cut = header
-        .checked_add(scan.valid_bytes)
-        .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "WAL size exhausted"))?;
     let quarantine_file = if scan.incomplete_tail.is_empty() {
         None
     } else {
-        validate_tail_payload(
-            &scan.incomplete_tail,
-            &mut state,
-            FrameContext {
-                next_commit: scan
-                    .last_commit
-                    .checked_add(1)
-                    .ok_or_else(|| Error::new("CORRUPT_JOURNAL", "tail follows terminal commit"))?,
-                ..context
-            },
-            options.limits.max_staged_bytes,
-        )?;
         let path = quarantine(&mut directory.fs, generation, cut, &scan.incomplete_tail)?;
         wal.set_len(cut).map_err(|_| io_error())?;
         Some(path)
@@ -181,7 +89,7 @@ pub(super) fn recover<F: StorageFs>(
         checkpoint_summary,
     ))
 }
-fn validate_tail_payload(
+pub(super) fn validate_tail_payload(
     tail: &Vec<u8>,
     state: &mut DurableState,
     context: FrameContext,
@@ -226,7 +134,7 @@ fn validate_tail_payload(
     )?;
     Ok(())
 }
-fn resource_error(error: Error) -> Error {
+pub(super) fn resource_error(error: Error) -> Error {
     if error.code == "MEMORY_LIMIT" {
         Error::new(
             "RECOVERY_RESOURCE_INCOMPATIBLE",

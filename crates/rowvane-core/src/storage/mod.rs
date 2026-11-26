@@ -21,3 +21,6 @@ mod metadata_validate;
 pub use metadata::*;
 pub use metadata_codec::{decode_metadata, encode_metadata};
 pub use metadata_validate::validate_metadata_set;
+
+mod inspect;
+pub use inspect::{ColdSource, ColdSourceReport};
