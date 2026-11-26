@@ -89,7 +89,10 @@ impl<F: StorageFs> EngineStore<F> {
     }
     pub fn open_with_fs(fs: F, options: StoreOptions) -> Result<Self> {
         options.validate()?;
-        Self::recover(OwnedDirectory::open_with(fs)?, options)
+        Self::recover(
+            OwnedDirectory::open_with_budget(fs, options.limits.max_staged_bytes)?,
+            options,
+        )
     }
     fn recover(mut directory: OwnedDirectory<F>, options: StoreOptions) -> Result<Self> {
         let (state, writer, report) = super::recover::recover(&mut directory, &options)?;
@@ -141,7 +144,16 @@ impl<F: StorageFs> EngineStore<F> {
         }
     }
     fn frame(&mut self, candidate: &PreparedTransition) -> Result<Frame> {
-        let payload = encode_transition(candidate.transition())?;
+        let available = self
+            .options
+            .limits
+            .max_staged_bytes
+            .saturating_sub(candidate.staged_bytes_estimate());
+        let payload = encode_transition_limited(
+            candidate.transition(),
+            self.options.max_payload_bytes,
+            available,
+        )?;
         if payload.len() > self.options.max_payload_bytes {
             return Err(Error::new(
                 "FRAME_LIMIT",

@@ -44,6 +44,12 @@ fn private(meta: &fs::Metadata) -> Result<()> {
     }
     Ok(())
 }
+/// Native handles are constructed only by the lock-owning directory boundary.
+/// A library caller cannot obtain an unlocked writable adapter:
+/// ```compile_fail
+/// use rowvane_core::storage::NativeFs;
+/// let unlocked = NativeFs::new("/tmp/rowvane");
+/// ```
 pub struct NativeFs {
     root: PathBuf,
 }
@@ -52,6 +58,14 @@ pub struct NativeFile {
 }
 pub struct NativeLock {
     _file: File,
+}
+impl Drop for NativeLock {
+    fn drop(&mut self) {
+        // Closing our descriptor alone can leave flock held by a transient
+        // fork/spawn descriptor copy. Release the guard's lock explicitly.
+        // Close still follows if unlock itself fails; no writes remain live.
+        let _ = self._file.unlock();
+    }
 }
 impl DirectoryLock for NativeLock {
     fn synchronize(&mut self) -> io::Result<()> {
@@ -85,7 +99,7 @@ impl JournalIo for NativeFile {
     }
 }
 impl NativeFs {
-    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+    pub(crate) fn new(path: impl AsRef<Path>) -> Result<Self> {
         if !cfg!(unix) {
             return Err(Error::new(
                 "UNSUPPORTED_PLATFORM",

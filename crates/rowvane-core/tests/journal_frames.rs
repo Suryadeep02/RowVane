@@ -29,6 +29,23 @@ fn checksum_header(bytes: &mut [u8]) {
     let checksum = crc32c::crc32c(&bytes[..68]);
     bytes[68..72].copy_from_slice(&checksum.to_le_bytes());
 }
+
+#[test]
+fn zero_payload_header_rejects_any_impossible_available_payload_crc_prefix() {
+    let mut empty = frame();
+    empty.payload.clear();
+    let valid = encode_frame(&empty, 0).unwrap();
+    for offset in 64..68 {
+        let mut bytes = valid.clone();
+        bytes[offset] = 1;
+        assert_eq!(
+            decode_frame(&bytes[..offset + 1], context())
+                .unwrap_err()
+                .code,
+            "CORRUPT_JOURNAL"
+        );
+    }
+}
 fn complete(bytes: &[u8]) -> Frame {
     match decode_frame(bytes, context()).unwrap() {
         FrameRead::Complete { frame, consumed } => {

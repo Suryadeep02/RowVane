@@ -116,6 +116,63 @@ fn native_directory_lock_is_exclusive_across_processes() {
     probe(&temp.database(), "open");
 }
 
+#[cfg(unix)]
+#[test]
+fn dropping_owner_releases_lock_even_while_owned_child_inherits_its_descriptor() {
+    let temp = Temp::new();
+    let owner = OwnedDirectory::initialize(temp.database(), id()).unwrap();
+    let mut pipe = [0; 2];
+    // SAFETY: pipe writes exactly two descriptors into the supplied array.
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    // SAFETY: after fork the child calls only async-signal-safe libc functions,
+    // never Rust allocation, destructors, locks or inherited store methods.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        // SAFETY: these are our pipe descriptors; the byte buffer is valid for
+        // one byte. _exit deliberately avoids inherited Rust destructors.
+        unsafe {
+            libc::close(pipe[1]);
+            let mut byte = 0u8;
+            libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+            libc::close(pipe[0]);
+            libc::_exit(0);
+        }
+    }
+    struct Child {
+        pid: libc::pid_t,
+        input: libc::c_int,
+    }
+    impl Drop for Child {
+        fn drop(&mut self) {
+            // SAFETY: close wakes only the child we forked; waitpid reaps that exact
+            // owned PID. The child performs no database operations.
+            unsafe {
+                libc::close(self.input);
+                loop {
+                    let result = libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+                    if result == self.pid
+                        || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: parent no longer needs its read side; Child owns the write side.
+    unsafe {
+        libc::close(pipe[0]);
+    }
+    let _child = Child {
+        pid,
+        input: pipe[1],
+    };
+    drop(owner);
+    let reopened = OwnedDirectory::open(temp.database()).unwrap();
+    assert_eq!(reopened.instance_id(), &id());
+}
+
 #[test]
 fn initialization_refuses_unknown_nonempty_directories_and_preserves_incomplete_evidence() {
     let temp = Temp::new();

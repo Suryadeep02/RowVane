@@ -1,4 +1,5 @@
 //! Version 1 canonical JSON. Object order is irrelevant; array order is significant.
+pub(crate) mod metrics;
 use crate::{Error, Result, Value};
 use serde::{
     Deserializer,

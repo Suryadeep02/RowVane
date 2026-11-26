@@ -10,6 +10,14 @@ pub fn request_sha256(request: &Request) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(request_bytes(request)?)))
 }
 pub fn encode_transition(transition: &Transition) -> Result<Vec<u8>> {
+    encode_transition_limited(transition, crate::journal::MAX_FRAME_BYTES - 96, u64::MAX)
+}
+pub(crate) fn encode_transition_limited(
+    transition: &Transition,
+    byte_limit: usize,
+    memory_limit: u64,
+) -> Result<Vec<u8>> {
+    canonical::metrics::serialized(transition, byte_limit, memory_limit)?;
     transition.validate()?;
     let value = serde_json::to_value(transition).map_err(|_| {
         Error::new(
@@ -20,6 +28,10 @@ pub fn encode_transition(transition: &Transition) -> Result<Vec<u8>> {
     canonical::encode_journal(&value)
 }
 pub fn decode_transition(frame: &Frame) -> Result<Transition> {
+    decode_transition_limited(frame, u64::MAX)
+}
+pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Result<Transition> {
+    canonical::metrics::input(&frame.payload, memory_limit)?;
     let text = std::str::from_utf8(&frame.payload)
         .map_err(|_| Error::new("INVALID_DURABLE_PAYLOAD", "durable payload is not UTF-8"))?;
     let value = canonical::parse_journal(text)?;

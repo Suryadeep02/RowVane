@@ -73,6 +73,11 @@ impl DurableState {
         {
             let length = measure(&request, crate::journal::MAX_FRAME_BYTES - 96)?;
             if length == latest.bytes.len() {
+                crate::canonical::metrics::serialized(
+                    &request,
+                    crate::journal::MAX_FRAME_BYTES - 96,
+                    self.limits.max_staged_bytes,
+                )?;
                 let bytes = request_bytes(&request)?;
                 if bytes.as_slice() == latest.bytes.as_ref()
                     && format!("{:x}", Sha256::digest(&bytes)) == latest.sha256
@@ -112,9 +117,15 @@ impl DurableState {
             },
         )?;
         let mut budget = self.budget(recovery)?;
+        let json = crate::canonical::metrics::serialized(
+            &request,
+            crate::journal::MAX_FRAME_BYTES - 96,
+            self.limits.max_staged_bytes,
+        )?;
         budget.reserve_bytes(
             memory::request(&request)
                 .saturating_add((length as u64).saturating_mul(2))
+                .saturating_add(json.working_bytes())
                 .saturating_add((std::mem::size_of::<Producer>() + 256) as u64),
         )?;
         let canonical = request_bytes(&request)?;

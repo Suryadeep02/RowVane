@@ -30,6 +30,14 @@ fn fill<R: Read>(reader: &mut R, out: &mut [u8]) -> Result<usize> {
 pub fn scan_journal<R: Read>(
     reader: &mut R,
     context: FrameContext,
+    apply: impl FnMut(&Frame) -> Result<()>,
+) -> Result<ScanReport> {
+    scan_journal_limited(reader, context, u64::MAX, apply)
+}
+pub(crate) fn scan_journal_limited<R: Read>(
+    reader: &mut R,
+    context: FrameContext,
+    max_staged_bytes: u64,
     mut apply: impl FnMut(&Frame) -> Result<()>,
 ) -> Result<ScanReport> {
     header_total(&[], context)?;
@@ -56,17 +64,26 @@ pub fn scan_journal<R: Read>(
             next_commit: next,
             ..context
         };
-        let mut bytes = header[..length].to_vec();
-        let Some(total) = header_total(&bytes, expected)? else {
-            report.incomplete_tail = bytes;
+        let Some(total) = header_total(&header[..length], expected)? else {
+            report.incomplete_tail = header[..length].to_vec();
             return Ok(report);
         };
-        bytes.try_reserve_exact(total - bytes.len()).map_err(|_| {
+        // decode_frame temporarily owns both encoded bytes and its payload.
+        // Refuse before either large allocation, independently of admission.
+        if (total as u64).saturating_mul(2) > max_staged_bytes {
+            return Err(Error::new(
+                "RECOVERY_RESOURCE_INCOMPATIBLE",
+                "recovery frame buffers exceed configured staging estimate",
+            ));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(total).map_err(|_| {
             Error::new(
                 "RECOVERY_RESOURCE_INCOMPATIBLE",
                 "cannot allocate bounded recovery frame",
             )
         })?;
+        bytes.extend_from_slice(&header);
         bytes.resize(total, 0);
         let body = fill(reader, &mut bytes[72..])?;
         bytes.truncate(72 + body);
@@ -76,6 +93,8 @@ pub fn scan_journal<R: Read>(
                 return Ok(report);
             }
             FrameRead::Complete { frame, consumed } => {
+                // Only the owned payload must coexist with typed decoding.
+                drop(bytes);
                 apply(&frame)?;
                 report.valid_bytes =
                     report

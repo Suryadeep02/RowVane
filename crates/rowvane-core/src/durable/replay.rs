@@ -5,6 +5,34 @@ impl DurableState {
     /// The owning store must finish the complete required WAL and sync repairs
     /// before exposing this state or accepting new work.
     pub fn apply_replay(&mut self, transition: &Transition, commit: u64) -> Result<()> {
+        self.apply_replay_reserved(transition, commit, 0)
+    }
+    pub(crate) fn apply_replay_reserved(
+        &mut self,
+        transition: &Transition,
+        commit: u64,
+        reserved: u64,
+    ) -> Result<()> {
+        let candidate = self.prepare_replay_reserved(transition, commit, reserved)?;
+        self.publish(candidate).map(|_| ())
+    }
+    pub(crate) fn prepare_replay_reserved(
+        &mut self,
+        transition: &Transition,
+        commit: u64,
+        reserved: u64,
+    ) -> Result<PreparedTransition> {
+        let previous_limit = self.limits.max_staged_bytes;
+        self.limits.max_staged_bytes = previous_limit.saturating_sub(reserved);
+        let result = self.prepare_replay(transition, commit);
+        self.limits.max_staged_bytes = previous_limit;
+        result
+    }
+    pub(crate) fn prepare_replay(
+        &self,
+        transition: &Transition,
+        commit: u64,
+    ) -> Result<PreparedTransition> {
         if self.commit().checked_add(1) != Some(commit) || transition.commit() != commit {
             return Err(Error::new(
                 "REPLAY_ORDER",
@@ -12,7 +40,12 @@ impl DurableState {
             ));
         }
         let result = (|| {
-            let original = encode_transition(transition)?;
+            crate::canonical::metrics::serialized(
+                transition,
+                crate::journal::MAX_FRAME_BYTES - 96,
+                self.limits.max_staged_bytes,
+            )?;
+            transition.validate()?;
             let preparation = match transition {
                 Transition::Catalog(p) => match &p.definition {
                     CatalogDefinition::Table(definition) => {
@@ -41,14 +74,15 @@ impl DurableState {
                     "committed record repeats an existing logical identity",
                 ));
             };
-            if encode_transition(candidate.transition())? != original {
+            // Valid typed equality is equivalent to canonical equality; avoid
+            // materializing two full JSON trees/byte buffers just to compare.
+            if candidate.transition() != transition {
                 return Err(Error::new(
                     "REPLAY_MISMATCH",
                     "recomputed effects or bound definitions differ from committed history",
                 ));
             }
-            self.publish(*candidate)?;
-            Ok(())
+            Ok(*candidate)
         })();
         result.map_err(|error| {
             if error.code=="MEMORY_LIMIT" {Error::new("RECOVERY_RESOURCE_INCOMPATIBLE","current memory budgets cannot reconstruct committed history; preserve the storage and provide adequate resources")}

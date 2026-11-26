@@ -9,6 +9,7 @@ mod submit;
 mod validate;
 mod wire;
 pub use codec::{decode_transition, encode_transition, request_bytes, request_sha256};
+pub(crate) use codec::{decode_transition_limited, encode_transition_limited};
 pub use payload::*;
 pub use producer::ProducerStatus;
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};

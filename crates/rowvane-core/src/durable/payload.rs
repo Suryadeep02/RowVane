@@ -51,7 +51,7 @@ pub enum CatalogOperation {
     CreateTable,
     RegisterView,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogPayload {
     pub payload_version: String,
@@ -76,7 +76,7 @@ pub struct RegistrationDefinition {
 pub struct RegistrationReceipt {
     pub registration_commit: DecimalU64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProducerPayload {
     pub payload_version: String,
@@ -85,14 +85,14 @@ pub struct ProducerPayload {
     pub definition: RegistrationDefinition,
     pub receipt: RegistrationReceipt,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     #[serde(deserialize_with = "required_option")]
     pub expected_commit: Option<DecimalU64>,
     pub operations: Vec<Mutation>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     pub table_id: Id,
@@ -109,7 +109,7 @@ pub struct StableReceipt {
     pub operation_count: DecimalU64,
     pub changed_key_count: DecimalU64,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DataPayload {
     pub payload_version: String,
@@ -121,7 +121,7 @@ pub struct DataPayload {
     pub changes: Vec<Change>,
     pub receipt: StableReceipt,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Transition {
     Catalog(CatalogPayload),

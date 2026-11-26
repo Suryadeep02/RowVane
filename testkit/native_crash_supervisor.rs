@@ -136,9 +136,9 @@ impl Supervisor {
         assert_eq!(
             message["commit"],
             if matches!(phase, Phase::Published | Phase::Response) {
-                6
+                7
             } else {
-                5
+                6
             }
         );
         supervisor

@@ -37,7 +37,7 @@ fn owned_crash_child() {
     let phase = Phase::parse(&std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap())
         .expect("enumerated owned crash point");
     let mut store = EngineStore::open(root, StoreOptions::default()).unwrap();
-    assert_eq!(store.published_commit(), 5);
+    assert_eq!(store.published_commit(), OLD_COMMIT);
     store.set_observer(move |point, state| {
         let current = match point {
             CommitPoint::Prepared => Phase::Prepared,
@@ -51,7 +51,7 @@ fn owned_crash_child() {
         }
     });
     let receipt = success(store.submit(&id(PRODUCER), 2, request()));
-    assert_eq!(receipt.commit(), 6);
+    assert_eq!(receipt.commit(), NEW_COMMIT);
     assert_eq!(phase, Phase::Response);
     pause_at(Phase::Response, receipt.commit());
 }
@@ -77,7 +77,7 @@ fn owned_native_sigkill_at_each_commit_boundary_recovers_and_matches_independent
         populate(&mut store);
         assert_cut(&store);
         drop(store);
-        let issued = serde_json::json!({"producer":PRODUCER,"sequence":"2","request":request(),"prior_acknowledged_commit":"5"});
+        let issued = serde_json::json!({"producer":PRODUCER,"sequence":"2","request":request(),"prior_acknowledged_commit":OLD_COMMIT.to_string()});
         let mut log = fs::File::create(temp.0.join("issued.json")).unwrap();
         log.write_all(&serde_json::to_vec(&issued).unwrap())
             .unwrap();
@@ -92,9 +92,9 @@ fn owned_native_sigkill_at_each_commit_boundary_recovers_and_matches_independent
         let mut recovered = EngineStore::open(&root, StoreOptions::default()).unwrap();
         let cut = recovered.published_commit();
         match phase {
-            Phase::Prepared | Phase::BeforeAppend => assert_eq!(cut, 5),
-            Phase::Written => assert!([5, 6].contains(&cut)),
-            Phase::Synchronized | Phase::Published | Phase::Response => assert_eq!(cut, 6),
+            Phase::Prepared | Phase::BeforeAppend => assert_eq!(cut, OLD_COMMIT),
+            Phase::Written => assert!([OLD_COMMIT, NEW_COMMIT].contains(&cut)),
+            Phase::Synchronized | Phase::Published | Phase::Response => assert_eq!(cut, NEW_COMMIT),
         }
         assert_oracle(&recovered, &mut client);
         let base_sha = format!(
@@ -102,7 +102,7 @@ fn owned_native_sigkill_at_each_commit_boundary_recovers_and_matches_independent
             Sha256::digest(serde_json::to_vec(&recovered.base_snapshot()).unwrap())
         );
         let receipt = success(recovered.submit(&id(PRODUCER), 2, request()));
-        assert_eq!(receipt.commit(), 6);
+        assert_eq!(receipt.commit(), NEW_COMMIT);
         assert_cut(&recovered);
         let status = recovered.producer_status(&id(PRODUCER)).unwrap();
         assert_eq!(status.high_water_sequence, 2);
@@ -110,9 +110,9 @@ fn owned_native_sigkill_at_each_commit_boundary_recovers_and_matches_independent
         assert_eq!(saved, receipt);
         drop(recovered);
         let recovered = EngineStore::open(&root, StoreOptions::default()).unwrap();
-        assert_eq!(recovered.published_commit(), 6);
+        assert_eq!(recovered.published_commit(), NEW_COMMIT);
         assert_oracle(&recovered, &mut client);
-        reports.push(serde_json::json!({"profile":"native-process-crash","seed":"fixed-atomic-update-delete-insert-v1","binary_sha256":build,"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"filesystem":supervisor::filesystem_name(&root),"boundary":phase.name(),"prior_acknowledged_commit":"5","request_sequence":"2","request_acknowledged":phase==Phase::Response,"recovered_commit":cut.to_string(),"recovered_base_sha256":base_sha,"oracle":"match","retry_commit":"6","power_loss_validated":false}));
+        reports.push(serde_json::json!({"profile":"native-process-crash","seed":"fixed-atomic-update-delete-insert-v1","binary_sha256":build,"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"filesystem":supervisor::filesystem_name(&root),"boundary":phase.name(),"prior_acknowledged_commit":OLD_COMMIT.to_string(),"request_sequence":"2","request_acknowledged":phase==Phase::Response,"recovered_commit":cut.to_string(),"recovered_base_sha256":base_sha,"oracle":"match","retry_commit":NEW_COMMIT.to_string(),"power_loss_validated":false}));
     }
     let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/crash-artifacts");
     fs::create_dir_all(&output).unwrap();

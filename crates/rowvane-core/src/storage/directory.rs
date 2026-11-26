@@ -31,6 +31,7 @@ fn read_record<F: StorageFs>(
     fs: &mut F,
     path: StorageFile,
     kind: MetadataKind,
+    max_staged_bytes: u64,
 ) -> Result<(MetadataRecord, u64)> {
     let mut file = fs.open_file(path)?;
     let length = file.seek(SeekFrom::End(0)).map_err(|_| io_error())?;
@@ -50,9 +51,29 @@ fn read_record<F: StorageFs>(
             "metadata file has an invalid complete length",
         ));
     }
+    if total as u64 > max_staged_bytes {
+        return Err(Error::new(
+            "RECOVERY_RESOURCE_INCOMPATIBLE",
+            "metadata buffer exceeds configured reconstruction budget",
+        ));
+    }
     let mut bytes = vec![0u8; total];
     bytes[..32].copy_from_slice(&header);
     file.read_exact(&mut bytes[32..]).map_err(|_| io_error())?;
+    crate::canonical::metrics::input(
+        &bytes[32..total - 16],
+        max_staged_bytes.saturating_sub(total as u64),
+    )
+    .map_err(|error| {
+        if error.code == "MEMORY_LIMIT" {
+            Error::new(
+                "RECOVERY_RESOURCE_INCOMPATIBLE",
+                "metadata JSON exceeds configured reconstruction estimate",
+            )
+        } else {
+            error
+        }
+    })?;
     Ok((decode_metadata(&bytes, kind)?, total as u64))
 }
 impl OwnedDirectory<NativeFs> {
@@ -108,7 +129,10 @@ impl<F: StorageFs> OwnedDirectory<F> {
             _lock: lock,
         })
     }
-    pub fn open_with(mut fs: F) -> Result<Self> {
+    pub fn open_with(fs: F) -> Result<Self> {
+        Self::open_with_budget(fs, u64::MAX)
+    }
+    pub(crate) fn open_with_budget(mut fs: F, max_staged_bytes: u64) -> Result<Self> {
         if !fs.directory_exists(StorageDir::Root)? {
             return Err(Error::new(
                 "INCOMPLETE_INITIALIZATION",
@@ -137,7 +161,12 @@ impl<F: StorageFs> OwnedDirectory<F> {
         for dir in [StorageDir::Staging, StorageDir::Diagnostics] {
             fs.directory_exists(dir)?;
         }
-        let (manifest, _) = read_record(&mut fs, StorageFile::Manifest, MetadataKind::Manifest)?;
+        let (manifest, _) = read_record(
+            &mut fs,
+            StorageFile::Manifest,
+            MetadataKind::Manifest,
+            max_staged_bytes,
+        )?;
         let MetadataRecord::Manifest(reference) = &manifest else {
             unreachable!()
         };
@@ -147,16 +176,23 @@ impl<F: StorageFs> OwnedDirectory<F> {
                 "this loader requires the checkpoint-zero format",
             ));
         }
-        let (identity, _) = read_record(&mut fs, StorageFile::Identity, MetadataKind::Identity)?;
+        let (identity, _) = read_record(
+            &mut fs,
+            StorageFile::Identity,
+            MetadataKind::Identity,
+            max_staged_bytes,
+        )?;
         let (checkpoint, _) = read_record(
             &mut fs,
             StorageFile::Checkpoint(reference.checkpoint.commit.get()),
             MetadataKind::CheckpointZero,
+            max_staged_bytes,
         )?;
         let (wal_header, wal_header_bytes) = read_record(
             &mut fs,
             StorageFile::Wal(reference.wal.generation.get()),
             MetadataKind::WalHeader,
+            max_staged_bytes,
         )?;
         let metadata = InitialMetadata {
             identity,

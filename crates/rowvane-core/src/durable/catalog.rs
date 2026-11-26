@@ -39,9 +39,26 @@ impl DurableState {
                 commit: DecimalU64::new(commit),
             },
         });
-        transition.validate()?;
         let mut budget = self.budget(recovery)?;
         budget.reserve_bytes(memory::transition(&transition).saturating_add(128))?;
+        let Transition::Catalog(payload) = &transition else {
+            unreachable!()
+        };
+        let CatalogDefinition::Table(definition) = &payload.definition else {
+            unreachable!()
+        };
+        // Schema validation owns a column clone and uniqueness sets. Reserve
+        // them before validate() can materialize either representation.
+        budget.reserve_bytes(
+            definition
+                .columns
+                .iter()
+                .map(|c| {
+                    (std::mem::size_of::<crate::Column>() + 192 + c.name.as_str().len() * 2) as u64
+                })
+                .fold(0, u64::saturating_add),
+        )?;
+        transition.validate()?;
         let Transition::Catalog(payload) = &transition else {
             unreachable!()
         };

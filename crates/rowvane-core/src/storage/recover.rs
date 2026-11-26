@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     Error, Result,
-    durable::{DurableState, Id, decode_transition},
-    journal::{FrameContext, JournalIo, JournalWriter, scan_journal},
+    durable::{DurableState, Id, decode_transition_limited},
+    journal::{FrameContext, JournalIo, JournalWriter, scan_journal_limited},
     limits::Limits,
 };
 use std::io::{Seek, SeekFrom, Write};
@@ -51,15 +51,41 @@ pub(super) fn recover<F: StorageFs>(
     let mut state = empty_state(&options.limits)?;
     let mut wal = directory.fs.open_file(StorageFile::Wal(generation))?;
     wal.seek(SeekFrom::Start(header)).map_err(|_| io_error())?;
-    let scan = scan_journal(&mut wal, context, |frame| {
-        state.apply_replay(&decode_transition(frame)?, frame.commit)
-    })?;
+    let scan = scan_journal_limited(
+        &mut wal,
+        context,
+        options.limits.max_staged_bytes,
+        |frame| {
+            let held = (frame.payload.capacity() + std::mem::size_of_val(frame)) as u64;
+            let available = options.limits.max_staged_bytes.saturating_sub(held);
+            let sizing = crate::canonical::metrics::input(&frame.payload, available)
+                .map_err(resource_error)?;
+            let transition = decode_transition_limited(frame, available).map_err(resource_error)?;
+            state.apply_replay_reserved(
+                &transition,
+                frame.commit,
+                held.saturating_add(sizing.working_bytes()),
+            )
+        },
+    )?;
     let cut = header
         .checked_add(scan.valid_bytes)
         .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "WAL size exhausted"))?;
     let quarantine_file = if scan.incomplete_tail.is_empty() {
         None
     } else {
+        validate_tail_payload(
+            &scan.incomplete_tail,
+            &mut state,
+            FrameContext {
+                next_commit: scan
+                    .last_commit
+                    .checked_add(1)
+                    .ok_or_else(|| Error::new("CORRUPT_JOURNAL", "tail follows terminal commit"))?,
+                ..context
+            },
+            options.limits.max_staged_bytes,
+        )?;
         let path = quarantine(&mut directory.fs, generation, cut, &scan.incomplete_tail)?;
         wal.set_len(cut).map_err(|_| io_error())?;
         Some(path)
@@ -89,6 +115,52 @@ pub(super) fn recover<F: StorageFs>(
             quarantine_file,
         },
     ))
+}
+fn validate_tail_payload(
+    tail: &Vec<u8>,
+    state: &mut DurableState,
+    context: FrameContext,
+    max_staged: u64,
+) -> Result<()> {
+    if tail.len() < 72 {
+        return Ok(());
+    }
+    let payload = u64::from_le_bytes(tail[16..24].try_into().expect("scanner validated header"));
+    if payload.saturating_add(72) > tail.len() as u64 {
+        return Ok(());
+    }
+    let held = (tail.capacity() + std::mem::size_of::<crate::journal::Frame>()) as u64 + payload;
+    if held > max_staged {
+        return Err(Error::new(
+            "RECOVERY_RESOURCE_INCOMPATIBLE",
+            "tail payload validation exceeds staging estimate",
+        ));
+    }
+    let Some(frame) = crate::journal::complete_payload(tail, context)? else {
+        return Ok(());
+    };
+    let available = max_staged - held;
+    let sizing =
+        crate::canonical::metrics::input(&frame.payload, available).map_err(resource_error)?;
+    let transition = decode_transition_limited(&frame, available).map_err(resource_error)?;
+    // Validate all decidable typed/semantic effects, but never publish a record
+    // with an incomplete footer. A valid tail is still discarded and retried.
+    state.prepare_replay_reserved(
+        &transition,
+        frame.commit,
+        held.saturating_add(sizing.working_bytes()),
+    )?;
+    Ok(())
+}
+fn resource_error(error: Error) -> Error {
+    if error.code == "MEMORY_LIMIT" {
+        Error::new(
+            "RECOVERY_RESOURCE_INCOMPATIBLE",
+            "recovery decoding exceeds configured staging estimate; preserve history and provide adequate resources",
+        )
+    } else {
+        error
+    }
 }
 fn quarantine<F: StorageFs>(
     fs: &mut F,

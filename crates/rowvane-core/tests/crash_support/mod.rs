@@ -10,6 +10,10 @@ pub const TABLE: &str = "11111111-1111-4111-8111-111111111111";
 pub const PRODUCER: &str = "22222222-2222-4222-8222-222222222222";
 pub const VIEW: &str = "33333333-3333-4333-8333-333333333333";
 pub const BASE_VIEW: &str = "44444444-4444-4444-8444-444444444444";
+pub const LABELS: &str = "66666666-6666-4666-8666-666666666666";
+pub const OLD_COMMIT: u64 = 6;
+pub const NEW_COMMIT: u64 = 7;
+pub const JOIN_SQL: &str = "SELECT COUNT(*) AS n, SUM(facts.amount) AS total FROM facts JOIN labels ON facts.id = labels.id";
 pub const INSTANCE: &str = "55555555-5555-4555-8555-555555555555";
 pub fn id(value: &str) -> Id {
     Id::new(value).unwrap()
@@ -52,13 +56,25 @@ pub fn populate<F: StorageFs>(store: &mut EngineStore<F>) {
         1
     );
     assert_eq!(
-        success(store.register_view(
-            id(VIEW),
-            name("totals"),
-            "SELECT COUNT(*) AS n, SUM(amount) AS total FROM facts".into()
+        success(store.create_table(
+            id(LABELS),
+            TableDefinition {
+                name: name("labels"),
+                primary_key_column_id: id("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+                columns: vec![StoredColumn {
+                    column_id: id("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
+                    name: name("id"),
+                    data_type: DataType::Int64,
+                    nullable: false
+                }]
+            }
         ))
         .commit(),
         2
+    );
+    assert_eq!(
+        success(store.register_view(id(VIEW), name("totals"), JOIN_SQL.into())).commit(),
+        3
     );
     assert_eq!(
         success(store.register_view(
@@ -67,7 +83,7 @@ pub fn populate<F: StorageFs>(store: &mut EngineStore<F>) {
             "SELECT id, amount FROM facts".into()
         ))
         .commit(),
-        3
+        4
     );
     assert_eq!(
         success(store.register_producer(
@@ -77,14 +93,14 @@ pub fn populate<F: StorageFs>(store: &mut EngineStore<F>) {
             }
         ))
         .commit(),
-        4
+        5
     );
     assert_eq!(
         success(store.submit(
             &id(PRODUCER),
             1,
             Request {
-                expected_commit: Some(DecimalU64::new(4)),
+                expected_commit: Some(DecimalU64::new(5)),
                 operations: vec![
                     Mutation::Insert {
                         table_id: TABLE.into(),
@@ -93,17 +109,25 @@ pub fn populate<F: StorageFs>(store: &mut EngineStore<F>) {
                     Mutation::Insert {
                         table_id: TABLE.into(),
                         row: row(2, None)
+                    },
+                    Mutation::Insert {
+                        table_id: LABELS.into(),
+                        row: vec![Value::Int64(Some(1))]
+                    },
+                    Mutation::Insert {
+                        table_id: LABELS.into(),
+                        row: vec![Value::Int64(Some(2))]
                     }
                 ]
             }
         ))
         .commit(),
-        5
+        OLD_COMMIT
     );
 }
 pub fn request() -> Request {
     Request {
-        expected_commit: Some(DecimalU64::new(5)),
+        expected_commit: Some(DecimalU64::new(OLD_COMMIT)),
         operations: vec![
             Mutation::Upsert {
                 table_id: TABLE.into(),
@@ -117,13 +141,36 @@ pub fn request() -> Request {
                 table_id: TABLE.into(),
                 row: row(3, Some(-5)),
             },
+            Mutation::Delete {
+                table_id: LABELS.into(),
+                key: Value::Int64(Some(1)),
+            },
+            Mutation::Delete {
+                table_id: LABELS.into(),
+                key: Value::Int64(Some(2)),
+            },
+            Mutation::Insert {
+                table_id: LABELS.into(),
+                row: vec![Value::Int64(Some(3))],
+            },
+            Mutation::Insert {
+                table_id: LABELS.into(),
+                row: vec![Value::Int64(Some(4))],
+            },
         ],
     }
 }
 pub fn expected_rows(commit: u64) -> Vec<Row> {
     match commit {
-        5 => vec![row(1, Some(10)), row(2, None)],
-        6 => vec![row(1, Some(20)), row(3, Some(-5))],
+        OLD_COMMIT => vec![row(1, Some(10)), row(2, None)],
+        NEW_COMMIT => vec![row(1, Some(20)), row(3, Some(-5))],
+        _ => panic!("not an allowed crash cut: {commit}"),
+    }
+}
+pub fn expected_labels(commit: u64) -> Vec<Row> {
+    match commit {
+        OLD_COMMIT => vec![vec![Value::Int64(Some(1))], vec![Value::Int64(Some(2))]],
+        NEW_COMMIT => vec![vec![Value::Int64(Some(3))], vec![Value::Int64(Some(4))]],
         _ => panic!("not an allowed crash cut: {commit}"),
     }
 }
@@ -131,9 +178,11 @@ pub fn assert_cut<F: StorageFs>(store: &EngineStore<F>) {
     let cut = store.published_commit();
     let expected = expected_rows(cut);
     let base = store.base_snapshot();
-    assert_eq!(base.len(), 1);
+    assert_eq!(base.len(), 2);
     assert_eq!(base[0].id, TABLE);
     assert_eq!(base[0].rows, expected);
+    assert_eq!(base[1].id, LABELS);
+    assert_eq!(base[1].rows, expected_labels(cut));
     let projected = store.snapshot(BASE_VIEW).unwrap();
     assert_eq!(projected.commit, cut);
     assert_eq!(
@@ -149,8 +198,8 @@ pub fn assert_cut<F: StorageFs>(store: &EngineStore<F>) {
         aggregate.result.rows(),
         &BTreeMap::from([(
             vec![
-                Value::Int128(Some(2)),
-                Value::Int128(Some(if cut == 5 { 10 } else { 15 }))
+                Value::Int128(Some(if cut == OLD_COMMIT { 2 } else { 1 })),
+                Value::Int128(Some(if cut == OLD_COMMIT { 10 } else { -5 }))
             ],
             1
         )])
@@ -160,7 +209,7 @@ pub fn assert_cut<F: StorageFs>(store: &EngineStore<F>) {
             .producer_status(&id(PRODUCER))
             .unwrap()
             .high_water_sequence,
-        cut - 4
+        if cut == OLD_COMMIT { 1 } else { 2 }
     );
 }
 pub fn assert_oracle<F: StorageFs>(
@@ -170,7 +219,8 @@ pub fn assert_oracle<F: StorageFs>(
     assert_cut(store);
     let mut expected = store.base_snapshot();
     expected[0].rows = expected_rows(store.published_commit());
-    let response=client.exchange(&serde_json::json!({"tables":expected,"queries":[{"id":VIEW,"sql":"SELECT COUNT(*) AS n, SUM(amount) AS total FROM facts","types":["int128","int128"]},{"id":BASE_VIEW,"sql":"SELECT id, amount FROM facts","types":["int64","int64"]}]})).unwrap();
+    expected[1].rows = expected_labels(store.published_commit());
+    let response=client.exchange(&serde_json::json!({"tables":expected,"queries":[{"id":VIEW,"sql":JOIN_SQL,"types":["int128","int128"]},{"id":BASE_VIEW,"sql":"SELECT id, amount FROM facts","types":["int64","int64"]}]})).unwrap();
     assert_eq!(response["outcome"], "ok");
     assert_eq!(response["version"], "2.0.0");
     assert_eq!(response["results"].as_array().unwrap().len(), 2);

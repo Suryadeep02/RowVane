@@ -165,6 +165,84 @@ fn lost_response_reopens_and_returns_the_original_receipt_without_a_second_commi
 }
 
 #[test]
+fn impossible_zero_payload_crc_in_partial_header_refuses_open_without_truncation() {
+    use rowvane_core::journal::{Frame, RecordKind, encode_frame};
+    let disk = ModelFs::new();
+    drop(ready(disk.clone()));
+    let mut bytes = encode_frame(
+        &Frame {
+            kind: RecordKind::DataBatch,
+            instance: [
+                0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x84, 0x44, 0x44, 0x44, 0x44, 0x44,
+                0x44, 0x44,
+            ],
+            generation: 1,
+            commit: 4,
+            previous_commit: 3,
+            payload: Vec::new(),
+        },
+        0,
+    )
+    .unwrap();
+    bytes[64] = 1;
+    let mut wal = disk.clone().open_file(StorageFile::Wal(1)).unwrap();
+    wal.seek(SeekFrom::End(0)).unwrap();
+    wal.write_all(&bytes[..65]).unwrap();
+    wal.sync_all().unwrap();
+    drop(wal);
+    let before = disk.files();
+    assert_eq!(
+        match EngineStore::open_with_fs(disk.clone(), StoreOptions::default()) {
+            Err(e) => e.code,
+            Ok(_) => panic!("provably invalid header was repaired"),
+        },
+        "CORRUPT_JOURNAL"
+    );
+    assert_eq!(disk.files(), before);
+}
+
+#[test]
+fn complete_invalid_payload_with_incomplete_footer_is_refused_and_preserved() {
+    use rowvane_core::journal::{Frame, RecordKind, encode_frame};
+    for (payload, code) in [
+        (
+            include_bytes!("fixtures/durable/data-v1.json").as_slice(),
+            "REPLAY_MISMATCH",
+        ),
+        (b"{}".as_slice(), "INVALID_DURABLE_PAYLOAD"),
+    ] {
+        let disk = ModelFs::new();
+        drop(ready(disk.clone()));
+        let frame = Frame {
+            kind: RecordKind::DataBatch,
+            instance: [
+                0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x84, 0x44, 0x44, 0x44, 0x44, 0x44,
+                0x44, 0x44,
+            ],
+            generation: 1,
+            commit: 4,
+            previous_commit: 3,
+            payload: payload.to_vec(),
+        };
+        let bytes = encode_frame(&frame, 1_048_576).unwrap();
+        let mut wal = disk.clone().open_file(StorageFile::Wal(1)).unwrap();
+        wal.seek(SeekFrom::End(0)).unwrap();
+        wal.write_all(&bytes[..bytes.len() - 8]).unwrap();
+        wal.sync_all().unwrap();
+        drop(wal);
+        let before = disk.files();
+        assert_eq!(
+            match EngineStore::open_with_fs(disk.clone(), StoreOptions::default()) {
+                Err(e) => e.code,
+                Ok(_) => panic!("invalid complete typed payload was repaired"),
+            },
+            code
+        );
+        assert_eq!(disk.files(), before);
+    }
+}
+
+#[test]
 fn sync_failure_faults_the_writer_and_retained_complete_records_resolve_on_recovery() {
     let reference = ModelFs::new();
     let mut baseline = ready(reference.clone());

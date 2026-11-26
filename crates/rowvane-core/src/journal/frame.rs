@@ -147,6 +147,11 @@ pub(crate) fn header_total(bytes: &[u8], context: FrameContext) -> Result<Option
         partial_length[..available].copy_from_slice(&bytes[16..16 + available]);
     }
     total_length(u64::from_le_bytes(partial_length))?;
+    // Once all length bytes declare an empty payload its CRC is already
+    // decidable, even if the remainder of the header has not been written.
+    if bytes.len() >= 24 && partial_length == [0; 8] {
+        expect_prefix(bytes, 64, &0u32.to_le_bytes())?;
+    }
     if bytes.len() < HEADER {
         return Ok(None);
     }
@@ -185,4 +190,31 @@ pub fn decode_frame(bytes: &[u8], context: FrameContext) -> Result<FrameRead> {
         },
         consumed: total,
     })
+}
+
+/// A payload can already be fully present and checksummed while its footer is
+/// incomplete. The storage owner must validate that payload before tail repair.
+pub(crate) fn complete_payload(bytes: &[u8], context: FrameContext) -> Result<Option<Frame>> {
+    let Some(total) = header_total(bytes, context)? else {
+        return Ok(None);
+    };
+    let end = total - 24;
+    if bytes.len() < end {
+        return Ok(None);
+    }
+    if crc32c::crc32c(&bytes[72..end])
+        != u32::from_le_bytes(bytes[64..68].try_into().expect("validated header"))
+    {
+        return Err(corrupt("journal payload checksum mismatch"));
+    }
+    Ok(Some(Frame {
+        kind: RecordKind::decode(u16::from_le_bytes(
+            bytes[10..12].try_into().expect("validated header"),
+        ))?,
+        instance: context.instance,
+        generation: context.generation,
+        commit: context.next_commit,
+        previous_commit: context.next_commit - 1,
+        payload: bytes[72..end].to_vec(),
+    }))
 }
