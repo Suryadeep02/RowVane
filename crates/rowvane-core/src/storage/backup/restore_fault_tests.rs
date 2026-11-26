@@ -102,6 +102,7 @@ impl StorageFs for FaultFs {
         Ok(FaultRead {
             inner,
             trace: self.trace.clone(),
+            role: format!("Fs:{p:?}"),
         })
     }
     fn sync_existing(&mut self, p: StorageFile) -> Result<()> {

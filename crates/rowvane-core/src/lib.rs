@@ -22,3 +22,15 @@ pub use error::{Error, Result};
 pub use schema::{Column, Identifier, Schema};
 pub use types::{DataType, Value};
 pub type Row = Vec<Value>;
+
+#[cfg(test)]
+#[path = "../tests/crash_support/mod.rs"]
+mod crash_support;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/oracle_support/mod.rs"]
+mod oracle_support;
+
+#[cfg(test)]
+#[path = "../tests/storage_support/mod.rs"]
+mod storage_model;

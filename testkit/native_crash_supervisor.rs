@@ -112,6 +112,90 @@ impl CheckpointPhase {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColdPhase {
+    Backup(rowvane_core::storage::BackupPoint),
+    Restore(rowvane_core::storage::RestorePoint),
+    BackupResponse,
+    RestoreResponse,
+}
+impl ColdPhase {
+    pub const ALL: [Self; 23] = [
+        Self::Backup(rowvane_core::storage::BackupPoint::TargetPrepared),
+        Self::Backup(rowvane_core::storage::BackupPoint::FilesCopied),
+        Self::Backup(rowvane_core::storage::BackupPoint::IndexSynchronized),
+        Self::Backup(rowvane_core::storage::BackupPoint::HistoryVerified),
+        Self::Backup(rowvane_core::storage::BackupPoint::IndexVerified),
+        Self::Backup(rowvane_core::storage::BackupPoint::DependenciesSynchronized),
+        Self::Backup(rowvane_core::storage::BackupPoint::CompletionWritten),
+        Self::Backup(rowvane_core::storage::BackupPoint::CompletionSynchronized),
+        Self::Backup(rowvane_core::storage::BackupPoint::CompletionVerified),
+        Self::Backup(rowvane_core::storage::BackupPoint::CompletionReplaced),
+        Self::Backup(rowvane_core::storage::BackupPoint::RootSynchronized),
+        Self::Backup(rowvane_core::storage::BackupPoint::ParentSynchronized),
+        Self::BackupResponse,
+        Self::Restore(rowvane_core::storage::RestorePoint::PackageVerified),
+        Self::Restore(rowvane_core::storage::RestorePoint::TargetPrepared),
+        Self::Restore(rowvane_core::storage::RestorePoint::LockSynchronized),
+        Self::Restore(rowvane_core::storage::RestorePoint::MarkerWritten),
+        Self::Restore(rowvane_core::storage::RestorePoint::MarkerSynchronized),
+        Self::Restore(rowvane_core::storage::RestorePoint::MarkerDurable),
+        Self::Restore(rowvane_core::storage::RestorePoint::FilesCopied),
+        Self::Restore(rowvane_core::storage::RestorePoint::Recovered),
+        Self::Restore(rowvane_core::storage::RestorePoint::Verified),
+        Self::RestoreResponse,
+    ];
+    pub fn name(self) -> &'static str {
+        use rowvane_core::storage::{BackupPoint as B, RestorePoint as R};
+        match self {
+            Self::Backup(B::TargetPrepared) => "backup_target_prepared",
+            Self::Backup(B::FilesCopied) => "backup_files_copied",
+            Self::Backup(B::IndexSynchronized) => "backup_index_synchronized",
+            Self::Backup(B::HistoryVerified) => "backup_history_verified",
+            Self::Backup(B::IndexVerified) => "backup_index_verified",
+            Self::Backup(B::DependenciesSynchronized) => "backup_dependencies_synchronized",
+            Self::Backup(B::CompletionWritten) => "backup_completion_written",
+            Self::Backup(B::CompletionSynchronized) => "backup_completion_synchronized",
+            Self::Backup(B::CompletionVerified) => "backup_completion_verified",
+            Self::Backup(B::CompletionReplaced) => "backup_completion_replaced",
+            Self::Backup(B::RootSynchronized) => "backup_root_synchronized",
+            Self::Backup(B::ParentSynchronized) => "backup_parent_synchronized",
+            Self::BackupResponse => "backup_response",
+            Self::Restore(R::PackageVerified) => "restore_package_verified",
+            Self::Restore(R::TargetPrepared) => "restore_target_prepared",
+            Self::Restore(R::LockSynchronized) => "restore_lock_synchronized",
+            Self::Restore(R::MarkerWritten) => "restore_marker_written",
+            Self::Restore(R::MarkerSynchronized) => "restore_marker_synchronized",
+            Self::Restore(R::MarkerDurable) => "restore_marker_durable",
+            Self::Restore(R::FilesCopied) => "restore_files_copied",
+            Self::Restore(R::Recovered) => "restore_recovered",
+            Self::Restore(R::Verified) => "restore_verified",
+            Self::RestoreResponse => "restore_response",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == value)
+    }
+    pub fn is_backup(self) -> bool {
+        matches!(self, Self::Backup(_) | Self::BackupResponse)
+    }
+    pub fn completion_replaced(self) -> bool {
+        use rowvane_core::storage::BackupPoint as B;
+        matches!(
+            self,
+            Self::Backup(B::CompletionReplaced | B::RootSynchronized | B::ParentSynchronized)
+                | Self::BackupResponse
+        )
+    }
+    pub fn authority_installed(self) -> bool {
+        use rowvane_core::storage::RestorePoint as R;
+        matches!(
+            self,
+            Self::Restore(R::FilesCopied | R::Recovered | R::Verified) | Self::RestoreResponse
+        )
+    }
+}
+
 pub fn filesystem_name(path: &Path) -> String {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -178,6 +262,17 @@ pub struct Supervisor {
     stopped: bool,
 }
 impl Supervisor {
+    pub fn launch_cold(executable: &Path, root: &Path, phase: ColdPhase, stderr: &Path) -> Self {
+        Self::launch_controlled(
+            executable,
+            root,
+            "owned_cold_backup_restore_child",
+            phase.name(),
+            7,
+            stderr,
+        )
+    }
+
     pub fn launch_checkpoint(
         executable: &Path,
         root: &Path,

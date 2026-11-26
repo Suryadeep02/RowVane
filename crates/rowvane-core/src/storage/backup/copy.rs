@@ -392,16 +392,27 @@ pub(super) fn copy_tree<I: CopyIo>(
         bytes,
     })
 }
+#[cfg(test)]
 pub(super) fn copy_package<I: CopyIo>(
     io: &mut I,
     source: &ColdSourceReport,
     recovery: &Limits,
     limits: &BackupLimits,
 ) -> Result<BackupReport> {
+    copy_package_observed(io, source, recovery, limits, &mut |_| {})
+}
+pub(super) fn copy_package_observed<I: CopyIo>(
+    io: &mut I,
+    source: &ColdSourceReport,
+    recovery: &Limits,
+    limits: &BackupLimits,
+    observe: &mut impl FnMut(BackupPoint),
+) -> Result<BackupReport> {
     if limits.max_staged_bytes < CONTROL.saturating_mul(2) {
         return Err(resource());
     }
     io.prepare_target()?;
+    observe(BackupPoint::TargetPrepared);
     let file = io.create_file(Side::Package, &control("INDEX"))?;
     let mut index = IndexWriter::new(file, &source.instance_id, source.commit, limits)?;
     copy_tree(io, limits, |io, path, entry, held| {
@@ -419,9 +430,11 @@ pub(super) fn copy_package<I: CopyIo>(
             )
         }
     })?;
+    observe(BackupPoint::FilesCopied);
     let (mut file, summary) = index.finish()?;
     file.sync_all().map_err(|_| io_error())?;
     drop(file);
+    observe(BackupPoint::IndexSynchronized);
     let report = BackupReport {
         instance_id: source.instance_id.clone(),
         commit: source.commit,
@@ -437,13 +450,18 @@ pub(super) fn copy_package<I: CopyIo>(
         index_bytes: summary.index_bytes,
     };
     check_history(io, &report, recovery, limits)?;
+    observe(BackupPoint::HistoryVerified);
     verify_index(io, &complete, limits)?;
+    observe(BackupPoint::IndexVerified);
     // Flush dependency names (INDEX/data) before publishing completion authority.
     io.sync_dir(Side::Package, None)?;
+    observe(BackupPoint::DependenciesSynchronized);
     let encoded = encode_complete(&complete, limits)?;
     let mut file = io.create_file(Side::Package, &control("COMPLETE.tmp"))?;
     file.write_all(&encoded).map_err(|_| io_error())?;
+    observe(BackupPoint::CompletionWritten);
     file.sync_all().map_err(|_| io_error())?;
+    observe(BackupPoint::CompletionSynchronized);
     drop(file);
     // Completion itself is reread before its rename, too.
     let mut reread = io.read(Side::Package, &control("COMPLETE.tmp"))?;
@@ -452,10 +470,15 @@ pub(super) fn copy_package<I: CopyIo>(
         return Err(corrupt());
     }
     drop(reread);
+    observe(BackupPoint::CompletionVerified);
     let publication = (|| {
         io.rename_completion()?;
+        observe(BackupPoint::CompletionReplaced);
         io.sync_dir(Side::Package, None)?;
-        io.sync_parent()
+        observe(BackupPoint::RootSynchronized);
+        io.sync_parent()?;
+        observe(BackupPoint::ParentSynchronized);
+        Ok::<(), Error>(())
     })();
     if publication.is_err() {
         return Err(Error::new(

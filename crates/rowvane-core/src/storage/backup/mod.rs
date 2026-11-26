@@ -31,14 +31,35 @@ pub struct BackupReport {
     pub derived_sha256: String,
     pub index_sha256: String,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackupPoint {
+    TargetPrepared,
+    FilesCopied,
+    IndexSynchronized,
+    HistoryVerified,
+    IndexVerified,
+    DependenciesSynchronized,
+    CompletionWritten,
+    CompletionSynchronized,
+    CompletionVerified,
+    CompletionReplaced,
+    RootSynchronized,
+    ParentSynchronized,
+}
 impl ColdSource<NativeFs> {
     pub fn backup_to(self, path: impl AsRef<Path>, limits: BackupLimits) -> Result<BackupReport> {
+        self.backup_to_observed(path, limits, |_| {})
+    }
+    pub fn backup_to_observed(
+        self,
+        path: impl AsRef<Path>,
+        limits: BackupLimits,
+        mut observe: impl FnMut(BackupPoint),
+    ) -> Result<BackupReport> {
         let (directory, report, recovery) = self.into_backup_parts();
         let mut io = native::NativeCopyIo::new(directory.fs.root_path(), path.as_ref())?;
-        // The private database is gone, but this owned directory keeps the OS
-        // source lock alive through copy, readback and completion publication.
         let _source_guard = directory;
-        copy::copy_package(&mut io, &report, &recovery, &limits)
+        copy::copy_package_observed(&mut io, &report, &recovery, &limits, &mut observe)
     }
 }
 pub use copy::verify_backup;
@@ -64,3 +85,6 @@ pub use restore::{RestoreReport, restore_backup, restore_backup_observed};
 
 #[cfg(test)]
 mod restore_fault_tests;
+
+#[cfg(test)]
+mod model_tests;

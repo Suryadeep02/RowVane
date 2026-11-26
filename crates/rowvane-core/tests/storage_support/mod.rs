@@ -12,7 +12,7 @@ use std::{
 };
 #[derive(Clone, Default)]
 pub struct ModelFs(Rc<RefCell<Disk>>);
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Disk {
     root_live: bool,
     root_durable: bool,
@@ -24,7 +24,9 @@ struct Disk {
     fail_at: Option<usize>,
     write_chunk: Option<usize>,
     free_bytes: Option<u64>,
+    events: Option<(String, Rc<RefCell<ModelEvents>>)>,
 }
+#[derive(Clone)]
 struct Node {
     directory: bool,
     live: Vec<u8>,
@@ -58,6 +60,14 @@ fn missing() -> Error {
     Error::new("MISSING_REFERENCED_FILE", "modeled file is absent")
 }
 impl ModelFs {
+    pub fn fork(&self) -> Self {
+        let mut disk = self.0.borrow().clone();
+        assert!(!disk.locked);
+        disk.events = None;
+        disk.trace.clear();
+        disk.fail_at = None;
+        Self(Rc::new(RefCell::new(disk)))
+    }
     pub fn free_space(&self, bytes: u64) {
         self.0.borrow_mut().free_bytes = Some(bytes);
     }
@@ -104,6 +114,14 @@ impl ModelFs {
         let mut disk = self.0.borrow_mut();
         let index = disk.trace.len();
         disk.trace.push(format!("{phase}:{name}"));
+        if let Some((side, events)) = &disk.events {
+            let mut events = events.borrow_mut();
+            let index = events.trace.len();
+            events.trace.push(format!("{side}:{phase}:{name}"));
+            if events.fail_at == Some(index) {
+                return Err(io());
+            }
+        }
         if disk.fail_at == Some(index) {
             return Err(io());
         }
@@ -443,4 +461,173 @@ impl JournalIo for ModelFile {
             })
             .map_err(|_| io::Error::other("model truncate"))
     }
+}
+
+// Complete-tree persistence helpers for the backup coordinator's test adapter.
+// Same node/file/parent durability rules as the typed engine adapter above.
+#[derive(Default)]
+pub struct ModelEvents {
+    pub trace: Vec<String>,
+    pub fail_at: Option<usize>,
+}
+impl ModelFs {
+    pub fn observe(&self, side: &str, events: Rc<RefCell<ModelEvents>>) {
+        self.0.borrow_mut().events = Some((side.into(), events));
+    }
+    pub fn stop_observing(&self) {
+        self.0.borrow_mut().events = None;
+    }
+    pub fn list_path(
+        &self,
+        path: &str,
+        maximum: usize,
+    ) -> Result<Vec<(String, StorageEntryKind, u64)>> {
+        self.op(&format!("tree-list:{path}"), |d| {
+            if !d.root_live
+                || (!path.is_empty() && !d.visible.get(path).is_some_and(|n| d.nodes[*n].directory))
+            {
+                return Err(missing());
+            }
+            let prefix = if path.is_empty() {
+                String::new()
+            } else {
+                format!("{path}/")
+            };
+            let mut entries = Vec::new();
+            for (p, id) in &d.visible {
+                if let Some(name) = p
+                    .strip_prefix(&prefix)
+                    .filter(|s| !s.is_empty() && !s.contains('/'))
+                {
+                    if entries.len() >= maximum {
+                        return Err(io());
+                    }
+                    let node = &d.nodes[*id];
+                    entries.push((
+                        name.into(),
+                        if node.directory {
+                            StorageEntryKind::Directory
+                        } else {
+                            StorageEntryKind::File
+                        },
+                        node.live.len() as u64,
+                    ));
+                }
+            }
+            Ok(entries)
+        })
+    }
+    pub fn kind_path(&self, path: &str) -> Result<StorageEntryKind> {
+        self.op(&format!("tree-kind:{path}"), |d| {
+            let id = *d.visible.get(path).ok_or_else(missing)?;
+            Ok(if d.nodes[id].directory {
+                StorageEntryKind::Directory
+            } else {
+                StorageEntryKind::File
+            })
+        })
+    }
+    pub fn create_dir_path(&self, path: &str) -> Result<()> {
+        self.op(&format!("tree-mkdir:{path}"), |d| {
+            require_parent(d, path)?;
+            if d.visible.contains_key(path) {
+                return Err(io());
+            }
+            let id = d.nodes.len();
+            d.nodes.push(Node {
+                directory: true,
+                live: vec![],
+                durable: vec![],
+            });
+            d.visible.insert(path.into(), id);
+            Ok(())
+        })
+    }
+    pub fn create_path(&self, path: &str) -> Result<ModelFile> {
+        let node = self.op(&format!("tree-create:{path}"), |d| {
+            require_parent(d, path)?;
+            if d.visible.contains_key(path) {
+                return Err(io());
+            }
+            let id = d.nodes.len();
+            d.nodes.push(Node {
+                directory: false,
+                live: vec![],
+                durable: vec![],
+            });
+            d.visible.insert(path.into(), id);
+            Ok(id)
+        })?;
+        Ok(ModelFile {
+            disk: self.clone(),
+            node,
+            position: 0,
+            name: path.into(),
+        })
+    }
+    pub fn read_path(&self, path: &str) -> Result<ModelReadFile> {
+        let node = self.op(&format!("tree-read-open:{path}"), |d| {
+            require_parent(d, path)?;
+            let id = *d.visible.get(path).ok_or_else(missing)?;
+            if d.nodes[id].directory {
+                return Err(io());
+            }
+            Ok(id)
+        })?;
+        Ok(ModelReadFile(ModelFile {
+            disk: self.clone(),
+            node,
+            position: 0,
+            name: path.into(),
+        }))
+    }
+    pub fn sync_dir_path(&self, path: &str) -> Result<()> {
+        self.op(&format!("tree-dir-sync:{path}"), |d| {
+            if !d.root_live
+                || (!path.is_empty() && !d.visible.get(path).is_some_and(|n| d.nodes[*n].directory))
+            {
+                return Err(missing());
+            }
+            let prefix = if path.is_empty() {
+                String::new()
+            } else {
+                format!("{path}/")
+            };
+            let child = |p: &str| {
+                p.strip_prefix(&prefix)
+                    .is_some_and(|s| !s.is_empty() && !s.contains('/'))
+            };
+            let children = d
+                .visible
+                .iter()
+                .filter(|(p, _)| child(p))
+                .map(|(p, id)| (p.clone(), *id))
+                .collect::<Vec<_>>();
+            d.durable.retain(|p, _| !child(p));
+            d.durable.extend(children);
+            Ok(())
+        })
+    }
+    pub fn rename_path(&self, from: &str, to: &str) -> Result<()> {
+        self.op(&format!("tree-rename:{from}->{to}"), |d| {
+            require_parent(d, to)?;
+            if d.visible.contains_key(to) {
+                return Err(io());
+            }
+            let node = d.visible.remove(from).ok_or_else(missing)?;
+            d.visible.insert(to.into(), node);
+            Ok(())
+        })
+    }
+}
+fn require_parent(d: &Disk, path: &str) -> Result<()> {
+    if !d.root_live {
+        return Err(missing());
+    }
+    if let Some((parent, _)) = path.rsplit_once('/')
+        && !d.visible.get(parent).is_some_and(|n| d.nodes[*n].directory)
+    {
+        return Err(missing());
+    }
+    Ok(())
 }

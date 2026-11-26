@@ -297,8 +297,7 @@ impl<F: StorageFs> RestoreTarget<F> {
     }
 }
 #[cfg(test)]
-#[path = "../../tests/storage_support/mod.rs"]
-mod model;
+use crate::storage_model as model;
 #[cfg(test)]
 mod barrier_tests {
     use super::*;
