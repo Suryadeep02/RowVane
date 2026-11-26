@@ -24,3 +24,6 @@ pub use metadata_validate::validate_metadata_set;
 
 mod inspect;
 pub use inspect::{ColdSource, ColdSourceReport};
+
+mod backup;
+pub use backup::{BackupLimits, BackupReport, verify_backup};

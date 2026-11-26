@@ -173,6 +173,11 @@ pub trait StorageFs {
     fn file_exists(&self, file: StorageFile) -> Result<bool>;
     fn create_lock(&mut self) -> Result<Self::Lock>;
     fn lock_existing(&mut self) -> Result<Self::Lock>;
+    /// Acquire without modifying/synchronizing the lock file. Native adapters
+    /// use a read-only descriptor; legacy custom adapters retain their guard.
+    fn lock_existing_readonly(&mut self) -> Result<Self::Lock> {
+        self.lock_existing()
+    }
     fn create_file(&mut self, file: StorageFile) -> Result<Self::File>;
     fn open_file(&mut self, file: StorageFile) -> Result<Self::File>;
     fn open_readonly(&mut self, file: StorageFile) -> Result<Self::ReadFile>;

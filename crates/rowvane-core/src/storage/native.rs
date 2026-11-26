@@ -112,6 +112,9 @@ impl JournalIo for NativeFile {
     }
 }
 impl NativeFs {
+    pub(super) fn root_path(&self) -> &Path {
+        &self.root
+    }
     pub(crate) fn new(path: impl AsRef<Path>) -> Result<Self> {
         if !cfg!(unix) {
             return Err(Error::new(
@@ -292,6 +295,10 @@ impl StorageFs for NativeFs {
     }
     fn lock_existing(&mut self) -> Result<NativeLock> {
         Self::acquire(self.open_file(StorageFile::Lock)?)
+    }
+    fn lock_existing_readonly(&mut self) -> Result<NativeLock> {
+        let reader = self.open_readonly(StorageFile::Lock)?;
+        Self::acquire(NativeFile { file: reader.file })
     }
     fn create_file(&mut self, file: StorageFile) -> Result<NativeFile> {
         let path = self.file_path(file)?;

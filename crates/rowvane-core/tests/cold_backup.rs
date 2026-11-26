@@ -1,0 +1,333 @@
+mod crash_support;
+#[allow(dead_code)]
+mod oracle_support;
+use crash_support::*;
+use rowvane_core::{limits::Limits, storage::*};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+#[derive(Debug, Eq, PartialEq)]
+enum Image {
+    Directory,
+    File(Vec<u8>),
+    Link(PathBuf),
+}
+fn tree(root: &Path) -> BTreeMap<String, Image> {
+    fn visit(root: &Path, path: &Path, out: &mut BTreeMap<String, Image>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                out.insert(rel, Image::Directory);
+                visit(root, &entry.path(), out);
+            } else if kind.is_symlink() {
+                out.insert(rel, Image::Link(fs::read_link(entry.path()).unwrap()));
+            } else {
+                out.insert(rel, Image::File(fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(root, root, &mut out);
+    out
+}
+fn private_file(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+fn directory(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+fn source(root: &Path) {
+    let mut store = EngineStore::initialize(root, id(INSTANCE), StoreOptions::default()).unwrap();
+    populate(&mut store);
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    success(store.submit(&id(PRODUCER), 2, request()));
+    drop(store);
+}
+#[test]
+fn cold_package_copies_every_regular_file_and_empty_directory_without_shared_inodes() {
+    let temp = Temp::new();
+    let root = temp.0.join("source");
+    source(&root);
+    private_file(&root.join("unknown-note"), b"opaque retained bytes\0\xff");
+    directory(&root.join("a"));
+    directory(&root.join("a/empty"));
+    private_file(&root.join("a/nested"), &vec![b'x'; 100_000]);
+    private_file(&root.join("a-b"), b"sibling order");
+    private_file(
+        &root.join("diagnostics/private-tail"),
+        b"retained diagnostic",
+    );
+    private_file(
+        &root.join("checkpoints/checkpoint-00000000000000000999-00000000000000000000.tmp"),
+        b"partial orphan",
+    );
+    fs::set_permissions(root.join("unknown-note"), fs::Permissions::from_mode(0o400)).unwrap();
+    let before = tree(&root);
+    let source = ColdSource::open(&root, Limits::default()).unwrap();
+    let expected = source.report().clone();
+    let destination = temp.0.join("package");
+    let report = source
+        .backup_to(&destination, BackupLimits::default())
+        .unwrap();
+    assert_eq!(report.commit, NEW_COMMIT);
+    assert_eq!(report.instance_id, id(INSTANCE));
+    assert_eq!(report.logical_sha256, expected.logical_sha256);
+    assert_eq!(report.derived_sha256, expected.derived_sha256);
+    assert_eq!(
+        verify_backup(&destination, Limits::default(), BackupLimits::default()).unwrap(),
+        report
+    );
+    assert_eq!(tree(&root), before);
+    assert_eq!(tree(&destination.join("data")), before);
+    assert!(destination.join("COMPLETE").is_file());
+    assert!(destination.join("INDEX").is_file());
+    let files = before
+        .values()
+        .filter(|x| matches!(x, Image::File(_)))
+        .count() as u64;
+    assert_eq!(report.files, files);
+    assert_eq!(report.directories, before.len() as u64 - files);
+    for (path, item) in &before {
+        if let Image::File(bytes) = item {
+            let copied = destination.join("data").join(path);
+            assert_eq!(fs::metadata(&copied).unwrap().len(), bytes.len() as u64);
+            assert_ne!(
+                (
+                    fs::metadata(root.join(path)).unwrap().dev(),
+                    fs::metadata(root.join(path)).unwrap().ino()
+                ),
+                (
+                    fs::metadata(&copied).unwrap().dev(),
+                    fs::metadata(&copied).unwrap().ino()
+                )
+            );
+        }
+    }
+}
+#[test]
+fn backup_refuses_overlap_preexisting_target_and_unsupported_link_without_changing_source() {
+    for variant in 0..4 {
+        let temp = Temp::new();
+        let root = temp.0.join("source");
+        source(&root);
+        let target = match variant {
+            0 => root.clone(),
+            1 => root.join("nested-package"),
+            _ => temp.0.join("package"),
+        };
+        if variant == 2 {
+            directory(&target);
+            private_file(&target.join("keep"), b"do not overwrite");
+        }
+        if variant == 3 {
+            std::os::unix::fs::symlink(root.join("IDENTITY"), root.join("unexpected-link"))
+                .unwrap();
+        }
+        let before = tree(&root);
+        let cold = ColdSource::open(&root, Limits::default()).unwrap();
+        let error = cold
+            .backup_to(&target, BackupLimits::default())
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            match variant {
+                0 | 1 => "BACKUP_PATH_OVERLAP",
+                2 => "DIRECTORY_NOT_EMPTY",
+                _ => "BACKUP_UNSUPPORTED_ENTRY",
+            }
+        );
+        assert_eq!(tree(&root), before);
+        if variant == 2 {
+            assert_eq!(fs::read(target.join("keep")).unwrap(), b"do not overwrite");
+        } else if variant == 3 {
+            assert!(!target.join("COMPLETE").exists());
+        }
+    }
+}
+#[test]
+fn backup_resource_bounds_refuse_instead_of_omitting_files_or_publishing_completion() {
+    for variant in 0..5 {
+        let temp = Temp::new();
+        let root = temp.0.join("source");
+        source(&root);
+        directory(&root.join("deep"));
+        private_file(&root.join("deep/content"), b"must not omit");
+        let before = tree(&root);
+        let mut limits = BackupLimits::default();
+        match variant {
+            0 => limits.max_entries = 1,
+            1 => limits.max_depth = 1,
+            2 => limits.max_path_bytes = 8,
+            3 => limits.max_total_bytes = 1,
+            _ => limits.max_staged_bytes = 128,
+        };
+        let target = temp.0.join("package");
+        let cold = ColdSource::open(&root, Limits::default()).unwrap();
+        assert_eq!(
+            cold.backup_to(&target, limits).unwrap_err().code,
+            "BACKUP_RESOURCE_LIMIT"
+        );
+        assert!(!target.join("COMPLETE").exists());
+        assert_eq!(tree(&root), before);
+    }
+}
+#[test]
+fn package_verification_refuses_omitted_corrupt_and_extra_data_without_modifying_evidence() {
+    for variant in 0..7 {
+        let temp = Temp::new();
+        let root = temp.0.join("source");
+        source(&root);
+        let package = temp.0.join("package");
+        ColdSource::open(&root, Limits::default())
+            .unwrap()
+            .backup_to(&package, BackupLimits::default())
+            .unwrap();
+        match variant {
+            0 => fs::remove_file(package.join("data/IDENTITY")).unwrap(),
+            1 => {
+                let p = package.join("data").join(StorageFile::Wal(2).relative());
+                let mut b = fs::read(&p).unwrap();
+                *b.last_mut().unwrap() ^= 1;
+                private_file(&p, &b);
+            }
+            2 => private_file(&package.join("data/extra"), b"unindexed"),
+            3 => directory(&package.join("data/empty-extra")),
+            4 => {
+                let p = package.join("INDEX");
+                let mut b = fs::read(&p).unwrap();
+                b.pop();
+                private_file(&p, &b);
+            }
+            5 => {
+                let p = package.join("COMPLETE");
+                let mut b = fs::read(&p).unwrap();
+                b[24] ^= 1;
+                private_file(&p, &b);
+            }
+            _ => private_file(
+                &package.join("unexpected-root-file"),
+                b"not part of the package",
+            ),
+        }
+        let before = tree(&package);
+        assert!(
+            verify_backup(&package, Limits::default(), BackupLimits::default()).is_err(),
+            "variant{variant}"
+        );
+        assert_eq!(tree(&package), before);
+    }
+}
+#[test]
+fn cold_copy_keeps_valid_incomplete_eof_in_both_source_and_package_without_repair() {
+    use rowvane_core::durable::Request;
+    use std::io::Write;
+    let temp = Temp::new();
+    let control = temp.0.join("control");
+    source(&control);
+    let wal = StorageFile::Wal(2).relative();
+    let offset = fs::metadata(control.join(&wal)).unwrap().len() as usize;
+    let mut store = EngineStore::open(&control, StoreOptions::default()).unwrap();
+    success(store.submit(
+        &id(PRODUCER),
+        3,
+        Request {
+            expected_commit: None,
+            operations: vec![],
+        },
+    ));
+    drop(store);
+    let frame = fs::read(control.join(&wal)).unwrap()[offset..].to_vec();
+    let root = temp.0.join("source");
+    source(&root);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(&wal))
+        .unwrap();
+    file.write_all(&frame[..frame.len() - 8]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let before = tree(&root);
+    let cold = ColdSource::open(&root, Limits::default()).unwrap();
+    assert_eq!(cold.report().commit, NEW_COMMIT);
+    assert_eq!(cold.report().incomplete_tail_bytes, frame.len() as u64 - 8);
+    let package = temp.0.join("package");
+    let report = cold.backup_to(&package, BackupLimits::default()).unwrap();
+    assert_eq!(report.commit, NEW_COMMIT);
+    assert_eq!(tree(&root), before);
+    assert_eq!(tree(&package.join("data")), before);
+    assert_eq!(
+        verify_backup(&package, Limits::default(), BackupLimits::default()).unwrap(),
+        report
+    );
+}
+#[test]
+fn special_fifo_entry_is_refused_without_opening_or_dropping_it() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::FileTypeExt},
+    };
+    let temp = Temp::new();
+    let root = temp.0.join("source");
+    source(&root);
+    let before = tree(&root);
+    let fifo = root.join("fifo");
+    let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: CString owns a valid NUL-terminated path for this call; mode is
+    // owner-only and the selected leaf is inside this test's new directory.
+    assert_eq!(
+        unsafe { libc::mkfifo(path.as_ptr(), 0o600) },
+        0,
+        "owned FIFO: {}",
+        std::io::Error::last_os_error()
+    );
+    let package = temp.0.join("package");
+    assert_eq!(
+        ColdSource::open(&root, Limits::default())
+            .unwrap()
+            .backup_to(&package, BackupLimits::default())
+            .unwrap_err()
+            .code,
+        "BACKUP_UNSUPPORTED_ENTRY"
+    );
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    assert!(!package.join("COMPLETE").exists());
+    fs::remove_file(fifo).unwrap();
+    assert_eq!(tree(&root), before);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn actual_non_utf8_file_is_explicitly_refused_on_linux_and_preserved() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let temp = Temp::new();
+    let root = temp.0.join("source");
+    source(&root);
+    let opaque = root.join(OsString::from_vec(vec![0xff, 0xfe]));
+    private_file(&opaque, b"opaque-name evidence");
+    let package = temp.0.join("package");
+    assert_eq!(
+        ColdSource::open(&root, Limits::default())
+            .unwrap()
+            .backup_to(&package, BackupLimits::default())
+            .unwrap_err()
+            .code,
+        "BACKUP_UNSUPPORTED_ENTRY"
+    );
+    assert_eq!(fs::read(opaque).unwrap(), b"opaque-name evidence");
+    assert!(!package.join("COMPLETE").exists());
+}

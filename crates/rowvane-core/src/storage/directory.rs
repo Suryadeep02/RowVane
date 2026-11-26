@@ -139,7 +139,13 @@ impl<F: StorageFs> OwnedDirectory<F> {
     pub fn open_with(fs: F) -> Result<Self> {
         Self::open_with_budget(fs, u64::MAX)
     }
-    pub(crate) fn open_with_budget(mut fs: F, max_staged_bytes: u64) -> Result<Self> {
+    pub(crate) fn open_with_budget(fs: F, max_staged_bytes: u64) -> Result<Self> {
+        Self::open_mode(fs, max_staged_bytes, false)
+    }
+    pub(crate) fn open_readonly_with_budget(fs: F, max_staged_bytes: u64) -> Result<Self> {
+        Self::open_mode(fs, max_staged_bytes, true)
+    }
+    fn open_mode(mut fs: F, max_staged_bytes: u64, readonly: bool) -> Result<Self> {
         if !fs.directory_exists(StorageDir::Root)? {
             return Err(Error::new(
                 "INCOMPLETE_INITIALIZATION",
@@ -156,7 +162,11 @@ impl<F: StorageFs> OwnedDirectory<F> {
                 "the required process lock file is absent",
             ));
         }
-        let lock = fs.lock_existing()?;
+        let lock = if readonly {
+            fs.lock_existing_readonly()?
+        } else {
+            fs.lock_existing()?
+        };
         if !fs.file_exists(StorageFile::Manifest)? {
             return Err(Error::new(
                 "INCOMPLETE_INITIALIZATION",

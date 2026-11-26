@@ -1,0 +1,60 @@
+use super::*;
+use crate::{Error, Result, durable::Id};
+use std::path::Path;
+#[derive(Clone, Debug)]
+pub struct BackupLimits {
+    pub max_entries: usize,
+    pub max_depth: usize,
+    pub max_path_bytes: usize,
+    pub max_total_bytes: u64,
+    pub max_staged_bytes: u64,
+}
+impl Default for BackupLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 100_000,
+            max_depth: 32,
+            max_path_bytes: 4096,
+            max_total_bytes: 1u64 << 40,
+            max_staged_bytes: 256 * 1_048_576,
+        }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BackupReport {
+    pub instance_id: Id,
+    pub commit: u64,
+    pub files: u64,
+    pub directories: u64,
+    pub bytes: u64,
+    pub logical_sha256: String,
+    pub derived_sha256: String,
+    pub index_sha256: String,
+}
+impl ColdSource<NativeFs> {
+    pub fn backup_to(self, path: impl AsRef<Path>, limits: BackupLimits) -> Result<BackupReport> {
+        let (directory, report, recovery) = self.into_backup_parts();
+        let mut io = native::NativeCopyIo::new(directory.fs.root_path(), path.as_ref())?;
+        // The private database is gone, but this owned directory keeps the OS
+        // source lock alive through copy, readback and completion publication.
+        let _source_guard = directory;
+        copy::copy_package(&mut io, &report, &recovery, &limits)
+    }
+}
+pub use copy::verify_backup;
+
+mod format;
+mod path;
+
+fn resource() -> Error {
+    Error::new(
+        "BACKUP_RESOURCE_LIMIT",
+        "backup tree, record or workspace exceeds configured bounds",
+    )
+}
+
+mod copy;
+mod native;
+
+#[cfg(test)]
+mod fault_tests;

@@ -27,6 +27,7 @@ pub struct ColdSource<F: StorageFs = NativeFs> {
     directory: OwnedDirectory<F>,
     state: DurableState,
     report: ColdSourceReport,
+    limits: Limits,
 }
 fn io_error() -> Error {
     Error::new(
@@ -35,13 +36,18 @@ fn io_error() -> Error {
     )
 }
 impl ColdSource<NativeFs> {
+    pub(super) fn into_backup_parts(self) -> (OwnedDirectory<NativeFs>, ColdSourceReport, Limits) {
+        drop(self.state);
+        (self.directory, self.report, self.limits)
+    }
+
     pub fn open(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
         Self::open_with_fs(NativeFs::new(path)?, limits)
     }
 }
 impl<F: StorageFs> ColdSource<F> {
     pub fn open_with_fs(fs: F, limits: Limits) -> Result<Self> {
-        let mut directory = OwnedDirectory::open_with_budget(fs, limits.max_staged_bytes)?;
+        let mut directory = OwnedDirectory::open_readonly_with_budget(fs, limits.max_staged_bytes)?;
         let InspectedHistory {
             state,
             checkpoint_summary,
@@ -77,6 +83,7 @@ impl<F: StorageFs> ColdSource<F> {
             directory,
             state,
             report,
+            limits,
         })
     }
     pub fn report(&self) -> &ColdSourceReport {

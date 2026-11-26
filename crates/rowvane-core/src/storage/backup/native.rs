@@ -1,0 +1,275 @@
+use super::*;
+use super::{
+    copy::{CopyIo, Side, TreeEntry},
+    path::BackupPath,
+};
+use crate::{journal::JournalIo, limits::Limits};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+fn io_error() -> Error {
+    Error::new(
+        "BACKUP_IO",
+        "local backup filesystem operation failed; preserve partial evidence",
+    )
+}
+fn unsupported() -> Error {
+    Error::new(
+        "BACKUP_UNSUPPORTED_ENTRY",
+        "backup refuses symbolic links, special files and nonUTF8 entries",
+    )
+}
+fn info(path: &Path) -> Result<fs::Metadata> {
+    let m = fs::symlink_metadata(path).map_err(|_| io_error())?;
+    if m.file_type().is_symlink() || (!m.is_dir() && !m.is_file()) {
+        return Err(unsupported());
+    }
+    if m.permissions().mode() & 0o077 != 0 {
+        return Err(Error::new(
+            "INSECURE_PERMISSIONS",
+            "backup paths must be accessible only to their owner",
+        ));
+    }
+    Ok(m)
+}
+pub(super) struct NativeCopyIo {
+    source: PathBuf,
+    target: PathBuf,
+    guard: Option<ColdSource<NativeFs>>,
+}
+impl NativeCopyIo {
+    pub fn new(source: &Path, target: &Path) -> Result<Self> {
+        let source = source.canonicalize().map_err(|_| io_error())?;
+        let target = NativeFs::new(target)?.root_path().to_path_buf();
+        if source.starts_with(&target) || target.starts_with(&source) {
+            return Err(Error::new(
+                "BACKUP_PATH_OVERLAP",
+                "backup source and package paths must be disjoint",
+            ));
+        }
+        Ok(Self {
+            source,
+            target,
+            guard: None,
+        })
+    }
+    pub fn for_package(target: &Path) -> Result<Self> {
+        let target = NativeFs::new(target)?.root_path().to_path_buf();
+        Ok(Self {
+            source: target.join("data"),
+            target,
+            guard: None,
+        })
+    }
+    fn root(&self, side: Side) -> Result<PathBuf> {
+        let p = match side {
+            Side::Source => self.source.clone(),
+            Side::Data => {
+                let m = info(&self.target)?;
+                if !m.is_dir() {
+                    return Err(unsupported());
+                }
+                self.target.join("data")
+            }
+            Side::Package => self.target.clone(),
+        };
+        if !info(&p)?.is_dir() {
+            return Err(unsupported());
+        }
+        Ok(p)
+    }
+    fn path(&self, side: Side, path: Option<&BackupPath>, missing_leaf: bool) -> Result<PathBuf> {
+        let mut p = self.root(side)?;
+        if let Some(path) = path {
+            let mut components = path.as_str().split('/').peekable();
+            while let Some(c) = components.next() {
+                p.push(c);
+                match fs::symlink_metadata(&p) {
+                    Ok(_) => {
+                        let m = info(&p)?;
+                        if components.peek().is_some() && !m.is_dir() {
+                            return Err(unsupported());
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            && missing_leaf
+                            && components.peek().is_none() => {}
+                    Err(_) => return Err(io_error()),
+                }
+            }
+        }
+        Ok(p)
+    }
+}
+pub(super) struct BackupRead(File);
+impl Read for BackupRead {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.0.read(b)
+    }
+}
+pub(super) struct BackupFile(File);
+impl Read for BackupFile {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.0.read(b)
+    }
+}
+impl Write for BackupFile {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+impl Seek for BackupFile {
+    fn seek(&mut self, s: SeekFrom) -> io::Result<u64> {
+        self.0.seek(s)
+    }
+}
+impl JournalIo for BackupFile {
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+    fn set_len(&mut self, n: u64) -> io::Result<()> {
+        self.0.set_len(n)
+    }
+}
+impl CopyIo for NativeCopyIo {
+    type Reader = BackupRead;
+    type File = BackupFile;
+    fn prepare_target(&mut self) -> Result<()> {
+        let mut target = NativeFs::new(&self.target)?;
+        if !target.root_empty()? {
+            return Err(Error::new(
+                "DIRECTORY_NOT_EMPTY",
+                "backup destination must be absent or empty",
+            ));
+        }
+        target.prepare_root()?;
+        target.sync_parent()?;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(self.target.join("data"))
+            .map_err(|_| io_error())
+    }
+    fn list(
+        &mut self,
+        side: Side,
+        path: Option<&BackupPath>,
+        max_entries: usize,
+        max_bytes: u64,
+    ) -> Result<Vec<TreeEntry>> {
+        let dir = self.path(side, path, false)?;
+        if !info(&dir)?.is_dir() {
+            return Err(unsupported());
+        }
+        let mut out = Vec::new();
+        let mut bytes = 256u64;
+        for e in fs::read_dir(dir).map_err(|_| io_error())? {
+            let e = e.map_err(|_| io_error())?;
+            let name = e.file_name();
+            if name.to_str().is_none() {
+                return Err(unsupported());
+            }
+            let m = info(&e.path())?;
+            let extra = (name.capacity() + 4 * std::mem::size_of::<TreeEntry>()) as u64;
+            bytes = bytes.saturating_add(extra);
+            if out.len() >= max_entries || bytes > max_bytes {
+                return Err(resource());
+            }
+            out.try_reserve(1).map_err(|_| resource())?;
+            out.push(TreeEntry {
+                name,
+                kind: if m.is_dir() {
+                    StorageEntryKind::Directory
+                } else {
+                    StorageEntryKind::File
+                },
+                bytes: if m.is_file() { m.len() } else { 0 },
+            });
+        }
+        Ok(out)
+    }
+    fn kind(&mut self, side: Side, path: &BackupPath) -> Result<StorageEntryKind> {
+        let m = info(&self.path(side, Some(path), false)?)?;
+        Ok(if m.is_dir() {
+            StorageEntryKind::Directory
+        } else {
+            StorageEntryKind::File
+        })
+    }
+    fn read(&mut self, side: Side, path: &BackupPath) -> Result<Self::Reader> {
+        let path = self.path(side, Some(path), false)?;
+        if !info(&path)?.is_file() {
+            return Err(unsupported());
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| io_error())?;
+        if !file.metadata().map_err(|_| io_error())?.is_file() {
+            return Err(unsupported());
+        }
+        Ok(BackupRead(file))
+    }
+    fn create_dir(&mut self, path: &BackupPath) -> Result<()> {
+        let path = self.path(Side::Data, Some(path), true)?;
+        let mut b = fs::DirBuilder::new();
+        b.mode(0o700);
+        b.create(path).map_err(|_| io_error())
+    }
+    fn create_file(&mut self, side: Side, path: &BackupPath) -> Result<Self::File> {
+        if side == Side::Source {
+            return Err(unsupported());
+        }
+        let path = self.path(side, Some(path), true)?;
+        let file = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| io_error())?;
+        Ok(BackupFile(file))
+    }
+    fn sync_dir(&mut self, side: Side, path: Option<&BackupPath>) -> Result<()> {
+        if side == Side::Source {
+            return Err(unsupported());
+        }
+        let p = self.path(side, path, false)?;
+        if !info(&p)?.is_dir() {
+            return Err(unsupported());
+        }
+        File::open(p)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| io_error())
+    }
+    fn rename_completion(&mut self) -> Result<()> {
+        let a = BackupPath::new("COMPLETE.tmp", &BackupLimits::default())?;
+        let b = BackupPath::new("COMPLETE", &BackupLimits::default())?;
+        let a = self.path(Side::Package, Some(&a), false)?;
+        let b = self.path(Side::Package, Some(&b), true)?;
+        if b.try_exists().map_err(|_| io_error())? {
+            return Err(io_error());
+        }
+        fs::rename(a, b).map_err(|_| io_error())
+    }
+    fn sync_parent(&mut self) -> Result<()> {
+        File::open(self.target.parent().ok_or_else(io_error)?)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| io_error())
+    }
+    fn inspect_data(&mut self, limits: &Limits) -> Result<ColdSourceReport> {
+        if self.guard.is_none() {
+            self.guard = Some(ColdSource::open(self.root(Side::Data)?, limits.clone())?);
+        }
+        Ok(self.guard.as_ref().expect("inspected").report().clone())
+    }
+}

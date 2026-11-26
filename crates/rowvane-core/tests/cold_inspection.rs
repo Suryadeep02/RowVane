@@ -295,6 +295,7 @@ fn native_cold_source_refuses_owned_live_process_then_reads_all_immutable_0400_f
     );
     assert!(!child.kill_and_wait().success());
     let roles = [
+        StorageFile::Lock,
         StorageFile::Identity,
         StorageFile::Manifest,
         StorageFile::Checkpoint(OLD_COMMIT),
