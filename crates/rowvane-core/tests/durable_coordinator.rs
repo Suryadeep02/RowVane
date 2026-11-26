@@ -202,6 +202,41 @@ fn impossible_zero_payload_crc_in_partial_header_refuses_open_without_truncation
 }
 
 #[test]
+fn zero_length_typed_payload_is_impossible_even_before_the_header_finishes() {
+    use rowvane_core::journal::{Frame, RecordKind, encode_frame};
+    for cut in [24, 65, 71, 72] {
+        let disk = ModelFs::new();
+        drop(ready(disk.clone()));
+        let bytes = encode_frame(
+            &Frame {
+                kind: RecordKind::DataBatch,
+                instance: [
+                    0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x84, 0x44, 0x44, 0x44, 0x44,
+                    0x44, 0x44, 0x44,
+                ],
+                generation: 1,
+                commit: 4,
+                previous_commit: 3,
+                payload: Vec::new(),
+            },
+            0,
+        )
+        .unwrap();
+        let mut wal = disk.clone().open_file(StorageFile::Wal(1)).unwrap();
+        wal.seek(SeekFrom::End(0)).unwrap();
+        wal.write_all(&bytes[..cut]).unwrap();
+        wal.sync_all().unwrap();
+        drop(wal);
+        let before = disk.files();
+        assert!(
+            EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).is_err(),
+            "impossible typed header repaired at {cut}"
+        );
+        assert_eq!(disk.files(), before);
+    }
+}
+
+#[test]
 fn complete_invalid_payload_with_incomplete_footer_is_refused_and_preserved() {
     use rowvane_core::journal::{Frame, RecordKind, encode_frame};
     for (payload, code) in [

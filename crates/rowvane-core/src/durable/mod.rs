@@ -4,6 +4,9 @@ mod memory;
 mod payload;
 mod producer;
 mod replay;
+mod snapshot;
+mod snapshot_restore;
+pub(crate) use snapshot_restore::SnapshotBuilder;
 mod state;
 mod submit;
 mod validate;
@@ -12,5 +15,6 @@ pub use codec::{decode_transition, encode_transition, request_bytes, request_sha
 pub(crate) use codec::{decode_transition_limited, encode_transition_limited};
 pub use payload::*;
 pub use producer::ProducerStatus;
+pub use snapshot::{ProducerSnapshot, SnapshotTable, StateSnapshot};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use wire::{DecimalU64, Id};

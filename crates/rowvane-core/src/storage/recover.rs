@@ -122,6 +122,15 @@ fn validate_tail_payload(
     context: FrameContext,
     max_staged: u64,
 ) -> Result<()> {
+    // Every durable transition is a nonempty versioned JSON object. Once the
+    // complete declared length is zero, no missing header/footer suffix can
+    // turn this prefix into a legitimate append, even if its empty CRC is zero.
+    if tail.len() >= 24 && tail[16..24] == [0; 8] {
+        return Err(Error::new(
+            "INVALID_DURABLE_PAYLOAD",
+            "journal prefix declares an impossible empty durable transition",
+        ));
+    }
     if tail.len() < 72 {
         return Ok(());
     }

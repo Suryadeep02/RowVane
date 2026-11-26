@@ -1,5 +1,7 @@
 mod catalog;
 mod memory;
+mod restore;
+pub(crate) use restore::RestoreDatabase;
 mod transaction;
 mod view;
 use crate::{

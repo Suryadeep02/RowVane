@@ -1,0 +1,347 @@
+use super::{
+    producer::{Latest, Producer},
+    snapshot::{checkpoint_error, incompatible},
+    *,
+};
+use crate::{Error, Result, Row, Value, canonical, database::RestoreDatabase, limits::Limits};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+pub(crate) struct SnapshotBuilder {
+    cut: u64,
+    limits: Limits,
+    database: RestoreDatabase,
+    catalog: BTreeMap<Id, Arc<Transition>>,
+    producers: BTreeMap<Id, Arc<Producer>>,
+    commits: BTreeSet<u64>,
+    table_sections: BTreeSet<Id>,
+    last_producer: Option<Id>,
+    last_row: Option<(Id, Value)>,
+    phase: u8,
+    reserved_input: u64,
+}
+impl SnapshotBuilder {
+    fn validate_latest_request(&self, request: &Request, receipt: &StableReceipt) -> Result<()> {
+        use crate::database::Mutation;
+        if request
+            .expected_commit
+            .is_some_and(|expected| expected.get().checked_add(1) != Some(receipt.commit.get()))
+        {
+            return Err(Self::corrupt());
+        }
+        for operation in &request.operations {
+            let table_id = match operation {
+                Mutation::Insert { table_id, .. }
+                | Mutation::Upsert { table_id, .. }
+                | Mutation::Delete { table_id, .. } => {
+                    Id::new(table_id).map_err(checkpoint_error)?
+                }
+            };
+            let Some(Transition::Catalog(payload)) = self.catalog.get(&table_id).map(Arc::as_ref)
+            else {
+                return Err(Self::corrupt());
+            };
+            let CatalogDefinition::Table(table) = &payload.definition else {
+                return Err(Self::corrupt());
+            };
+            if payload.receipt.commit.get() >= receipt.commit.get() {
+                return Err(Self::corrupt());
+            }
+            match operation {
+                Mutation::Insert { row, .. } | Mutation::Upsert { row, .. } => {
+                    if row.len() != table.columns.len() {
+                        return Err(Self::corrupt());
+                    }
+                    for (value, column) in row.iter().zip(&table.columns) {
+                        value.validate().map_err(checkpoint_error)?;
+                        if value.data_type() != column.data_type
+                            || (!column.nullable && value.is_null())
+                        {
+                            return Err(Self::corrupt());
+                        }
+                    }
+                }
+                Mutation::Delete { key, .. } => {
+                    key.validate().map_err(checkpoint_error)?;
+                    let primary = table
+                        .columns
+                        .iter()
+                        .find(|column| column.column_id == table.primary_key_column_id)
+                        .ok_or_else(Self::corrupt)?;
+                    if key.is_null() || key.data_type() != primary.data_type {
+                        return Err(Self::corrupt());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn new(cut: u64, limits: Limits) -> Result<Self> {
+        let database = RestoreDatabase::new(limits.clone()).map_err(checkpoint_error)?;
+        let builder = Self {
+            cut,
+            limits,
+            database,
+            catalog: BTreeMap::new(),
+            producers: BTreeMap::new(),
+            commits: BTreeSet::new(),
+            table_sections: BTreeSet::new(),
+            last_producer: None,
+            last_row: None,
+            phase: 0,
+            reserved_input: 0,
+        };
+        builder.check_memory()?;
+        Ok(builder)
+    }
+    fn corrupt() -> Error {
+        Error::new(
+            "CORRUPT_CHECKPOINT",
+            "checkpoint ordering, identity or logical counters are inconsistent",
+        )
+    }
+    fn metadata_bytes(&self) -> u64 {
+        memory::metadata_bytes(&self.catalog, &self.producers)
+    }
+    fn workspace_bytes(&self) -> u64 {
+        ((self.commits.len() + self.table_sections.len()) * 160 + std::mem::size_of::<Self>() + 256)
+            as u64
+            + self
+                .last_row
+                .as_ref()
+                .map_or(0, |(_, key)| crate::memory::value(key).saturating_add(36))
+    }
+    pub(crate) fn reserve_input(&mut self, bytes: u64) -> Result<()> {
+        if bytes > self.limits.max_staged_bytes {
+            return Err(incompatible());
+        }
+        self.reserved_input = bytes;
+        Ok(())
+    }
+    fn working(&self, extra: u64) -> Result<Limits> {
+        let reserved = self
+            .reserved_input
+            .saturating_add(self.metadata_bytes())
+            .saturating_add(self.workspace_bytes())
+            .saturating_add(extra);
+        if reserved > self.limits.max_staged_bytes {
+            return Err(incompatible());
+        }
+        let mut limits = self.limits.recovery();
+        limits.max_staged_bytes -= reserved;
+        Ok(limits)
+    }
+    fn check_memory(&self) -> Result<()> {
+        if self
+            .database
+            .estimated_bytes()
+            .saturating_add(self.metadata_bytes())
+            > self.limits.max_state_bytes
+        {
+            Err(incompatible())
+        } else {
+            Ok(())
+        }
+    }
+    fn receipt(&mut self, commit: u64) -> Result<()> {
+        if commit == 0 || commit > self.cut || !self.commits.insert(commit) {
+            return Err(Self::corrupt());
+        }
+        Ok(())
+    }
+    pub(crate) fn catalog(&mut self, record: Transition) -> Result<()> {
+        if self.phase != 0 {
+            return Err(Self::corrupt());
+        }
+        let limits = self.working(memory::transition(&record).saturating_mul(2))?;
+        canonical::metrics::serialized(
+            &record,
+            crate::journal::MAX_FRAME_BYTES - 96,
+            limits.max_staged_bytes,
+        )
+        .map_err(checkpoint_error)?;
+        record.validate().map_err(checkpoint_error)?;
+        let Transition::Catalog(payload) = &record else {
+            return Err(Self::corrupt());
+        };
+        if self.catalog.contains_key(&payload.catalog_id) {
+            return Err(Self::corrupt());
+        }
+        self.receipt(payload.receipt.commit.get())?;
+        self.database
+            .catalog(payload, &limits)
+            .map_err(checkpoint_error)?;
+        self.catalog
+            .insert(payload.catalog_id.clone(), Arc::new(record));
+        self.check_memory()
+    }
+    pub(crate) fn producer(&mut self, snapshot: ProducerSnapshot) -> Result<()> {
+        if self.phase > 1
+            || self
+                .last_producer
+                .as_ref()
+                .is_some_and(|last| last >= &snapshot.producer_id)
+        {
+            return Err(Self::corrupt());
+        }
+        self.phase = 1;
+        if snapshot.producer_id != snapshot.registration.producer_id {
+            return Err(Self::corrupt());
+        }
+        let length = snapshot.latest_request_json.as_ref().map_or(0, String::len) as u64;
+        let limits = self.working(length.saturating_mul(3).saturating_add(2048))?;
+        let registration = Transition::ProducerRegistration(snapshot.registration);
+        registration.validate().map_err(checkpoint_error)?;
+        self.receipt(registration.commit())?;
+        let high_water = snapshot.high_water_sequence.get();
+        let latest = match (
+            high_water,
+            snapshot.latest_request_json,
+            snapshot.latest_request_sha256,
+            snapshot.latest_receipt,
+        ) {
+            (0, None, None, None) => None,
+            (sequence, Some(json), Some(sha256), Some(receipt)) if sequence > 0 => {
+                if registration
+                    .commit()
+                    .checked_add(sequence)
+                    .is_none_or(|minimum| receipt.commit.get() < minimum)
+                    || receipt.commit.get() > self.cut
+                {
+                    return Err(Self::corrupt());
+                }
+                canonical::metrics::input(json.as_bytes(), limits.max_staged_bytes)
+                    .map_err(checkpoint_error)?;
+                let value = canonical::parse_journal(&json).map_err(checkpoint_error)?;
+                let request: Request =
+                    serde_json::from_value(value).map_err(|_| Self::corrupt())?;
+                if request_bytes(&request).map_err(checkpoint_error)? != json.as_bytes()
+                    || request_sha256(&request).map_err(checkpoint_error)? != sha256
+                    || receipt.operation_count.get() != request.operations.len() as u64
+                    || receipt.changed_key_count.get() > receipt.operation_count.get()
+                {
+                    return Err(Self::corrupt());
+                }
+                self.validate_latest_request(&request, &receipt)?;
+                self.receipt(receipt.commit.get())?;
+                Some(Latest {
+                    bytes: Arc::from(json.into_bytes()),
+                    sha256,
+                    receipt,
+                })
+            }
+            _ => return Err(Self::corrupt()),
+        };
+        let id = snapshot.producer_id;
+        self.last_producer = Some(id.clone());
+        self.producers.insert(
+            id,
+            Arc::new(Producer {
+                registration: Arc::new(registration),
+                high_water,
+                latest,
+            }),
+        );
+        self.check_memory()
+    }
+    pub(crate) fn table(&mut self, id: &Id) -> Result<()> {
+        self.phase = 2;
+        if !matches!(
+            self.catalog.get(id).map(Arc::as_ref),
+            Some(Transition::Catalog(CatalogPayload {
+                definition: CatalogDefinition::Table(_),
+                ..
+            }))
+        ) || !self.table_sections.insert(id.clone())
+        {
+            return Err(Self::corrupt());
+        }
+        Ok(())
+    }
+    pub(crate) fn row(&mut self, table_id: Id, row: Row) -> Result<()> {
+        // Stage A has no table-seeding DDL or producer retirement: without an
+        // accepted data sequence no base row can exist. Refuse before copies.
+        if self
+            .producers
+            .values()
+            .all(|producer| producer.high_water == 0)
+        {
+            return Err(Self::corrupt());
+        }
+        if self.phase != 2 || !self.table_sections.contains(&table_id) {
+            return Err(Self::corrupt());
+        }
+        let Some(Transition::Catalog(CatalogPayload {
+            definition: CatalogDefinition::Table(table),
+            ..
+        })) = self.catalog.get(&table_id).map(Arc::as_ref)
+        else {
+            return Err(Self::corrupt());
+        };
+        let primary = table
+            .columns
+            .iter()
+            .position(|column| column.column_id == table.primary_key_column_id)
+            .ok_or_else(Self::corrupt)?;
+        let key = row.get(primary).ok_or_else(Self::corrupt)?;
+        if self.last_row.as_ref().is_some_and(|(last_id, last_key)| {
+            last_id > &table_id || (last_id == &table_id && last_key >= key)
+        }) {
+            return Err(Self::corrupt());
+        }
+        let limits = self.working(
+            crate::memory::row(&row)
+                .saturating_add(crate::memory::value(key))
+                .saturating_add(256),
+        )?;
+        let next = (table_id.clone(), key.clone());
+        self.database
+            .row(&table_id, row, &limits)
+            .map_err(checkpoint_error)?;
+        self.last_row = Some(next);
+        self.check_memory()
+    }
+    pub(crate) fn finish(self) -> Result<DurableState> {
+        if self.last_row.is_some()
+            && self
+                .producers
+                .values()
+                .all(|producer| producer.high_water == 0)
+        {
+            return Err(Self::corrupt());
+        }
+        let table_count = self
+            .catalog
+            .values()
+            .filter(|record| {
+                matches!(
+                    record.as_ref(),
+                    Transition::Catalog(CatalogPayload {
+                        definition: CatalogDefinition::Table(_),
+                        ..
+                    })
+                )
+            })
+            .count();
+        if self.table_sections.len() != table_count {
+            return Err(Self::corrupt());
+        }
+        let mut count = (self.catalog.len() + self.producers.len()) as u64;
+        for producer in self.producers.values() {
+            count = count
+                .checked_add(producer.high_water)
+                .ok_or_else(Self::corrupt)?;
+        }
+        if count != self.cut {
+            return Err(Self::corrupt());
+        }
+        self.check_memory()?;
+        Ok(DurableState::reconstructed(
+            self.database.finish(self.cut),
+            self.limits,
+            self.catalog,
+            self.producers,
+        ))
+    }
+}

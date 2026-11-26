@@ -86,6 +86,20 @@ pub struct DurableState {
     root: Arc<()>,
 }
 impl DurableState {
+    pub(super) fn reconstructed(
+        database: Database,
+        limits: Limits,
+        catalog: BTreeMap<Id, Arc<Transition>>,
+        producers: BTreeMap<Id, Arc<Producer>>,
+    ) -> Self {
+        Self {
+            database,
+            limits,
+            catalog,
+            producers,
+            root: Arc::new(()),
+        }
+    }
     pub fn new(limits: Limits) -> Self {
         Self {
             database: Database::new(limits.clone()),
