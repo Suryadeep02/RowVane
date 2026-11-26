@@ -1,5 +1,8 @@
 use super::{digest::*, format::*, *};
-use crate::{Error, Result, durable::DurableState};
+use crate::{
+    Error, Result,
+    durable::{CheckpointSource, DurableState, PreparedTransition},
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
@@ -39,6 +42,14 @@ pub fn write_checkpoint<W: Write>(
     writer: &mut W,
     instance: &Id,
     state: &DurableState,
+    budget: CheckpointBudget,
+) -> Result<CheckpointSummary> {
+    write_source(writer, instance, state.checkpoint_source(), budget)
+}
+fn write_source<W: Write>(
+    writer: &mut W,
+    instance: &Id,
+    state: CheckpointSource<'_>,
     budget: CheckpointBudget,
 ) -> Result<CheckpointSummary> {
     let tables = state.checkpoint_tables().count();
@@ -144,4 +155,16 @@ pub fn measure_checkpoint(
     budget: CheckpointBudget,
 ) -> Result<CheckpointSummary> {
     write_checkpoint(&mut io::sink(), instance, state, budget)
+}
+pub(crate) fn measure_candidate(
+    instance: &Id,
+    candidate: &PreparedTransition,
+    budget: CheckpointBudget,
+) -> Result<CheckpointSummary> {
+    write_source(
+        &mut io::sink(),
+        instance,
+        candidate.checkpoint_source(),
+        budget,
+    )
 }

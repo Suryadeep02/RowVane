@@ -7,6 +7,12 @@ pub struct DirectoryAuthority {
     pub wal_header: MetadataRecord,
 }
 impl DirectoryAuthority {
+    pub fn previous(&self) -> Option<&GenerationReference> {
+        match &self.manifest {
+            MetadataRecord::ManifestV2(p) => p.previous.as_ref(),
+            _ => None,
+        }
+    }
     pub fn current(&self) -> GenerationReference {
         match &self.manifest {
             MetadataRecord::Manifest(p) => GenerationReference {

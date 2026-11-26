@@ -7,6 +7,7 @@ use crate::{
     durable::{DecimalU64, Id},
 };
 pub use decode::read_checkpoint;
+pub(crate) use encode::measure_candidate;
 pub use encode::{measure_checkpoint, write_checkpoint};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug)]

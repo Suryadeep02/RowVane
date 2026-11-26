@@ -506,11 +506,12 @@ fn wal_ceiling_and_advisory_free_space_refuse_before_append_and_allow_later_prog
     );
     drop(store);
     disk.crash();
-    let length = disk.files()["wal/wal-00000000000000000001.log"].len() as u64;
     let mut store = EngineStore::open_with_fs(
         disk.clone(),
         StoreOptions {
-            max_wal_bytes: length,
+            // A7 can rotate a full WAL. This ceiling cannot fit even an empty
+            // generation plus the frame and must still refuse without I/O.
+            max_wal_bytes: 1,
             ..StoreOptions::default()
         },
     )

@@ -492,10 +492,6 @@ fn terminal_tail_and_exhausted_checkpoint_reopen_serve_reads_and_saved_retry_wit
     use rowvane_core::{checkpoint::*, journal::JournalIo, limits::Limits};
     let disk = ModelFs::new();
     drop(OwnedDirectory::initialize_with(disk.clone(), id(INSTANCE)).unwrap());
-    let initial = InitialMetadata::new(id(INSTANCE)).unwrap();
-    let MetadataRecord::Manifest(legacy) = initial.manifest else {
-        unreachable!()
-    };
     let mut snapshot = checkpoint_support::fixture().snapshot_state().unwrap();
     snapshot.commit = DecimalU64::new(u64::MAX - 1);
     snapshot.producers[0].high_water_sequence = DecimalU64::new(u64::MAX - 4);
@@ -545,10 +541,7 @@ fn terminal_tail_and_exhausted_checkpoint_reopen_serve_reads_and_saved_retry_wit
             first_commit: DecimalU64::new(u64::MAX),
             header_sha256: format!("{:x}", Sha256::digest(&wal_bytes)),
         },
-        previous: Some(GenerationReference {
-            checkpoint: legacy.checkpoint,
-            wal: legacy.wal,
-        }),
+        previous: None,
         exhausted: false,
     });
     let temp = StorageFile::ManifestAttempt {

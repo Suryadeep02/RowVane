@@ -37,9 +37,16 @@ pub enum CheckpointPoint {
     ManifestReplaced,
     RootSynchronized,
     WriterSwitched,
+    RetirementVerified,
+    RetiredCheckpoint,
+    RetiredWal,
+    RetirementSynchronized,
 }
 impl<F: StorageFs> EngineStore<F> {
     pub fn checkpoint(&mut self) -> CheckpointOutcome {
+        self.checkpoint_reserved(0)
+    }
+    pub(super) fn checkpoint_reserved(&mut self, reserved: u64) -> CheckpointOutcome {
         let started = Instant::now();
         if self.faulted {
             return CheckpointOutcome::Rejected(Error::new(
@@ -49,7 +56,12 @@ impl<F: StorageFs> EngineStore<F> {
         }
         let current = self.directory.metadata.current();
         let budget = CheckpointBudget {
-            max_staged_bytes: self.options.limits.max_staged_bytes.saturating_sub(8192),
+            max_staged_bytes: self
+                .options
+                .limits
+                .max_staged_bytes
+                .saturating_sub(reserved)
+                .saturating_sub(8192),
         };
         let summary = match self
             .checkpoint_summary
@@ -73,12 +85,44 @@ impl<F: StorageFs> EngineStore<F> {
         }
         self.faulted = true;
         self.checkpoint_observe(CheckpointPoint::Frozen);
+        let reserve = summary
+            .bytes
+            .saturating_add(self.options.max_payload_bytes as u64)
+            .saturating_add(96)
+            .max(self.options.minimum_free_bytes);
+        match self.directory.fs.available_space() {
+            Err(error) => return CheckpointOutcome::Unknown(error),
+            Ok(free) if free < reserve => {
+                self.faulted = false;
+                return CheckpointOutcome::Rejected(Error::new(
+                    "DISK_BUDGET_EXCEEDED",
+                    "insufficient advisory capacity for checkpoint and largest frame",
+                ));
+            }
+            Ok(_) => {}
+        }
+        let retire = self
+            .directory
+            .metadata
+            .previous()
+            .cloned()
+            .map(|previous| (previous, current.checkpoint.commit.get()));
         match self.publish_checkpoint(&summary, budget) {
             Ok(generation) => {
                 self.checkpoint_summary = Some(summary.clone());
                 self.checkpoint_observe(CheckpointPoint::WriterSwitched);
+                let retired_files = if let Some((previous, end)) = retire {
+                    match self.retire_generation(previous, end, budget.max_staged_bytes) {
+                        Ok(count) => count,
+                        Err(error) => return CheckpointOutcome::Unknown(error),
+                    }
+                } else {
+                    0
+                };
                 self.faulted = false;
-                CheckpointOutcome::Completed(report(&summary, generation, started, false))
+                let mut report = report(&summary, generation, started, false);
+                report.retired_files = retired_files;
+                CheckpointOutcome::Completed(report)
             }
             Err(error) => CheckpointOutcome::Unknown(error),
         }
@@ -89,7 +133,7 @@ impl<F: StorageFs> EngineStore<F> {
     ) {
         self.checkpoint_observer = Some(Box::new(observer));
     }
-    fn checkpoint_observe(&mut self, point: CheckpointPoint) {
+    pub(super) fn checkpoint_observe(&mut self, point: CheckpointPoint) {
         if let Some(observer) = &mut self.checkpoint_observer {
             observer(point, &self.state);
         }
@@ -164,6 +208,11 @@ impl<F: StorageFs> EngineStore<F> {
             generation: DecimalU64::new(generation),
             first_commit: DecimalU64::new(first),
         });
+        crate::canonical::metrics::serialized(
+            &wal_header,
+            super::metadata_codec::MAX_METADATA_PAYLOAD,
+            budget.max_staged_bytes,
+        )?;
         let wal_header_bytes = super::directory::write_record(
             &mut self.directory.fs,
             StorageFile::Wal(generation),
@@ -196,6 +245,11 @@ impl<F: StorageFs> EngineStore<F> {
             wal_header,
         };
         authority.validate()?;
+        crate::canonical::metrics::serialized(
+            &authority.manifest,
+            super::metadata_codec::MAX_METADATA_PAYLOAD,
+            budget.max_staged_bytes,
+        )?;
         let temp = available_slot(&mut self.directory.fs, |slot| {
             StorageFile::ManifestAttempt { generation, slot }
         })?;

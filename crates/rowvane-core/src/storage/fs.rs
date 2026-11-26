@@ -1,5 +1,19 @@
 use crate::{Result, journal::JournalIo};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Seek};
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageEntry {
+    pub name: OsString,
+    pub kind: StorageEntryKind,
+    pub file: Option<StorageFile>,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum StorageDir {
     Root,
@@ -44,6 +58,62 @@ pub enum StorageFile {
     },
 }
 impl StorageFile {
+    pub fn recognize(directory: StorageDir, name: &OsStr) -> Option<Self> {
+        let name = name.to_str()?;
+        fn numbers(name: &str, prefix: &str, suffix: &str, count: usize) -> Option<Vec<u64>> {
+            let text = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            if text.len() != count * 20 + count - 1 {
+                return None;
+            }
+            text.split('-')
+                .map(|part| {
+                    if part.len() == 20 && part.bytes().all(|b| b.is_ascii_digit()) {
+                        part.parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+        let candidate = match (directory, name) {
+            (StorageDir::Root, "LOCK") => Self::Lock,
+            (StorageDir::Root, "IDENTITY") => Self::Identity,
+            (StorageDir::Root, "IDENTITY.tmp") => Self::IdentityTemp,
+            (StorageDir::Root, "MANIFEST") => Self::Manifest,
+            (StorageDir::Root, "MANIFEST.tmp") => Self::ManifestTemp,
+            (StorageDir::Root, _) => {
+                let n = numbers(name, "manifest-", ".tmp", 2)?;
+                Self::ManifestAttempt {
+                    generation: n[0],
+                    slot: n[1],
+                }
+            }
+            (StorageDir::Checkpoints, _) => {
+                if let Some(n) = numbers(name, "checkpoint-", ".bin", 1) {
+                    Self::Checkpoint(n[0])
+                } else if let Some(n) = numbers(name, "checkpoint-", ".tmp", 1) {
+                    Self::CheckpointTemp(n[0])
+                } else {
+                    let n = numbers(name, "checkpoint-", ".tmp", 2)?;
+                    Self::CheckpointAttempt {
+                        cut: n[0],
+                        slot: n[1],
+                    }
+                }
+            }
+            (StorageDir::Wal, _) => Self::Wal(numbers(name, "wal-", ".log", 1)?[0]),
+            (StorageDir::Diagnostics, _) => {
+                let n = numbers(name, "tail-", ".bin", 3)?;
+                Self::TailQuarantine {
+                    generation: n[0],
+                    cut: n[1],
+                    slot: n[2],
+                }
+            }
+            _ => return None,
+        };
+        (candidate.name() == name).then_some(candidate)
+    }
     pub fn directory(self) -> StorageDir {
         match self {
             Self::Checkpoint(_) | Self::CheckpointTemp(_) | Self::CheckpointAttempt { .. } => {
@@ -107,5 +177,7 @@ pub trait StorageFs {
     fn open_file(&mut self, file: StorageFile) -> Result<Self::File>;
     fn open_readonly(&mut self, file: StorageFile) -> Result<Self::ReadFile>;
     fn sync_existing(&mut self, file: StorageFile) -> Result<()>;
+    fn inventory(&mut self, directory: StorageDir, limit: usize) -> Result<Vec<StorageEntry>>;
+    fn remove_file(&mut self, file: StorageFile) -> Result<()>;
     fn rename(&mut self, from: StorageFile, to: StorageFile) -> Result<()>;
 }

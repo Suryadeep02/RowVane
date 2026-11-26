@@ -2,7 +2,7 @@
 use rowvane_core::{
     Error, Result,
     journal::JournalIo,
-    storage::{DirectoryLock, StorageDir, StorageFile, StorageFs},
+    storage::{DirectoryLock, StorageDir, StorageEntry, StorageEntryKind, StorageFile, StorageFs},
 };
 use std::{
     cell::RefCell,
@@ -313,6 +313,51 @@ impl StorageFs for ModelFs {
     }
     fn sync_existing(&mut self, role: StorageFile) -> Result<()> {
         self.open_file(role)?.sync_all().map_err(|_| io())
+    }
+    fn inventory(&mut self, role: StorageDir, limit: usize) -> Result<Vec<StorageEntry>> {
+        self.op(&format!("inventory:{role:?}"), |d| {
+            if !directory(d, role) {
+                return Err(missing());
+            }
+            let prefix = if role == StorageDir::Root {
+                String::new()
+            } else {
+                format!("{}/", role.relative())
+            };
+            let mut entries = Vec::new();
+            for (path, id) in &d.visible {
+                if let Some(name) = path
+                    .strip_prefix(&prefix)
+                    .filter(|name| !name.is_empty() && !name.contains('/'))
+                {
+                    if entries.len() >= limit {
+                        return Err(Error::new(
+                            "CHECKPOINT_RESOURCE_LIMIT",
+                            "model inventory bound",
+                        ));
+                    }
+                    let kind = if d.nodes[*id].directory {
+                        StorageEntryKind::Directory
+                    } else {
+                        StorageEntryKind::File
+                    };
+                    let file = StorageFile::recognize(role, name.as_ref());
+                    entries.push(StorageEntry {
+                        name: name.into(),
+                        kind,
+                        file,
+                    });
+                }
+            }
+            Ok(entries)
+        })
+    }
+    fn remove_file(&mut self, role: StorageFile) -> Result<()> {
+        self.op(&format!("remove:{role:?}"), |d| {
+            file(d, role)?.ok_or_else(missing)?;
+            d.visible.remove(&role.relative());
+            Ok(())
+        })
     }
 }
 impl Read for ModelFile {

@@ -61,6 +61,14 @@ pub struct PreparedTransition {
     state_bytes: u64,
 }
 impl PreparedTransition {
+    pub(crate) fn checkpoint_source(&self) -> super::snapshot::CheckpointSource<'_> {
+        super::snapshot::CheckpointSource {
+            database: self.engine.database(),
+            catalog: &self.catalog,
+            producers: &self.producers,
+            max_staged_bytes: u64::MAX,
+        }
+    }
     pub fn transition(&self) -> &Transition {
         &self.transition
     }

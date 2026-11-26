@@ -14,6 +14,8 @@ pub struct StoreOptions {
     pub max_payload_bytes: usize,
     pub max_wal_bytes: u64,
     pub minimum_free_bytes: u64,
+    pub checkpoint_wal_bytes: u64,
+    pub checkpoint_commits: u64,
 }
 impl Default for StoreOptions {
     fn default() -> Self {
@@ -22,6 +24,8 @@ impl Default for StoreOptions {
             max_payload_bytes: 8 * 1_048_576,
             max_wal_bytes: 256 * 1_048_576,
             minimum_free_bytes: 128 * 1_048_576,
+            checkpoint_wal_bytes: 64 * 1_048_576,
+            checkpoint_commits: 10_000,
         }
     }
 }
@@ -167,17 +171,6 @@ impl<F: StorageFs> EngineStore<F> {
             ));
         }
         let frame_bytes = (payload.len() as u64).saturating_add(96);
-        if self
-            .writer
-            .position()
-            .checked_add(frame_bytes)
-            .is_none_or(|end| end > self.options.max_wal_bytes)
-        {
-            return Err(Error::new(
-                "DISK_BUDGET_EXCEEDED",
-                "WAL ceiling requires checkpointing before more writes",
-            ));
-        }
         // The canonical payload and writer's complete encoded frame coexist.
         if candidate
             .staged_bytes_estimate()
@@ -188,20 +181,6 @@ impl<F: StorageFs> EngineStore<F> {
             return Err(Error::new(
                 "MEMORY_LIMIT",
                 "journal serialization exceeds staged byte estimate",
-            ));
-        }
-        // Advisory only: actual append/sync failures still require recovery.
-        // A7 replaces this conservative checkpoint reserve with format sizing.
-        let reserve = candidate
-            .state_bytes_estimate()
-            .saturating_mul(6)
-            .saturating_add(self.options.max_payload_bytes as u64)
-            .saturating_add(96)
-            .max(self.options.minimum_free_bytes);
-        if self.directory.fs.available_space()? < reserve {
-            return Err(Error::new(
-                "DISK_BUDGET_EXCEEDED",
-                "insufficient advisory space for checkpoint and largest frame",
             ));
         }
         let manifest = self.directory.metadata().current();
@@ -221,10 +200,13 @@ impl<F: StorageFs> EngineStore<F> {
             Ok(DurablePreparation::Pending(candidate)) => candidate,
         };
         self.observe(CommitPoint::Prepared);
-        let frame = match self.frame(&candidate) {
+        let mut frame = match self.frame(&candidate) {
             Ok(frame) => frame,
             Err(error) => return CommitOutcome::Rejected(error),
         };
+        if let Err(error) = self.maintain_before_append(&candidate, &mut frame) {
+            return CommitOutcome::Rejected(error);
+        }
         self.observe(CommitPoint::BeforeAppend);
         // Remains armed if a callback or publication unwinds after append begins.
         self.faulted = true;

@@ -3,6 +3,7 @@ mod checkpoint;
 mod coordinator;
 mod directory;
 mod fs;
+mod maintenance;
 mod metadata;
 mod native;
 mod recover;
@@ -12,7 +13,8 @@ pub use coordinator::{
     CommitOutcome, CommitPoint, EngineStore, RecoveryReport, StoreLifecycle, StoreOptions,
 };
 pub use directory::OwnedDirectory;
-pub use fs::{DirectoryLock, StorageDir, StorageFile, StorageFs};
+pub use fs::{DirectoryLock, StorageDir, StorageEntry, StorageEntryKind, StorageFile, StorageFs};
+mod retire;
 pub use native::NativeFs;
 mod metadata_codec;
 mod metadata_validate;

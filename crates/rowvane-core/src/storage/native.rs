@@ -350,4 +350,39 @@ impl StorageFs for NativeFs {
             .sync_all()
             .map_err(|_| io_error())
     }
+    fn inventory(&mut self, directory: StorageDir, limit: usize) -> Result<Vec<StorageEntry>> {
+        let path = self.checked_dir(directory)?;
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(path).map_err(|_| io_error())? {
+            let entry = entry.map_err(|_| io_error())?;
+            if entries.len() >= limit {
+                return Err(Error::new(
+                    "CHECKPOINT_RESOURCE_LIMIT",
+                    "bounded directory inventory is full; preserve unknown entries",
+                ));
+            }
+            let name = entry.file_name();
+            let file_type = entry.file_type().map_err(|_| io_error())?;
+            let kind = if file_type.is_symlink() {
+                StorageEntryKind::Symlink
+            } else if file_type.is_file() {
+                StorageEntryKind::File
+            } else if file_type.is_dir() {
+                StorageEntryKind::Directory
+            } else {
+                StorageEntryKind::Other
+            };
+            let file = StorageFile::recognize(directory, &name);
+            entries.try_reserve(1).map_err(|_| io_error())?;
+            entries.push(StorageEntry { name, kind, file });
+        }
+        Ok(entries)
+    }
+    fn remove_file(&mut self, role: StorageFile) -> Result<()> {
+        let path = self.file_path(role)?;
+        if metadata(&path)?.is_none() {
+            return Err(missing());
+        }
+        fs::remove_file(path).map_err(|_| io_error())
+    }
 }

@@ -1,6 +1,14 @@
 use super::*;
 use crate::{Error, Result, Row, limits::Limits};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
+#[derive(Clone, Copy)]
+pub(crate) struct CheckpointSource<'a> {
+    pub(super) database: &'a crate::database::Database,
+    pub(super) catalog: &'a BTreeMap<Id, Arc<Transition>>,
+    pub(super) producers: &'a BTreeMap<Id, Arc<super::producer::Producer>>,
+    pub(super) max_staged_bytes: u64,
+}
 fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -75,13 +83,19 @@ pub(super) fn checkpoint_error(error: Error) -> Error {
         )
     }
 }
-impl DurableState {
+impl<'a> CheckpointSource<'a> {
+    pub(crate) fn commit(self) -> u64 {
+        self.database.commit()
+    }
+    pub(crate) fn database(self) -> &'a crate::database::Database {
+        self.database
+    }
     pub(crate) fn checkpoint_catalog(
-        &self,
+        self,
         available_staged_bytes: u64,
-    ) -> Result<Vec<&Transition>> {
+    ) -> Result<Vec<&'a Transition>> {
         if (self.catalog.len() * std::mem::size_of::<&Transition>()) as u64
-            > self.limits.max_staged_bytes.min(available_staged_bytes)
+            > self.max_staged_bytes.min(available_staged_bytes)
         {
             return Err(incompatible());
         }
@@ -93,7 +107,7 @@ impl DurableState {
         records.sort_unstable_by_key(|record| record.commit());
         Ok(records)
     }
-    pub(crate) fn checkpoint_producers(&self) -> impl Iterator<Item = ProducerSnapshotRef<'_>> {
+    pub(crate) fn checkpoint_producers(self) -> impl Iterator<Item = ProducerSnapshotRef<'a>> + 'a {
         self.producers
             .iter()
             .map(|(id, producer)| ProducerSnapshotRef {
@@ -111,9 +125,31 @@ impl DurableState {
             })
     }
     pub(crate) fn checkpoint_tables(
-        &self,
-    ) -> impl Iterator<Item = (&str, &std::collections::BTreeMap<crate::Value, Row>)> {
+        self,
+    ) -> impl Iterator<Item = (&'a str, &'a std::collections::BTreeMap<crate::Value, Row>)> + 'a
+    {
         self.database.checkpoint_tables()
+    }
+}
+impl DurableState {
+    pub(crate) fn checkpoint_source(&self) -> CheckpointSource<'_> {
+        CheckpointSource {
+            database: &self.database,
+            catalog: &self.catalog,
+            producers: &self.producers,
+            max_staged_bytes: self.limits.max_staged_bytes,
+        }
+    }
+    pub(crate) fn checkpoint_catalog(&self, available: u64) -> Result<Vec<&Transition>> {
+        self.checkpoint_source().checkpoint_catalog(available)
+    }
+    pub(crate) fn checkpoint_producers(&self) -> impl Iterator<Item = ProducerSnapshotRef<'_>> {
+        self.checkpoint_source().checkpoint_producers()
+    }
+    pub(crate) fn checkpoint_tables(
+        &self,
+    ) -> impl Iterator<Item = (&str, &BTreeMap<crate::Value, Row>)> {
+        self.checkpoint_source().checkpoint_tables()
     }
     /// Owned convenience for bounded callers. Storage uses borrowed records so
     /// a full state does not need a second in-memory snapshot representation.

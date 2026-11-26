@@ -6,6 +6,7 @@ mod producer;
 mod replay;
 mod snapshot;
 mod snapshot_restore;
+pub(crate) use snapshot::CheckpointSource;
 pub(crate) use snapshot_restore::SnapshotBuilder;
 mod state;
 mod submit;

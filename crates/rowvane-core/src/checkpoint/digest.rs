@@ -1,7 +1,7 @@
 use super::format::*;
 use crate::{
     Column, DataType, Error, Identifier, Result, Row, canonical,
-    durable::{DurableState, Id},
+    durable::{CheckpointSource, Id},
 };
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use sha2::{Digest, Sha256};
@@ -49,7 +49,7 @@ struct ResultRef<'a> {
     multiplicity: String,
     values: &'a Row,
 }
-pub(super) fn derived(instance: &Id, state: &DurableState, budget: u64) -> Result<String> {
+pub(super) fn derived(instance: &Id, state: CheckpointSource<'_>, budget: u64) -> Result<String> {
     let mut hash = seed(b"rowvane-derived-state-v1\0", instance, state.commit());
     for (id, columns, result) in state.database().checkpoint_views() {
         hash.update(identity(&Id::new(id)?));
