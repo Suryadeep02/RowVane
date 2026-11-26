@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+"$task_root/scripts/dev" cargo test --offline -p rowvane-core --test storage_initialization --test storage_crash_matrix --test native_crash_recovery -- --nocapture

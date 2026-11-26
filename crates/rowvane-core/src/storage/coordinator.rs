@@ -242,6 +242,9 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn published_commit(&self) -> u64 {
         self.state.commit()
     }
+    pub fn base_snapshot(&self) -> Vec<crate::database::BaseSnapshot> {
+        self.state.database().base_snapshot()
+    }
     pub fn lifecycle(&self) -> StoreLifecycle {
         if self.faulted {
             StoreLifecycle::Faulted

@@ -1,0 +1,125 @@
+mod crash_support;
+#[allow(dead_code)] // This profile does not change the oracle protocol timeout.
+mod oracle_support;
+#[path = "../../../testkit/native_crash_supervisor.rs"]
+mod supervisor;
+use crash_support::*;
+use rowvane_core::storage::*;
+use sha2::{Digest, Sha256};
+use std::{fs, io::Write, path::PathBuf};
+use supervisor::{Phase, Supervisor};
+
+fn pause_at(phase: Phase, commit: u64) -> ! {
+    println!(
+        "ROWVANE_PHASE {}",
+        serde_json::json!({"phase":phase.name(),"commit":commit})
+    );
+    std::io::stdout().flush().unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+#[test]
+fn owned_crash_child() {
+    let Some(root) = std::env::var_os("ROWVANE_CRASH_CHILD_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root).canonicalize().unwrap();
+    let owned_parent = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tools/native-crash-tests")
+        .canonicalize()
+        .unwrap();
+    assert!(root.starts_with(owned_parent));
+    assert_eq!(
+        fs::read(root.parent().unwrap().join("OWNED_TEST_DIRECTORY")).unwrap(),
+        b"rowvane disposable native crash test"
+    );
+    let phase = Phase::parse(&std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap())
+        .expect("enumerated owned crash point");
+    let mut store = EngineStore::open(root, StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), 5);
+    store.set_observer(move |point, state| {
+        let current = match point {
+            CommitPoint::Prepared => Phase::Prepared,
+            CommitPoint::BeforeAppend => Phase::BeforeAppend,
+            CommitPoint::Written => Phase::Written,
+            CommitPoint::Synchronized => Phase::Synchronized,
+            CommitPoint::Published => Phase::Published,
+        };
+        if current == phase {
+            pause_at(phase, state.commit());
+        }
+    });
+    let receipt = success(store.submit(&id(PRODUCER), 2, request()));
+    assert_eq!(receipt.commit(), 6);
+    assert_eq!(phase, Phase::Response);
+    pause_at(Phase::Response, receipt.commit());
+}
+
+#[test]
+fn owned_native_sigkill_at_each_commit_boundary_recovers_and_matches_independent_oracle() {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    let executable = std::env::current_exe().unwrap();
+    let build = format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()));
+    let mut client = oracle_support::OracleClient::new().unwrap();
+    let mut reports = Vec::new();
+    for phase in Phase::ALL {
+        let temp = Temp::new();
+        fs::write(
+            temp.0.join("OWNED_TEST_DIRECTORY"),
+            b"rowvane disposable native crash test",
+        )
+        .unwrap();
+        let root = temp.0.join("db");
+        let mut store =
+            EngineStore::initialize(&root, id(INSTANCE), StoreOptions::default()).unwrap();
+        populate(&mut store);
+        assert_cut(&store);
+        drop(store);
+        let issued = serde_json::json!({"producer":PRODUCER,"sequence":"2","request":request(),"prior_acknowledged_commit":"5"});
+        let mut log = fs::File::create(temp.0.join("issued.json")).unwrap();
+        log.write_all(&serde_json::to_vec(&issued).unwrap())
+            .unwrap();
+        log.sync_all().unwrap();
+        drop(log);
+        let mut child =
+            Supervisor::launch(&executable, &root, phase, &temp.0.join("child-stderr.log"));
+        let status = child.kill_and_wait();
+        assert!(!status.success());
+        #[cfg(unix)]
+        assert_eq!(status.signal(), Some(9));
+        let mut recovered = EngineStore::open(&root, StoreOptions::default()).unwrap();
+        let cut = recovered.published_commit();
+        match phase {
+            Phase::Prepared | Phase::BeforeAppend => assert_eq!(cut, 5),
+            Phase::Written => assert!([5, 6].contains(&cut)),
+            Phase::Synchronized | Phase::Published | Phase::Response => assert_eq!(cut, 6),
+        }
+        assert_oracle(&recovered, &mut client);
+        let base_sha = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&recovered.base_snapshot()).unwrap())
+        );
+        let receipt = success(recovered.submit(&id(PRODUCER), 2, request()));
+        assert_eq!(receipt.commit(), 6);
+        assert_cut(&recovered);
+        let status = recovered.producer_status(&id(PRODUCER)).unwrap();
+        assert_eq!(status.high_water_sequence, 2);
+        let saved = success(recovered.submit(&id(PRODUCER), 2, request()));
+        assert_eq!(saved, receipt);
+        drop(recovered);
+        let recovered = EngineStore::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(recovered.published_commit(), 6);
+        assert_oracle(&recovered, &mut client);
+        reports.push(serde_json::json!({"profile":"native-process-crash","seed":"fixed-atomic-update-delete-insert-v1","binary_sha256":build,"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"filesystem":supervisor::filesystem_name(&root),"boundary":phase.name(),"prior_acknowledged_commit":"5","request_sequence":"2","request_acknowledged":phase==Phase::Response,"recovered_commit":cut.to_string(),"recovered_base_sha256":base_sha,"oracle":"match","retry_commit":"6","power_loss_validated":false}));
+    }
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/crash-artifacts");
+    fs::create_dir_all(&output).unwrap();
+    let report = output.join(format!("native-{}-{build}.json", std::process::id()));
+    fs::write(&report, serde_json::to_vec_pretty(&reports).unwrap()).unwrap();
+    eprintln!(
+        "native process-crash boundaries:6; report {}",
+        report.display()
+    );
+}

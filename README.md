@@ -10,7 +10,7 @@ Rust 1.100.0 is pinned. In this checkout the toolchain lives in ignored `.tools/
 scripts/check
 ```
 
-This runs the workspace tests, formatting check and Clippy with warnings denied. The core library now maintains predicates, projections, exact SUM/COUNT and indexed inner joins through atomic keyed batches. It does not yet provide a query daemon, console or durability guarantee.
+This runs the workspace tests, formatting check and Clippy with warnings denied. The core library now maintains predicates, projections, exact SUM/COUNT and indexed inner joins through atomic keyed batches. It also has a single durable coordinator with strict recovery and retry metadata. It does not yet provide a query daemon or console. Durability evidence is limited to the documented persistence model and macOS process-crash tests; Linux and power-loss validation remain pending.
 
 The test suite requires the independent Python oracle; missing setup fails explicitly. Create an isolated environment with Python 3.12 and install the pinned test dependency once:
 
@@ -23,3 +23,5 @@ scripts/check-oracle
 An existing environment can be selected with an absolute `ROWVANE_ORACLE_PYTHON`. The standard generated run uses 16 seeds and 64 batch steps per seed. Set `ROWVANE_ORACLE_SEEDS` and `ROWVANE_ORACLE_STEPS` for a larger deterministic run. Each accepted/rejected prefix checks an independent keyed base model and full DuckDB result bags. Synthetic failure replays are retained in ignored `target/oracle-failures/`.
 
 The supplied blueprint is a preserved local design input. [Foundation decisions](docs/adr/0001-foundation.md), [dependency inventory](docs/dependencies.md) and the active packet plans describe the implementation boundary. Normal query execution uses owned operators; DuckDB is an independent test oracle only.
+
+Run `scripts/check-crashes` for the explicit modeled persistence and owned-child process-kill profile. Test-only disposable directories and JSON reports remain in ignored `.tools/`; failed native cases are retained for reproduction. See [recovery evidence](docs/evidence/a5-a6-recovery.md) for checked boundaries, assumptions and exclusions.
