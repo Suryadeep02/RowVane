@@ -1,5 +1,8 @@
 use hyper::body::{Body, Bytes, Frame};
-use rowvane_core::durable::{DecimalU64, Id};
+use rowvane_core::{
+    durable::{DecimalU64, Id},
+    storage::CommitSummary,
+};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -68,17 +71,36 @@ impl Events {
         }
     }
 
-    pub(crate) fn publish(&self, cut: u64, kind: &str) {
+    pub(crate) fn publish(&self, cut: u64, kind: &str, trace: Option<(u64, CommitSummary)>) {
         let sequence = cut - self.base;
-        let mut event = serde_json::to_vec(&json!({
+        let mut content = json!({
             "event_sequence": sequence.to_string(),
             "run_id": self.run_id,
             "instance_id": self.instance_id,
             "commit_id": cut.to_string(),
             "kind": kind,
             "view_generation": "1",
-        }))
-        .expect("fixed event object");
+        });
+        if let Some((request_id, trace)) = trace {
+            debug_assert_eq!(trace.commit, cut);
+            let mut summary = json!({
+                "schema_version": "1",
+                "build_version": env!("CARGO_PKG_VERSION"),
+                "request_id": DecimalU64::new(request_id),
+                "work_units": DecimalU64::new(trace.work_units),
+                "staged_bytes_estimate": DecimalU64::new(trace.staged_bytes_estimate),
+                "synchronized_elapsed_us": DecimalU64::new(trace.synchronized_elapsed_us),
+                "published_elapsed_us": DecimalU64::new(trace.published_elapsed_us),
+            });
+            if let (Some(operations), Some(changed_keys)) =
+                (trace.operation_count, trace.changed_key_count)
+            {
+                summary["operation_count"] = json!(DecimalU64::new(operations));
+                summary["changed_key_count"] = json!(DecimalU64::new(changed_keys));
+            }
+            content["trace"] = summary;
+        }
+        let mut event = serde_json::to_vec(&content).expect("fixed event object");
         event.push(b'\n');
         {
             let mut ring = self.ring.lock().expect("event ring");
@@ -199,7 +221,7 @@ mod tests {
             Id::new("b549dd7f-1abb-4afd-87ba-6fa6d1a9fc90").unwrap(),
         );
         for sequence in 1..=1027 {
-            events.publish(17 + sequence, "committed");
+            events.publish(17 + sequence, "committed", None);
         }
         assert!(matches!(events.next(2), Next::Gap));
         assert!(matches!(events.next(1028), Next::Gap));
@@ -228,7 +250,7 @@ async fn idle_reader_does_not_pin_the_ring_and_gets_a_gap() {
         Id::new("b549dd7f-1abb-4afd-87ba-6fa6d1a9fc90").unwrap(),
     ));
     let permit = Arc::new(Semaphore::new(1));
-    events.publish(1, "committed");
+    events.publish(1, "committed", None);
     let mut body = events
         .subscribe(
             "run_id=run&after=0",
@@ -244,7 +266,7 @@ async fn idle_reader_does_not_pin_the_ring_and_gets_a_gap() {
     .await
     .unwrap();
     for sequence in 2..=1030 {
-        events.publish(sequence, "committed");
+        events.publish(sequence, "committed", None);
     }
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     let first: serde_json::Value = serde_json::from_slice(&first).unwrap();

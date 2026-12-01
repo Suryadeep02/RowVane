@@ -6,7 +6,7 @@ use crate::{
     journal::{Frame, JournalWriter, MAX_FRAME_BYTES, WriterStatus},
     limits::Limits,
 };
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
@@ -54,6 +54,17 @@ pub enum CommitPoint {
     Synchronized,
     Published,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommitSummary {
+    pub commit: u64,
+    pub work_units: u64,
+    pub staged_bytes_estimate: u64,
+    pub synchronized_elapsed_us: u64,
+    pub published_elapsed_us: u64,
+    pub operation_count: Option<u64>,
+    pub changed_key_count: Option<u64>,
+}
+
 #[derive(Debug)]
 pub enum CommitOutcome {
     Rejected(Error),
@@ -82,6 +93,8 @@ pub struct EngineStore<F: StorageFs = NativeFs> {
     pub(super) checkpoint_size: crate::checkpoint::CheckpointSize,
     pub(super) checkpoint_summary: Option<crate::checkpoint::CheckpointSummary>,
     observer: Option<Observer>,
+    capture_commit_summaries: bool,
+    commit_summary: Option<CommitSummary>,
     pub(super) directory: OwnedDirectory<F>,
 }
 impl EngineStore<NativeFs> {
@@ -130,6 +143,8 @@ impl<F: StorageFs> EngineStore<F> {
             report,
             faulted: false,
             observer: None,
+            capture_commit_summaries: false,
+            commit_summary: None,
             checkpoint_observer: None,
             checkpoint_summary: Some(checkpoint_summary),
             directory,
@@ -230,6 +245,13 @@ impl<F: StorageFs> EngineStore<F> {
             Ok(DurablePreparation::Existing(receipt)) => return CommitOutcome::Committed(receipt),
             Ok(DurablePreparation::Pending(candidate)) => candidate,
         };
+        let observation = self.capture_commit_summaries.then(|| {
+            (
+                Instant::now(),
+                candidate.work_units(),
+                candidate.staged_bytes_estimate(),
+            )
+        });
         self.observe(CommitPoint::Prepared);
         let mut frame = match self.frame(&candidate) {
             Ok(frame) => frame,
@@ -255,6 +277,8 @@ impl<F: StorageFs> EngineStore<F> {
             }
             return CommitOutcome::Unknown(error);
         }
+        let observation =
+            observation.map(|(start, work, bytes)| (start, work, bytes, elapsed_us(start)));
         self.observe(CommitPoint::Synchronized);
         let receipt = match self.state.publish(*candidate) {
             Ok(receipt) => receipt,
@@ -267,11 +291,41 @@ impl<F: StorageFs> EngineStore<F> {
         };
         self.checkpoint_size = future_size;
         self.faulted = false;
+        self.commit_summary = observation.map(
+            |(start, work_units, staged_bytes_estimate, synchronized_elapsed_us)| {
+                let (operation_count, changed_key_count) = match &receipt {
+                    DurableReceipt::Data(data) => (
+                        Some(data.operation_count.get()),
+                        Some(data.changed_key_count.get()),
+                    ),
+                    _ => (None, None),
+                };
+                CommitSummary {
+                    commit: receipt.commit(),
+                    work_units,
+                    staged_bytes_estimate,
+                    synchronized_elapsed_us,
+                    published_elapsed_us: elapsed_us(start),
+                    operation_count,
+                    changed_key_count,
+                }
+            },
+        );
         self.observe(CommitPoint::Published);
         CommitOutcome::Committed(receipt)
     }
     pub fn database(&self) -> &crate::database::Database {
         self.state.database()
+    }
+    pub fn set_commit_summaries(&mut self, enabled: bool) {
+        self.capture_commit_summaries = enabled;
+        if !enabled {
+            self.commit_summary = None;
+        }
+    }
+    /// Take the latest unconsumed successful commit observation in this run.
+    pub fn take_commit_summary(&mut self) -> Option<CommitSummary> {
+        self.commit_summary.take()
     }
     pub fn catalog_operations(&self) -> impl ExactSizeIterator<Item = &Transition> {
         self.state.catalog_operations()
@@ -319,6 +373,11 @@ impl<F: StorageFs> EngineStore<F> {
         self.observer = Some(Box::new(observer));
     }
 }
+
+fn elapsed_us(start: Instant) -> u64 {
+    start.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
+}
+
 fn faulted() -> CommitOutcome {
     CommitOutcome::Rejected(Error::new(
         "WRITER_FAULTED",

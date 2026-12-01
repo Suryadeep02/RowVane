@@ -139,6 +139,45 @@ fn validation_and_exact_retries_do_no_io_and_publication_follows_complete_sync()
 }
 
 #[test]
+fn commit_summary_tracks_only_new_published_work_without_affecting_replay() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    assert!(store.take_commit_summary().is_none());
+    store.set_commit_summaries(true);
+    let receipt = success(store.submit(&id(PRODUCER), 1, request(10)));
+    let summary = store.take_commit_summary().unwrap();
+    assert_eq!(summary.commit, 4);
+    assert_eq!(summary.operation_count, Some(1));
+    assert_eq!(summary.changed_key_count, Some(1));
+    assert!(summary.work_units > 0);
+    assert!(summary.staged_bytes_estimate > 0);
+    assert!(summary.synchronized_elapsed_us <= summary.published_elapsed_us);
+    assert!(store.take_commit_summary().is_none());
+    let trace = disk.trace();
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 1, request(10))),
+        receipt
+    );
+    assert!(store.take_commit_summary().is_none());
+    assert_eq!(
+        rejection(store.submit(&id(PRODUCER), 1, request(20))),
+        "IDEMPOTENCY_CONFLICT"
+    );
+    assert!(store.take_commit_summary().is_none());
+    assert_eq!(trace, disk.trace());
+    assert_eq!(store.published_commit(), 4);
+    drop(store);
+    disk.crash();
+    let mut recovered = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+    assert_eq!(recovered.published_commit(), 4);
+    assert!(recovered.take_commit_summary().is_none());
+    assert_eq!(
+        success(recovered.submit(&id(PRODUCER), 1, request(10))),
+        receipt
+    );
+}
+
+#[test]
 fn lost_response_reopens_and_returns_the_original_receipt_without_a_second_commit() {
     let disk = ModelFs::new();
     let mut store = ready(disk.clone());

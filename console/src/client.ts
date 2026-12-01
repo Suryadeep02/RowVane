@@ -1,4 +1,5 @@
 import type { ProducerObservation, Receipt } from "./write-resolution.ts";
+import type { TraceCursor } from "./trace-stream.ts";
 
 export type Cut = {
   instance_id: string;
@@ -13,6 +14,7 @@ export type Status = Cut & {
   replayed_frames?: string;
   limits?: { producer_slots: number; max_batch_ops: string };
   usage?: { registered_producers: number };
+  event_cursor?: { run_id: string; sequence: string };
 };
 
 export type DataType = "bool" | "int64" | "int128" | "text";
@@ -159,10 +161,9 @@ export class LocalClient {
     this.#fetcher = fetcher;
   }
 
-  async #request(path: string, signal?: AbortSignal, body?: string): Promise<unknown> {
-    let response: Response;
+  async #fetch(path: string, signal?: AbortSignal, body?: string): Promise<Response> {
     try {
-      response = await this.#fetcher("/api/v1" + path, {
+      return await this.#fetcher("/api/v1" + path, {
         method: body === undefined ? "GET" : "POST",
         headers: {
           Authorization: "Bearer " + this.#token, "X-RowVane-API-Major": "1",
@@ -178,7 +179,13 @@ export class LocalClient {
       if (signal?.aborted) throw error;
       throw new ApiFailure("UNAVAILABLE");
     }
+  }
 
+  async #request(path: string, signal?: AbortSignal, body?: string): Promise<unknown> {
+    return this.#readJson(await this.#fetch(path, signal, body), signal);
+  }
+
+  async #readJson(response: Response, signal?: AbortSignal): Promise<unknown> {
     if (response.status === 401) throw new ApiFailure("UNAUTHORIZED", undefined, 401);
     let payload: unknown;
     try {
@@ -225,6 +232,12 @@ export class LocalClient {
     }
     if (value.usage !== undefined && !Number.isSafeInteger(object(value.usage).registered_producers)) {
       throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    if (value.event_cursor !== undefined || value.capabilities.includes("live_commit_trace")) {
+      const cursor = object(value.event_cursor);
+      if (cursor.run_id !== value.run_id || !integer(cursor.sequence, 0n, MAX_U64)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
     }
     return value as unknown as Status;
   }
@@ -362,5 +375,17 @@ export class LocalClient {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
     return { ...committed, receipt };
+  }
+
+  async streamEvents(cursor: TraceCursor, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+    if (!id(cursor.run_id) || !integer(cursor.sequence, 0n, MAX_U64)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const response = await this.#fetch("/events?run_id=" + cursor.run_id + "&after=" + cursor.sequence, signal);
+    if (!response.ok) await this.#readJson(response, signal);
+    if (response.headers.get("Content-Type")?.split(";")[0] !== "application/x-ndjson" || !response.body) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return response.body;
   }
 }

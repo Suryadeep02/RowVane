@@ -331,10 +331,14 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
     assert_eq!(first["published_commit"], "3");
     assert_eq!(first["event_cursor"]["sequence"], "3");
     let body = json!({"producer_id":producer,"sequence":"1","expected_commit":"3","mutations":[{"op":"insert","table_id":table,"row":[{"type":"int64","value":"9007199254740999"}]}]});
+    let mut accepted_request = None;
     for _ in 0..2 {
         let (status, reply) = exchange(address, &post("transactions", body.clone())).await;
         assert_eq!(status, 200, "{reply}");
         assert_eq!(reply["commit_id"], "4");
+        if reply["replayed_receipt"] == false {
+            accepted_request = reply["request_id"].as_str().map(str::to_owned);
+        }
     }
     let (status, second) = exchange(address, &get(&format!("views/{view}/snapshot"))).await;
     assert_eq!(status, 200);
@@ -386,6 +390,31 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
     .await
     .unwrap();
     assert_eq!(doc["event_sequence"], "4");
+    let trace = &doc["trace"];
+    assert_eq!(trace["schema_version"], "1");
+    assert_eq!(trace["build_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(trace["request_id"], accepted_request.unwrap());
+    assert_eq!(trace["operation_count"], "1");
+    assert_eq!(trace["changed_key_count"], "1");
+    assert!(
+        trace["work_units"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    let synchronized: u64 = trace["synchronized_elapsed_us"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let published: u64 = trace["published_elapsed_us"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(synchronized <= published);
     assert_eq!(doc["commit_id"], "4");
     assert_eq!(doc["run_id"], run);
     stop.send(()).unwrap();

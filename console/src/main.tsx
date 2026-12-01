@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { ApiFailure, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Cut, Snapshot, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
+import { TraceTimeline } from "./trace-timeline.tsx";
 import "./style.css";
 
 const pages = ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"] as const;
@@ -271,14 +272,9 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
               onChanged={(id) => { void refresh(id); }} />
           </div>
 
-          {page === "Trace" && (
-            <section className="panel">
-              <h2>Published snapshot cursor</h2>
-              {snapshot
-                ? <p>Sequence <span className="numeric">{snapshot.event_cursor.sequence}</span> at commit <span className="numeric">{snapshot.published_commit}</span>.</p>
-                : <p>Select a materialized view to see its cursor.</p>}
-            </section>
-          )}
+          <div hidden={page !== "Trace"}>
+            <TraceTimeline client={client} session={status} />
+          </div>
 
           {page === "Recovery lab" && (
             <section className="panel">

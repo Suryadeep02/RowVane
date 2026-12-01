@@ -225,6 +225,7 @@ pub(crate) fn start(
                     return;
                 }
             };
+            store.set_commit_summaries(true);
             let events = Arc::new(Events::new(
                 store.published_commit(),
                 run_id,
@@ -245,7 +246,8 @@ pub(crate) fn start(
                 let kind = route.event_kind();
                 let result = execute(&mut store, &events, id, route, &body);
                 if before != store.published_commit() {
-                    events.publish(store.published_commit(), kind);
+                    let trace = store.take_commit_summary().map(|summary| (id, summary));
+                    events.publish(store.published_commit(), kind, trace);
                 }
                 drop(body);
                 drop(body_budget);
@@ -347,7 +349,8 @@ fn execute_inner(
                 json!({
                     "api_major":1,
                     "lifecycle":lifecycle(store),
-                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint"],
+                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint","live_commit_trace"],
+                    "event_cursor":events.cursor(store.published_commit()),
                     "limits":{
                         "request_bytes":1_048_576,
                         "max_batch_ops": options.limits.max_batch_ops.to_string(),
