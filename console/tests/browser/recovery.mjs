@@ -15,8 +15,9 @@ async (page) => {
     await exact.waitFor();
     await page.getByText("-9 (SIGKILL)", { exact: true }).waitFor();
     await page.getByText("The exact retry replayed its durable receipt. The daemon issued a new capability.", { exact: true }).waitFor();
-    await page.getByText("Recovered typed result", { exact: true }).press("Enter");
-    await page.locator("pre").filter({ hasText: "21500" }).waitFor();
+    const recovered = page.getByText("Recovered typed result", { exact: true });
+    await recovered.press("Enter");
+    await recovered.locator("..").locator("pre").filter({ hasText: "21500" }).waitFor();
     await picker.setInputFiles({
       name: "invalid-recovery.json", mimeType: "application/json", buffer: Buffer.from("{}"),
     });
