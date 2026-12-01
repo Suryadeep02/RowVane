@@ -1,0 +1,146 @@
+#![cfg(unix)]
+
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+struct Root(PathBuf);
+impl Root {
+    fn new() -> Self {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("rowvane-cli-{:032x}", u128::from_be_bytes(nonce)));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn success(output: Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn cli_can_initialize_verify_backup_and_open_a_guarded_replacement() {
+    let root = Root::new();
+    let initialized = success(run(&root.0, &["init", "--data-dir", "source"]));
+    let instance = initialized["instance_id"].as_str().unwrap();
+    assert!(
+        !run(&root.0, &["init", "--data-dir", "source"])
+            .status
+            .success()
+    );
+    let backup = success(run(
+        &root.0,
+        &["backup", "--data-dir", "source", "--package", "bundle"],
+    ));
+    assert_eq!(backup["instance_id"], instance);
+    assert_eq!(
+        backup,
+        success(run(&root.0, &["verify-backup", "--package", "bundle"]))
+    );
+    let restored = success(run(
+        &root.0,
+        &["restore", "--package", "bundle", "--data-dir", "recovered"],
+    ));
+    assert_eq!(restored["reconciliation_required"], true);
+    let status = success(run(&root.0, &["status", "--data-dir", "recovered"]));
+    assert_eq!(status["lifecycle"], "reconciliation_required");
+    assert_eq!(status["instance_id"], instance);
+    assert!(
+        !run(&root.0, &["checkpoint", "--data-dir", "recovered"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(&root.0, &["status", "--data-dir", "source", "--typo", "a"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn server_config_refuses_unknown_keys_before_opening_paths() {
+    let root = Root::new();
+    fs::write(root.0.join("config.json"),br#"{"bind":"127.0.0.1:0","data_dir":"missing","runtime_dir":"missing","limits":{"checkpiont_commits":"10"}}"#).unwrap();
+    let output = run(&root.0, &["serve", "--config", "config.json"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown field"));
+}
+
+#[tokio::test]
+async fn binary_serves_from_strict_config_with_private_runtime() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Stdio},
+        time::Duration,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    struct OwnedChild(Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let root = Root::new();
+    success(run(&root.0, &["init", "--data-dir", "source"]));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.0.join("runtime"))
+        .unwrap();
+    fs::write(root.0.join("config.json"),br#"{"bind":"127.0.0.1:0","data_dir":"source","runtime_dir":"runtime","limits":{"checkpoint_commits":"1000"}}"#).unwrap();
+    let mut child = OwnedChild(
+        Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+            .current_dir(&root.0)
+            .args(["serve", "--config", "config.json"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = tx.send(result);
+    });
+    let line = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    reader.join().unwrap();
+    let startup: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let address = startup["listening"].as_str().unwrap();
+    assert!(startup.get("bearer_token").is_none());
+    let session: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.0.join("runtime/session.json")).unwrap()).unwrap();
+    assert_eq!(session["address"], address);
+    let bearer = session["bearer_token"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async {
+        let mut conn=tokio::net::TcpStream::connect(address).await.unwrap();
+        conn.write_all(format!("GET /api/v1/ready HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {bearer}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut response=String::new();
+        conn.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "));
+        let (_,body)=response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap()["ready"],true);
+    }).await.unwrap();
+}

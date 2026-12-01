@@ -28,3 +28,5 @@ Run `scripts/check-crashes` for the explicit modeled persistence and owned-child
 
 
 Run `scripts/check-checkpoints` for checkpoint publication/retirement crashes and six fixed pause/startup samples. See [checkpoint evidence](docs/evidence/a7a-checkpoints.md) and the separate before/after review measurements; the earlier130–133s debug rebuild was corrected before A7b. Run `scripts/check-backups` for protected cold packages, guarded restore, modeled/native failures, owned process crashes and exact-predecessor compatibility. [A7b evidence](docs/evidence/a7b-cold-backup.md) and [review closure](docs/evidence/a7b-review.md) state actual limits and exclusions. Native backup APIs are Unix-only; a WindowsGNU pure-library build is checked separately without a Windows runtime claim. The owner requested a pause after A7b; the [handoff](docs/HANDOFF.md) records the next A8 packet.
+
+The [local API guide](docs/api-v1.md) covers daemon startup, loopback authentication, typed requests, snapshots and the event cursor. The A8 review status is tracked in [implementation status](IMPLEMENTATION_STATUS.md).

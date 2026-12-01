@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "../../rowvane-core/tests/oracle_support/mod.rs"]
+mod oracle_support;
+
 use rowvane_core::{
     durable::Id,
     storage::{EngineStore, StoreOptions},
@@ -103,6 +106,10 @@ async fn native_loopback_authenticates_before_routing_and_reports_current_run() 
             "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74"
         );
         assert_eq!(observed["api_major"], 1);
+        let wrong_version = format!("{auth}X-RowVane-API-Major: 2\r\n");
+        let (status, error) = exchange(address, &get("/api/v1/status", &wrong_version)).await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"]["code"], "INCOMPATIBLE_API");
         assert!(observed["request_id"].is_string());
         let wrong_origin = format!("{auth}Origin: http://127.0.0.1:1\r\n");
         assert_eq!(
@@ -131,4 +138,218 @@ async fn invalid_bind_is_refused_before_filesystem_access() {
         .err()
         .unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn durable_api_rejects_invalid_inputs_and_retains_one_receipt() {
+    let roots = Roots::new();
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(roots.0.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    let post = |path, body: &str, credential| {
+        format!(
+            "POST /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{credential}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let get = |path| format!("GET /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let producer = "260e7ee4-bd42-4a8f-bd95-60690adda150";
+    let registration =
+        serde_json::json!({"producer_id":producer,"definition":{"label":"fixture"}}).to_string();
+    assert_eq!(
+        exchange(address, &post("producers", &registration, ""))
+            .await
+            .0,
+        401
+    );
+    let (status, receipt) = exchange(address, &post("producers", &registration, &auth)).await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["commit_id"], "1");
+    let producer_path = format!("producers/{producer}/status");
+    let (status, body) = exchange(address, &get(&producer_path)).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["high_water_sequence"], "0");
+    assert_eq!(body["latest_receipt"], Value::Null);
+    let body = format!(
+        r#"{{"producer_id":"{producer}","sequence":"1","expected_commit":"1","mutations":[]}}"#
+    );
+    for invalid in [
+        body.replace(r#""sequence":"1""#, r#""sequence":1"#),
+        body.replace(r#""sequence":"1""#, r#""sequence":"1","sequence":"2""#),
+    ] {
+        assert_eq!(
+            exchange(address, &post("transactions", &invalid, &auth))
+                .await
+                .0,
+            400
+        );
+    }
+    let too_large = format!(
+        "POST /api/v1/transactions HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: 1048577\r\n\r\n"
+    );
+    assert_eq!(exchange(address, &too_large).await.0, 413);
+    let chunked = format!(
+        "POST /api/v1/diagnostics/export HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{{\r\n1\r\n}}\r\n0\r\n\r\n"
+    );
+    let (status, diag) = exchange(address, &chunked).await;
+    assert_eq!(status, 200);
+    assert_eq!(diag["published_commit"], "1");
+    let (status, first) = exchange(address, &post("transactions", &body, &auth)).await;
+    assert_eq!(status, 200);
+    assert_eq!(first["commit_id"], "2");
+    assert_eq!(first["sequence"], "1");
+    assert_eq!(first["replayed_receipt"], false);
+    let (status, retry) = exchange(address, &post("transactions", &body, &auth)).await;
+    assert_eq!(status, 200);
+    assert_eq!(retry["commit_id"], "2");
+    assert_eq!(retry["replayed_receipt"], true);
+    let (status, current) = exchange(address, &get(&producer_path)).await;
+    assert_eq!(status, 200);
+    assert_eq!(current["published_commit"], "2");
+    assert_eq!(current["high_water_sequence"], "1");
+    assert_eq!(current["latest_receipt"]["commit"], "2");
+    assert!(current["latest_request_sha256"].is_string());
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    let store = EngineStore::open(roots.0.join("data"), StoreOptions::default()).unwrap();
+    assert_eq!(store.published_commit(), 2);
+    assert_eq!(
+        store
+            .producer_status(&Id::new(producer).unwrap())
+            .unwrap()
+            .high_water_sequence,
+        1
+    );
+}
+
+#[tokio::test]
+async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_values() {
+    let roots = Roots::new();
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(roots.0.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    let get = |path: &str| format!("GET /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let post = |path, body: Value| {
+        let body = body.to_string();
+        format!(
+            "POST /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let table = "b549dd7f-1abb-4afd-87ba-6fa6d1a9fc90";
+    let pk = "6ed74b65-c495-401e-aa0d-cedd65b103b6";
+    let view = "2d6f549d-f544-43bb-85a3-0cafbf928bb8";
+    let producer = "260e7ee4-bd42-4a8f-bd95-60690adda150";
+    use serde_json::json;
+    for (path, body) in [
+        (
+            "catalog/tables",
+            json!({"table_id":table,"definition":{"name":"items","primary_key_column_id":pk,"columns":[{"column_id":pk,"name":"id","type":"int64","nullable":false}]}}),
+        ),
+        (
+            "catalog/views",
+            json!({"view_id":view,"name":"totals","sql":"SELECT SUM(id) AS total FROM items"}),
+        ),
+        (
+            "producers",
+            json!({"producer_id":producer,"definition":{"label":"owned client"}}),
+        ),
+    ] {
+        let (status, response) = exchange(address, &post(path, body)).await;
+        assert_eq!(status, 200, "{response}");
+    }
+    let (status, first) = exchange(address, &get(&format!("views/{view}/snapshot"))).await;
+    assert_eq!(status, 200);
+    assert_eq!(first["published_commit"], "3");
+    assert_eq!(first["event_cursor"]["sequence"], "3");
+    let body = json!({"producer_id":producer,"sequence":"1","expected_commit":"3","mutations":[{"op":"insert","table_id":table,"row":[{"type":"int64","value":"9007199254740999"}]}]});
+    for _ in 0..2 {
+        let (status, reply) = exchange(address, &post("transactions", body.clone())).await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["commit_id"], "4");
+    }
+    let (status, second) = exchange(address, &get(&format!("views/{view}/snapshot"))).await;
+    assert_eq!(status, 200);
+    assert_eq!(second["published_commit"], "4");
+    assert_eq!(second["event_cursor"]["sequence"], "4");
+    assert_eq!(
+        second["rows"],
+        json!([{"values":[{"type":"int128","value":"9007199254740999"}],"multiplicity":"1"}])
+    );
+    let mut oracle = oracle_support::OracleClient::new().unwrap();
+    oracle.set_timeout(std::time::Duration::from_secs(5));
+    let independent=oracle.exchange(&json!({
+        "tables":[{"id":table,"name":"items","schema":{"columns":[{"name":"id","data_type":"int64","nullable":false}],"primary_key":0},
+        "rows":[[{"type":"int64","value":"9007199254740999"}]]}],
+        "queries":[{"id":"result","sql":"SELECT SUM(id) AS total FROM items","types":["int128"]}],
+    })).unwrap();
+    assert_eq!(independent["outcome"], "ok", "{independent}");
+    assert_eq!(second["rows"], independent["results"][0]["rows"]);
+    let run = first["event_cursor"]["run_id"].as_str().unwrap();
+    let stale = "30be0679-429d-4008-871f-a04271274c28";
+    assert_eq!(
+        exchange(address, &get(&format!("events?run_id={stale}&after=3")))
+            .await
+            .1["error"]["code"],
+        "RESNAPSHOT_REQUIRED"
+    );
+    let doc = timeout(std::time::Duration::from_secs(5), async {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(get(&format!("events?run_id={run}&after=3")).as_bytes())
+            .await
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200 "));
+        while line != "\r\n" {
+            line.clear();
+            assert!(stream.read_line(&mut line).await.unwrap() > 0);
+        }
+        line.clear();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(usize::from_str_radix(line.trim(), 16).unwrap() > 0);
+        line.clear();
+        stream.read_line(&mut line).await.unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(doc["event_sequence"], "4");
+    assert_eq!(doc["commit_id"], "4");
+    assert_eq!(doc["run_id"], run);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }

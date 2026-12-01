@@ -270,6 +270,18 @@ impl<F: StorageFs> EngineStore<F> {
         self.observe(CommitPoint::Published);
         CommitOutcome::Committed(receipt)
     }
+    pub fn database(&self) -> &crate::database::Database {
+        self.state.database()
+    }
+    pub fn catalog_operations(&self) -> impl ExactSizeIterator<Item = &Transition> {
+        self.state.catalog_operations()
+    }
+    pub fn options(&self) -> &StoreOptions {
+        &self.options
+    }
+    pub fn checkpoint_generation(&self) -> GenerationReference {
+        self.directory.metadata.current()
+    }
     pub fn instance_id(&self) -> &Id {
         self.directory.instance_id()
     }

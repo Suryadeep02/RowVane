@@ -50,6 +50,13 @@ pub struct Snapshot {
     pub columns: Vec<Column>,
     pub result: Relation,
 }
+pub struct SnapshotRef<'a> {
+    pub view_id: &'a str,
+    pub generation: u64,
+    pub commit: u64,
+    pub columns: &'a [Column],
+    pub result: &'a Relation,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BaseSnapshot {
     pub id: String,
@@ -145,7 +152,7 @@ impl Database {
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
     }
-    pub(crate) fn view_plan(&self, id: &str) -> Result<&Plan> {
+    pub fn view_plan(&self, id: &str) -> Result<&Plan> {
         self.views
             .get(id)
             .map(|view| &view.plan)
@@ -168,17 +175,27 @@ impl Database {
             })
             .collect()
     }
-    pub fn snapshot(&self, view_id: &str) -> Result<Snapshot> {
+    pub fn snapshot_ref<'a>(&'a self, view_id: &'a str) -> Result<SnapshotRef<'a>> {
         let view = self
             .views
             .get(view_id)
             .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view not found"))?;
-        Ok(Snapshot {
-            view_id: view_id.into(),
+        Ok(SnapshotRef {
+            view_id,
             generation: 1,
             commit: self.commit,
-            columns: view.plan.output_schema.clone(),
-            result: view.result.clone(),
+            columns: &view.plan.output_schema,
+            result: &view.result,
+        })
+    }
+    pub fn snapshot(&self, view_id: &str) -> Result<Snapshot> {
+        let borrowed = self.snapshot_ref(view_id)?;
+        Ok(Snapshot {
+            view_id: borrowed.view_id.into(),
+            generation: borrowed.generation,
+            commit: borrowed.commit,
+            columns: borrowed.columns.to_vec(),
+            result: borrowed.result.clone(),
         })
     }
 }

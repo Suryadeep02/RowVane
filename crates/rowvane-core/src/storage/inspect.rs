@@ -99,6 +99,9 @@ impl<F: StorageFs> ColdSource<F> {
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         self.state.producer_status(id)
     }
+    pub fn restore_status(&self) -> Option<&RestoreStatus> {
+        self.directory.restore_status.as_ref()
+    }
     pub fn instance_id(&self) -> &Id {
         self.directory.instance_id()
     }

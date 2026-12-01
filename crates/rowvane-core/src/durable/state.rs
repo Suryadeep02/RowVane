@@ -120,6 +120,9 @@ impl DurableState {
     pub fn commit(&self) -> u64 {
         self.database.commit()
     }
+    pub fn catalog_operations(&self) -> impl ExactSizeIterator<Item = &Transition> {
+        self.catalog.values().map(Arc::as_ref)
+    }
     pub fn database(&self) -> &Database {
         &self.database
     }

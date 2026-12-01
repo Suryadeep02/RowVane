@@ -1,6 +1,7 @@
 use crate::{Column, DataType, Identifier, Schema, Value};
+use serde::Serialize;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Input {
     pub id: String,
     pub name: Identifier,
@@ -8,12 +9,12 @@ pub struct Input {
     pub schema: Schema,
     pub offset: usize,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Join {
     pub left: usize,
     pub right: usize,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum BinaryOp {
     Eq,
     Ne,
@@ -24,13 +25,13 @@ pub enum BinaryOp {
     And,
     Or,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Expr {
     pub kind: ExprKind,
     pub data_type: DataType,
     pub nullable: bool,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum ExprKind {
     Column(usize),
     Literal(Value),
@@ -45,12 +46,12 @@ pub enum ExprKind {
         negated: bool,
     },
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum AggregateKind {
     Count,
     Sum,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum Output {
     Column(usize),
     Aggregate {
@@ -58,7 +59,7 @@ pub enum Output {
         column: Option<usize>,
     },
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Plan {
     pub inputs: Vec<Input>,
     pub join: Option<Join>,
