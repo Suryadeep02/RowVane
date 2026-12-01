@@ -4,7 +4,17 @@ RowVane is an incremental SQL engine under active local development. It owns its
 
 ## Current development
 
-Rust 1.100.0 is pinned. In this checkout the toolchain lives in ignored `.tools/` and is invoked through `scripts/dev`. On another machine, install the pinned toolchain with rustup and configure the local Cargo/Rustup homes or adapt the wrapper to the existing installation. Dependencies are pinned in Cargo.lock; they must be fetched once before offline checks.
+The tested native platform is Apple Silicon macOS on APFS. Start with Rustup and its Cargo proxies on your path, Node 24.23.0 for the console, and Python 3.12 for the independent checks. The project wrapper keeps Rust tools and caches under ignored `.tools/`.
+
+```sh
+scripts/dev rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+scripts/dev cargo fetch --locked
+python3 -m venv .tools/python
+.tools/python/bin/python -m pip install -r requirements-oracle.txt
+scripts/dev npm --prefix console ci --no-audit
+```
+
+The commands above populate the toolchain and dependency caches. With the pinned toolchain, Python environment and caches already installed, use `scripts/dev cargo fetch --locked --offline` and `scripts/dev npm --prefix console ci --offline --no-audit` for an offline setup. Native builds and tests below use those installed dependencies.
 
 ```sh
 scripts/check
@@ -13,6 +23,27 @@ scripts/check
 This runs the workspace tests, formatting check and Clippy with warnings denied. The core library maintains predicates, projections, exact SUM/COUNT and indexed inner joins through atomic keyed batches. A single durable coordinator owns recovery and retry metadata. The loopback daemon exposes authenticated commands, complete bounded results and observational events. Durability evidence covers the documented persistence model and macOS process-crash tests. Linux and power-loss validation are pending. See the [local API guide](docs/api-v1.md) for startup and request examples.
 
 The optional console validates supported SQL, previews typed batches and shows materialized results from the same daemon. See the [console guide](docs/console.md) to build it and run the synthetic revenue sample.
+
+## Reproduce correction and recovery
+
+Follow the commands below from the checkout. Leave the supervisor terminal open until you finish inspecting the recovered run.
+
+```sh
+scripts/dev cargo build --offline --locked -p rowvane-daemon
+scripts/dev npm --prefix console run build
+mkdir -m 700 .tools/readme-labs
+.tools/python/bin/python -I -B testkit/recovery_lab.py --workspace .tools/readme-labs/revenue --keep-open
+```
+
+The owned lab checkpoints at commit 5, acknowledges the sample correction at commit 6, then kills and reopens its own daemon. In another terminal run the independent check.
+
+```sh
+.tools/python/bin/python -I -B testkit/check_recovery_cut.py \
+  --recovery-report .tools/readme-labs/revenue/recovery.json \
+  > .tools/readme-labs/revenue/comparison.json
+```
+
+Connect to the address in the lab’s private `runtime/session.json` using its capability. Workspace shows commit 6. Recovery lab opens `recovery.json`. Evidence opens `comparison.json` and downloads either the inspected cut metadata or the fixed synthetic comparison. Press Enter in the supervisor terminal to stop its child. To repeat, choose a fresh lab path. [Console guide](docs/console.md), [owner walkthrough](docs/walkthrough.md)
 
 ## Stage A workload scope
 
@@ -24,11 +55,9 @@ Store a pre-attributed value such as `segment_at_sale` on a fact when the result
 
 ## Verification
 
-The test suite requires the independent Python oracle; missing setup fails explicitly. Create an isolated environment with Python 3.12 and install the pinned test dependency once:
+The test suite uses the independent Python oracle in the isolated environment installed above.
 
 ```sh
-python3 -m venv .tools/python
-.tools/python/bin/python -m pip install -r requirements-oracle.txt
 scripts/check-oracle
 ```
 
@@ -42,3 +71,14 @@ Run `scripts/check-crashes` for the explicit modeled persistence and owned-child
 Run `scripts/check-checkpoints` for checkpoint publication and retirement crashes, plus six fixed pause and startup samples. Run `scripts/check-backups` for protected cold packages, guarded restore, fault schedules and exact-predecessor compatibility. Native backup runtime tests cover Apple Silicon macOS. The Windows GNU check covers the portable library build. [Checkpoint evidence](docs/evidence/a7a-checkpoints.md), [backup review](docs/evidence/a7b-review.md)
 
 Run `scripts/check-performance` with a fresh output directory for the in-memory and durable release profiles, including adverse workloads. The console refresh has a separate measurement command. [Performance reproduction](docs/performance.md)
+
+## Setup errors
+
+| Observation | Recovery |
+|---|---|
+| Cargo or the pinned toolchain is unavailable | Put the Rustup proxies on your path, install Rust 1.100.0 with the setup command, and check `scripts/dev cargo --version`. |
+| The port is occupied | Use an available numeric loopback port or let the daemon select one with `--bind 127.0.0.1:0`. Read the new address and capability from that run’s session file. |
+| The data directory is already locked | Connect to the daemon that owns it or stop that daemon cleanly before running an offline command. Keep its files in place. |
+| The runtime directory is refused | Create a separate owner-only directory with mode 0700. On macOS, use a location without an inherited extended ACL. |
+| Storage metadata or format is refused | Preserve the complete directory. Use the compatible release or verify a cold backup in a separate destination. |
+| The console reports an incompatible API or appears stale | Rebuild the console with the pinned lockfile, restart the matching daemon and reconnect with its new capability. |
