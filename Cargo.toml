@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rowvane-core"]
+members = ["crates/rowvane-core", "crates/rowvane-daemon"]
 resolver = "3"
 
 [workspace.package]

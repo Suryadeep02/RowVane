@@ -270,6 +270,9 @@ impl<F: StorageFs> EngineStore<F> {
         self.observe(CommitPoint::Published);
         CommitOutcome::Committed(receipt)
     }
+    pub fn instance_id(&self) -> &Id {
+        self.directory.instance_id()
+    }
     pub fn published_commit(&self) -> u64 {
         self.state.commit()
     }
