@@ -345,6 +345,10 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn published_commit(&self) -> u64 {
         self.state.commit()
     }
+    /// Logical bytes charged to this published state under the configured limits.
+    pub fn published_state_bytes_estimate(&self) -> u64 {
+        self.state.state_bytes_estimate()
+    }
     pub fn base_snapshot(&self) -> Vec<crate::database::BaseSnapshot> {
         self.state.database().base_snapshot()
     }

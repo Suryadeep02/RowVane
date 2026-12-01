@@ -222,12 +222,12 @@ def wait_ready(daemon, instance, timeout=6):
 
 
 class Daemon:
-    def __init__(self, lab, instance, port=0, console=None, *, stderr=None):
+    def __init__(self, lab, instance, port=0, console=None, *, stderr=None, executable=DAEMON):
         self.lab = lab
         self.instance = instance
         lab.verify(instance)
         command = [
-            DAEMON, "serve", "--data-dir", "data", "--runtime-dir", "runtime",
+            executable, "serve", "--data-dir", "data", "--runtime-dir", "runtime",
             "--bind", f"127.0.0.1:{port}",
         ]
         if console is not None:
@@ -350,19 +350,19 @@ def expected_revenue():
     ]
 
 
-def run(lab, keep_open=False):
-    executable_hash = sha256(DAEMON)
+def run(lab, keep_open=False, *, executable=DAEMON):
+    executable_hash = sha256(executable)
     fixture_bytes = FIXTURE.read_bytes()
     fixture = json.loads(fixture_bytes)
     seed = subprocess.run([
-        DAEMON, "demo-init", "--sample", "revenue", "--data-dir", "data",
+        executable, "demo-init", "--sample", "revenue", "--data-dir", "data",
     ], check=True, capture_output=True, timeout=15, **lab.child_scope())
     instance = json.loads(seed.stdout)["instance_id"]
     lab.mark(instance)
     view_path = "views/" + fixture["view"]["view_id"] + "/snapshot"
     expected = expected_revenue()
     lab.phase = "initial_readiness"
-    with Daemon(lab, instance) as before:
+    with Daemon(lab, instance, executable=executable) as before:
         lab.phase = "prepare_and_acknowledge"
         before.request("catalog/views", fixture["view"])
         before.request("producers", {"producer_id": PRODUCER, "definition": {"label": "Synthetic recovery lab"}})
@@ -392,9 +392,9 @@ def run(lab, keep_open=False):
         port = before.port
 
     lab.verify(instance)
-    require(sha256(DAEMON) == executable_hash, "LAB_EXECUTABLE_CHANGED")
+    require(sha256(executable) == executable_hash, "LAB_EXECUTABLE_CHANGED")
     lab.phase = "reopen_readiness"
-    with Daemon(lab, instance, port, CONSOLE if keep_open else None) as after:
+    with Daemon(lab, instance, port, CONSOLE if keep_open else None, executable=executable) as after:
         lab.phase = "verify_recovered_cut"
         status = after.request("status")
         diagnostics = after.request("diagnostics/export", {})
@@ -414,7 +414,7 @@ def run(lab, keep_open=False):
                 and replay["receipt"] == acknowledged["receipt"]
                 and producer["latest_request_sha256"] == requested["request_sha256"]
                 and producer["latest_receipt"] == replay["receipt"], "LAB_RETRY_RECEIPT_MISMATCH")
-        require(sha256(DAEMON) == executable_hash, "LAB_EXECUTABLE_CHANGED")
+        require(sha256(executable) == executable_hash, "LAB_EXECUTABLE_CHANGED")
         report = {
             "schema": "1", "scenario": "revenue", "mode": "native_process_kill", "failure_point": "after_acknowledgment",
             "daemon_sha256": executable_hash, "fixture_sha256": hashlib.sha256(fixture_bytes).hexdigest(),
@@ -443,13 +443,15 @@ def main():
     parser.add_argument("--workspace", required=True, type=Path, help="A new directory under an existing parent")
     parser.add_argument("--keep-open", action="store_true",
                         help="Serve the built local console on the recovered run until Enter or EOF")
+    parser.add_argument("--release", action="store_true", help="Use the project’s locally built release daemon")
     args = parser.parse_args()
+    executable = ROOT / "target/release/rowvane-daemon" if args.release else DAEMON
     try:
-        require(DAEMON.is_file() and os.access(DAEMON, os.X_OK), "LAB_BUILD_DAEMON_FIRST")
+        require(executable.is_file() and os.access(executable, os.X_OK), "LAB_BUILD_DAEMON_FIRST")
         require(not args.keep_open or (CONSOLE / "index.html").is_file(), "LAB_BUILD_CONSOLE_FIRST")
         with Lab.create(args.workspace) as lab:
             try:
-                run(lab, args.keep_open)
+                run(lab, args.keep_open, executable=executable)
             except LAB_ERRORS as error:
                 try:
                     save_failure(lab, error)

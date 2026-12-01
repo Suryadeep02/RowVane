@@ -102,8 +102,21 @@ async fn native_loopback_authenticates_before_routing_and_reports_current_run() 
         assert_eq!(status, 200);
         assert_eq!(health["alive"], true);
         assert!(health.get("instance_id").is_none());
-        assert_eq!(exchange(address, &get("/api/v1/status", "")).await.0, 401);
-        assert_eq!(exchange(address, &get("/api/v1/events", "")).await.0, 401);
+        for path in [
+            "/api/v1/ready",
+            "/api/v1/status",
+            "/api/v1/catalog",
+            "/api/v1/views/33333333-3333-4333-8333-333333333333/snapshot",
+            "/api/v1/views/33333333-3333-4333-8333-333333333333/plan",
+            "/api/v1/producers/44444444-4444-4444-8444-444444444444/status",
+            "/api/v1/events",
+        ] {
+            assert_eq!(exchange(address, &get(path, "")).await.0, 401, "{path}");
+        }
+        let diagnostics = format!(
+            "POST /api/v1/diagnostics/export HTTP/1.1\r\nHost: {address}\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(exchange(address, &diagnostics).await.0, 401);
         let stale = format!("Authorization: Bearer {old_bearer}\r\n");
         if !old_bearer.is_empty() {
             assert_eq!(
@@ -149,11 +162,13 @@ async fn native_loopback_authenticates_before_routing_and_reports_current_run() 
 #[tokio::test]
 async fn invalid_bind_is_refused_before_filesystem_access() {
     let path = std::path::Path::new("/there-is-no-rowvane-data");
-    let error = Server::bind("0.0.0.0:0".parse().unwrap(), path, path)
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0", "[2001:db8::1]:0"] {
+        let error = Server::bind(address.parse().unwrap(), path, path)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{address}");
+    }
 }
 
 #[tokio::test]

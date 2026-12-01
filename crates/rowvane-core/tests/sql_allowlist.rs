@@ -39,6 +39,8 @@ fn recursively_rejects_every_unselected_production_without_catalog_changes() {
         "SELECT id+1 FROM orders",
         "SELECT ABS(amount) FROM orders",
         "SELECT CAST(id AS TEXT) FROM orders",
+        "SELECT CAST(amount AS DECIMAL(12,2)) FROM orders",
+        "SELECT id FROM orders WHERE amount = 1.25",
         "SELECT id FROM orders WHERE amount = (SELECT id FROM orders)",
         "SELECT id FROM orders WHERE amount = COALESCE(amount,0)",
         "SELECT id FROM orders WHERE id IN (1,2)",
