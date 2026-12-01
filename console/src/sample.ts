@@ -1,6 +1,8 @@
 import fixture from "../../fixtures/revenue.json" with { type: "json" };
 import type { CatalogTable, Mutation, TableDefinition, ViewRegistration } from "./client.ts";
 
+export const REVENUE_FIXTURE_SHA256 = "cefff4ae489eb144ac6065368be3d2ce0ff3746f28851784063b8653659068fb";
+
 export const revenueSample = fixture as {
   tables: { table_id: string; definition: TableDefinition }[];
   view: ViewRegistration;

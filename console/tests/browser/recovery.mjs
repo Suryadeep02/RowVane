@@ -22,10 +22,18 @@ async (page) => {
     });
     await page.getByRole("alert").filter({ hasText: "supported recovery report" }).waitFor();
     if (!await exact.isVisible() || writes !== 0) throw new Error("report inspection replaced good evidence or sent a write");
+    await picker.setInputFiles({
+      name: "recovery-failure.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({
+        schema: "1", scenario: "revenue", mode: "recorded_recovery_failure", phase: "reopen_readiness",
+        code: "LAB_READY_UNAVAILABLE", child_exit_status: -9,
+      })),
+    });
+    await page.getByText("Recorded experiment failed during reopen readiness.", { exact: true }).waitFor();
+    if (await exact.isVisible() || writes !== 0) throw new Error("failure report displayed an old success or sent a write");
     await page.setViewportSize({ width: 390, height: 844 });
     if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth))
       throw new Error("recovery report overflows the narrow viewport");
-    return "Native report displayed separately from live status; malformed report refused locally";
+    return "Native success and failure displayed separately from live status; malformed report refused locally";
   } finally {
     page.off("request", observe);
   }

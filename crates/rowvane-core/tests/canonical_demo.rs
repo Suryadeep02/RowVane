@@ -1,6 +1,10 @@
 mod database_support;
 use database_support::*;
-use rowvane_core::{Row, Value, database::TraceRecord, limits::Limits};
+use rowvane_core::{
+    DataType, Row, Value,
+    database::{Database, TraceRecord},
+    limits::Limits,
+};
 fn aggregate(segment: &str, sum: i128, count: i128, priced: i128) -> (Row, i128) {
     (
         vec![
@@ -148,9 +152,37 @@ fn recorded_trace_truncates_without_rejecting_or_changing_the_candidate() {
     let batch = batch(operations);
     let (candidate, trace) = db.prepare_recorded(&batch).unwrap();
     assert_eq!(candidate.receipt(), db.prepare(&batch).unwrap().receipt());
-    assert!(trace.records.len() <= 256);
+    assert!(trace.records.len() <= 48);
     assert!(trace.omitted_records.get() > 0);
     assert!(serde_json::to_vec(&trace).unwrap().len() <= 65_536);
     db.publish(candidate).unwrap();
     assert!(db.snapshot(VIEW).unwrap().result.rows().is_empty());
+}
+
+#[test]
+fn recorded_trace_count_limit_omits_additional_small_records() {
+    let mut db = Database::new(Limits::default());
+    db.create_table(
+        ORDERS,
+        id("keys"),
+        schema(&[("id", DataType::Int64, false)]),
+    )
+    .unwrap();
+    let operations = (1..=49).map(|key| insert(ORDERS, vec![i(key)])).collect();
+    let (_, trace) = db.prepare_recorded(&batch(operations)).unwrap();
+    assert_eq!(trace.records.len(), 48);
+    assert_eq!(trace.omitted_records.get(), 1);
+}
+
+#[test]
+fn recorded_trace_byte_limit_can_omit_a_single_large_record() {
+    let mut db = orders(Limits::default());
+    customers(&mut db);
+    let large = "\u{1}".repeat(16_384);
+    let batch = batch(vec![insert(CUSTOMERS, vec![i(1), t(&large)])]);
+    let (candidate, trace) = db.prepare_recorded(&batch).unwrap();
+    assert_eq!(candidate.receipt(), db.prepare(&batch).unwrap().receipt());
+    assert!(trace.records.is_empty());
+    assert_eq!(trace.omitted_records.get(), 1);
+    db.publish(candidate).unwrap();
 }

@@ -2,10 +2,10 @@ import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import type { Status } from "./client.ts";
 import { parseRecoveryReport, RECOVERY_REPORT_BYTES } from "./recovery-report.ts";
-import type { RecoveryReport } from "./recovery-report.ts";
+import type { RecoveryFailure, RecoveryReport } from "./recovery-report.ts";
 
 export function RecoveryLab({ status }: { status: Status }) {
-  const [report, setReport] = useState<RecoveryReport | null>(null);
+  const [report, setReport] = useState<RecoveryReport | RecoveryFailure | null>(null);
   const [problem, setProblem] = useState("");
   const selection = useRef(0);
 
@@ -49,7 +49,12 @@ export function RecoveryLab({ status }: { status: Status }) {
         <label htmlFor="recovery-report">Open recorded recovery.json</label>
         <input id="recovery-report" type="file" accept=".json,application/json" onChange={(event) => void loadReport(event)} />
         {problem && <p className="error" role="alert">{problem}</p>}
-        {report && <>
+        {report?.mode === "recorded_recovery_failure" && <>
+          <p role="status">Recorded experiment failed during {report.phase.replaceAll("_", " ")}.</p>
+          <p className="numeric">{report.code}</p>
+          {report.child_exit_status === -9 && <p>The owned process exited with SIGKILL before the failure was recorded.</p>}
+        </>}
+        {report?.mode === "native_process_kill" && <>
           <p role="status">Recorded result matched the exact revenue fixture at recovered commit {report.after.recovered_commit}.</p>
           <p className="result-instance">Recorded engine instance <span className="numeric">{report.instance_id}</span></p>
           <dl className="metrics">
@@ -62,7 +67,7 @@ export function RecoveryLab({ status }: { status: Status }) {
           </dl>
           <p>The exact retry replayed its durable receipt. The daemon issued a new capability.</p>
           <p className="result-instance">Daemon SHA-256 <span className="numeric">{report.daemon_sha256}</span></p>
-          <p>Recorded on {report.platform.os} {report.platform.machine}.</p>
+          <p>Recorded on {report.platform.os} {report.platform.machine} with filesystem {report.platform.filesystem}.</p>
           <details><summary>Recovered typed result</summary>
             <pre>{JSON.stringify(report.comparison.observed_rows, null, 2)}</pre>
           </details>

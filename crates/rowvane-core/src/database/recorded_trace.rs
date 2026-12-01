@@ -2,7 +2,7 @@ use super::NormalizedChange;
 use crate::{Row, Value, bag::Delta, durable::DecimalU64, memory, operators::JoinProbe};
 use serde::{Serialize, Serializer};
 
-const MAX_RECORDS: usize = 256;
+const MAX_RECORDS: usize = 48;
 const RECORD_BYTES: u64 = 65_536 - 256;
 
 #[derive(Debug, Serialize)]
