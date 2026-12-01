@@ -1,6 +1,7 @@
 use crate::{
     api::{self, EngineTask, Envelope, Reply, Route, Startup},
     boundary::{self, Policy},
+    console::{CONTENT_POLICY, ConsoleAssets},
     session::{self, Session},
 };
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
@@ -47,6 +48,7 @@ pub struct Server {
 struct App {
     _session: Session,
     policy: Policy,
+    console: Option<ConsoleAssets>,
     engine: mpsc::Sender<Envelope>,
     ids: AtomicU64,
     bodies: Arc<Semaphore>,
@@ -57,17 +59,18 @@ struct App {
 
 impl Server {
     pub async fn bind(address: SocketAddr, data: &Path, runtime: &Path) -> io::Result<Self> {
-        Self::bind_options(address, data, runtime, StoreOptions::default()).await
+        Self::bind_options(address, data, runtime, None, StoreOptions::default()).await
     }
 
     pub(crate) async fn bind_options(
         address: SocketAddr,
         data: &Path,
         runtime: &Path,
+        console_dir: Option<&Path>,
         options: StoreOptions,
     ) -> io::Result<Self> {
         let data_path = data.to_owned();
-        Self::bind_with(address, data, runtime, move || {
+        Self::bind_with(address, data, runtime, console_dir, move || {
             EngineStore::open(data_path, options)
         })
         .await
@@ -77,9 +80,14 @@ impl Server {
         address: SocketAddr,
         data: &Path,
         runtime: &Path,
+        console_dir: Option<&Path>,
         open: impl FnOnce() -> rowvane_core::Result<EngineStore> + Send + 'static,
     ) -> io::Result<Self> {
-        let listener = TcpListener::bind(boundary::loopback(address)?).await?;
+        let address = boundary::loopback(address)?;
+        let console = console_dir
+            .map(|dir| ConsoleAssets::load(dir, data, runtime))
+            .transpose()?;
+        let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         let session = session::start(runtime, data, address)?;
         let policy = Policy::new(address, session.bearer);
@@ -91,6 +99,7 @@ impl Server {
         let app = Arc::new(App {
             _session: session,
             policy,
+            console,
             engine,
             ids: AtomicU64::new(0),
             bodies: Arc::new(Semaphore::new(16 * BODY_LIMIT)),
@@ -175,20 +184,48 @@ impl App {
         request: Request<Incoming>,
     ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let dispatched = match self.policy.allows(&request) {
-            Err(StatusCode::UNAUTHORIZED) => Err(Reply::error(
+        let asset = self
+            .console
+            .as_ref()
+            .and_then(|console| console.find(&request));
+        let access = if asset.is_some() {
+            self.policy.check_origin(&request)
+        } else {
+            self.policy.allows(&request)
+        };
+        let dispatched = match (access, asset) {
+            (Err(StatusCode::UNAUTHORIZED), _) => Err(Reply::error(
                 StatusCode::UNAUTHORIZED,
                 "UNAUTHORIZED",
                 "a valid session capability is required",
                 false,
             )),
-            Err(status) => Err(Reply::error(
+            (Err(status), _) => Err(Reply::error(
                 status,
                 "FORBIDDEN",
                 "the request authority or origin was denied",
                 false,
             )),
-            Ok(()) if !boundary::is_health(&request) && !compatible_version(&request) => {
+            (Ok(()), Some(_)) if !request.body().is_end_stream() => Err(Reply::error(
+                StatusCode::BAD_REQUEST,
+                "UNEXPECTED_BODY",
+                "this route does not accept a body",
+                false,
+            )),
+            (Ok(()), Some((media_type, bytes))) => {
+                let mut reply = response(
+                    id,
+                    StatusCode::OK,
+                    media_type,
+                    Full::new(bytes.clone()).boxed_unsync(),
+                );
+                reply.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    header::HeaderValue::from_static(CONTENT_POLICY),
+                );
+                return reply;
+            }
+            (Ok(()), None) if !boundary::is_health(&request) && !compatible_version(&request) => {
                 Err(Reply::error(
                     StatusCode::CONFLICT,
                     "INCOMPATIBLE_API",
@@ -196,13 +233,13 @@ impl App {
                     false,
                 ))
             }
-            Ok(())
+            (Ok(()), None)
                 if !boundary::is_health(&request)
                     && !matches!(&*self.startup.borrow(), Startup::Open(_)) =>
             {
                 Err(unavailable())
             }
-            Ok(())
+            (Ok(()), None)
                 if request.method() == Method::GET && request.uri().path() == "/api/v1/events" =>
             {
                 match self.subscribe(&request, id) {
@@ -210,7 +247,7 @@ impl App {
                     Err(error) => Err(error),
                 }
             }
-            Ok(()) => self.dispatch(request, id).await,
+            (Ok(()), None) => self.dispatch(request, id).await,
         };
         let (reply, budget) = dispatched.unwrap_or_else(|error| (error, None));
         let (status, bytes) = reply.into_parts(id);
@@ -542,8 +579,12 @@ mod tests {
         drop(EngineStore::initialize(&data, id, StoreOptions::default()).unwrap());
         let (release, pause) = std::sync::mpsc::channel();
         let path = data.clone();
-        let server =
-            Server::bind_with("127.0.0.1:0".parse().unwrap(), &data, &runtime, move || {
+        let server = Server::bind_with(
+            "127.0.0.1:0".parse().unwrap(),
+            &data,
+            &runtime,
+            None,
+            move || {
                 pause.recv_timeout(Duration::from_secs(2)).map_err(|_| {
                     rowvane_core::Error::new(
                         "TEST_WAIT",
@@ -551,9 +592,10 @@ mod tests {
                     )
                 })?;
                 EngineStore::open(path, StoreOptions::default())
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await
+        .unwrap();
         let address = server.local_addr();
         let capability: serde_json::Value =
             serde_json::from_slice(&fs::read(runtime.join("session.json")).unwrap()).unwrap();

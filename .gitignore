@@ -4,6 +4,7 @@
 /target/
 **/node_modules/
 /console/dist/
+/.playwright-cli/
 /data/
 /output/
 *.log

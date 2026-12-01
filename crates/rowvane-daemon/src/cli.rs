@@ -21,7 +21,7 @@ use std::{
 
 const USAGE: &str =
     "rowvane-daemon init|status|checkpoint|inspect-log|export-diagnostics --data-dir PATH
-rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT
+rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH]
 rowvane-daemon serve --config PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
@@ -50,7 +50,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     let allowed: &[&str] = match command {
-        "serve" => &["--data-dir", "--runtime-dir", "--bind", "--config"],
+        "serve" => &[
+            "--data-dir",
+            "--runtime-dir",
+            "--bind",
+            "--config",
+            "--console-dir",
+        ],
         "backup" | "restore" => &["--data-dir", "--package", "--config"],
         "verify-backup" => &["--package", "--config"],
         "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
@@ -109,6 +115,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                         .to_str()
                         .ok_or("bind must be numeric IP:port")?
                         .parse()?,
+                    console_dir: flags.get("--console-dir").map(PathBuf::from),
                     limits: ApiLimits::default(),
                 }
             };
@@ -204,6 +211,7 @@ struct ServeConfig {
     data_dir: PathBuf,
     runtime_dir: PathBuf,
     bind: SocketAddr,
+    console_dir: Option<PathBuf>,
     #[serde(default)]
     limits: ApiLimits,
 }
@@ -254,8 +262,14 @@ async fn serve(config: ServeConfig) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let options = config.limits.store_options();
-    let server =
-        Server::bind_options(config.bind, &config.data_dir, &config.runtime_dir, options).await?;
+    let server = Server::bind_options(
+        config.bind,
+        &config.data_dir,
+        &config.runtime_dir,
+        config.console_dir.as_deref(),
+        options,
+    )
+    .await?;
     output(json!({"listening":server.local_addr().to_string(),"api_major":1}))?;
     server
         .run(async {

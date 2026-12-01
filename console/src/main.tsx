@@ -1,0 +1,283 @@
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { createRoot } from "react-dom/client";
+import { ApiFailure, LocalClient } from "./client.ts";
+import type { Catalog, Cell, Snapshot, Status } from "./client.ts";
+import "./style.css";
+
+const pages = ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"] as const;
+type Page = (typeof pages)[number];
+
+function errorText(error: unknown): string {
+  if (!(error instanceof ApiFailure)) return "The request could not be completed.";
+  switch (error.code) {
+    case "INVALID_CAPABILITY": return "Enter the capability shown in the daemon’s session file.";
+    case "UNAUTHORIZED": return "This session expired. Connect using the current capability.";
+    case "UNAVAILABLE": return "The local engine is unavailable. Check that the daemon is running.";
+    case "INCOMPATIBLE_API": return "This console needs an engine that supports API v1.";
+    case "SNAPSHOT_LIMIT":
+    case "RESPONSE_LIMIT": return "This result exceeds the whole snapshot limit.";
+    case "PROTOCOL_ERROR": return "The engine response did not match this console’s expected format.";
+    default: return error.code.replaceAll("_", " ").toLowerCase();
+  }
+}
+
+function App() {
+  const [session, setSession] = useState<{ client: LocalClient; status: Status } | null>(null);
+  const [connectionError, setConnectionError] = useState<string>();
+  const [connecting, setConnecting] = useState(false);
+  const attempt = useRef<AbortController | null>(null);
+
+  useEffect(() => () => attempt.current?.abort(), []);
+
+  async function connect(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const input = new FormData(form).get("capability");
+    form.reset();
+    const current = new AbortController();
+    attempt.current?.abort();
+    attempt.current = current;
+    setConnectionError(undefined);
+    setConnecting(true);
+    try {
+      const client = new LocalClient(String(input ?? "").trim());
+      const status = await client.status(current.signal);
+      if (!current.signal.aborted) setSession({ client, status });
+    } catch (error) {
+      if (!current.signal.aborted) setConnectionError(errorText(error));
+    } finally {
+      if (!current.signal.aborted) setConnecting(false);
+    }
+  }
+
+  if (session) {
+    return <WorkspaceApp {...session} disconnect={() => {
+      attempt.current?.abort();
+      setSession(null);
+      setConnecting(false);
+      setConnectionError(undefined);
+    }} />;
+  }
+  return (
+    <main className="connect">
+      <div className="connect-card">
+        <p className="brand">RowVane</p>
+        <h1>Connect to your local engine</h1>
+        <p>Open the session file in your runtime directory and enter its capability.</p>
+        <form onSubmit={connect}>
+          <label htmlFor="capability">Session capability</label>
+          <input id="capability" name="capability" type="password" autoComplete="off"
+            spellCheck={false} required aria-describedby={connectionError ? "connection-error" : undefined} />
+          {connectionError && <p id="connection-error" role="alert" className="error">{connectionError}</p>}
+          <button className="primary" type="submit" disabled={connecting}>
+            {connecting ? "Connecting…" : "Connect"}
+          </button>
+        </form>
+      </div>
+    </main>
+  );
+}
+
+type Inspection = {
+  status: Status;
+  catalog?: Catalog;
+  snapshot?: Snapshot;
+  selected: string;
+};
+
+function WorkspaceApp({ client, status, disconnect }: {
+  client: LocalClient;
+  status: Status;
+  disconnect: () => void;
+}) {
+  const [page, setPage] = useState<Page>("Overview");
+  const [inspection, setInspection] = useState<Inspection>({ status, selected: "" });
+  const [busy, setBusy] = useState(false);
+  const [refreshError, setRefreshError] = useState<string>();
+  const active = useRef<AbortController | null>(null);
+  const content = useRef<HTMLElement | null>(null);
+
+  async function refresh(viewId?: string) {
+    const controller = new AbortController();
+    active.current?.abort();
+    active.current = controller;
+    setBusy(true);
+    setRefreshError(undefined);
+    if (viewId !== undefined) {
+      setInspection((old) => ({
+        ...old,
+        selected: viewId,
+        snapshot: old.snapshot?.view_id === viewId ? old.snapshot : undefined,
+      }));
+    }
+    try {
+      const freshStatus = await client.status(controller.signal);
+      if (freshStatus.instance_id !== status.instance_id || freshStatus.run_id !== status.run_id) {
+        throw new ApiFailure("UNAUTHORIZED");
+      }
+      const catalog = await client.catalog(freshStatus, controller.signal);
+      const views = catalog.operations.filter((entry) => entry.operation === "register_view");
+      const selected = viewId ?? inspection.selected;
+      const target = views.find((view) => view.catalog_id === selected) ?? views[0];
+      const snapshot = target
+        ? await client.snapshot(target.catalog_id, catalog, controller.signal)
+        : undefined;
+      if (!controller.signal.aborted) {
+        setInspection({ status: freshStatus, catalog, snapshot, selected: target?.catalog_id ?? "" });
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setRefreshError(errorText(error));
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+    return () => active.current?.abort();
+  }, [client]);
+
+  const { snapshot, catalog } = inspection;
+  const visibleCommit = snapshot?.published_commit ?? catalog?.published_commit ?? inspection.status.published_commit;
+  const views = catalog?.operations.filter((entry) => entry.operation === "register_view") ?? [];
+  const selected = views.find((entry) => entry.catalog_id === inspection.selected);
+  const lifecycle = inspection.status.lifecycle.replaceAll("_", " ");
+  const connection = refreshError ? "Stale" : busy ? "Refreshing" : "Connected";
+
+  return (
+    <div className="application">
+      <a className="skip-link" href="#content">Skip to content</a>
+      <header className="bar">
+        <span className="brand">RowVane</span>
+        <p className="connection" role="status">
+          <span className={refreshError ? "state warning" : "state"}>{connection}</span>
+          <span>Commit <strong className="numeric">{visibleCommit}</strong></span>
+        </p>
+        <button className="disconnect" type="button" onClick={disconnect}>Disconnect</button>
+      </header>
+      <div className="layout">
+        <nav aria-label="Workspace">
+          {pages.map((item) => (
+            <button key={item} type="button" aria-current={page === item ? "page" : undefined} onClick={() => setPage(item)}>
+              {item}
+            </button>
+          ))}
+        </nav>
+        <main id="content" ref={content} tabIndex={-1} aria-labelledby="page-title">
+          <div className="page-header">
+            <h1 id="page-title">{page}</h1>
+            <button type="button" aria-disabled={busy} onClick={() => { if (!busy) void refresh(); }}>Refresh</button>
+          </div>
+          {refreshError && (
+            <p role="alert" className="error">
+              {refreshError} {snapshot ? "Showing the last complete snapshot." : ""}
+            </p>
+          )}
+
+          {page === "Overview" && (
+            <>
+              <section className="panel">
+                <h2>Local native engine</h2>
+                <p>RowVane maintains materialized SQL views as source rows change.</p>
+                <dl className="metrics">
+                  <div><dt>Write state</dt><dd>{lifecycle}</dd></div>
+                  <div><dt>Source tables</dt><dd>{catalog?.operations.filter((entry) => entry.operation === "create_table").length ?? "—"}</dd></div>
+                  <div><dt>Materialized views</dt><dd>{catalog ? views.length : "—"}</dd></div>
+                </dl>
+                <button type="button" className="primary" onClick={() => {
+                  setPage("Workspace");
+                  requestAnimationFrame(() => content.current?.focus());
+                }}>Open workspace</button>
+              </section>
+            </>
+          )}
+
+          {page === "Workspace" && (
+            <>
+              {views.length === 0 && <p className="panel">No materialized query yet.</p>}
+              {views.length > 0 && (
+                <div className="view-picker">
+                  <label htmlFor="view">Materialized view</label>
+                  <select id="view" value={inspection.selected} onChange={(event) => void refresh(event.target.value)}>
+                    {views.map((entry) => <option key={entry.catalog_id} value={entry.catalog_id}>{entry.definition.name}</option>)}
+                  </select>
+                </div>
+              )}
+              {selected && (
+                <section className="panel">
+                  <h2>Registered SQL</h2>
+                  <pre><code>{selected.definition.sql}</code></pre>
+                </section>
+              )}
+              {snapshot && <ResultTable snapshot={snapshot} />}
+            </>
+          )}
+
+          {page === "Trace" && (
+            <section className="panel">
+              <h2>Published snapshot cursor</h2>
+              {snapshot
+                ? <p>Sequence <span className="numeric">{snapshot.event_cursor.sequence}</span> at commit <span className="numeric">{snapshot.published_commit}</span>.</p>
+                : <p>Select a materialized view to see its cursor.</p>}
+            </section>
+          )}
+
+          {page === "Recovery lab" && (
+            <section className="panel">
+              <h2>Current recovery status</h2>
+              <dl className="metrics">
+                <div><dt>Engine state</dt><dd>{lifecycle}</dd></div>
+                <div><dt>Replayed records</dt><dd>{inspection.status.replayed_frames ?? "—"}</dd></div>
+              </dl>
+            </section>
+          )}
+
+          {page === "Evidence" && (
+            <section className="panel">
+              <h2>Independent comparison</h2>
+              <p>{snapshot ? `No oracle result is available for commit ${snapshot.published_commit}.` : "Select a materialized view to see its published cut."}</p>
+            </section>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+function ResultTable({ snapshot }: { snapshot: Snapshot }) {
+  return (
+    <section className="panel result">
+      <h2>Materialized result</h2>
+      <p className="result-meta">
+        Commit <span className="numeric">{snapshot.published_commit}</span> · Generation <span className="numeric">{snapshot.generation}</span>
+      </p>
+      <div className="table-scroll" tabIndex={0} role="region" aria-label="Materialized result table">
+        <table>
+          <caption>{snapshot.rows.length} distinct result {snapshot.rows.length === 1 ? "row" : "rows"}</caption>
+          <thead><tr>
+            {snapshot.columns.map((column, index) => <th key={index} scope="col">{column.name}<span>{column.data_type}</span></th>)}
+            <th scope="col">Multiplicity</th>
+          </tr></thead>
+          <tbody>
+            {snapshot.rows.map((row, index) => (
+              <tr key={index}>
+                {row.values.map((cell, column) => <td key={column}><CellValue cell={cell} /></td>)}
+                <td className="numeric">{row.multiplicity}</td>
+              </tr>
+            ))}
+            {snapshot.rows.length === 0 && <tr><td colSpan={snapshot.columns.length + 1}>No rows.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+function CellValue({ cell }: { cell: Cell }) {
+  if (cell.value === null) return <span className="null">NULL</span>;
+  return <span className={cell.type.startsWith("int") ? "numeric" : undefined}>{String(cell.value)}</span>;
+}
+
+const root = document.getElementById("root");
+if (root) createRoot(root).render(<App />);

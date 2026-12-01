@@ -12,6 +12,8 @@ scripts/check
 
 This runs the workspace tests, formatting check and Clippy with warnings denied. The core library maintains predicates, projections, exact SUM/COUNT and indexed inner joins through atomic keyed batches. A single durable coordinator owns recovery and retry metadata. The loopback daemon exposes authenticated commands, complete bounded results and observational events. Durability evidence covers the documented persistence model and macOS process-crash tests. Linux and power-loss validation are pending. See the [local API guide](docs/api-v1.md) for startup and request examples.
 
+The optional read-only console shows materialized results from the same daemon. See the [console guide](docs/console.md) for local build and startup steps.
+
 The test suite requires the independent Python oracle; missing setup fails explicitly. Create an isolated environment with Python 3.12 and install the pinned test dependency once:
 
 ```sh

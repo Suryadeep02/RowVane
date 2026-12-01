@@ -30,7 +30,7 @@ impl Policy {
         }
     }
 
-    pub(crate) fn allows<B>(&self, request: &Request<B>) -> Result<(), StatusCode> {
+    pub(crate) fn check_origin<B>(&self, request: &Request<B>) -> Result<(), StatusCode> {
         let headers = request.headers();
         let uri = request.uri();
         let mut host = headers.get_all(HOST).iter();
@@ -60,10 +60,15 @@ impl Policy {
         {
             return Err(StatusCode::FORBIDDEN);
         }
+        Ok(())
+    }
+
+    pub(crate) fn allows<B>(&self, request: &Request<B>) -> Result<(), StatusCode> {
+        self.check_origin(request)?;
         if is_health(request) {
             return Ok(());
         }
-        let mut auth = headers.get_all(AUTHORIZATION).iter();
+        let mut auth = request.headers().get_all(AUTHORIZATION).iter();
         let Some(bearer) = auth
             .next()
             .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
