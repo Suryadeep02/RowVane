@@ -7,7 +7,7 @@ const instance = "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74";
 const run = "30be0679-429d-4008-871f-a04271274c28";
 const view = "2d6f549d-f544-43bb-85a3-0cafbf928bb8";
 const cut = { run_id: run, instance_id: instance, published_commit: "25" };
-const status = { ...cut, api_major: 1, lifecycle: "ready", capabilities: ["typed_json"] };
+const status = { ...cut, api_major: 1, lifecycle: "ready", capabilities: ["typed_json", "bounded_snapshot"] };
 const snapshot = {
   ...cut,
   view_id: view,
@@ -44,6 +44,13 @@ test("version disagreement and expired sessions are explicit", async () => {
 test("status rejects a lifecycle that is not a protocol string", async () => {
   const bad = new LocalClient(token, async () => reply({ ...status, lifecycle: ["ready"] }));
   await assert.rejects(bad.status(), (error) => error instanceof ApiFailure && error.code === "PROTOCOL_ERROR");
+});
+
+test("connection requires typed transport and whole snapshot capabilities", async () => {
+  for (const capabilities of [[], ["typed_json"], ["bounded_snapshot"]]) {
+    const old = new LocalClient(token, async () => reply({ ...status, capabilities }));
+    await assert.rejects(old.status(), (error) => error instanceof ApiFailure && error.code === "INCOMPATIBLE_API");
+  }
 });
 
 test("a whole snapshot retains decimal strings and rejects mixed identities or invalid rows", async () => {

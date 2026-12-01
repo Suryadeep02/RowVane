@@ -148,6 +148,9 @@ export class LocalClient {
     ) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
+    if (!value.capabilities.includes("typed_json") || !value.capabilities.includes("bounded_snapshot")) {
+      throw new ApiFailure("INCOMPATIBLE_API");
+    }
     return value as unknown as Status;
   }
 

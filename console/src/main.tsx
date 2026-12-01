@@ -14,7 +14,7 @@ function errorText(error: unknown): string {
     case "INVALID_CAPABILITY": return "Enter the capability shown in the daemon’s session file.";
     case "UNAUTHORIZED": return "This session expired. Connect using the current capability.";
     case "UNAVAILABLE": return "The local engine is unavailable. Check that the daemon is running.";
-    case "INCOMPATIBLE_API": return "This console needs an engine that supports API v1.";
+    case "INCOMPATIBLE_API": return "This console needs API v1 with typed values and whole snapshots.";
     case "SNAPSHOT_LIMIT":
     case "RESPONSE_LIMIT": return "This result exceeds the whole snapshot limit.";
     case "PROTOCOL_ERROR": return "The engine response did not match this console’s expected format.";
@@ -120,11 +120,17 @@ function WorkspaceApp({ client, status, disconnect }: {
       const views = catalog.operations.filter((entry) => entry.operation === "register_view");
       const selected = viewId ?? inspection.selected;
       const target = views.find((view) => view.catalog_id === selected) ?? views[0];
-      const snapshot = target
-        ? await client.snapshot(target.catalog_id, catalog, controller.signal)
-        : undefined;
+      if (controller.signal.aborted) return;
+      setInspection((old) => ({
+        status: freshStatus,
+        catalog,
+        snapshot: old.snapshot?.view_id === target?.catalog_id ? old.snapshot : undefined,
+        selected: target?.catalog_id ?? "",
+      }));
+      if (!target) return;
+      const snapshot = await client.snapshot(target.catalog_id, catalog, controller.signal);
       if (!controller.signal.aborted) {
-        setInspection({ status: freshStatus, catalog, snapshot, selected: target?.catalog_id ?? "" });
+        setInspection((old) => ({ ...old, snapshot }));
       }
     } catch (error) {
       if (!controller.signal.aborted) setRefreshError(errorText(error));
@@ -195,7 +201,7 @@ function WorkspaceApp({ client, status, disconnect }: {
 
           {page === "Workspace" && (
             <>
-              {views.length === 0 && <p className="panel">No materialized query yet.</p>}
+              {catalog && views.length === 0 && <p className="panel">No materialized query yet.</p>}
               {views.length > 0 && (
                 <div className="view-picker">
                   <label htmlFor="view">Materialized view</label>
@@ -252,6 +258,9 @@ function ResultTable({ snapshot }: { snapshot: Snapshot }) {
       <p className="result-meta">
         Commit <span className="numeric">{snapshot.published_commit}</span> · Generation <span className="numeric">{snapshot.generation}</span>
       </p>
+      <p className="result-meta result-instance">
+        Engine instance <span className="numeric">{snapshot.instance_id}</span>
+      </p>
       <div className="table-scroll" tabIndex={0} role="region" aria-label="Materialized result table">
         <table>
           <caption>{snapshot.rows.length} distinct result {snapshot.rows.length === 1 ? "row" : "rows"}</caption>
@@ -276,6 +285,7 @@ function ResultTable({ snapshot }: { snapshot: Snapshot }) {
 
 function CellValue({ cell }: { cell: Cell }) {
   if (cell.value === null) return <span className="null">NULL</span>;
+  if (cell.type === "text") return <span className="text-cell">{JSON.stringify(cell.value)}</span>;
   return <span className={cell.type.startsWith("int") ? "numeric" : undefined}>{String(cell.value)}</span>;
 }
 
