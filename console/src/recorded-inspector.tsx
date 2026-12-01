@@ -43,7 +43,7 @@ export function RecordedInspector() {
       <p>Load an execution of the built-in revenue example in memory. Recorded cuts belong to this replay.</p>
       <details>
         <summary>Generate the revenue trace</summary>
-        <pre>rowvane-daemon demo-trace --sample revenue &gt; revenue-trace.json</pre>
+        <pre>target/debug/rowvane-daemon demo-trace --sample revenue &gt; revenue-trace.json</pre>
       </details>
       <label htmlFor="recorded-trace-file">Open recorded revenue trace</label>
       <input id="recorded-trace-file" type="file" accept=".json,application/json" onChange={(event) => void open(event)} />

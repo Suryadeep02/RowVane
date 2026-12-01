@@ -11,10 +11,15 @@ scripts/dev rustup toolchain install 1.100.0 --profile minimal --component rustf
 scripts/dev cargo fetch --locked
 python3 -m venv .tools/python
 .tools/python/bin/python -m pip install -r requirements-oracle.txt
-scripts/dev npm --prefix console ci --no-audit
+npm_config_cache="$PWD/.tools/npm-cache" scripts/dev npm --prefix console ci --no-audit
 ```
 
-The commands above populate the toolchain and dependency caches. With the pinned toolchain, Python environment and caches already installed, use `scripts/dev cargo fetch --locked --offline` and `scripts/dev npm --prefix console ci --offline --no-audit` for an offline setup. Native builds and tests below use those installed dependencies.
+The commands above populate the toolchain and dependency caches. With the pinned toolchain, Python environment and caches already installed, run the offline setup below. Native builds and tests use those installed dependencies.
+
+```sh
+scripts/dev cargo fetch --locked --offline
+npm_config_cache="$PWD/.tools/npm-cache" scripts/dev npm --prefix console ci --offline --no-audit
+```
 
 ```sh
 scripts/check
@@ -32,6 +37,7 @@ Follow the commands below from the checkout. Leave the supervisor terminal open 
 scripts/dev cargo build --offline --locked -p rowvane-daemon
 scripts/dev npm --prefix console run build
 mkdir -m 700 .tools/readme-labs
+target/debug/rowvane-daemon demo-trace --sample revenue > .tools/readme-labs/revenue-trace.json
 .tools/python/bin/python -I -B testkit/recovery_lab.py --workspace .tools/readme-labs/revenue --keep-open
 ```
 
@@ -43,7 +49,7 @@ The owned lab checkpoints at commit 5, acknowledges the sample correction at com
   > .tools/readme-labs/revenue/comparison.json
 ```
 
-Connect to the address in the lab’s private `runtime/session.json` using its capability. Workspace shows commit 6. Recovery lab opens `recovery.json`. Evidence opens `comparison.json` and downloads either the inspected cut metadata or the fixed synthetic comparison. Press Enter in the supervisor terminal to stop its child. To repeat, choose a fresh lab path. [Console guide](docs/console.md), [owner walkthrough](docs/walkthrough.md)
+Connect to the address in the lab’s private `runtime/session.json` using its capability. Workspace shows commit 6. Recovery lab opens `recovery.json`. Evidence opens `comparison.json` and downloads either the inspected cut metadata or the fixed synthetic comparison. In Trace, open `revenue-trace.json` and select S1. That recorded trace comes from a separate in-memory run with its own commit numbering. Press Enter in the supervisor terminal to stop its child. To repeat, choose a fresh lab path. [Console guide](docs/console.md), [owner walkthrough](docs/walkthrough.md)
 
 ## Stage A workload scope
 
