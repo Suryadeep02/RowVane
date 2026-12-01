@@ -12,6 +12,15 @@ pub enum CheckpointOutcome {
     Completed(CheckpointReport),
     Unknown(Error),
 }
+enum CheckpointPublishError {
+    ReadbackLimit,
+    Unknown(Error),
+}
+impl From<Error> for CheckpointPublishError {
+    fn from(error: Error) -> Self {
+        Self::Unknown(error)
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckpointReport {
     pub cut: u64,
@@ -141,7 +150,14 @@ impl<F: StorageFs> EngineStore<F> {
                 report.retired_files = retired_files;
                 CheckpointOutcome::Completed(report)
             }
-            Err(error) => CheckpointOutcome::Unknown(error),
+            Err(CheckpointPublishError::ReadbackLimit) => {
+                self.faulted = false;
+                CheckpointOutcome::Rejected(Error::new(
+                    "CHECKPOINT_RECOVERY_LIMIT",
+                    "new checkpoint cannot be reconstructed within the available budget",
+                ))
+            }
+            Err(CheckpointPublishError::Unknown(error)) => CheckpointOutcome::Unknown(error),
         }
     }
     pub fn set_checkpoint_observer(
@@ -160,21 +176,14 @@ impl<F: StorageFs> EngineStore<F> {
         summary: &CheckpointSummary,
         budget: CheckpointBudget,
         seal: WalSeal,
-    ) -> Result<u64> {
+    ) -> std::result::Result<u64, CheckpointPublishError> {
         let current = self.directory.metadata.current();
         let cut = self.state.commit();
         let exhausted = cut == u64::MAX;
         let first = cut.saturating_add(1);
         let final_path = StorageFile::Checkpoint(cut);
         if self.directory.fs.file_exists(final_path)? {
-            let bytes = super::directory::verify_file(
-                &mut self.directory.fs,
-                final_path,
-                &summary.file_sha256,
-            )?;
-            if bytes != summary.bytes {
-                return Err(super::authority::corrupt());
-            }
+            self.verify_checkpoint_candidate(final_path, summary, budget)?;
             self.checkpoint_observe(CheckpointPoint::CheckpointVerified);
             self.directory.fs.sync_existing(final_path)?;
             self.checkpoint_observe(CheckpointPoint::CheckpointSynchronized);
@@ -186,13 +195,15 @@ impl<F: StorageFs> EngineStore<F> {
             let written =
                 write_checkpoint(&mut file, self.directory.instance_id(), &self.state, budget)?;
             if written != *summary {
-                return Err(super::authority::corrupt());
+                return Err(super::authority::corrupt().into());
             }
             self.checkpoint_observe(CheckpointPoint::CheckpointWritten);
-            let bytes =
-                super::directory::verify_file(&mut self.directory.fs, temp, &summary.file_sha256)?;
-            if bytes != summary.bytes {
-                return Err(super::authority::corrupt());
+            if let Err(error) = self.verify_checkpoint_candidate(temp, summary, budget) {
+                if matches!(error, CheckpointPublishError::ReadbackLimit) {
+                    drop(file);
+                    self.directory.fs.remove_file(temp)?;
+                }
+                return Err(error);
             }
             self.checkpoint_observe(CheckpointPoint::CheckpointVerified);
             file.sync_all().map_err(|_| io_error())?;
@@ -300,6 +311,56 @@ impl<F: StorageFs> EngineStore<F> {
         self.directory.checkpoint_bytes = summary.bytes;
         self.writer = writer;
         Ok(generation)
+    }
+    fn verify_checkpoint_candidate(
+        &mut self,
+        path: StorageFile,
+        expected: &CheckpointSummary,
+        budget: CheckpointBudget,
+    ) -> std::result::Result<(), CheckpointPublishError> {
+        if !self.state.checkpoint_source().has_lifecycle() {
+            let bytes =
+                super::directory::verify_file(&mut self.directory.fs, path, &expected.file_sha256)?;
+            if bytes != expected.bytes {
+                return Err(super::authority::corrupt().into());
+            }
+            return Ok(());
+        }
+        // The private reconstructed root coexists with the current root and any
+        // write waiting on maintenance. Its state and decoder workspace both
+        // come from the remaining staging allowance.
+        let mut limits = self.options.limits.clone();
+        let live = self.state.state_bytes_estimate();
+        // Reconstruction also accounts for intermediate aggregate and index
+        // state while assembling their final representation.
+        let reconstruction_state = live.saturating_add((live / 2).max(4096));
+        limits.max_state_bytes = reconstruction_state.min(
+            limits
+                .max_state_bytes
+                .saturating_sub(self.checkpoint_size.estimated_bytes()),
+        );
+        limits.max_staged_bytes = budget
+            .max_staged_bytes
+            .checked_sub(limits.max_state_bytes)
+            .ok_or(CheckpointPublishError::ReadbackLimit)?;
+        let mut file = self.directory.fs.open_readonly(path)?;
+        let (_, observed) = crate::checkpoint::read_checkpoint(
+            &mut file,
+            self.directory.instance_id(),
+            expected.cut,
+            limits,
+        )
+        .map_err(|error| {
+            if error.code == "RECOVERY_RESOURCE_INCOMPATIBLE" {
+                CheckpointPublishError::ReadbackLimit
+            } else {
+                error.into()
+            }
+        })?;
+        if observed != *expected {
+            return Err(super::authority::corrupt().into());
+        }
+        Ok(())
     }
     fn verify_retained_generation(&mut self, budget: CheckpointBudget) -> Result<WalSeal> {
         let (bytes, end, sha256) = self.writer.verified_prefix().ok_or_else(|| {

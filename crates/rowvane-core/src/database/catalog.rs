@@ -41,7 +41,7 @@ impl Database {
     fn name_exists(&self, name: &Identifier) -> bool {
         self.catalog.tables.contains_key(name) || self.views.values().any(|v| &v.name == name)
     }
-    pub(super) fn check_expected_commit(&self, expected: Option<u64>) -> Result<()> {
+    pub(crate) fn check_expected_commit(&self, expected: Option<u64>) -> Result<()> {
         if expected.is_some_and(|commit| commit != self.commit) {
             return Err(Error::new(
                 "CONFLICT",
@@ -213,17 +213,8 @@ impl Database {
         expected_commit: Option<u64>,
         limits: &Limits,
     ) -> Result<PreparedCatalog> {
-        self.check_expected_commit(expected_commit)?;
-        let view = self
-            .views
-            .get(id)
-            .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view not found"))?;
-        if view.generation != expected_generation {
-            return Err(Error::new(
-                "VIEW_GENERATION_STALE",
-                "view generation changed",
-            ));
-        }
+        self.check_view_replacement(id, expected_generation, expected_commit)?;
+        let view = &self.views[id];
         self.prepare_view_candidate(
             id,
             view.name.clone(),
@@ -231,6 +222,22 @@ impl Database {
             ViewAdmission::Replace(view),
             limits,
         )
+    }
+
+    pub(crate) fn check_view_replacement(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        expected_commit: Option<u64>,
+    ) -> Result<()> {
+        self.check_expected_commit(expected_commit)?;
+        if self.snapshot_ref(id)?.generation != expected_generation {
+            return Err(Error::new(
+                "VIEW_GENERATION_STALE",
+                "view generation changed",
+            ));
+        }
+        Ok(())
     }
 
     fn publish_view_change(&mut self, candidate: PreparedCatalog) -> Result<ViewChangeReceipt> {

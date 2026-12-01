@@ -226,7 +226,7 @@ impl DurableState {
             let mut builder = SnapshotBuilder::new(snapshot.commit.get(), limits)?;
             builder.reserve_input(input_bytes)?;
             for record in snapshot.catalog {
-                builder.catalog(record)?;
+                builder.catalog(record, false)?;
             }
             for producer in snapshot.producers {
                 builder.producer(producer)?;

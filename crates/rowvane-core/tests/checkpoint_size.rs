@@ -10,12 +10,7 @@ fn ok(outcome: CommitOutcome) {
     );
 }
 
-#[test]
-fn lifecycle_store_replays_a_loaded_build_and_sizes_only_the_retained_replacement() {
-    let disk = storage_support::ModelFs::new();
-    let mut store =
-        EngineStore::initialize_with_fs(disk.clone(), id(INSTANCE), StoreOptions::default())
-            .unwrap();
+fn create_items(store: &mut EngineStore<storage_support::ModelFs>) {
     let snapshot = fixture().snapshot_state().unwrap();
     let Transition::Catalog(table) = &snapshot.catalog[0] else {
         panic!("table record");
@@ -24,6 +19,162 @@ fn lifecycle_store_replays_a_loaded_build_and_sizes_only_the_retained_replacemen
         panic!("table definition");
     };
     ok(store.create_table(id(TABLE), definition.clone()));
+}
+
+fn long_view_sql(column: &str) -> String {
+    format!("SELECT {column} FROM items /* {} */", "x".repeat(30_000))
+}
+
+#[test]
+fn lifecycle_stale_cut_and_generation_refuse_before_request_staging() {
+    let disk = storage_support::ModelFs::new();
+    let mut options = StoreOptions::default();
+    options.limits.max_staged_bytes = 100_000;
+    let mut store = EngineStore::initialize_with_fs(disk.clone(), id(INSTANCE), options).unwrap();
+    create_items(&mut store);
+    ok(
+        store.apply_view_lifecycle(ViewLifecycleRequest::Build(BuildViewRequest {
+            operation_id: id("92000000-0000-4000-8000-000000000001"),
+            view_id: id(VIEW),
+            name: Identifier::new("test", false).unwrap(),
+            sql: "SELECT id FROM items".into(),
+            expected_commit: None,
+        })),
+    );
+    let original = store.snapshot(VIEW).unwrap();
+    let files = disk.files();
+    let replace = ReplaceViewRequest {
+        operation_id: id("92000000-0000-4000-8000-000000000002"),
+        view_id: id(VIEW),
+        expected_generation: DecimalU64::new(1),
+        sql: long_view_sql("note"),
+        expected_commit: Some(DecimalU64::new(2)),
+    };
+    let build = BuildViewRequest {
+        operation_id: id("92000000-0000-4000-8000-000000000003"),
+        view_id: id("92000000-0000-4000-8000-000000000004"),
+        name: Identifier::new("next_view", false).unwrap(),
+        sql: long_view_sql("id"),
+        expected_commit: Some(DecimalU64::new(1)),
+    };
+    for (request, expected) in [
+        (
+            ViewLifecycleRequest::Replace(ReplaceViewRequest {
+                expected_generation: DecimalU64::new(2),
+                ..replace.clone()
+            }),
+            "VIEW_GENERATION_STALE",
+        ),
+        (
+            ViewLifecycleRequest::Replace(ReplaceViewRequest {
+                expected_commit: Some(DecimalU64::new(1)),
+                ..replace.clone()
+            }),
+            "CONFLICT",
+        ),
+        (ViewLifecycleRequest::Build(build), "CONFLICT"),
+        (ViewLifecycleRequest::Replace(replace), "MEMORY_LIMIT"),
+    ] {
+        let result = store.apply_view_lifecycle(request);
+        assert!(
+            matches!(&result, CommitOutcome::Rejected(error) if error.code == expected),
+            "{result:?}"
+        );
+        assert_eq!(store.snapshot(VIEW).unwrap(), original);
+        assert_eq!(disk.files(), files);
+    }
+}
+
+#[test]
+fn a_lifecycle_checkpoint_cannot_make_the_same_budget_unable_to_reopen() {
+    lifecycle_checkpoint_with_staging_budget(1, 1_070_000, true);
+    lifecycle_checkpoint_with_staging_budget(16, 1_550_000, false);
+}
+
+fn lifecycle_checkpoint_with_staging_budget(views: u64, budget: u64, expect_completion: bool) {
+    let disk = storage_support::ModelFs::new();
+    let mut options = StoreOptions::default();
+    options.limits.max_staged_bytes = budget;
+    let mut store =
+        EngineStore::initialize_with_fs(disk.clone(), id(INSTANCE), options.clone()).unwrap();
+    create_items(&mut store);
+    let view_id = |index| id(&format!("93000000-0000-4000-8000-{index:012x}"));
+    let operation_id = |index| id(&format!("94000000-0000-4000-8000-{index:012x}"));
+    let replacement = |index| {
+        ViewLifecycleRequest::Replace(ReplaceViewRequest {
+            operation_id: operation_id(views + index),
+            view_id: view_id(index),
+            expected_generation: DecimalU64::new(1),
+            sql: long_view_sql("note"),
+            expected_commit: None,
+        })
+    };
+    for index in 0..views {
+        let build = ViewLifecycleRequest::Build(BuildViewRequest {
+            operation_id: operation_id(index),
+            view_id: view_id(index),
+            name: Identifier::new(&format!("view_{index}"), false).unwrap(),
+            sql: long_view_sql("id"),
+            expected_commit: None,
+        });
+        ok(store.apply_view_lifecycle(build));
+    }
+    for index in 0..views {
+        ok(store.apply_view_lifecycle(replacement(index)));
+    }
+    let snapshots = |store: &EngineStore<storage_support::ModelFs>| {
+        (0..views)
+            .map(|index| store.snapshot(view_id(index).as_str()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let expected = snapshots(&store);
+    let cut = 1 + views * 2;
+    drop(store);
+    disk.crash();
+    let mut store = EngineStore::open_with_fs(disk.clone(), options.clone()).unwrap();
+    assert_eq!(store.recovery_report().replayed_frames, cut);
+    let before = disk.files();
+    let replayed_frames = match store.checkpoint() {
+        CheckpointOutcome::Completed(_) if expect_completion => 0,
+        CheckpointOutcome::Rejected(error) if error.code == "CHECKPOINT_RECOVERY_LIMIT" => {
+            assert!(
+                !expect_completion,
+                "checkpoint for {views} views should fit at {budget} bytes"
+            );
+            assert_eq!(store.lifecycle(), StoreLifecycle::Ready);
+            assert_eq!(disk.files(), before);
+            ok(store.apply_view_lifecycle(replacement(views - 1)));
+            cut
+        }
+        other => panic!("checkpoint must complete or reject before authority changes: {other:?}"),
+    };
+    drop(store);
+    disk.crash();
+    let reopened = EngineStore::open_with_fs(disk.clone(), options.clone()).unwrap();
+    assert_eq!(snapshots(&reopened), expected);
+    assert_eq!(reopened.recovery_report().replayed_frames, replayed_frames);
+    drop(reopened);
+    options.limits.max_staged_bytes = 8_000_000;
+    let mut store = EngineStore::open_with_fs(disk.clone(), options.clone()).unwrap();
+    let result = store.checkpoint();
+    assert!(
+        matches!(result, CheckpointOutcome::Completed(_)),
+        "{result:?}"
+    );
+    drop(store);
+    disk.crash();
+    let reopened = EngineStore::open_with_fs(disk, options).unwrap();
+    assert_eq!(snapshots(&reopened), expected);
+    assert_eq!(reopened.recovery_report().replayed_frames, 0);
+}
+
+#[test]
+fn lifecycle_store_replays_a_loaded_build_and_sizes_only_the_retained_replacement() {
+    let disk = storage_support::ModelFs::new();
+    let mut store =
+        EngineStore::initialize_with_fs(disk.clone(), id(INSTANCE), StoreOptions::default())
+            .unwrap();
+    create_items(&mut store);
     ok(store.register_producer(
         id(PRODUCER),
         RegistrationDefinition {

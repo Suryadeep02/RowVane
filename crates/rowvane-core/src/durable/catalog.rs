@@ -185,6 +185,17 @@ impl DurableState {
             }
         }
         request.validate()?;
+        let id = view_id.as_str();
+        match &request {
+            ViewLifecycleRequest::Build(body) => self
+                .database
+                .check_expected_commit(body.expected_commit.map(DecimalU64::get))?,
+            ViewLifecycleRequest::Replace(body) => self.database.check_view_replacement(
+                id,
+                body.expected_generation.get(),
+                body.expected_commit.map(DecimalU64::get),
+            )?,
+        }
         let mut budget = self.budget(recovery)?;
         let json = canonical::metrics::serialized(
             &request,
@@ -197,7 +208,6 @@ impl DurableState {
                 .saturating_add((std::mem::size_of::<ViewLifecyclePayload>() + 384) as u64),
         )?;
         let request_sha256 = request.fingerprint()?;
-        let id = view_id.as_str();
         let available = self.core_limits(&budget, recovery);
         let (engine, name) = match &request {
             ViewLifecycleRequest::Build(body) => (

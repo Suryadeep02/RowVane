@@ -170,17 +170,19 @@ impl SnapshotBuilder {
         }
         Ok(())
     }
-    pub(crate) fn catalog(&mut self, record: Transition) -> Result<()> {
+    pub(crate) fn catalog(&mut self, record: Transition, wire_preflighted: bool) -> Result<()> {
         if self.phase != 0 {
             return Err(Self::corrupt());
         }
         let limits = self.working(memory::transition(&record).saturating_mul(2))?;
-        canonical::metrics::serialized(
-            &record,
-            crate::journal::MAX_FRAME_BYTES - 96,
-            limits.max_staged_bytes,
-        )
-        .map_err(checkpoint_error)?;
+        if !wire_preflighted {
+            canonical::metrics::serialized(
+                &record,
+                crate::journal::MAX_FRAME_BYTES - 96,
+                limits.max_staged_bytes,
+            )
+            .map_err(checkpoint_error)?;
+        }
         record.validate().map_err(checkpoint_error)?;
         let (id, replacement) = match &record {
             Transition::Catalog(payload) => (&payload.catalog_id, false),

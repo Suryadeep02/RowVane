@@ -149,7 +149,8 @@ fn read_inner<R: Read>(
                 {
                     return Err(corrupt());
                 }
-                builder.catalog(record)?;
+                // The bounded record decoder has already metered the input JSON.
+                builder.catalog(record, true)?;
                 catalogs = catalogs.checked_add(1).ok_or_else(corrupt)?;
             }
             2 => {
