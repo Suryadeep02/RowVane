@@ -35,11 +35,17 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
   const [history, setHistory] = useState<{ events: TraceEvent[]; removed: number }>({ events: [], removed: 0 });
   const [phase, setPhase] = useState<Phase>("connecting");
   const [selected, setSelected] = useState<TraceEvent | null>(null);
-  const [pausedThrough, setPausedThrough] = useState<string | null>(null);
+  const [paused, setPaused] = useState<{ through: string; events: TraceEvent[] } | null>(null);
   const [rebasing, setRebasing] = useState(false);
   const [restart, setRestart] = useState<TraceCursor | null>(null);
   const cursor = useRef<TraceCursor | null>(null);
   const usedRestart = useRef<TraceCursor | null>(null);
+  const restartRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setRebasing(false);
+    return () => restartRequest.current?.abort();
+  }, [client, session]);
 
   useEffect(() => {
     const base = statusCursor(session);
@@ -52,7 +58,7 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
       usedRestart.current = restart;
       setHistory({ events: [], removed: 0 });
       setSelected(null);
-      setPausedThrough(null);
+      setPaused(null);
     }
     const position = cursor.current ?? base;
     setPhase("connecting");
@@ -110,9 +116,13 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
   }, [client, session, restart]);
 
   async function reconnectTrace() {
+    restartRequest.current?.abort();
+    const request = new AbortController();
+    restartRequest.current = request;
     setRebasing(true);
     try {
-      const latest = await client.status();
+      const latest = await client.status(request.signal);
+      if (request.signal.aborted) return;
       const base = statusCursor(latest);
       if (!base || latest.instance_id !== session.instance_id || latest.run_id !== session.run_id) {
         setPhase("unauthorized");
@@ -120,38 +130,43 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
       }
       setRestart(base);
     } catch (error) {
-      setPhase(error instanceof ApiFailure && error.code === "UNAUTHORIZED" ? "unauthorized" : "unavailable");
+      if (!request.signal.aborted) {
+        setPhase(error instanceof ApiFailure && error.code === "UNAUTHORIZED" ? "unauthorized" : "unavailable");
+      }
     } finally {
-      setRebasing(false);
+      if (!request.signal.aborted) setRebasing(false);
     }
   }
 
   if (!statusCursor(session)) return <section className="panel"><h2>Live trace</h2><p>This daemon has no live trace capability.</p></section>;
 
   const received = history.events.at(-1);
-  const through = pausedThrough === null ? null : BigInt(pausedThrough);
-  const visible = through === null ? history.events : history.events.filter((item) => BigInt(item.event_sequence) <= through);
-  const newer = through !== null && received && BigInt(received.event_sequence) > through;
+  const visible = paused?.events ?? history.events;
+  const newer = paused && received && BigInt(received.event_sequence) > BigInt(paused.through);
+  const freeze = () => setPaused({
+    events: history.events,
+    through: received?.event_sequence ?? cursor.current?.sequence ?? "0",
+  });
   return (
     <section className="panel editor">
       <h2>Live commit timeline</h2>
       <p role="status">{phaseLabel[phase]}</p>
       <div className="editor-actions">
-        <button type="button" onClick={() => setPausedThrough(pausedThrough === null ? cursor.current?.sequence ?? "0" : null)}>
-          {pausedThrough === null ? "Pause live display" : newer ? "Show new commits" : "Resume live display"}
+        <button type="button" onClick={() => { if (paused) setPaused(null); else freeze(); }}>
+          {!paused ? "Pause live display" : newer ? "Show new commits" : "Resume live display"}
         </button>
         {phase !== "live" && phase !== "connecting" && phase !== "unauthorized" &&
           <button type="button" disabled={rebasing} onClick={() => void reconnectTrace()}>Restart trace at current commit</button>}
       </div>
-      {pausedThrough !== null && <p>Display paused. The daemon continues processing.</p>}
-      {history.removed > 0 && <p>{history.removed} older observations expired in this tab.</p>}
+      {paused && <p>Display paused. The daemon continues processing.</p>}
+      {history.removed > 0 && <p>{history.removed} older live observations expired in this tab.</p>}
       {visible.length === 0 ? <p>No commits observed in this display window.</p> : (
         <ol className="trace-list">
           {visible.map((event) => (
             <li key={event.event_sequence}>
               <button type="button" aria-pressed={selected?.event_sequence === event.event_sequence} onClick={() => {
                 setSelected(event);
-                setPausedThrough(pausedThrough ?? received?.event_sequence ?? event.event_sequence);
+                if (!paused) freeze();
               }}>Commit {event.commit_id} · {kindLabel[event.kind]}</button>
             </li>
           ))}
@@ -159,7 +174,9 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
       )}
       {selected && <section className="trace-detail" aria-label="Selected commit">
         <h3>Commit {selected.commit_id}</h3>
-        <p>{kindLabel[selected.kind]} · Event {selected.event_sequence}</p>
+        <p>{kindLabel[selected.kind]} · Event {selected.event_sequence} · Event generation {selected.view_generation}</p>
+        <p className="result-instance">Engine instance <span className="numeric">{selected.instance_id}</span></p>
+        <p className="result-instance">Run <span className="numeric">{selected.run_id}</span></p>
         {selected.trace ? <>
           <dl className="metrics">
             <div><dt>Request</dt><dd>{selected.trace.request_id}</dd></div>
@@ -173,6 +190,7 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
             <div><dt>Published</dt><dd>{selected.trace.published_elapsed_us} µs</dd></div>
           </dl>
           <p>Times start after candidate preparation. Summary schema {selected.trace.schema_version} · Daemon version {selected.trace.build_version}.</p>
+          {selected.trace.build_sha256 && <p className="result-instance">Executable SHA-256 <span className="numeric">{selected.trace.build_sha256}</span></p>}
         </> : <p>No instrumentation was captured for this observation.</p>}
       </section>}
     </section>

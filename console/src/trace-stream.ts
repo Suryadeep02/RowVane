@@ -5,6 +5,7 @@ export type TraceCursor = Cut & { sequence: string };
 export type CommitTrace = {
   schema_version: "1";
   build_version: string;
+  build_sha256: string | null;
   request_id: string;
   work_units: string;
   staged_bytes_estimate: string;
@@ -18,6 +19,7 @@ export type TraceEvent = {
   run_id: string;
   commit_id: string;
   event_sequence: string;
+  view_generation: "1";
   kind: "data_committed" | "table_created" | "view_registered" | "producer_registered";
   trace?: CommitTrace;
 };
@@ -41,6 +43,8 @@ function checkedTrace(input: unknown): CommitTrace {
   if (
     trace.schema_version !== "1" ||
     typeof trace.build_version !== "string" || trace.build_version.length > 64 ||
+    (trace.build_sha256 !== null &&
+      (typeof trace.build_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(trace.build_sha256))) ||
     !count(trace.request_id) || !count(trace.work_units) || !count(trace.staged_bytes_estimate) ||
     !count(trace.synchronized_elapsed_us) || !count(trace.published_elapsed_us) ||
     BigInt(trace.synchronized_elapsed_us) > BigInt(trace.published_elapsed_us)
@@ -103,7 +107,7 @@ export class TraceDecoder {
     if (event.kind === "resnapshot_required" && event.code === "RESNAPSHOT_REQUIRED") {
       throw new ApiFailure("RESNAPSHOT_REQUIRED");
     }
-    const { instance_id, run_id, commit_id, event_sequence, kind } = event;
+    const { instance_id, run_id, commit_id, event_sequence, kind, view_generation } = event;
     if (
       instance_id !== this.#cursor.instance_id || run_id !== this.#cursor.run_id ||
       !count(commit_id) || !count(event_sequence) ||
@@ -113,13 +117,13 @@ export class TraceDecoder {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
     if (
-      BigInt(commit_id) !== BigInt(this.#cursor.published_commit) + 1n ||
+      view_generation !== "1" || BigInt(commit_id) !== BigInt(this.#cursor.published_commit) + 1n ||
       BigInt(event_sequence) !== BigInt(this.#cursor.sequence) + 1n
     ) {
       throw new ApiFailure("RESNAPSHOT_REQUIRED");
     }
     const trace = event.trace === undefined ? undefined : checkedTrace(event.trace);
     this.#cursor = { instance_id, run_id, published_commit: commit_id, sequence: event_sequence };
-    return { instance_id, run_id, commit_id, event_sequence, kind, trace };
+    return { instance_id, run_id, commit_id, event_sequence, kind, view_generation, trace };
   }
 }

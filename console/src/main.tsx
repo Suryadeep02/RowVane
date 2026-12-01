@@ -273,7 +273,7 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
           </div>
 
           <div hidden={page !== "Trace"}>
-            <TraceTimeline client={client} session={status} />
+            <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status} />
           </div>
 
           {page === "Recovery lab" && (

@@ -11,9 +11,9 @@ const cursor = {
 };
 const record = {
   instance_id: cursor.instance_id, run_id: cursor.run_id, commit_id: "9007199254741000",
-  event_sequence: "4", kind: "data_committed",
+  event_sequence: "4", kind: "data_committed", view_generation: "1",
   trace: {
-    schema_version: "1", build_version: "0.1.0", request_id: "11",
+    schema_version: "1", build_version: "0.1.0", build_sha256: "a".repeat(64), request_id: "11",
     work_units: "9007199254740999", staged_bytes_estimate: "8192",
     synchronized_elapsed_us: "209", published_elapsed_us: "218",
     operation_count: "3", changed_key_count: "2",
@@ -53,6 +53,8 @@ test("skipped, repeated and explicit gap frames require a new coherent cursor", 
     { ...record, event_sequence: "5" },
     { ...record, event_sequence: "3" },
     { ...record, commit_id: "9007199254741001" },
+    { ...record, view_generation: undefined },
+    { ...record, view_generation: "2" },
     { kind: "resnapshot_required", code: "RESNAPSHOT_REQUIRED" },
   ]) {
     const decoder = new TraceDecoder(cursor);
@@ -88,4 +90,9 @@ test("stream authentication stays in headers and a rejected cursor is explicit",
   await reader.cancel();
   const rejected = new LocalClient(token, async () => Response.json({ error: { code: "RESNAPSHOT_REQUIRED" } }, { status: 409 }));
   await assert.rejects(rejected.streamEvents(cursor), { code: "RESNAPSHOT_REQUIRED" });
+  const pending = new LocalClient(token, async (_path, init) => new Promise((_resolve, reject) =>
+    init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })));
+  const request = pending.streamEvents(cursor, cancel.signal);
+  cancel.abort();
+  await assert.rejects(request, { name: "AbortError" });
 });

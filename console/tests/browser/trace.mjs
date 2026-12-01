@@ -69,6 +69,26 @@ async (page) => {
   await go("Trace");
   await button("Commit 7 · Data batch committed").press("Enter");
   await details.getByRole("heading", { name: "Commit 7" }).waitFor();
+  const origin = new URL(page.url()).origin;
+  const auth = page.waitForRequest((request) => request.url() === origin + "/api/v1/status");
+  await button("Refresh").click();
+  const authorization = await (await auth).headerValue("authorization");
+  const focused = button("Commit 7 · Data batch committed");
+  await focused.focus();
+  const producer_id = "22222222-2222-4222-8222-222222222220";
+  const post = async (path, data) => {
+    const response = await page.request.post(origin + "/api/v1/" + path, {
+      headers: { Authorization: authorization, "X-RowVane-API-Major": "1" }, data,
+    });
+    if (response.status() !== 200) throw new Error("fixture writer refused a trace-buffer observation");
+  };
+  await post("producers", { producer_id, definition: { label: "Trace buffer fixture" } });
+  for (let sequence = 1; sequence <= 129; sequence++) {
+    await post("transactions", { producer_id, sequence: String(sequence), mutations: [] });
+  }
+  await page.getByText(/older .*observations expired in this tab/).waitFor();
+  if (!await focused.isVisible() || !await focused.evaluate((element) => document.activeElement === element))
+    throw new Error("collecting later commits removed the paused focus");
   await page.setViewportSize({ width: 390, height: 844 });
   if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth))
     throw new Error("trace panel overflows narrow view");

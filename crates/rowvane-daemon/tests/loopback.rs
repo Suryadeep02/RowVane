@@ -393,6 +393,18 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
     let trace = &doc["trace"];
     assert_eq!(trace["schema_version"], "1");
     assert_eq!(trace["build_version"], env!("CARGO_PKG_VERSION"));
+    let build_sha = trace["build_sha256"]
+        .as_str()
+        .expect("running test host executable digest");
+    assert_eq!(build_sha.len(), 64);
+    assert!(
+        build_sha
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    use sha2::{Digest, Sha256};
+    let host = fs::read(std::env::current_exe().unwrap()).unwrap();
+    assert_eq!(build_sha, format!("{:x}", Sha256::digest(host)));
     assert_eq!(trace["request_id"], accepted_request.unwrap());
     assert_eq!(trace["operation_count"], "1");
     assert_eq!(trace["changed_key_count"], "1");

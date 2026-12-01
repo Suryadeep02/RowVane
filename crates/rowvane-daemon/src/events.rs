@@ -5,11 +5,14 @@ use rowvane_core::{
 };
 use serde::Serialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     convert::Infallible,
+    fs::File,
+    io::Read,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -35,6 +38,7 @@ pub(crate) struct Events {
     base: u64,
     run_id: String,
     instance_id: Id,
+    build_sha256: Option<&'static str>,
     ring: Mutex<Ring>,
     changes: watch::Sender<u64>,
 }
@@ -51,6 +55,7 @@ impl Events {
             base,
             run_id,
             instance_id,
+            build_sha256: host_executable_sha256(),
             ring: Mutex::new(Ring {
                 latest: 0,
                 bytes: 0,
@@ -86,6 +91,7 @@ impl Events {
             let mut summary = json!({
                 "schema_version": "1",
                 "build_version": env!("CARGO_PKG_VERSION"),
+                "build_sha256": self.build_sha256,
                 "request_id": DecimalU64::new(request_id),
                 "work_units": DecimalU64::new(trace.work_units),
                 "staged_bytes_estimate": DecimalU64::new(trace.staged_bytes_estimate),
@@ -169,6 +175,25 @@ impl Events {
             _slot: slot,
         })
     }
+}
+
+fn host_executable_sha256() -> Option<&'static str> {
+    static EXECUTABLE: OnceLock<Option<String>> = OnceLock::new();
+    EXECUTABLE
+        .get_or_init(|| {
+            let path = std::env::current_exe().ok()?;
+            let mut file = File::open(path).ok()?;
+            let mut digest = Sha256::new();
+            let mut buffer = [0; 32 * 1024];
+            loop {
+                let bytes = file.read(&mut buffer).ok()?;
+                if bytes == 0 {
+                    return Some(format!("{:x}", digest.finalize()));
+                }
+                digest.update(&buffer[..bytes]);
+            }
+        })
+        .as_deref()
 }
 
 fn parse_query(query: &str) -> Option<(&str, u64)> {

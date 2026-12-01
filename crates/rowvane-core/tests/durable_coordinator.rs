@@ -166,6 +166,22 @@ fn commit_summary_tracks_only_new_published_work_without_affecting_replay() {
     assert!(store.take_commit_summary().is_none());
     assert_eq!(trace, disk.trace());
     assert_eq!(store.published_commit(), 4);
+
+    let control_disk = ModelFs::new();
+    let mut control = ready(control_disk.clone());
+    assert_eq!(
+        success(control.submit(&id(PRODUCER), 1, request(10))),
+        receipt
+    );
+    let journal = |mut fs: ModelFs| {
+        let mut bytes = Vec::new();
+        fs.open_file(StorageFile::Wal(1))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    };
+    assert_eq!(journal(disk.clone()), journal(control_disk));
     drop(store);
     disk.crash();
     let mut recovered = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
