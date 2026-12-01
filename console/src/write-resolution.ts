@@ -20,7 +20,7 @@ export type WriterMetadata = {
   registered: boolean;
   published_commit: string;
   high_water_sequence: string;
-  pending: { sequence: string; request_sha256: string } | null;
+  pending: { sequence: string; request_sha256: string; definitively_rejected?: true } | null;
 };
 
 type Resolution =
@@ -53,7 +53,11 @@ export function reconcileProducer(metadata: WriterMetadata, observed: ProducerOb
   }
 
   const awaited = BigInt(pending.sequence);
-  if (highWater < awaited) return { state: "pending_unconfirmed" };
+  if (highWater < awaited) {
+    return pending.definitively_rejected
+      ? { state: "ready", metadata: { ...metadata, published_commit: observed.published_commit, pending: null } }
+      : { state: "pending_unconfirmed" };
+  }
   if (highWater > awaited) return { state: "receipt_unavailable" };
   if (observed.latest_request_sha256 !== pending.request_sha256) return { state: "digest_conflict" };
 

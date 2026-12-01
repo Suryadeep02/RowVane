@@ -39,7 +39,8 @@ export function readWriter(storage: WriterStorage, instance: string): WriterMeta
     const pending = record.pending;
     if (pending !== null && (
       !counter(pending.sequence) || BigInt(pending.sequence) !== BigInt(record.high_water_sequence) + 1n ||
-      typeof pending.request_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(pending.request_sha256)
+      typeof pending.request_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(pending.request_sha256) ||
+      (pending.definitively_rejected !== undefined && pending.definitively_rejected !== true)
     )) {
       throw Error();
     }
@@ -58,7 +59,11 @@ export function saveWriter(storage: WriterStorage, metadata: WriterMetadata) {
     registered: metadata.registered,
     published_commit: metadata.published_commit,
     high_water_sequence: metadata.high_water_sequence,
-    pending: pending && { sequence: pending.sequence, request_sha256: pending.request_sha256 },
+    pending: pending && {
+      sequence: pending.sequence,
+      request_sha256: pending.request_sha256,
+      definitively_rejected: pending.definitively_rejected,
+    },
   };
   try {
     storage.setItem(storageKey(entry.instance_id), JSON.stringify(entry));

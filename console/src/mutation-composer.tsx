@@ -3,12 +3,13 @@ import type { CatalogTable, Mutation } from "./client.ts";
 import { composeMutation } from "./compose.ts";
 import { revenueSample } from "./sample.ts";
 
-export function MutationComposer({ tables, commit, sequence, confirmedSequence, sample, canSubmit, busy, submit }: {
+export function MutationComposer({ tables, commit, sequence, confirmedSequence, sample, sampleViewRegistered, canSubmit, busy, submit }: {
   tables: CatalogTable[];
   commit: string;
   sequence?: string;
   confirmedSequence?: string;
   sample: boolean;
+  sampleViewRegistered: boolean;
   canSubmit: boolean;
   busy: boolean;
   submit: (batch: Mutation[], expected: string | null) => Promise<unknown>;
@@ -21,6 +22,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const [previewCommit, setPreviewCommit] = useState(commit);
   const [useGuard, setUseGuard] = useState(true);
   const [sampleStep, setSampleStep] = useState("0");
+  const [samplePreview, setSamplePreview] = useState(false);
   const [error, setError] = useState("");
   const submittedSequence = useRef<string | undefined>(undefined);
   const table = tables.find((item) => item.catalog_id === tableId) ?? tables[0];
@@ -32,6 +34,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
     if (submittedSequence.current !== undefined && submittedSequence.current === confirmedSequence) {
       submittedSequence.current = undefined;
       setBatch([]);
+      setSamplePreview(false);
     }
   }, [confirmedSequence]);
 
@@ -51,6 +54,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
     const step = revenueSample.batches[Number(sampleStep)];
     if (!step || batch.length) return;
     setBatch(step.mutations);
+    setSamplePreview(true);
     setPreviewCommit(commit);
     setError("");
   }
@@ -130,6 +134,8 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
       {batch.length > 0 && (
         <div className="batch-preview">
           <h3>Batch preview</h3>
+          {samplePreview && <p>Fixture preview. Sample rows are uncommitted.</p>}
+          {samplePreview && !sampleViewRegistered && <p>Register the revenue view before submitting sample rows.</p>}
           <p>{batch.length} operations · {keys.size} source keys. Submit to publish the batch.</p>
           <ol>
             {batch.map((change, index) => <li key={index}>
@@ -148,7 +154,8 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
           {sequence && <p>Producer sequence <span className="numeric">{sequence}</span></p>}
           <div className="editor-actions">
             <button type="button" className="primary"
-              disabled={!canSubmit || busy || (useGuard && previewCommit !== commit)}
+              disabled={!canSubmit || busy || (samplePreview && !sampleViewRegistered) ||
+                (useGuard && previewCommit !== commit)}
               onClick={() => {
                 submittedSequence.current = sequence;
                 void submit(batch, useGuard ? previewCommit : null);
@@ -156,6 +163,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
             <button type="button" disabled={busy} onClick={() => {
               submittedSequence.current = undefined;
               setBatch([]);
+              setSamplePreview(false);
             }}>Clear preview</button>
           </div>
         </div>

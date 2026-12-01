@@ -6,7 +6,8 @@ import { claimWriter, findWriter, readWriter, saveWriter } from "./writer-storag
 
 type WriterApi = Pick<LocalClient, "status" | "producerStatus" | "registerProducer" | "fingerprint" | "submit">;
 type WriterStorage = Pick<Storage, "getItem" | "setItem">;
-type WriterState = ReturnType<typeof reconcileProducer>["state"] | "registration_required" | "engine_unavailable";
+type WriterState = ReturnType<typeof reconcileProducer>["state"] |
+  "registration_required" | "engine_unavailable" | "storage_unavailable";
 
 export class BrowserWriter {
   #client: WriterApi;
@@ -57,7 +58,10 @@ export class BrowserWriter {
   get metadata() { return this.#metadata; }
   get state() { return this.#state; }
   get receipt() { return this.#receipt; }
-  get canRetry() { return this.#state === "pending_unconfirmed" && this.#retained !== undefined; }
+  get canRetry() {
+    return this.#state === "pending_unconfirmed" && this.#retained !== undefined &&
+      !this.#metadata.pending?.definitively_rejected;
+  }
 
   async close() {
     this.#closed = true;
@@ -72,6 +76,27 @@ export class BrowserWriter {
 
   inspect() {
     return this.#run((signal) => this.#observe(signal));
+  }
+
+  authorizeCatalogWrite() {
+    return this.#run(async (signal) => {
+      const cut = await this.#observe(signal);
+      if (this.#state !== "ready" && this.#state !== "committed") throw new ApiFailure("WRITER_NOT_READY");
+      return cut;
+    });
+  }
+
+  reconnect(client: WriterApi, session: Cut) {
+    return this.#run((signal) => {
+      if (session.instance_id !== this.#session.instance_id) {
+        this.#state = "producer_changed";
+        throw new ApiFailure("WRITER_SESSION_CHANGED");
+      }
+      this.#client = client;
+      this.#session = session;
+      this.#state = "engine_unavailable";
+      return this.#observe(signal);
+    });
   }
 
   submit(mutations: Mutation[], expectedCommit: string | null) {
@@ -114,6 +139,7 @@ export class BrowserWriter {
       if (this.#state !== "pending_unconfirmed" || !retained) {
         throw new ApiFailure("PENDING_PAYLOAD_UNAVAILABLE");
       }
+      this.#record(this.#metadata);
       await this.#send(retained, current, false, signal);
     });
   }
@@ -130,8 +156,23 @@ export class BrowserWriter {
   }
 
   #record(metadata: WriterMetadata) {
-    saveWriter(this.#storage, metadata);
-    this.#metadata = metadata;
+    try {
+      const stored = readWriter(this.#storage, this.#metadata.instance_id);
+      const current = this.#metadata;
+      if (!stored || stored.producer_id !== current.producer_id ||
+          stored.registered !== current.registered || stored.published_commit !== current.published_commit ||
+          stored.high_water_sequence !== current.high_water_sequence ||
+          stored.pending?.sequence !== current.pending?.sequence ||
+          stored.pending?.request_sha256 !== current.pending?.request_sha256 ||
+          (stored.pending?.definitively_rejected && !current.pending?.definitively_rejected)) {
+        throw new ApiFailure("WRITER_METADATA_INVALID");
+      }
+      saveWriter(this.#storage, metadata);
+      this.#metadata = metadata;
+    } catch (error) {
+      this.#state = "storage_unavailable";
+      throw error;
+    }
   }
 
   async #observe(signal: AbortSignal, create = false): Promise<Cut> {
@@ -163,6 +204,7 @@ export class BrowserWriter {
         this.#state = "registration_required";
         return current;
       }
+      this.#record(this.#metadata);
       await this.#client.registerProducer(producer, current, signal);
       observed = await this.#client.producerStatus(producer, current, signal);
     }
@@ -170,10 +212,10 @@ export class BrowserWriter {
     const result = reconcileProducer(this.#metadata, observed);
     if (result.state === "ready" || result.state === "committed") {
       this.#record({ ...result.metadata, registered: true });
+      if (!result.metadata.pending) this.#retained = undefined;
     }
     if (result.state === "committed") {
       this.#receipt = result.receipt;
-      this.#retained = undefined;
     }
     this.#state = result.state;
     return observed;
@@ -183,18 +225,18 @@ export class BrowserWriter {
     try {
       await this.#client.submit(input, cut, signal);
     } catch (error) {
-      if (firstAttempt && !signal.aborted && error instanceof ApiFailure &&
+      const pending = this.#metadata.pending;
+      if (firstAttempt && pending && !signal.aborted && error instanceof ApiFailure &&
           error.serverStatus !== undefined && error.code !== "OUTCOME_UNKNOWN") {
+        this.#metadata = {
+          ...this.#metadata, pending: { ...pending, definitively_rejected: true },
+        };
         try {
-          const observed = await this.#observe(signal);
+          this.#record(this.#metadata);
+          await this.#observe(signal);
           if (this.#state === "committed") return;
-          if (this.#state === "pending_unconfirmed") {
-            this.#record({ ...this.#metadata, pending: null, published_commit: observed.published_commit });
-            this.#retained = undefined;
-            this.#state = "ready";
-          }
         } catch {
-          // Without a checked producer observation, retain the pending identity.
+          // Defer settlement until a checked producer observation succeeds.
         }
       }
       throw error;

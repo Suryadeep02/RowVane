@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, LocalClient } from "./client.ts";
-import type { Catalog, Cell, Snapshot, Status } from "./client.ts";
+import type { Catalog, Cell, Cut, Snapshot, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import "./style.css";
 
@@ -15,6 +15,7 @@ function errorText(error: unknown): string {
     case "INVALID_CAPABILITY": return "Enter the capability shown in the daemon’s session file.";
     case "UNAUTHORIZED": return "This session expired. Connect using the current capability.";
     case "UNAVAILABLE": return "The local engine is unavailable. Check that the daemon is running.";
+    case "ENGINE_INSTANCE_CHANGED": return "This capability belongs to a different engine. Disconnect to open that workspace.";
     case "INCOMPATIBLE_API": return "This console needs API v1 with typed values and whole snapshots.";
     case "SNAPSHOT_LIMIT":
     case "RESPONSE_LIMIT": return "This result exceeds the whole snapshot limit.";
@@ -27,6 +28,7 @@ function App() {
   const [session, setSession] = useState<{ client: LocalClient; status: Status } | null>(null);
   const [connectionError, setConnectionError] = useState<string>();
   const [connecting, setConnecting] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const attempt = useRef<AbortController | null>(null);
 
   useEffect(() => () => attempt.current?.abort(), []);
@@ -44,7 +46,13 @@ function App() {
     try {
       const client = new LocalClient(String(input ?? "").trim());
       const status = await client.status(current.signal);
-      if (!current.signal.aborted) setSession({ client, status });
+      if (session && status.instance_id !== session.status.instance_id) {
+        throw new ApiFailure("ENGINE_INSTANCE_CHANGED");
+      }
+      if (!current.signal.aborted) {
+        setSession({ client, status });
+        setReconnecting(false);
+      }
     } catch (error) {
       if (!current.signal.aborted) setConnectionError(errorText(error));
     } finally {
@@ -52,13 +60,42 @@ function App() {
     }
   }
 
+  function cancelReconnect() {
+    attempt.current?.abort();
+    setConnecting(false);
+    setConnectionError(undefined);
+    setReconnecting(false);
+  }
+
+  const connectionForm = (
+    <form onSubmit={connect}>
+      <label htmlFor="capability">Session capability</label>
+      <input id="capability" name="capability" type="password" autoComplete="off"
+        autoFocus={reconnecting} spellCheck={false} required
+        aria-describedby={connectionError ? "connection-error" : undefined} />
+      {connectionError && <p id="connection-error" role="alert" className="error">{connectionError}</p>}
+      <div className="editor-actions">
+        <button className="primary" type="submit" disabled={connecting}>
+          {connecting ? "Connecting…" : "Connect"}
+        </button>
+        {reconnecting && <button type="button" onClick={cancelReconnect}>Cancel reconnect</button>}
+      </div>
+    </form>
+  );
+
   if (session) {
-    return <WorkspaceApp {...session} disconnect={() => {
+    return <>
+      {reconnecting && <section className="reconnect panel" aria-labelledby="reconnect-title">
+        <h2 id="reconnect-title">Reconnect to this engine</h2>
+        <p>Enter the current capability from the runtime directory.</p>
+        {connectionForm}
+      </section>}
+      <WorkspaceApp {...session} reconnect={() => setReconnecting(true)} disconnect={() => {
       attempt.current?.abort();
       setSession(null);
-      setConnecting(false);
-      setConnectionError(undefined);
-    }} />;
+      cancelReconnect();
+      }} />
+    </>;
   }
   return (
     <main className="connect">
@@ -66,15 +103,7 @@ function App() {
         <p className="brand">RowVane</p>
         <h1>Connect to your local engine</h1>
         <p>Open the session file in your runtime directory and enter its capability.</p>
-        <form onSubmit={connect}>
-          <label htmlFor="capability">Session capability</label>
-          <input id="capability" name="capability" type="password" autoComplete="off"
-            spellCheck={false} required aria-describedby={connectionError ? "connection-error" : undefined} />
-          {connectionError && <p id="connection-error" role="alert" className="error">{connectionError}</p>}
-          <button className="primary" type="submit" disabled={connecting}>
-            {connecting ? "Connecting…" : "Connect"}
-          </button>
-        </form>
+        {connectionForm}
       </div>
     </main>
   );
@@ -87,9 +116,10 @@ type Inspection = {
   selected: string;
 };
 
-function WorkspaceApp({ client, status, disconnect }: {
+function WorkspaceApp({ client, status, reconnect, disconnect }: {
   client: LocalClient;
   status: Status;
+  reconnect: () => void;
   disconnect: () => void;
 }) {
   const [page, setPage] = useState<Page>("Overview");
@@ -117,6 +147,8 @@ function WorkspaceApp({ client, status, disconnect }: {
       if (freshStatus.instance_id !== status.instance_id || freshStatus.run_id !== status.run_id) {
         throw new ApiFailure("UNAUTHORIZED");
       }
+      if (controller.signal.aborted) return;
+      setInspection((old) => ({ ...old, status: freshStatus }));
       const catalog = await client.catalog(freshStatus, controller.signal);
       const views = catalog.operations.filter((entry) => entry.operation === "register_view");
       const selected = viewId ?? inspection.selected;
@@ -146,7 +178,10 @@ function WorkspaceApp({ client, status, disconnect }: {
   }, [client]);
 
   const { snapshot, catalog } = inspection;
-  const cut = snapshot ?? catalog ?? inspection.status;
+  const cut = [inspection.status, catalog, snapshot].reduce<Cut>((latest, candidate) =>
+    candidate?.instance_id === status.instance_id && candidate.run_id === status.run_id &&
+    BigInt(candidate.published_commit) > BigInt(latest.published_commit)
+      ? candidate : latest, status);
   const visibleCommit = snapshot?.published_commit ?? catalog?.published_commit ?? inspection.status.published_commit;
   const views = catalog?.operations.filter((entry) => entry.operation === "register_view") ?? [];
   const selected = views.find((entry) => entry.catalog_id === inspection.selected);
@@ -162,6 +197,7 @@ function WorkspaceApp({ client, status, disconnect }: {
           <span className={refreshError ? "state warning" : "state"}>{connection}</span>
           <span>Commit <strong className="numeric">{visibleCommit}</strong></span>
         </p>
+        <button type="button" onClick={reconnect}>Reconnect session</button>
         <button className="disconnect" type="button" onClick={disconnect}>Disconnect</button>
       </header>
       <div className="layout">
@@ -231,7 +267,7 @@ function WorkspaceApp({ client, status, disconnect }: {
           )}
 
           <div hidden={page !== "Workspace"}>
-            <WorkspaceWrites client={client} status={inspection.status} catalog={catalog} cut={cut}
+            <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut}
               onChanged={(id) => { void refresh(id); }} />
           </div>
 

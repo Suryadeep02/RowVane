@@ -45,6 +45,9 @@ p { color: var(--muted); }
 .connect-card form { display: grid; gap: .75rem; margin-top: 1.5rem; }
 .connect-card input { min-width: 0; background: #11131b; }
 .connect-card button { margin-top: .25rem; justify-self: start; }
+.reconnect { max-width: 36rem; margin: 1rem auto; }
+.reconnect form { display: grid; gap: .65rem; margin-top: .8rem; }
+.reconnect input { min-width: 0; }
 .error { padding: .8rem 1rem; background: #31252d; border: 1px solid #7b4e5d; border-radius: .4rem; color: #f9d0d4; margin-bottom: 1rem; }
 form .error { margin: 0; }
 

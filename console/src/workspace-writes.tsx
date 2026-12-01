@@ -4,7 +4,7 @@ import { ApiFailure } from "./client.ts";
 import type { Catalog, Cut, LocalClient, Mutation, Status } from "./client.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
-import { matchesRevenueSample } from "./sample.ts";
+import { matchesRevenueSample, revenueSample } from "./sample.ts";
 
 const writerMessages: Record<string, string> = {
   WRITER_IN_ANOTHER_TAB: "Another tab holds this writer. This tab can still inspect the engine.",
@@ -24,8 +24,9 @@ function message(error: unknown) {
   return "The engine request was interrupted.";
 }
 
-export function WorkspaceWrites({ client, status, catalog, cut, onChanged }: {
+export function WorkspaceWrites({ client, session, status, catalog, cut, onChanged }: {
   client: LocalClient;
+  session: Cut;
   status: Status;
   catalog?: Catalog;
   cut: Cut;
@@ -36,19 +37,21 @@ export function WorkspaceWrites({ client, status, catalog, cut, onChanged }: {
   });
   const [registering, setRegistering] = useState(false);
   const writerRef = useRef<BrowserWriter | null>(null);
+  const attachedClient = useRef<LocalClient | null>(null);
   const active = useRef(false);
   const alive = useRef(false);
   const supported = status.capabilities.includes("request_fingerprint") && status.capabilities.includes("durable_receipts");
 
   async function enable(create: boolean) {
     if (!supported || active.current) return;
+    attachedClient.current = client;
     active.current = true;
     setView({ writer: writerRef.current, busy: "Checking writer", error: "" });
     let failure = "";
     try {
       await writerRef.current?.close();
       writerRef.current = null;
-      const candidate = await BrowserWriter.open(client, status, window.localStorage, navigator.locks, create);
+      const candidate = await BrowserWriter.open(client, session, window.localStorage, navigator.locks, create);
       if (alive.current) {
         writerRef.current = candidate;
         if (create && candidate?.metadata.registered) onChanged();
@@ -65,12 +68,25 @@ export function WorkspaceWrites({ client, status, catalog, cut, onChanged }: {
 
   useEffect(() => {
     alive.current = true;
-    void enable(false);
     return () => {
       alive.current = false;
       void writerRef.current?.close();
     };
-  }, [client, supported]);
+  }, []);
+
+  useEffect(() => {
+    if (!supported || attachedClient.current === client) return;
+    if (active.current || registering) {
+      writerRef.current?.stopWaiting();
+      return;
+    }
+    attachedClient.current = client;
+    if (writerRef.current) {
+      void action("Checking writer", (writer) => writer.reconnect(client, session));
+    } else {
+      void enable(false);
+    }
+  }, [client, supported, view.busy, registering]);
 
   async function action(label: string, perform: (writer: BrowserWriter) => Promise<unknown>) {
     const writer = writerRef.current;
@@ -95,7 +111,11 @@ export function WorkspaceWrites({ client, status, catalog, cut, onChanged }: {
   const { writer, busy, error } = view;
   const tables = catalog?.operations.filter((entry) => entry.operation === "create_table") ?? [];
   const sample = matchesRevenueSample(tables);
-  const ready = status.lifecycle === "ready" && (writer?.state === "ready" || writer?.state === "committed");
+  const sampleViewRegistered = !!catalog?.operations.some((entry) =>
+    entry.operation === "register_view" && entry.catalog_id === revenueSample.view.view_id &&
+    entry.definition.name === revenueSample.view.name && entry.definition.sql === revenueSample.view.sql);
+  const ready = supported && attachedClient.current === client && status.lifecycle === "ready" &&
+    (writer?.state === "ready" || writer?.state === "committed");
   const pending = writer?.metadata.pending;
   const needsSetup = !writer || writer.state === "registration_required";
 
@@ -120,7 +140,9 @@ export function WorkspaceWrites({ client, status, catalog, cut, onChanged }: {
               </div>
             )}
             {pending && <div className="pending">
-              <p role="status">Outcome unknown for sequence {pending.sequence}. Check the producer status before sending any other batch.</p>
+              <p role="status">{pending.definitively_rejected
+                ? `The engine refused sequence ${pending.sequence}. Confirm the producer status before continuing.`
+                : `Outcome unknown for sequence ${pending.sequence}. Check the producer status before sending any other batch.`}</p>
               <p>Closing this tab can lose the payload needed for an exact retry.</p>
               <div className="editor-actions">
                 <button type="button" disabled={!!busy || registering} onClick={() => void action("Checking outcome", (writer) => writer.inspect())}>Check outcome</button>
@@ -133,6 +155,7 @@ export function WorkspaceWrites({ client, status, catalog, cut, onChanged }: {
             {writer?.state === "digest_conflict" && <p role="alert" className="error">The engine reports a different request at this sequence.</p>}
             {writer?.state === "receipt_unavailable" && <p role="alert" className="error">The retained history cannot prove the pending outcome.</p>}
             {writer?.state === "engine_unavailable" && <p>The engine is accepting reads only.</p>}
+            {writer?.state === "storage_unavailable" && <p role="alert" className="error">The browser cannot verify saved writer metadata. The workspace remains available for reads.</p>}
             {writer?.receipt && <p role="status">Last confirmed write committed at {writer.receipt.commit} and changed {writer.receipt.changed_key_count} source keys.</p>}
             {error && <p role="alert" className="error">{error}</p>}
           </>
@@ -140,8 +163,13 @@ export function WorkspaceWrites({ client, status, catalog, cut, onChanged }: {
       </section>
       <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready && !pending}
         otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
+        authorizeRegistration={() => {
+          const writer = writerRef.current;
+          if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
+          return writer.authorizeCatalogWrite();
+        }}
         onRegistered={onChanged} />
-      <MutationComposer tables={tables} commit={cut.published_commit} sample={sample}
+      <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
         confirmedSequence={writer?.metadata.high_water_sequence}
         canSubmit={ready && !pending} busy={!!busy || registering || !!pending}
