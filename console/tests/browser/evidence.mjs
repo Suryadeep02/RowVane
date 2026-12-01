@@ -3,6 +3,8 @@ async (page) => {
   page.setDefaultTimeout(6_000);
   const origin = new URL(page.url()).origin;
   const button = (name) => page.getByRole("button", { name, exact: true });
+  const navigation = page.getByRole("navigation", { name: "Workspace" });
+  const go = (name) => navigation.getByRole("button", { name, exact: true }).press("Enter");
   const expectDownload = async (name, filename) => {
     const pending = page.waitForEvent("download");
     await button(name).press("Enter");
@@ -11,7 +13,7 @@ async (page) => {
     await download.saveAs("output/playwright/" + filename);
   };
   const session = page.waitForRequest(origin + "/api/v1/status");
-  await page.getByRole("navigation", { name: "Workspace" }).getByRole("button", { name: "Evidence" }).press("Enter");
+  await go("Evidence");
   const authorization = await (await session).headerValue("authorization");
   if (!authorization) throw new Error("The owned fixture did not authenticate");
   await page.getByText("This snapshot is unchecked.", { exact: true }).waitFor();
@@ -20,7 +22,7 @@ async (page) => {
   let writes = 0;
   const observe = (request) => { if (request.method() === "POST") writes++; };
   page.on("request", observe);
-  const matched = page.getByText("DuckDB matched this snapshot’s exact typed result.", { exact: true });
+  const matched = page.getByText("The recorded DuckDB result matches this snapshot’s exact typed rows.", { exact: true });
   try {
     await picker.setInputFiles("output/playwright/revenue-independent-check.json");
     await matched.waitFor();
@@ -33,6 +35,25 @@ async (page) => {
   } finally {
     page.off("request", observe);
   }
+
+  const isStream = (url) => url.origin === origin && url.pathname === "/api/v1/events";
+  const nextStream = page.waitForRequest((request) => isStream(new URL(request.url())), { timeout: 40_000 });
+  await page.route(isStream, (route) => route.fulfill({
+    status: 409, contentType: "application/json",
+    body: JSON.stringify({ error: { code: "RESNAPSHOT_REQUIRED", message: "fixture gap", retryable: false } }),
+  }));
+  await nextStream;
+  await go("Trace");
+  await page.getByText("The trace cursor expired or skipped an event.", { exact: true }).waitFor();
+  await page.unroute(isStream);
+  await go("Evidence");
+  await button("Refresh").and(page.locator('[aria-disabled="false"]')).waitFor();
+  if (await matched.isVisible()) throw new Error("Refreshing a snapshot falsely repaired the stopped trace");
+  await go("Trace");
+  await button("Restart trace at current commit").press("Enter");
+  await page.getByText("Receiving live commits", { exact: true }).waitFor();
+  await go("Evidence");
+  await matched.waitFor();
 
   const response = await page.request.post(origin + "/api/v1/transactions", {
     headers: { Authorization: authorization, "X-RowVane-API-Major": "1" },
@@ -48,7 +69,6 @@ async (page) => {
   await page.getByText("Recorded DuckDB comparison matched at commit 6, generation 1.", { exact: true }).waitFor();
 
   await page.emulateMedia({ reducedMotion: "reduce" });
-  const navigation = page.getByRole("navigation", { name: "Workspace" });
   for (const width of [1_440, 720, 390]) {
     await page.setViewportSize({ width, height: 844 });
     for (const name of ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"]) {

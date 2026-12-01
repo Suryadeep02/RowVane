@@ -222,7 +222,7 @@ def wait_ready(daemon, instance, timeout=6):
 
 
 class Daemon:
-    def __init__(self, lab, instance, port=0, console=None):
+    def __init__(self, lab, instance, port=0, console=None, *, stderr=None):
         self.lab = lab
         self.instance = instance
         lab.verify(instance)
@@ -233,7 +233,7 @@ class Daemon:
         if console is not None:
             command.extend(["--console-dir", console])
         self.child = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **lab.child_scope(),
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr, **lab.child_scope(),
         )
         self.port = 0
         self.run_id = ""

@@ -139,6 +139,7 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
       BigInt(old.published_commit) >= BigInt(candidate.published_commit) ? old : candidate);
   }, []);
   const markTraceUncertain = useCallback(() => setTraceUncertain(true), []);
+  const markTraceLive = useCallback(() => setTraceUncertain(false), []);
 
   async function refresh(viewId?: string) {
     const controller = new AbortController();
@@ -146,7 +147,6 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
     active.current = controller;
     setBusy(true);
     setRefreshError(undefined);
-    setTraceUncertain(false);
     if (viewId !== undefined) {
       setInspection((old) => ({
         ...old,
@@ -290,7 +290,7 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
 
           <div hidden={page !== "Trace"}>
             <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status}
-              onCommit={observeCommit} onUncertain={markTraceUncertain} />
+              onCommit={observeCommit} onLive={markTraceLive} onUncertain={markTraceUncertain} />
             <RecordedInspector />
           </div>
 
@@ -299,7 +299,8 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
           </div>
 
           <div hidden={page !== "Evidence"}>
-            <EvidencePanel snapshot={snapshot} latest={evidenceLatest} connected={!busy && !refreshError && !traceUncertain} />
+            <EvidencePanel snapshot={snapshot} latest={evidenceLatest} connected={!busy && !refreshError && !traceUncertain}
+              traceUncertain={traceUncertain} />
           </div>
         </main>
       </div>

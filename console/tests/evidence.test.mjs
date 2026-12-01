@@ -36,9 +36,10 @@ test("comparison follows every component of the exact inspected cut", () => {
 test("checker failure, disagreement and changed observed rows stay distinct", () => {
   const failed = { ...report, comparison: { status: "checker_failed", code: "CHECKER_TIMEOUT" } };
   assert.equal(evidenceState(snapshot, cut, true, failed), "checker_failed");
-  const mismatch = { ...report, comparison: { ...report.comparison, status: "mismatch", expected_rows: [] } };
-  assert.equal(evidenceState(snapshot, cut, true, mismatch), "mismatch");
-  assert.equal(evidenceState({ ...snapshot, rows: [] }, cut, true, report), "mismatch");
+  const mismatch = { ...report, comparison: { ...report.comparison, status: "mismatch", observed_rows: [] } };
+  assert.equal(evidenceState({ ...snapshot, rows: [] }, cut, true, mismatch), "mismatch");
+  assert.equal(evidenceState(snapshot, cut, true, mismatch), "unverified");
+  assert.equal(evidenceState({ ...snapshot, rows: [] }, cut, true, report), "unverified");
 });
 
 test("current snapshot export redacts SQL, raw values and unknown fields", () => {
@@ -67,12 +68,23 @@ test("the recorded attachment must match the canonical checker inputs and checke
     tables, queries: [{ id: "revenue", sql: revenueSample.view.sql, types: ["text", "int128", "int128", "int128"] }],
   }) };
   assert.deepEqual(await parseIndependentReport(JSON.stringify(document)), document);
+  const mismatch = { ...document, comparison: { ...report.comparison, status: "mismatch", observed_rows: [] } };
+  assert.deepEqual(await parseIndependentReport(JSON.stringify(mismatch)), mismatch);
+  const nullable = structuredClone(document);
+  nullable.comparison.observed_rows = structuredClone(rows);
+  nullable.comparison.observed_rows[0].values[1].value = null;
+  nullable.comparison.status = "mismatch";
+  assert.deepEqual(await parseIndependentReport(JSON.stringify(nullable)), nullable);
+  const nullCount = structuredClone(nullable);
+  nullCount.comparison.observed_rows[0].values[2].value = null;
   for (const changed of [
+    nullCount,
     { ...document, checker_input_json: '{"private":"data"}' },
     { ...document, cut: { ...cut, generation: "2" } },
     { ...document, comparison: { ...report.comparison, observed_rows: [] } },
     { ...document, comparison: { ...report.comparison, observed_rows: [{ ...rows[0], private: "data" }, rows[1]] } },
     { ...document, comparison: { ...report.comparison, status: "mismatch" } },
+    { ...document, comparison: { ...report.comparison, status: "mismatch", expected_rows: [] } },
   ]) {
     await assert.rejects(parseIndependentReport(JSON.stringify(changed)), /independent comparison/);
   }

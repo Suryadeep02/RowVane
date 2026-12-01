@@ -8,7 +8,8 @@ const stateText: Record<EvidenceState, string> = {
   unavailable: "Select a materialized view to inspect its published cut.",
   unchecked: "This snapshot is unchecked.",
   stale: "Comparison stale for the current workspace. Check the run, commit and view generation.",
-  matched: "DuckDB matched this snapshot’s exact typed result.",
+  unverified: "The recorded rows differ from the authenticated snapshot for this cut.",
+  matched: "The recorded DuckDB result matches this snapshot’s exact typed rows.",
   mismatch: "The independent comparison disagreed with this snapshot.",
   checker_failed: "DuckDB did not complete the check for this snapshot.",
 };
@@ -22,7 +23,9 @@ function downloadJson(filename: string, value: unknown) {
   setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
-export function EvidencePanel({ snapshot, latest, connected }: { snapshot?: Snapshot; latest: Cut; connected: boolean }) {
+export function EvidencePanel({ snapshot, latest, connected, traceUncertain }: {
+  snapshot?: Snapshot; latest: Cut; connected: boolean; traceUncertain: boolean;
+}) {
   const [report, setReport] = useState<IndependentReport | null>(null);
   const [problem, setProblem] = useState("");
   const selection = useRef(0);
@@ -50,6 +53,7 @@ export function EvidencePanel({ snapshot, latest, connected }: { snapshot?: Snap
     <section className="panel">
       <h2>Inspected snapshot</h2>
       <p role="status">{stateText[state]}</p>
+      {traceUncertain && <p>Restart the live trace to resume current-cut checks.</p>}
       {snapshot && <>
         <dl className="metrics">
           <div><dt>Snapshot commit</dt><dd>{snapshot.published_commit}</dd></div>
@@ -77,6 +81,7 @@ export function EvidencePanel({ snapshot, latest, connected }: { snapshot?: Snap
         </p>
         <p className="result-instance">Recorded instance <span className="numeric">{report.cut.instance_id}</span></p>
         <p className="result-instance">Recorded run <span className="numeric">{report.cut.run_id}</span></p>
+        <p>Recovery and checker provenance comes from the selected local file.</p>
         {report.comparison.status === "checker_failed" ? <p className="numeric">{report.comparison.code}</p> :
           <details><summary>Recorded typed results</summary>
             <h3>DuckDB {report.comparison.checker_version}</h3>

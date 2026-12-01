@@ -17,6 +17,9 @@ UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 SHA256 = re.compile(r"[0-9a-f]{64}")
 DECIMAL = re.compile(r"0|-?[1-9][0-9]{0,38}")
 CHECKER_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+PLATFORM = re.compile(r"[A-Za-z0-9_-]{1,32}")
+FILESYSTEM = re.compile(r"[A-Za-z0-9_.+-]{1,32}")
+S1_REQUEST_SHA256 = "482a690cecc0dcdc3cb5af74d0b32e9ac3a2dc7ac7093afdd3fc060bdfe7eef9"
 
 
 def compact(value):
@@ -98,11 +101,24 @@ def revenue_rows(rows):
             return False
         if cells[0] not in ({"type": "text", "value": "Retail"}, {"type": "text", "value": "Business"}):
             return False
-        for cell in cells[1:]:
+        for index, cell in enumerate(cells[1:], start=1):
             if (not isinstance(cell, dict) or cell.keys() != {"type", "value"} or cell["type"] != "int128"
-                    or not int128(cell["value"], -(1 << 127))):
+                    or not (index == 1 and cell["value"] is None or int128(cell["value"], -(1 << 127)))):
                 return False
     return True
+
+
+def fields(value, *keys):
+    if not isinstance(value, dict) or value.keys() != set(keys):
+        raise ValueError("Unsupported recovery report fields")
+    return value
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate recovery report field")
+    return result
 
 
 def compare(request, observed):
@@ -129,25 +145,45 @@ def check(path):
         contents = report_file.read(32_769)
     if len(contents) > 32_768:
         raise ValueError("Recovery report exceeds its bound")
-    report = json.loads(contents)
+    report = fields(json.loads(contents, object_pairs_hook=unique_object),
+                    "schema", "scenario", "mode", "failure_point", "daemon_sha256", "fixture_sha256",
+                    "instance_id", "platform", "child_exit_status", "before", "after", "comparison")
     fixture_bytes = FIXTURE.read_bytes()
     fixture = json.loads(fixture_bytes)
-    comparison = report["comparison"]
-    before = report["before"]
-    after = report["after"]
+    comparison = fields(report["comparison"], "kind", "outcome", "commit", "view_id", "generation",
+                        "expected_rows", "observed_rows")
+    before = fields(report["before"], "run_id", "acknowledged_commit", "checkpoint_cut", "request_sha256", "receipt")
+    after = fields(report["after"], "run_id", "recovered_commit", "replayed_frames", "repaired_tail_bytes",
+                   "receipt_replayed", "capability_rotated")
+    platform = fields(report["platform"], "os", "machine", "filesystem")
+    expected = comparison["expected_rows"]
+    observed = comparison["observed_rows"]
     if (report["schema"] != "1" or report["scenario"] != "revenue"
-            or report["mode"] != "native_process_kill" or report["child_exit_status"] != -9
+            or report["mode"] != "native_process_kill"
+            or type(report["child_exit_status"]) is not int or report["child_exit_status"] != -9
             or report["failure_point"] != "after_acknowledgment"
             or report["fixture_sha256"] != hashlib.sha256(fixture_bytes).hexdigest()
             or not matches(SHA256, report["daemon_sha256"]) or not matches(UUID4, report["instance_id"])
+            or not matches(PLATFORM, platform["os"]) or not matches(PLATFORM, platform["machine"])
+            or not matches(FILESYSTEM, platform["filesystem"])
             or not matches(UUID4, before["run_id"]) or not matches(UUID4, after["run_id"])
             or before["run_id"] == after["run_id"] or before["checkpoint_cut"] != "5"
             or before["acknowledged_commit"] != "6"
+            or before["request_sha256"] != S1_REQUEST_SHA256
+            or before["receipt"] != {"commit": "6", "operation_count": "1", "changed_key_count": "1"}
             or after["recovered_commit"] != "6" or comparison["commit"] != "6"
             or after["replayed_frames"] != "1" or after["repaired_tail_bytes"] != "0"
             or after["receipt_replayed"] is not True or after["capability_rotated"] is not True
             or comparison["view_id"] != fixture["view"]["view_id"] or comparison["generation"] != "1"
-            or comparison["kind"] != "canonical_fixture"):
+            or comparison["kind"] != "canonical_fixture" or not revenue_rows(expected) or not revenue_rows(observed)):
+        raise ValueError("Unsupported recorded revenue cut")
+    expected_rows = sorted(
+        (tuple(cell["value"] for cell in row["values"]) + (row["multiplicity"],) for row in expected),
+        key=compact,
+    )
+    if (expected_rows != [("Business", "20000", "2", "1", "1"), ("Retail", "21500", "3", "3", "1")]
+            or comparison["outcome"] != ("matched" if sorted(map(compact, expected)) == sorted(map(compact, observed))
+                                         else "mismatch")):
         raise ValueError("Unsupported recorded revenue cut")
     request = checker_request(fixture, 1)
     return {
@@ -159,7 +195,7 @@ def check(path):
                 "published_commit": after["recovered_commit"], "view_id": comparison["view_id"],
                 "generation": comparison["generation"]},
         "checker_input_json": compact(request),
-        "comparison": compare(request, comparison["observed_rows"]),
+        "comparison": compare(request, observed),
     }
 
 
@@ -169,7 +205,7 @@ def main():
     args = parser.parse_args()
     try:
         result = check(args.recovery_report)
-    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, RecursionError):
         print("Unable to read a supported local recovery report.", file=sys.stderr)
         return 1
     print(compact(result))

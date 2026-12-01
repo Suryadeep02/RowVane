@@ -31,8 +31,8 @@ function statusCursor(status: Status): TraceCursor | null {
   };
 }
 
-export function TraceTimeline({ client, session, onCommit, onUncertain }: {
-  client: LocalClient; session: Status; onCommit: (cut: Cut) => void; onUncertain: () => void;
+export function TraceTimeline({ client, session, onCommit, onLive, onUncertain }: {
+  client: LocalClient; session: Status; onCommit: (cut: Cut) => void; onLive: () => void; onUncertain: () => void;
 }) {
   const [history, setHistory] = useState<{ events: TraceEvent[]; removed: number }>({ events: [], removed: 0 });
   const [phase, setPhase] = useState<Phase>("connecting");
@@ -73,6 +73,7 @@ export function TraceTimeline({ client, session, onCommit, onUncertain }: {
           signal.throwIfAborted();
           const reader = stream.getReader();
           setPhase("live");
+          onLive();
           try {
             for (;;) {
               const { done, value } = await reader.read();
@@ -118,7 +119,7 @@ export function TraceTimeline({ client, session, onCommit, onUncertain }: {
     }
     void follow();
     return () => controller.abort();
-  }, [client, session, restart, onCommit, onUncertain]);
+  }, [client, session, restart, onCommit, onLive, onUncertain]);
 
   async function reconnectTrace() {
     restartRequest.current?.abort();
