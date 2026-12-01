@@ -1,13 +1,23 @@
-use super::{Request, Transition};
+use super::{Request, Transition, view_lifecycle};
 use crate::{Error, Result, canonical, journal::Frame};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 pub fn request_bytes(request: &Request) -> Result<Vec<u8>> {
+    canonical_request_bytes(request)
+}
+pub(super) fn canonical_request_bytes(request: &impl Serialize) -> Result<Vec<u8>> {
     let value = serde_json::to_value(request)
         .map_err(|_| Error::new("INVALID_DURABLE_PAYLOAD", "invalid typed request"))?;
     canonical::encode_journal(&value)
 }
 pub fn request_sha256(request: &Request) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(request_bytes(request)?)))
+    canonical_request_sha256(request)
+}
+pub(super) fn canonical_request_sha256(request: &impl Serialize) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(canonical_request_bytes(request)?)
+    ))
 }
 pub fn encode_transition(transition: &Transition) -> Result<Vec<u8>> {
     encode_transition_limited(transition, crate::journal::MAX_FRAME_BYTES - 96, u64::MAX)
@@ -35,8 +45,11 @@ pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Res
     let text = std::str::from_utf8(&frame.payload)
         .map_err(|_| Error::new("INVALID_DURABLE_PAYLOAD", "durable payload is not UTF-8"))?;
     let value = canonical::parse_journal(text)?;
-    // A future version may change enum tags and field shapes. Report the
-    // compatibility boundary before attempting to interpret its v1 schema.
+    // Report the compatibility boundary before interpreting a version's fields.
+    let supported_version = match value.get("kind").and_then(serde_json::Value::as_str) {
+        Some("view_lifecycle") => view_lifecycle::VERSION,
+        _ => "1",
+    };
     for (key, code) in [
         ("payload_version", "UNSUPPORTED_PAYLOAD_VERSION"),
         ("semantic_version", "UNSUPPORTED_SEMANTICS"),
@@ -44,7 +57,7 @@ pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Res
         if value
             .get(key)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|version| version != "1")
+            .is_some_and(|version| version != supported_version)
         {
             return Err(Error::new(
                 code,
@@ -73,7 +86,7 @@ pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Res
     if encode_transition(&transition)? != frame.payload {
         return Err(Error::new(
             "NONCANONICAL_PAYLOAD",
-            "durable payload differs from its canonical v1 encoding",
+            "durable payload differs from its canonical encoding",
         ));
     }
     Ok(transition)

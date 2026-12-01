@@ -1,10 +1,13 @@
-use super::{codec::request_sha256, payload::*, wire::Id};
+use super::{
+    ViewLifecyclePayload, ViewLifecycleRequest, codec::request_sha256, payload::*, view_lifecycle,
+    wire::Id,
+};
 use crate::{Column, DataType, Error, Identifier, Result, Row, Schema, Value, database::Mutation};
 use std::collections::BTreeSet;
 fn invalid() -> Error {
     Error::new(
         "INVALID_DURABLE_PAYLOAD",
-        "durable transition violates its v1 contract",
+        "durable transition violates its versioned contract",
     )
 }
 fn name(name: &Identifier) -> Result<()> {
@@ -13,17 +16,33 @@ fn name(name: &Identifier) -> Result<()> {
     }
     Ok(())
 }
-fn versions(payload: &str, semantic: &str) -> Result<()> {
-    if payload != "1" {
+fn versions(payload: &str, semantic: &str, expected: &str) -> Result<()> {
+    if payload != expected {
         return Err(Error::new(
             "UNSUPPORTED_PAYLOAD_VERSION",
             "unsupported durable payload version",
         ));
     }
-    if semantic != "1" {
+    if semantic != expected {
         return Err(Error::new(
             "UNSUPPORTED_SEMANTICS",
             "unsupported durable semantic version",
+        ));
+    }
+    Ok(())
+}
+fn request_digest(recorded: &str, calculate: impl FnOnce() -> Result<String>) -> Result<()> {
+    if recorded.len() != 64
+        || !recorded
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(invalid());
+    }
+    if calculate()? != recorded {
+        return Err(Error::new(
+            "REQUEST_HASH_MISMATCH",
+            "durable request differs from its SHA256 fingerprint",
         ));
     }
     Ok(())
@@ -109,6 +128,43 @@ impl ViewDefinition {
         Ok(())
     }
 }
+impl ViewLifecyclePayload {
+    fn validate(&self) -> Result<()> {
+        versions(
+            &self.payload_version,
+            &self.semantic_version,
+            view_lifecycle::VERSION,
+        )?;
+        self.definition.validate()?;
+        let (operation_id, view_id, sql, expected_commit, generation) = match &self.request {
+            ViewLifecycleRequest::Build(request) if request.name == self.definition.name => (
+                &request.operation_id,
+                &request.view_id,
+                &request.sql,
+                request.expected_commit,
+                Some(1),
+            ),
+            ViewLifecycleRequest::Replace(request) => (
+                &request.operation_id,
+                &request.view_id,
+                &request.sql,
+                request.expected_commit,
+                request.expected_generation.get().checked_add(1),
+            ),
+            _ => return Err(invalid()),
+        };
+        if operation_id != &self.receipt.operation_id
+            || view_id != &self.receipt.view_id
+            || *sql != self.definition.sql
+            || generation != Some(self.receipt.generation.get())
+            || expected_commit
+                .is_some_and(|cut| cut.get().checked_add(1) != Some(self.receipt.commit.get()))
+        {
+            return Err(invalid());
+        }
+        request_digest(&self.request_sha256, || self.request.fingerprint())
+    }
+}
 impl Transition {
     pub(super) fn validate(&self) -> Result<()> {
         if self.commit() == 0 {
@@ -116,7 +172,7 @@ impl Transition {
         }
         match self {
             Self::Catalog(payload) => {
-                versions(&payload.payload_version, &payload.semantic_version)?;
+                versions(&payload.payload_version, &payload.semantic_version, "1")?;
                 match (&payload.operation, &payload.definition) {
                     (CatalogOperation::CreateTable, CatalogDefinition::Table(table)) => {
                         table.schema()?;
@@ -128,7 +184,7 @@ impl Transition {
                 }
             }
             Self::ProducerRegistration(payload) => {
-                versions(&payload.payload_version, &payload.semantic_version)?;
+                versions(&payload.payload_version, &payload.semantic_version, "1")?;
                 if payload.definition.label.is_empty()
                     || payload.definition.label.len() > 256
                     || payload.definition.label.contains('\0')
@@ -137,7 +193,7 @@ impl Transition {
                 }
             }
             Self::DataBatch(payload) => {
-                versions(&payload.payload_version, &payload.semantic_version)?;
+                versions(&payload.payload_version, &payload.semantic_version, "1")?;
                 if payload.sequence.get() == 0 {
                     return Err(Error::new(
                         "INVALID_SEQUENCE",
@@ -197,21 +253,9 @@ impl Transition {
                     }
                     previous = Some(identity);
                 }
-                if payload.request_sha256.len() != 64
-                    || !payload
-                        .request_sha256
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return Err(invalid());
-                }
-                if request_sha256(&payload.request)? != payload.request_sha256 {
-                    return Err(Error::new(
-                        "REQUEST_HASH_MISMATCH",
-                        "durable request differs from its SHA256 fingerprint",
-                    ));
-                }
+                request_digest(&payload.request_sha256, || request_sha256(&payload.request))?;
             }
+            Self::ViewLifecycle(payload) => payload.validate()?,
         }
         Ok(())
     }

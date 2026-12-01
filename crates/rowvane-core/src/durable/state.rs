@@ -11,6 +11,7 @@ pub enum DurableReceipt {
     Catalog(CommitReceipt),
     Producer(RegistrationReceipt),
     Data(StableReceipt),
+    ViewLifecycle(ViewLifecycleReceipt),
 }
 impl DurableReceipt {
     pub fn commit(&self) -> u64 {
@@ -18,6 +19,7 @@ impl DurableReceipt {
             Self::Catalog(r) => r.commit.get(),
             Self::Producer(r) => r.registration_commit.get(),
             Self::Data(r) => r.commit.get(),
+            Self::ViewLifecycle(r) => r.commit.get(),
         }
     }
     pub(super) fn from_transition(t: &Transition) -> Self {
@@ -25,6 +27,7 @@ impl DurableReceipt {
             Transition::Catalog(p) => Self::Catalog(p.receipt.clone()),
             Transition::ProducerRegistration(p) => Self::Producer(p.receipt.clone()),
             Transition::DataBatch(p) => Self::Data(p.receipt.clone()),
+            Transition::ViewLifecycle(p) => Self::ViewLifecycle(p.receipt.clone()),
         }
     }
 }

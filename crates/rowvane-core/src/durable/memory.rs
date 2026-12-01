@@ -39,6 +39,19 @@ pub(super) fn changes(changes: &[NormalizedChange]) -> u64 {
         })
         .fold(0, u64::saturating_add)
 }
+fn view_definition(definition: &ViewDefinition) -> u64 {
+    let mut bytes = (definition.name.as_str().len()
+        + definition.sql.capacity()
+        + definition.plan_semantic_version.capacity()
+        + definition.bound_table_ids.capacity() * size_of::<Id>()
+        + definition.bound_table_ids.len() * 36
+        + definition.output_schema.capacity() * size_of::<ResultColumn>())
+        as u64;
+    for column in &definition.output_schema {
+        bytes = bytes.saturating_add(column.name.as_str().len() as u64);
+    }
+    bytes
+}
 pub(super) fn transition(t: &Transition) -> u64 {
     let extra = match t {
         Transition::Catalog(p) => {
@@ -53,19 +66,7 @@ pub(super) fn transition(t: &Transition) -> u64 {
                     }
                     bytes
                 }
-                CatalogDefinition::View(d) => {
-                    let mut bytes = (d.name.as_str().len()
-                        + d.sql.capacity()
-                        + d.plan_semantic_version.capacity()
-                        + d.bound_table_ids.capacity() * size_of::<Id>()
-                        + d.bound_table_ids.len() * 36
-                        + d.output_schema.capacity() * size_of::<ResultColumn>())
-                        as u64;
-                    for c in &d.output_schema {
-                        bytes = bytes.saturating_add(c.name.as_str().len() as u64);
-                    }
-                    bytes
-                }
+                CatalogDefinition::View(d) => view_definition(d),
             };
             definition.saturating_add(
                 (p.payload_version.capacity() + p.semantic_version.capacity() + 36) as u64,
@@ -94,6 +95,22 @@ pub(super) fn transition(t: &Transition) -> u64 {
                 }
             }
             bytes
+        }
+        Transition::ViewLifecycle(p) => {
+            let request_bytes = match &p.request {
+                ViewLifecycleRequest::Build(request) => {
+                    request.sql.capacity() + request.name.as_str().len()
+                }
+                ViewLifecycleRequest::Replace(request) => request.sql.capacity(),
+            };
+            view_definition(&p.definition).saturating_add(
+                (size_of::<ViewLifecyclePayload>()
+                    + p.payload_version.capacity()
+                    + p.semantic_version.capacity()
+                    + p.request_sha256.capacity()
+                    + request_bytes
+                    + 4 * 36) as u64,
+            )
         }
     };
     extra.saturating_add((size_of::<Transition>() + 32) as u64)

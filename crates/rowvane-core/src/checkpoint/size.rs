@@ -147,6 +147,7 @@ impl CheckpointSize {
                 }
                 next.replace_producer(candidate.checkpoint_source(), &payload.producer_id, budget)?;
             }
+            Transition::ViewLifecycle(_) => return Err(drift()),
         }
         next.bytes(budget)?;
         Ok(next)

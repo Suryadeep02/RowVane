@@ -347,3 +347,96 @@ fn normalized_payload_larger_than_request_limit_round_trips_under_format_limits(
     let transition = decode_transition(&frame(payload.clone(), RecordKind::DataBatch, 4)).unwrap();
     assert_eq!(encode_transition(&transition).unwrap(), payload);
 }
+
+const BUILD_VIEW: &[u8] = include_bytes!("fixtures/durable/view-build-v2.json");
+const REPLACE_VIEW: &[u8] = include_bytes!("fixtures/durable/view-replace-v2.json");
+
+#[test]
+fn version_two_view_operations_match_independent_payload_goldens() {
+    for (wire, cut, generation) in [(BUILD_VIEW, 7, 1), (REPLACE_VIEW, 9, 2)] {
+        let framed = frame(wire.to_vec(), RecordKind::Catalog, cut);
+        let decoded = decode_transition(&framed).unwrap();
+        assert_eq!(decoded.kind(), RecordKind::Catalog);
+        assert_eq!(decoded.commit(), cut);
+        assert_eq!(encode_transition(&decoded).unwrap(), wire);
+        let Transition::ViewLifecycle(payload) = decoded else {
+            panic!("view lifecycle kind");
+        };
+        assert_eq!(payload.receipt.generation.get(), generation);
+        assert_eq!(
+            payload.receipt.view_id.as_str(),
+            "25252525-2525-4525-a525-252525252525"
+        );
+    }
+}
+
+#[test]
+fn view_operations_bind_version_identity_cut_digest_and_generation() {
+    let replace = parsed(REPLACE_VIEW);
+    let check = |value: Json, kind: RecordKind, cut| {
+        decode_transition(&frame(serde_json::to_vec(&value).unwrap(), kind, cut))
+            .unwrap_err()
+            .code
+    };
+    for (field, value, code) in [
+        ("payload_version", json!("1"), "UNSUPPORTED_PAYLOAD_VERSION"),
+        ("semantic_version", json!("1"), "UNSUPPORTED_SEMANTICS"),
+        (
+            "request_sha256",
+            json!("f".repeat(64)),
+            "REQUEST_HASH_MISMATCH",
+        ),
+    ] {
+        let mut altered = replace.clone();
+        altered[field] = value;
+        assert_eq!(check(altered, RecordKind::Catalog, 9), code);
+    }
+    for (section, field, value, should_rehash) in [
+        (
+            "receipt",
+            "operation_id",
+            json!("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+            false,
+        ),
+        (
+            "receipt",
+            "view_id",
+            json!("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+            false,
+        ),
+        ("receipt", "generation", json!("3"), false),
+        (
+            "request",
+            "expected_generation",
+            json!("18446744073709551615"),
+            true,
+        ),
+        ("request", "expected_commit", json!("7"), true),
+        ("definition", "sql", json!("SELECT id FROM facts"), false),
+    ] {
+        let mut altered = replace.clone();
+        altered[section][field] = value;
+        if should_rehash {
+            rehash(&mut altered);
+        }
+        assert_eq!(
+            check(altered, RecordKind::Catalog, 9),
+            "INVALID_DURABLE_PAYLOAD",
+            "{section}.{field}"
+        );
+    }
+    let mut build = parsed(BUILD_VIEW);
+    build["definition"]["name"] = json!("different");
+    assert_eq!(
+        check(build, RecordKind::Catalog, 7),
+        "INVALID_DURABLE_PAYLOAD"
+    );
+    assert_eq!(
+        check(replace.clone(), RecordKind::DataBatch, 9),
+        "DURABLE_KIND_MISMATCH"
+    );
+    assert_eq!(
+        check(replace, RecordKind::Catalog, 10),
+        "DURABLE_COMMIT_MISMATCH"
+    );
+}

@@ -1,7 +1,7 @@
-use super::{DecimalU64, Id};
+use super::{DecimalU64, Id, ViewLifecyclePayload};
 use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::RecordKind};
 use serde::{Deserialize, Deserializer, Serialize};
-fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     Option::<T>::deserialize(deserializer)
@@ -127,11 +127,12 @@ pub enum Transition {
     Catalog(CatalogPayload),
     DataBatch(DataPayload),
     ProducerRegistration(ProducerPayload),
+    ViewLifecycle(Box<ViewLifecyclePayload>),
 }
 impl Transition {
     pub fn kind(&self) -> RecordKind {
         match self {
-            Self::Catalog(_) => RecordKind::Catalog,
+            Self::Catalog(_) | Self::ViewLifecycle(_) => RecordKind::Catalog,
             Self::DataBatch(_) => RecordKind::DataBatch,
             Self::ProducerRegistration(_) => RecordKind::ProducerRegistration,
         }
@@ -141,6 +142,7 @@ impl Transition {
             Self::Catalog(p) => p.receipt.commit.get(),
             Self::DataBatch(p) => p.receipt.commit.get(),
             Self::ProducerRegistration(p) => p.receipt.registration_commit.get(),
+            Self::ViewLifecycle(p) => p.receipt.commit.get(),
         }
     }
 }
