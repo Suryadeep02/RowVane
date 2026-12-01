@@ -1,3 +1,4 @@
+use super::recorded_trace::TraceBuilder;
 use super::*;
 use crate::{bag::Delta, operators::WorkBudget};
 use std::io::{self, Write};
@@ -29,6 +30,22 @@ impl Database {
         batch: &Batch,
         limits: &Limits,
         recovery: bool,
+    ) -> Result<PreparedBatch> {
+        self.prepare_internal(batch, limits, recovery, None)
+    }
+
+    pub fn prepare_recorded(&self, batch: &Batch) -> Result<(PreparedBatch, RecordedTrace)> {
+        let mut trace = TraceBuilder::new(self.commit);
+        let candidate = self.prepare_internal(batch, &self.limits, false, Some(&mut trace))?;
+        Ok((candidate, trace.finish()))
+    }
+
+    fn prepare_internal(
+        &self,
+        batch: &Batch,
+        limits: &Limits,
+        recovery: bool,
+        mut trace: Option<&mut TraceBuilder>,
     ) -> Result<PreparedBatch> {
         if batch.expected_commit.is_some_and(|n| n != self.commit) {
             return Err(Error::new(
@@ -141,6 +158,9 @@ impl Database {
         budget.reserve_bytes(self.estimated_bytes())?;
         let mut next = self.clone();
         for change in &changes {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.source(change);
+            }
             let table = next
                 .tables
                 .get_mut(&change.table_id)
@@ -180,7 +200,7 @@ impl Database {
                 "candidate total row limit exceeded",
             ));
         }
-        for view in next.views.values_mut() {
+        for (view_id, view) in &mut next.views {
             if view
                 .plan
                 .inputs
@@ -188,7 +208,7 @@ impl Database {
                 .any(|input| deltas.contains_key(&input.id))
             {
                 staged_result_rows_copied += view.result.rows().len();
-                view.maintain(&deltas, &mut budget)?;
+                view.maintain(view_id, &deltas, &mut budget, trace.as_deref_mut())?;
             }
         }
         next.check_memory()?;

@@ -103,6 +103,41 @@ fn demo_setup_installs_only_empty_schemas_in_a_fresh_directory() {
 }
 
 #[test]
+fn recorded_revenue_trace_contains_exact_six_steps_and_no_user_workspace_paths() {
+    let root = Root::new();
+    let output = run(&root.0, &["demo-trace", "--sample", "revenue"]);
+    assert!(output.stdout.len() <= 512 * 1024);
+    let recorded = success(output);
+    assert_eq!(recorded["mode"], "recorded_synthetic_memory");
+    assert_eq!(recorded["scenario"], "revenue");
+    let steps = recorded["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 6);
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(step["commit"], (4 + index).to_string());
+        assert_eq!(step["observation"]["base_commit"], (3 + index).to_string());
+        assert_eq!(step["observation"]["omitted_records"], "0");
+    }
+    assert!(
+        steps[1]["observation"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["phase"] == "row_delta"
+                && record["operator"] == "aggregate"
+                && record["weight"] == "1"
+                && record["row"][1]["value"] == "21500")
+    );
+    assert_eq!(steps[4]["result_rows"].as_array().unwrap().len(), 1);
+    assert_eq!(steps[5]["result_rows"][0]["values"][1]["value"], "29500");
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+    assert!(
+        !run(&root.0, &["demo-trace", "--sample", "other"])
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn cli_can_initialize_verify_backup_and_open_a_guarded_replacement() {
     let root = Root::new();
     let initialized = success(run(&root.0, &["init", "--data-dir", "source"]));

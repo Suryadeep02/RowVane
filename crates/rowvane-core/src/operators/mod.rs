@@ -1,6 +1,7 @@
 mod aggregate;
 mod join;
 pub use join::{Arrangement, join_delta};
+pub(crate) use join::{JoinProbe, join_delta_observed};
 mod predicate;
 pub use aggregate::AggregateState;
 mod projection;

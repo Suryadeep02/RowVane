@@ -1,14 +1,17 @@
+use super::recorded_trace::TraceBuilder;
 use super::*;
 use crate::{
     bag::Delta,
-    operators::{WorkBudget, filter, join_delta, project},
+    operators::{JoinProbe, WorkBudget, filter, join_delta, join_delta_observed, project},
 };
 
 impl View {
     pub(super) fn maintain(
         &mut self,
+        view_id: &str,
         deltas: &BTreeMap<String, Delta>,
         budget: &mut WorkBudget,
+        mut trace: Option<&mut TraceBuilder>,
     ) -> Result<()> {
         let empty = Delta::default();
         let dl = deltas.get(&self.plan.inputs[0].id).unwrap_or(&empty);
@@ -18,7 +21,15 @@ impl View {
                 .indexes
                 .as_ref()
                 .ok_or_else(|| Error::new("INVALID_PLAN", "join arrangements missing"))?;
-            let joined = join_delta(left, right, dl, dr, join, budget)?;
+            let joined = if let Some(trace) = trace.as_deref_mut() {
+                let mut observed = |probe: JoinProbe<'_>| trace.probe(view_id, probe);
+                let joined =
+                    join_delta_observed(left, right, dl, dr, join, budget, Some(&mut observed))?;
+                trace.delta(view_id, "join", &joined);
+                joined
+            } else {
+                join_delta(left, right, dl, dr, join, budget)?
+            };
             let left_new = if dl.is_empty() {
                 None
             } else {
@@ -46,12 +57,26 @@ impl View {
         };
         let output = if let Some(state) = &self.aggregate {
             let filtered = filter(&input, &self.plan, budget)?;
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.delta(view_id, "filter", &filtered);
+            }
             let (next, output) = state.apply(&filtered, &self.plan, budget)?;
             self.aggregate = Some(next);
             output
         } else {
             project(&input, &self.plan, budget)?
         };
+        if let Some(trace) = trace {
+            trace.delta(
+                view_id,
+                if self.aggregate.is_some() {
+                    "aggregate"
+                } else {
+                    "project"
+                },
+                &output,
+            );
+        }
         budget.charge(self.result.rows().len() as u64)?;
         budget.reserve_bytes(crate::memory::relation(&self.result))?;
         budget.reserve_delta(&output)?;

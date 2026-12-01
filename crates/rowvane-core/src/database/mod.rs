@@ -1,5 +1,7 @@
 mod catalog;
 mod memory;
+mod recorded_trace;
+pub use recorded_trace::{RecordedTrace, TraceRecord};
 mod restore;
 pub use restore::ReconstructionWork;
 pub(crate) use restore::RestoreDatabase;

@@ -177,7 +177,7 @@ impl Events {
     }
 }
 
-fn host_executable_sha256() -> Option<&'static str> {
+pub(crate) fn host_executable_sha256() -> Option<&'static str> {
     static EXECUTABLE: OnceLock<Option<String>> = OnceLock::new();
     EXECUTABLE
         .get_or_init(|| {

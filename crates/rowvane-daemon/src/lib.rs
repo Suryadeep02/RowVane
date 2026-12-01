@@ -3,6 +3,7 @@
 mod api;
 mod boundary;
 mod console;
+mod demo;
 mod events;
 mod session;
 mod transport;

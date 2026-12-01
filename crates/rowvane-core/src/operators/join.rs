@@ -163,6 +163,24 @@ pub fn join_delta(
     join: &Join,
     budget: &mut WorkBudget,
 ) -> Result<Delta> {
+    join_delta_observed(left, right, d_left, d_right, join, budget, None)
+}
+
+pub(crate) struct JoinProbe<'a> {
+    pub(crate) arrangement: &'static str,
+    pub(crate) key: &'a Value,
+    pub(crate) matched_distinct_rows: usize,
+}
+
+pub(crate) fn join_delta_observed(
+    left: &Arrangement,
+    right: &Arrangement,
+    d_left: &Delta,
+    d_right: &Delta,
+    join: &Join,
+    budget: &mut WorkBudget,
+    mut observed: Option<&mut dyn FnMut(JoinProbe<'_>)>,
+) -> Result<Delta> {
     if join.left != left.key_column || left.width.checked_add(right.key_column) != Some(join.right)
     {
         return Err(Error::new(
@@ -182,13 +200,29 @@ pub fn join_delta(
         if key.is_null() {
             continue;
         }
-        if let Some(bucket) = right.buckets.get(key) {
+        let old_right = right.buckets.get(key);
+        if let Some(capture) = observed.as_mut() {
+            capture(JoinProbe {
+                arrangement: "old_right",
+                key,
+                matched_distinct_rows: old_right.map_or(0, |bucket| bucket.rows().len()),
+            });
+        }
+        if let Some(bucket) = old_right {
             for (r, rw) in bucket.rows() {
                 pair(l, r, *lw, *rw, &mut output, budget)?;
             }
         }
         // dL join dR, with signed weights in the small delta index.
-        if let Some(bucket) = d_right_index.get(key) {
+        let delta_right = d_right_index.get(key);
+        if let Some(capture) = observed.as_mut() {
+            capture(JoinProbe {
+                arrangement: "delta_right",
+                key,
+                matched_distinct_rows: delta_right.map_or(0, Delta::len),
+            });
+        }
+        if let Some(bucket) = delta_right {
             for (r, rw) in bucket.iter() {
                 pair(l, r, *lw, *rw, &mut output, budget)?;
             }
@@ -201,7 +235,15 @@ pub fn join_delta(
         if key.is_null() {
             continue;
         }
-        if let Some(bucket) = left.buckets.get(key) {
+        let old_left = left.buckets.get(key);
+        if let Some(capture) = observed.as_mut() {
+            capture(JoinProbe {
+                arrangement: "old_left",
+                key,
+                matched_distinct_rows: old_left.map_or(0, |bucket| bucket.rows().len()),
+            });
+        }
+        if let Some(bucket) = old_left {
             for (l, lw) in bucket.rows() {
                 pair(l, r, *lw, *rw, &mut output, budget)?;
             }

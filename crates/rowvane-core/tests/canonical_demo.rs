@@ -1,6 +1,6 @@
 mod database_support;
 use database_support::*;
-use rowvane_core::{Row, Value, limits::Limits};
+use rowvane_core::{Row, Value, database::TraceRecord, limits::Limits};
 fn aggregate(segment: &str, sum: i128, count: i128, priced: i128) -> (Row, i128) {
     (
         vec![
@@ -74,4 +74,83 @@ fn complete_s0_to_s5_story_matches_hand_computed_results_after_every_batch() {
         assert_eq!(actual, want, "S{index}");
         assert_eq!(snapshot.commit, db.commit());
     }
+}
+
+#[test]
+fn recorded_trace_observes_the_actual_join_terms_and_aggregate_deltas() {
+    let mut db = orders(Limits::default());
+    customers(&mut db);
+    db.register_view(VIEW, id("revenue"), REVENUE).unwrap();
+    seed_demo(&mut db);
+    let correction = batch(vec![upsert(ORDERS, order(102, 1, Some(4500)))]);
+    let (candidate, trace) = db.prepare_recorded(&correction).unwrap();
+    assert_eq!(
+        candidate.receipt(),
+        db.prepare(&correction).unwrap().receipt()
+    );
+    assert_eq!(trace.omitted_records.get(), 0);
+    assert!(trace.records.iter().any(|record| matches!(record,
+        TraceRecord::SourceChange { table_id, before: Some(before), after: Some(after), .. }
+        if table_id == ORDERS && before[2] == i(3000) && after[2] == i(4500)
+    )));
+    for (weight, amount) in [(-1, 3000), (1, 4500)] {
+        assert!(trace.records.iter().any(|record| matches!(record,
+            TraceRecord::RowDelta { view_id, operator: "join", row, weight: observed }
+            if view_id == VIEW && *observed == weight && row[2] == i(amount)
+        )));
+    }
+    for (weight, total) in [(-1, 20000), (1, 21500)] {
+        assert!(trace.records.iter().any(|record| matches!(record,
+            TraceRecord::RowDelta { view_id, operator: "aggregate", row, weight: observed }
+            if view_id == VIEW && *observed == weight && row[0] == t("Retail") && row[1] == Value::Int128(Some(total))
+        )));
+    }
+    db.publish(candidate).unwrap();
+    let (candidate, trace) = db
+        .prepare_recorded(&batch(vec![upsert(CUSTOMERS, vec![i(1), t("Business")])]))
+        .unwrap();
+    let original_left_probes = trace.records.iter().filter(|record| matches!(record,
+        TraceRecord::JoinProbe { view_id, arrangement: "old_left", key, matched_distinct_rows }
+        if view_id == VIEW && *key == i(1) && matched_distinct_rows.get() == 2
+    )).count();
+    assert_eq!(original_left_probes, 2);
+    db.publish(candidate).unwrap();
+    db.apply_batch(&batch(vec![delete(ORDERS, 103)])).unwrap();
+    let (candidate, trace) = db
+        .prepare_recorded(&batch(vec![
+            upsert(CUSTOMERS, vec![i(3), t("Business")]),
+            upsert(ORDERS, order(104, 3, Some(6000))),
+        ]))
+        .unwrap();
+    assert!(trace.records.iter().any(|record| matches!(record,
+        TraceRecord::JoinProbe { arrangement: "delta_right", key, matched_distinct_rows, .. }
+        if *key == i(3) && matched_distinct_rows.get() == 2
+    )));
+    db.publish(candidate).unwrap();
+    let snapshot = db.snapshot(VIEW).unwrap();
+    assert_eq!(snapshot.result.rows().len(), 1);
+    assert!(
+        snapshot
+            .result
+            .rows()
+            .contains_key(&aggregate("Business", 22500, 4, 3).0)
+    );
+}
+
+#[test]
+fn recorded_trace_truncates_without_rejecting_or_changing_the_candidate() {
+    let mut db = orders(Limits::default());
+    customers(&mut db);
+    db.register_view(VIEW, id("revenue"), REVENUE).unwrap();
+    let operations = (1..=300)
+        .map(|key| insert(ORDERS, order(key, 1, Some(1))))
+        .collect();
+    let batch = batch(operations);
+    let (candidate, trace) = db.prepare_recorded(&batch).unwrap();
+    assert_eq!(candidate.receipt(), db.prepare(&batch).unwrap().receipt());
+    assert!(trace.records.len() <= 256);
+    assert!(trace.omitted_records.get() > 0);
+    assert!(serde_json::to_vec(&trace).unwrap().len() <= 65_536);
+    db.publish(candidate).unwrap();
+    assert!(db.snapshot(VIEW).unwrap().result.rows().is_empty());
 }

@@ -5,6 +5,8 @@ import { ApiFailure, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Cut, Snapshot, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { TraceTimeline } from "./trace-timeline.tsx";
+import { RecoveryLab } from "./recovery-lab.tsx";
+import { RecordedInspector } from "./recorded-inspector.tsx";
 import "./style.css";
 
 const pages = ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"] as const;
@@ -274,17 +276,12 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
 
           <div hidden={page !== "Trace"}>
             <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status} />
+            <RecordedInspector />
           </div>
 
-          {page === "Recovery lab" && (
-            <section className="panel">
-              <h2>Current recovery status</h2>
-              <dl className="metrics">
-                <div><dt>Engine state</dt><dd>{lifecycle}</dd></div>
-                <div><dt>Replayed records</dt><dd>{inspection.status.replayed_frames ?? "—"}</dd></div>
-              </dl>
-            </section>
-          )}
+          <div hidden={page !== "Recovery lab"}>
+            <RecoveryLab status={inspection.status} />
+          </div>
 
           {page === "Evidence" && (
             <section className="panel">
