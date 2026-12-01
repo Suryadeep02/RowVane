@@ -69,6 +69,13 @@ fn the_explicit_build_materializes_loaded_rows_and_maintains_later_retractions()
     assert_eq!(built.commit, before + 1);
     assert_eq!(built.generation, 1);
     assert_eq!(
+        db.register_view(VIEW, id("revenue"), REVENUE)
+            .unwrap_err()
+            .code,
+        "CATALOG_CONFLICT"
+    );
+    assert_eq!(db.commit(), built.commit);
+    assert_eq!(
         db.snapshot_ref(VIEW).unwrap().result.rows(),
         &BTreeMap::from([
             revenue("Business", Some(20000), 2, 1),
@@ -88,6 +95,26 @@ fn the_explicit_build_materializes_loaded_rows_and_maintains_later_retractions()
         ])
     );
     verify_oracle(&db, &mut oracle);
+}
+
+#[test]
+fn replacing_a_loaded_build_does_not_create_a_stage_a_registration_receipt() {
+    let mut db = orders(Limits::default());
+    let original = "SELECT amount_minor FROM orders";
+    let replacement = "SELECT COUNT(*) AS total FROM orders";
+    db.apply_batch(&batch(vec![insert(ORDERS, order(1, 1, None))]))
+        .unwrap();
+    let built = db.build_view(VIEW, id("amounts"), original, None).unwrap();
+    db.replace_view(VIEW, built.generation, replacement, None)
+        .unwrap();
+    let snapshot = db.snapshot(VIEW).unwrap();
+    for sql in [original, replacement] {
+        assert_eq!(
+            db.register_view(VIEW, id("amounts"), sql).unwrap_err().code,
+            "CATALOG_CONFLICT"
+        );
+    }
+    assert_eq!(db.snapshot(VIEW).unwrap(), snapshot);
 }
 
 #[test]

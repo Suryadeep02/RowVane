@@ -268,6 +268,10 @@ impl AggregateState {
         }
         Relation::default().apply(&delta)
     }
+    pub(crate) fn copy_work(&self) -> u64 {
+        self.groups.len() as u64
+    }
+
     pub fn apply(
         &self,
         delta: &Delta,
@@ -276,7 +280,7 @@ impl AggregateState {
     ) -> Result<(Self, Delta)> {
         self.check_plan(plan)?;
         // R0 candidate cloning is explicit work, not a hidden full-query rebuild.
-        budget.charge(self.groups.len() as u64)?;
+        budget.charge(self.copy_work())?;
         budget.reserve_bytes(self.estimated_bytes())?;
         let mut next = self.clone();
         let mut touched = BTreeMap::new();

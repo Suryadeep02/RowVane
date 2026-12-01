@@ -6,8 +6,10 @@ use crate::{
 };
 
 impl View {
-    pub(super) fn registration_sql(&self) -> &str {
-        self.original_sql.as_deref().unwrap_or(&self.sql)
+    pub(super) fn registration_sql(&self) -> Option<&str> {
+        self.registration_receipt
+            .as_ref()
+            .map(|_| self.original_sql.as_deref().unwrap_or(&self.sql))
     }
 
     pub(super) fn maintain(

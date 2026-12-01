@@ -1,7 +1,11 @@
 use super::*;
 
 impl Database {
-    pub(super) fn catalog_budget(&self, limits: &Limits) -> Result<crate::operators::WorkBudget> {
+    pub(super) fn catalog_budget(
+        &self,
+        limits: &Limits,
+        copy_derived_state: bool,
+    ) -> Result<crate::operators::WorkBudget> {
         let mut budget = crate::operators::WorkBudget::new(limits);
         let rows = self
             .tables
@@ -10,6 +14,17 @@ impl Database {
             .chain(self.views.values().map(|v| v.result.rows().len() as u64))
             .fold(1u64, u64::saturating_add);
         budget.charge(rows)?;
+        if copy_derived_state {
+            for view in self.views.values() {
+                if let Some(aggregate) = &view.aggregate {
+                    budget.charge(aggregate.copy_work())?;
+                }
+                if let Some((left, right)) = &view.indexes {
+                    budget.charge(left.copy_work())?;
+                    budget.charge(right.copy_work())?;
+                }
+            }
+        }
         budget.reserve_bytes(self.estimated_bytes())?;
         Ok(budget)
     }
@@ -43,7 +58,7 @@ impl Database {
             bytes = bytes
                 .saturating_add(
                     (id.len()
-                        + view.receipt.id.len()
+                        + view.registration_receipt.as_ref().map_or(0, |r| r.id.len())
                         + view.name.as_str().len()
                         + view.sql.capacity()
                         + view.original_sql.as_ref().map_or(0, String::capacity)

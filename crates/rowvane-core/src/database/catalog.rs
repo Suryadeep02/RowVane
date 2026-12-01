@@ -85,7 +85,7 @@ impl Database {
         if self.tables.len() >= limits.max_tables {
             return Err(Error::new("CATALOG_LIMIT", "table limit exceeded"));
         }
-        let mut budget = self.catalog_budget(limits)?;
+        let mut budget = self.catalog_budget(limits, false)?;
         budget.charge(schema.columns().len() as u64 * 2)?;
         // Both the keyed table and binder catalog own independent schema/name/ID copies.
         budget.reserve_bytes(
@@ -141,8 +141,11 @@ impl Database {
         sql: &str,
     ) -> Result<CatalogReceipt> {
         if let Some(view) = self.views.get(id) {
-            if view.name == name && view.registration_sql() == sql {
-                return Ok(view.receipt.clone());
+            if view.name == name
+                && view.registration_sql() == Some(sql)
+                && let Some(receipt) = &view.registration_receipt
+            {
+                return Ok(receipt.clone());
             }
             return Err(Error::new(
                 "CATALOG_CONFLICT",
@@ -271,12 +274,13 @@ impl Database {
                     .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "view generation exhausted"))?;
                 (
                     generation,
-                    (view.registration_sql() != sql).then_some(view.registration_sql()),
+                    view.registration_sql().filter(|original| *original != sql),
                 )
             }
             _ => (1, None),
         };
-        let mut budget = self.catalog_budget(limits)?;
+        let loaded = !matches!(admission, ViewAdmission::Register);
+        let mut budget = self.catalog_budget(limits, loaded)?;
         budget.reserve_bytes(
             (3 * id.len()
                 + name.as_str().len()
@@ -288,7 +292,7 @@ impl Database {
         let plan = sql::bind(sql, &self.catalog)?;
         budget.charge((plan.outputs.len() + plan.group_by.len() + plan.inputs.len()) as u64)?;
         budget.reserve_bytes(crate::memory::plan(&plan))?;
-        if matches!(admission, ViewAdmission::Register) {
+        if !loaded {
             for input in &plan.inputs {
                 let table = self
                     .tables
@@ -347,9 +351,10 @@ impl Database {
             id: id.into(),
             commit,
         };
-        let registration = match admission {
-            ViewAdmission::Replace(view) => view.receipt.clone(),
-            _ => receipt.clone(),
+        let registration_receipt = match admission {
+            ViewAdmission::Register => Some(receipt.clone()),
+            ViewAdmission::Build => None,
+            ViewAdmission::Replace(view) => view.registration_receipt.clone(),
         };
         let mut view = View {
             name,
@@ -360,9 +365,9 @@ impl Database {
             result,
             aggregate,
             indexes,
-            receipt: registration,
+            registration_receipt,
         };
-        if !matches!(admission, ViewAdmission::Register) {
+        if loaded {
             let mut inputs = BTreeMap::new();
             for input in &view.plan.inputs {
                 let table = self
@@ -411,6 +416,83 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loaded_build_charges_copies_of_hidden_join_rows_and_aggregate_groups() {
+        let left = "88000000-0000-4000-8000-000000000001";
+        let right = "88000000-0000-4000-8000-000000000002";
+        let join = "88000000-0000-4000-8000-000000000003";
+        let groups = "88000000-0000-4000-8000-000000000004";
+        let projection = "88000000-0000-4000-8000-000000000005";
+        let name = |value| Identifier::new(value, false).unwrap();
+        let limits = Limits::default();
+        let mut db = Database::new(limits.clone());
+        let schema = Schema::new(
+            vec![Column {
+                name: name("id"),
+                data_type: crate::DataType::Int64,
+                nullable: false,
+            }],
+            0,
+        )
+        .unwrap();
+        db.create_table(left, name("lhs"), schema.clone()).unwrap();
+        db.create_table(right, name("rhs"), schema).unwrap();
+        db.register_view(
+            join,
+            name("matched"),
+            "SELECT l.id FROM lhs l INNER JOIN rhs r ON l.id = r.id",
+        )
+        .unwrap();
+        db.register_view(
+            groups,
+            name("counts"),
+            "SELECT COUNT(*) AS total FROM lhs GROUP BY id",
+        )
+        .unwrap();
+        db.apply_batch(&Batch {
+            expected_commit: None,
+            operations: (1..=8)
+                .map(|id| Mutation::Insert {
+                    table_id: if id <= 4 { left } else { right }.into(),
+                    row: vec![Value::Int64(Some(id))],
+                })
+                .collect(),
+        })
+        .unwrap();
+        let cut = db.commit();
+        let join_snapshot = db.snapshot(join).unwrap();
+        let group_snapshot = db.snapshot(groups).unwrap();
+        assert!(join_snapshot.result.rows().is_empty());
+        assert_eq!(group_snapshot.result.rows().len(), 1);
+        let sql = "SELECT id FROM lhs";
+        let mut without_old_views = db.clone();
+        without_old_views.views.clear();
+        let work_without_copies = without_old_views
+            .prepare_loaded_view(projection, name("ids"), sql, None, &limits)
+            .unwrap()
+            .work_units;
+        let visible_rows_only = Limits {
+            max_work: work_without_copies + 1,
+            ..limits.clone()
+        };
+        assert_eq!(
+            db.prepare_loaded_view(projection, name("ids"), sql, None, &visible_rows_only)
+                .unwrap_err()
+                .code,
+            "WORK_LIMIT"
+        );
+        assert_eq!(
+            db.prepare_loaded_view(projection, name("ids"), sql, None, &limits)
+                .unwrap()
+                .work_units,
+            work_without_copies + 1 + 8 + 4
+        );
+        assert_eq!(db.commit(), cut);
+        assert_eq!(db.snapshot(join).unwrap(), join_snapshot);
+        assert_eq!(db.snapshot(groups).unwrap(), group_snapshot);
+        assert_eq!(db.snapshot(projection).unwrap_err().code, "UNKNOWN_VIEW");
+    }
 
     #[test]
     fn replacement_generation_overflow_preserves_the_old_view() {

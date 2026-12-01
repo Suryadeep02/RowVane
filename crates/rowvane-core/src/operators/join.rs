@@ -77,10 +77,16 @@ impl Arrangement {
         }
         Ok(&row[self.key_column])
     }
+    pub(crate) fn copy_work(&self) -> u64 {
+        self.buckets
+            .values()
+            .map(|bucket| bucket.rows().len() as u64)
+            .fold(0, u64::saturating_add)
+    }
+
     pub fn apply(&self, delta: &Delta, budget: &mut WorkBudget) -> Result<Self> {
         let by_key = index_delta(self, delta, budget)?;
-        let cloned_rows: usize = self.buckets.values().map(|r| r.rows().len()).sum();
-        budget.charge(cloned_rows as u64)?;
+        budget.charge(self.copy_work())?;
         budget.reserve_bytes(self.estimated_bytes())?;
         let mut next = self.clone();
         for (key, change) in by_key {

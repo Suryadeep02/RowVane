@@ -133,7 +133,7 @@ struct View {
     result: Relation,
     aggregate: Option<AggregateState>,
     indexes: Option<(Arrangement, Arrangement)>,
-    receipt: CatalogReceipt,
+    registration_receipt: Option<CatalogReceipt>,
 }
 #[derive(Clone, Debug)]
 pub struct Database {
