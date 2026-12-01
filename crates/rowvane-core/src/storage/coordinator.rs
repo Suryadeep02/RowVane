@@ -170,6 +170,16 @@ impl<F: StorageFs> EngineStore<F> {
         let prepared = self.state.prepare_view(id, name, sql);
         self.commit(prepared)
     }
+    pub fn apply_view_lifecycle(&mut self, request: ViewLifecycleRequest) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_view_lifecycle(request);
+        self.commit(prepared)
+    }
     pub fn register_producer(
         &mut self,
         id: Id,

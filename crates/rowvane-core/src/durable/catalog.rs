@@ -1,5 +1,5 @@
 use super::{memory, state::EngineCandidate, *};
-use crate::{Error, Identifier, Result};
+use crate::{Error, Identifier, Result, canonical, operators::WorkBudget, sql::Plan};
 use std::sync::Arc;
 impl DurableState {
     pub fn prepare_table(&self, id: Id, definition: TableDefinition) -> Result<DurablePreparation> {
@@ -11,8 +11,9 @@ impl DurableState {
         definition: TableDefinition,
         recovery: bool,
     ) -> Result<DurablePreparation> {
-        if let Some(Transition::Catalog(previous)) = self.catalog.get(&id).map(Arc::as_ref) {
-            if let CatalogDefinition::Table(table) = &previous.definition
+        if let Some(previous) = self.catalog.get(&id).map(Arc::as_ref) {
+            if let Transition::Catalog(previous) = previous
+                && let CatalogDefinition::Table(table) = &previous.definition
                 && table == &definition
                 && previous.operation == CatalogOperation::CreateTable
             {
@@ -99,8 +100,9 @@ impl DurableState {
         sql: String,
         recovery: bool,
     ) -> Result<DurablePreparation> {
-        if let Some(Transition::Catalog(previous)) = self.catalog.get(&id).map(Arc::as_ref) {
-            if let CatalogDefinition::View(view) = &previous.definition
+        if let Some(previous) = self.catalog.get(&id).map(Arc::as_ref) {
+            if let Transition::Catalog(previous) = previous
+                && let CatalogDefinition::View(view) = &previous.definition
                 && view.name == name
                 && view.sql == sql
                 && previous.operation == CatalogOperation::RegisterView
@@ -125,28 +127,7 @@ impl DurableState {
         budget.reserve_bytes(engine.staged_bytes)?;
         budget.charge(engine.work_units)?;
         let plan = engine.database().view_plan(id.as_str())?;
-        budget.reserve_bytes(
-            (plan.inputs.len() * 80) as u64 + crate::memory::columns(&plan.output_schema),
-        )?;
-        let definition = ViewDefinition {
-            name,
-            sql,
-            bound_table_ids: plan
-                .inputs
-                .iter()
-                .map(|input| Id::new(&input.id))
-                .collect::<Result<_>>()?,
-            output_schema: plan
-                .output_schema
-                .iter()
-                .map(|c| ResultColumn {
-                    name: c.name.clone(),
-                    data_type: c.data_type,
-                    nullable: c.nullable,
-                })
-                .collect(),
-            plan_semantic_version: "1".into(),
-        };
+        let definition = bound_definition(plan, name, sql, &mut budget)?;
         let transition = Arc::new(Transition::Catalog(CatalogPayload {
             payload_version: "1".into(),
             semantic_version: "1".into(),
@@ -167,4 +148,146 @@ impl DurableState {
             budget,
         )
     }
+
+    pub fn prepare_view_lifecycle(
+        &self,
+        request: ViewLifecycleRequest,
+    ) -> Result<DurablePreparation> {
+        self.prepare_view_lifecycle_mode(request, false)
+    }
+
+    pub(super) fn prepare_view_lifecycle_mode(
+        &self,
+        request: ViewLifecycleRequest,
+        recovery: bool,
+    ) -> Result<DurablePreparation> {
+        let (view_id, operation_id, sql) = match &request {
+            ViewLifecycleRequest::Build(body) => (&body.view_id, &body.operation_id, &body.sql),
+            ViewLifecycleRequest::Replace(body) => (&body.view_id, &body.operation_id, &body.sql),
+        };
+        let original = self.catalog.get(view_id).map(Arc::as_ref);
+        for recorded in [original, self.replacements.get(view_id).map(Arc::as_ref)]
+            .into_iter()
+            .flatten()
+        {
+            if let Transition::ViewLifecycle(recorded) = recorded
+                && recorded.receipt.operation_id == *operation_id
+            {
+                if recorded.request == request {
+                    return Ok(DurablePreparation::Existing(DurableReceipt::ViewLifecycle(
+                        recorded.receipt.clone(),
+                    )));
+                }
+                return Err(Error::new(
+                    "IDEMPOTENCY_CONFLICT",
+                    "view operation ID already has a different request",
+                ));
+            }
+        }
+        request.validate()?;
+        let mut budget = self.budget(recovery)?;
+        let json = canonical::metrics::serialized(
+            &request,
+            crate::journal::MAX_FRAME_BYTES - 96,
+            self.limits.max_staged_bytes,
+        )?;
+        budget.reserve_bytes(
+            memory::lifecycle_request(&request)
+                .saturating_add(json.working_bytes())
+                .saturating_add((std::mem::size_of::<ViewLifecyclePayload>() + 384) as u64),
+        )?;
+        let request_sha256 = request.fingerprint()?;
+        let id = view_id.as_str();
+        let available = self.core_limits(&budget, recovery);
+        let (engine, name) = match &request {
+            ViewLifecycleRequest::Build(body) => (
+                self.database.prepare_loaded_view(
+                    id,
+                    body.name.clone(),
+                    sql,
+                    body.expected_commit.map(DecimalU64::get),
+                    &available,
+                )?,
+                &body.name,
+            ),
+            ViewLifecycleRequest::Replace(body) => (
+                self.database.prepare_view_replacement(
+                    id,
+                    body.expected_generation.get(),
+                    sql,
+                    body.expected_commit.map(DecimalU64::get),
+                    &available,
+                )?,
+                &original
+                    .and_then(Transition::view_definition)
+                    .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view creation record not found"))?
+                    .name,
+            ),
+        };
+        budget.reserve_bytes(engine.staged_bytes)?;
+        budget.charge(engine.work_units)?;
+        budget.reserve_bytes((name.as_str().len() + sql.len()) as u64)?;
+        let definition = bound_definition(
+            engine.database().view_plan(id)?,
+            name.clone(),
+            sql.clone(),
+            &mut budget,
+        )?;
+        let receipt = ViewLifecycleReceipt {
+            operation_id: operation_id.clone(),
+            view_id: view_id.clone(),
+            commit: DecimalU64::new(engine.receipt().commit),
+            generation: DecimalU64::new(engine.database().snapshot_ref(id)?.generation),
+        };
+        let mut catalog = self.catalog.clone();
+        let create = matches!(request, ViewLifecycleRequest::Build(_));
+        let transition = Arc::new(Transition::ViewLifecycle(Box::new(ViewLifecyclePayload {
+            payload_version: view_lifecycle::VERSION.into(),
+            semantic_version: view_lifecycle::VERSION.into(),
+            request,
+            request_sha256,
+            definition,
+            receipt: receipt.clone(),
+        })));
+        if create {
+            catalog.insert(receipt.view_id, transition.clone());
+        }
+        self.finish(
+            EngineCandidate::Catalog(engine),
+            transition,
+            catalog,
+            self.producers.clone(),
+            budget,
+        )
+    }
+}
+
+fn bound_definition(
+    plan: &Plan,
+    name: Identifier,
+    sql: String,
+    budget: &mut WorkBudget,
+) -> Result<ViewDefinition> {
+    budget.reserve_bytes(
+        (plan.inputs.len() * 80) as u64 + crate::memory::columns(&plan.output_schema),
+    )?;
+    Ok(ViewDefinition {
+        name,
+        sql,
+        bound_table_ids: plan
+            .inputs
+            .iter()
+            .map(|input| Id::new(&input.id))
+            .collect::<Result<_>>()?,
+        output_schema: plan
+            .output_schema
+            .iter()
+            .map(|column| ResultColumn {
+                name: column.name.clone(),
+                data_type: column.data_type,
+                nullable: column.nullable,
+            })
+            .collect(),
+        plan_semantic_version: "1".into(),
+    })
 }

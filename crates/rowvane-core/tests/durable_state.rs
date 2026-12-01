@@ -8,6 +8,9 @@ fn name(value: &str) -> Identifier {
 const TABLE: &str = "11111111-1111-4111-8111-111111111111";
 const PRODUCER: &str = "22222222-2222-4222-8222-222222222222";
 const VIEW: &str = "33333333-3333-4333-8333-333333333333";
+const LOADED_VIEW: &str = "63400000-0000-4000-8000-000000000001";
+const BUILD_OP: &str = "63400000-0000-4000-8000-000000000002";
+const REPLACE_OP: &str = "63400000-0000-4000-8000-000000000003";
 fn table() -> TableDefinition {
     TableDefinition {
         name: name("facts"),
@@ -83,6 +86,159 @@ fn accepted(
         .unwrap();
     let (receipt, record) = commit(state, prepared);
     (receipt, record.unwrap())
+}
+
+#[test]
+fn lifecycle_retries_resolve_exact_retained_bodies_before_stale_guards() {
+    let (mut state, mut history) = ready(Limits::default());
+    history.push(accepted(&mut state, 1, request(1, Some(13), Some(3))).1);
+    let build = BuildViewRequest {
+        operation_id: id(BUILD_OP),
+        view_id: id(LOADED_VIEW),
+        name: name("loaded"),
+        sql: "SELECT amount FROM facts".into(),
+        expected_commit: Some(DecimalU64::new(4)),
+    };
+    let prepared = state
+        .prepare_view_lifecycle(ViewLifecycleRequest::Build(build.clone()))
+        .unwrap();
+    assert_eq!(state.commit(), 4);
+    assert_eq!(
+        state.database().snapshot(LOADED_VIEW).unwrap_err().code,
+        "UNKNOWN_VIEW"
+    );
+    let (build_receipt, transition) = commit(&mut state, prepared);
+    history.push(transition.unwrap());
+    let old = state.database().snapshot(LOADED_VIEW).unwrap();
+    assert_eq!(old.generation, 1);
+    assert_eq!(
+        old.result.rows().keys().next().unwrap(),
+        &vec![Value::Int64(Some(13))]
+    );
+    let replace = ReplaceViewRequest {
+        operation_id: id(REPLACE_OP),
+        view_id: id(LOADED_VIEW),
+        expected_generation: DecimalU64::new(1),
+        sql: "SELECT SUM(amount) AS total FROM facts".into(),
+        expected_commit: Some(DecimalU64::new(5)),
+    };
+    let prepared = state
+        .prepare_view_lifecycle(ViewLifecycleRequest::Replace(replace.clone()))
+        .unwrap();
+    assert_eq!(state.database().snapshot(LOADED_VIEW).unwrap(), old);
+    let (replace_receipt, transition) = commit(&mut state, prepared);
+    history.push(transition.unwrap());
+    let DurableReceipt::ViewLifecycle(receipt) = &replace_receipt else {
+        panic!("view lifecycle receipt");
+    };
+    assert_eq!(receipt.commit.get(), 6);
+    assert_eq!(receipt.generation.get(), 2);
+    assert_eq!(receipt.operation_id, replace.operation_id);
+    assert_eq!(receipt.view_id, replace.view_id);
+
+    history.push(accepted(&mut state, 2, request(1, None, Some(6))).1);
+    let mut rebuilt = DurableState::new(Limits::default());
+    for record in &history {
+        rebuilt.apply_replay(record, record.commit()).unwrap();
+    }
+    let mut changed = replace.clone();
+    changed.sql = "SELECT COUNT(*) AS total FROM facts".into();
+    let mut stale = replace.clone();
+    stale.operation_id = id("63400000-0000-4000-8000-000000000004");
+    stale.expected_commit = None;
+
+    for actual in [&state, &rebuilt] {
+        let current = actual.database().snapshot(LOADED_VIEW).unwrap();
+        assert_eq!(current.generation, 2);
+        assert_eq!(
+            current.result.rows().keys().next().unwrap(),
+            &vec![Value::Int128(None)]
+        );
+        for (request, receipt) in [
+            (ViewLifecycleRequest::Build(build.clone()), &build_receipt),
+            (
+                ViewLifecycleRequest::Replace(replace.clone()),
+                &replace_receipt,
+            ),
+        ] {
+            let DurablePreparation::Existing(actual) =
+                actual.prepare_view_lifecycle(request).unwrap()
+            else {
+                panic!("retained operation staged twice");
+            };
+            assert_eq!(&actual, receipt);
+        }
+        for (request, code) in [
+            (
+                ViewLifecycleRequest::Replace(changed.clone()),
+                "IDEMPOTENCY_CONFLICT",
+            ),
+            (
+                ViewLifecycleRequest::Replace(stale.clone()),
+                "VIEW_GENERATION_STALE",
+            ),
+        ] {
+            assert_eq!(
+                actual.prepare_view_lifecycle(request).unwrap_err().code,
+                code
+            );
+        }
+        assert_eq!(actual.commit(), 7);
+        assert_eq!(actual.database().snapshot(LOADED_VIEW).unwrap(), current);
+        assert_eq!(
+            actual
+                .prepare_view(id(LOADED_VIEW), name("loaded"), build.sql.clone())
+                .unwrap_err()
+                .code,
+            "CATALOG_CONFLICT"
+        );
+    }
+    assert_eq!(
+        state.snapshot_state().unwrap(),
+        rebuilt.snapshot_state().unwrap()
+    );
+}
+
+#[test]
+fn replay_rebinds_the_lifecycle_plan_and_preserves_the_stage_a_retry() {
+    let original_sql = "SELECT COUNT(*) AS n, SUM(amount) AS total FROM facts";
+    let (mut state, history) = ready(Limits::default());
+    let prepare = state
+        .prepare_view_lifecycle(ViewLifecycleRequest::Replace(ReplaceViewRequest {
+            view_id: id(VIEW),
+            operation_id: id(REPLACE_OP),
+            expected_generation: DecimalU64::new(1),
+            expected_commit: None,
+            sql: "SELECT id FROM facts".into(),
+        }))
+        .unwrap();
+    let (_, record) = commit(&mut state, prepare);
+    let record = record.unwrap();
+    let mut forged = record.clone();
+    let Transition::ViewLifecycle(payload) = &mut forged else {
+        panic!("version two catalog record");
+    };
+    payload.definition.output_schema[0].name = name("wrong");
+    encode_transition(&forged).unwrap();
+    let mut rebuilt = DurableState::new(Limits::default());
+    for record in &history {
+        rebuilt.apply_replay(record, record.commit()).unwrap();
+    }
+    let before = rebuilt.database().snapshot(VIEW).unwrap();
+    assert_eq!(
+        rebuilt.apply_replay(&forged, 4).unwrap_err().code,
+        "REPLAY_MISMATCH"
+    );
+    assert_eq!(rebuilt.database().snapshot(VIEW).unwrap(), before);
+    rebuilt.apply_replay(&record, 4).unwrap();
+    assert_eq!(rebuilt.database().snapshot(VIEW).unwrap().generation, 2);
+    let DurablePreparation::Existing(receipt) = rebuilt
+        .prepare_view(id(VIEW), name("totals"), original_sql.into())
+        .unwrap()
+    else {
+        panic!("original Stage A registration staged twice");
+    };
+    assert_eq!(receipt.commit(), 2);
 }
 
 #[test]

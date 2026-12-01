@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(crate) struct CheckpointSource<'a> {
     pub(super) database: &'a crate::database::Database,
     pub(super) catalog: &'a BTreeMap<Id, Arc<Transition>>,
+    pub(super) replacements: &'a BTreeMap<Id, Arc<Transition>>,
     pub(super) producers: &'a BTreeMap<Id, Arc<super::producer::Producer>>,
     pub(super) max_staged_bytes: u64,
 }
@@ -90,20 +91,36 @@ impl<'a> CheckpointSource<'a> {
     pub(crate) fn database(self) -> &'a crate::database::Database {
         self.database
     }
+    pub(crate) fn has_lifecycle(self) -> bool {
+        !self.replacements.is_empty()
+            || self
+                .catalog
+                .values()
+                .any(|record| matches!(record.as_ref(), Transition::ViewLifecycle(_)))
+    }
+    pub(crate) fn replacement_count(self) -> usize {
+        self.replacements.len()
+    }
     pub(crate) fn checkpoint_catalog(
         self,
         available_staged_bytes: u64,
     ) -> Result<Vec<&'a Transition>> {
-        if (self.catalog.len() * std::mem::size_of::<&Transition>()) as u64
+        let retained = self.catalog.len() + self.replacements.len();
+        if (retained * std::mem::size_of::<&Transition>()) as u64
             > self.max_staged_bytes.min(available_staged_bytes)
         {
             return Err(incompatible());
         }
         let mut records = Vec::new();
         records
-            .try_reserve_exact(self.catalog.len())
+            .try_reserve_exact(retained)
             .map_err(|_| incompatible())?;
-        records.extend(self.catalog.values().map(AsRef::as_ref));
+        records.extend(
+            self.catalog
+                .values()
+                .chain(self.replacements.values())
+                .map(AsRef::as_ref),
+        );
         records.sort_unstable_by_key(|record| record.commit());
         Ok(records)
     }
@@ -136,6 +153,7 @@ impl DurableState {
         CheckpointSource {
             database: &self.database,
             catalog: &self.catalog,
+            replacements: &self.replacements,
             producers: &self.producers,
             max_staged_bytes: self.limits.max_staged_bytes,
         }
@@ -155,7 +173,7 @@ impl DurableState {
     /// a full state does not need a second in-memory snapshot representation.
     pub fn snapshot_state(&self) -> Result<StateSnapshot> {
         let mut bytes = (std::mem::size_of::<StateSnapshot>() + 128) as u64;
-        for record in self.catalog.values() {
+        for record in self.catalog.values().chain(self.replacements.values()) {
             bytes = bytes.saturating_add(memory::transition(record));
         }
         for producer in self.producers.values() {

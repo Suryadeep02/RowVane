@@ -66,6 +66,8 @@ fn all_mutations_blocked<F: StorageFs>(store: &mut EngineStore<F>) {
         Identifier::new("totals", false).unwrap(),
         JOIN_SQL.into(),
     ));
+    denied(store.apply_view_lifecycle(lifecycle_build()));
+    denied(store.apply_view_lifecycle(lifecycle_replace()));
     denied(store.register_producer(
         id(PRODUCER),
         RegistrationDefinition {
@@ -85,6 +87,104 @@ fn all_mutations_blocked<F: StorageFs>(store: &mut EngineStore<F>) {
     assert!(
         matches!(store.checkpoint(),CheckpointOutcome::Rejected(e)if e.code=="RESTORE_RECONCILIATION_REQUIRED")
     );
+}
+
+#[test]
+fn protected_backup_restores_the_replaced_generation_and_keeps_writes_guarded() {
+    let temp = Temp::new();
+    let source = temp.0.join("source");
+    let package = temp.0.join("package");
+    let destination = temp.0.join("restored");
+    let mut store =
+        EngineStore::initialize(&source, id(INSTANCE), StoreOptions::default()).unwrap();
+    populate(&mut store);
+    success(store.apply_view_lifecycle(lifecycle_build()));
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    success(store.apply_view_lifecycle(lifecycle_replace()));
+    let expected_base = store.base_snapshot();
+    let expected_view = store.snapshot(LIFECYCLE_VIEW).unwrap();
+    drop(store);
+    let before = image(&source);
+    let stored = ColdSource::open(&source, Limits::default())
+        .unwrap()
+        .backup_to(&package, BackupLimits::default())
+        .unwrap();
+    let verified = verify_backup(&package, Limits::default(), BackupLimits::default()).unwrap();
+    assert_eq!(stored, verified);
+    assert_eq!(image(&source), before);
+    restore_backup(
+        &package,
+        &destination,
+        StoreOptions::default(),
+        BackupLimits::default(),
+    )
+    .unwrap();
+    let restored = image(&destination);
+    let mut store = EngineStore::open(&destination, StoreOptions::default()).unwrap();
+    assert_eq!(store.lifecycle(), StoreLifecycle::ReconciliationRequired);
+    assert_eq!(store.published_commit(), LIFECYCLE_REPLACE_CUT);
+    assert_eq!(store.base_snapshot(), expected_base);
+    assert_eq!(store.snapshot(LIFECYCLE_VIEW).unwrap(), expected_view);
+    assert_lifecycle(&store, 2);
+    all_mutations_blocked(&mut store);
+    drop(store);
+    assert_eq!(image(&destination), restored);
+}
+
+#[test]
+#[ignore = "requires an exact Stage A reader; run scripts/check-view-lifecycle-compat"]
+fn exact_stage_a_reader_refuses_lifecycle_wal_and_checkpoints_without_modifying_history() {
+    let probe = std::env::var_os("ROWVANE_STAGE_A_PROBE").expect("exact Stage A reader");
+    let temp = Temp::new();
+    let root = temp.0.join("engine");
+    let run_predecessor = |expected: &str| {
+        let before = image(&root);
+        let output = std::process::Command::new(&probe)
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+        assert_eq!(image(&root), before);
+    };
+    let mut store = EngineStore::initialize(&root, id(INSTANCE), StoreOptions::default()).unwrap();
+    populate(&mut store);
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+    run_predecessor("READY 6");
+    let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+    let creation = success(store.apply_view_lifecycle(lifecycle_build()));
+    drop(store);
+    run_predecessor("REFUSED UNSUPPORTED_PAYLOAD_VERSION");
+    let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+    assert_eq!(
+        success(store.apply_view_lifecycle(lifecycle_build())),
+        creation
+    );
+    let replacement = success(store.apply_view_lifecycle(lifecycle_replace()));
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+    run_predecessor("REFUSED UNSUPPORTED_CHECKPOINT_FORMAT");
+    let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+    assert_lifecycle(&store, 2);
+    assert_eq!(
+        success(store.apply_view_lifecycle(lifecycle_replace())),
+        replacement
+    );
+    assert_eq!(store.published_commit(), LIFECYCLE_REPLACE_CUT);
 }
 #[test]
 fn native_open_obeys_independent_durable_guard_before_same_cut_retry_or_checkpoint() {

@@ -130,6 +130,17 @@ pub enum Transition {
     ViewLifecycle(Box<ViewLifecyclePayload>),
 }
 impl Transition {
+    pub(crate) fn view_definition(&self) -> Option<&ViewDefinition> {
+        match self {
+            Self::Catalog(CatalogPayload {
+                definition: CatalogDefinition::View(view),
+                ..
+            }) => Some(view),
+            Self::ViewLifecycle(payload) => Some(&payload.definition),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> RecordKind {
         match self {
             Self::Catalog(_) | Self::ViewLifecycle(_) => RecordKind::Catalog,

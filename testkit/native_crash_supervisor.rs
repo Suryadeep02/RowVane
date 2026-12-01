@@ -302,7 +302,7 @@ impl Supervisor {
             stderr,
         )
     }
-    fn launch_controlled(
+    pub(crate) fn launch_controlled(
         executable: &Path,
         root: &Path,
         child_test: &str,

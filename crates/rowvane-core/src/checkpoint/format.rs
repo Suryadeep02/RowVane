@@ -2,6 +2,28 @@ use crate::{Error, Result, durable::Id};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 pub(super) const CAP: usize = crate::journal::MAX_FRAME_BYTES - 96;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Version {
+    V1 = 1,
+    V2 = 2,
+}
+
+impl Version {
+    pub(super) fn logical_domain(self) -> &'static [u8] {
+        match self {
+            Self::V1 => b"rowvane-logical-state-v1\0",
+            Self::V2 => b"rowvane-logical-state-v2\0",
+        }
+    }
+
+    pub(super) fn derived_domain(self) -> &'static [u8] {
+        match self {
+            Self::V1 => b"rowvane-derived-state-v1\0",
+            Self::V2 => b"rowvane-derived-state-v2\0",
+        }
+    }
+}
 pub(super) fn corrupt() -> Error {
     Error::new(
         "CORRUPT_CHECKPOINT",
@@ -37,35 +59,41 @@ pub(super) fn identity(id: &Id) -> [u8; 16] {
         .expect("validated UUID")
         .to_be_bytes()
 }
-pub(super) fn header(instance: &Id, cut: u64) -> [u8; 64] {
+pub(super) fn header(instance: &Id, cut: u64, version: Version) -> [u8; 64] {
     let mut bytes = [0; 64];
     bytes[..8].copy_from_slice(b"RVNSNP01");
-    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+    bytes[8..10].copy_from_slice(&(version as u16).to_le_bytes());
     bytes[10..12].copy_from_slice(&64u16.to_le_bytes());
     bytes[16..32].copy_from_slice(&identity(instance));
     bytes[32..40].copy_from_slice(&cut.to_le_bytes());
-    bytes[40..44].copy_from_slice(&1u32.to_le_bytes());
+    bytes[40..44].copy_from_slice(&(version as u32).to_le_bytes());
     bytes[44..48].copy_from_slice(&(CAP as u32).to_le_bytes());
     let crc = crc32c::crc32c(&bytes[..60]);
     bytes[60..64].copy_from_slice(&crc.to_le_bytes());
     bytes
 }
-pub(super) fn validate_header(bytes: &[u8; 64], instance: &Id, cut: u64) -> Result<()> {
+pub(super) fn validate_header(bytes: &[u8; 64], instance: &Id, cut: u64) -> Result<Version> {
     if &bytes[..8] != b"RVNSNP01" {
         return Err(corrupt());
     }
-    if bytes[8..10] != 1u16.to_le_bytes() {
-        return Err(Error::new(
-            "UNSUPPORTED_CHECKPOINT_FORMAT",
-            "unsupported streaming checkpoint format",
-        ));
-    }
-    if bytes[40..44] != 1u32.to_le_bytes() {
-        return Err(Error::new(
-            "UNSUPPORTED_SEMANTICS",
-            "unsupported checkpoint semantics",
-        ));
-    }
+    let format = u16::from_le_bytes(bytes[8..10].try_into().expect("fixed header"));
+    let semantics = u32::from_le_bytes(bytes[40..44].try_into().expect("fixed header"));
+    let version = match (format, semantics) {
+        (1, 1) => Version::V1,
+        (2, 2) => Version::V2,
+        (1, _) => {
+            return Err(Error::new(
+                "UNSUPPORTED_SEMANTICS",
+                "unsupported checkpoint semantics",
+            ));
+        }
+        _ => {
+            return Err(Error::new(
+                "UNSUPPORTED_CHECKPOINT_FORMAT",
+                "unsupported streaming checkpoint format",
+            ));
+        }
+    };
     if bytes[10..12] != 64u16.to_le_bytes()
         || bytes[12..16] != [0; 4]
         || bytes[16..32] != identity(instance)
@@ -76,7 +104,7 @@ pub(super) fn validate_header(bytes: &[u8; 64], instance: &Id, cut: u64) -> Resu
     {
         return Err(corrupt());
     }
-    Ok(())
+    Ok(version)
 }
 pub(super) fn record_header(kind: u16, ordinal: u64, length: usize) -> Result<[u8; 32]> {
     if !(1..=4).contains(&kind) || ordinal == 0 || length > CAP {

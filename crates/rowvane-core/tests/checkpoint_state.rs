@@ -1,7 +1,11 @@
 #[allow(dead_code)]
 mod oracle_support;
 use rowvane_core::{
-    DataType, Identifier, Row, Value, database::Mutation, durable::*, limits::Limits,
+    DataType, Identifier, Row, Value,
+    checkpoint::{CheckpointBudget, read_checkpoint, write_checkpoint},
+    database::Mutation,
+    durable::*,
+    limits::Limits,
 };
 use std::collections::BTreeMap;
 fn id(n: u32) -> Id {
@@ -226,6 +230,155 @@ fn verify(state: &DurableState, client: &mut oracle_support::OracleClient) {
                 .result
                 .rows(),
             &expected
+        );
+    }
+}
+
+#[test]
+fn generation_checkpoint_retains_two_receipts_and_rebuilds_the_latest_bound_plan() {
+    let mut state = final_state();
+    let view = id(8);
+    let build = ViewLifecycleRequest::Build(BuildViewRequest {
+        operation_id: id(301),
+        view_id: view.clone(),
+        name: name("loaded"),
+        sql: "SELECT amount FROM facts".into(),
+        expected_commit: Some(DecimalU64::new(12)),
+    });
+    let old_replace = ViewLifecycleRequest::Replace(ReplaceViewRequest {
+        operation_id: id(302),
+        view_id: view.clone(),
+        expected_generation: DecimalU64::new(1),
+        sql: "SELECT COUNT(*) AS n FROM facts".into(),
+        expected_commit: Some(DecimalU64::new(13)),
+    });
+    let latest = ViewLifecycleRequest::Replace(ReplaceViewRequest {
+        operation_id: id(303),
+        view_id: view.clone(),
+        expected_generation: DecimalU64::new(2),
+        sql: "SELECT label, SUM(amount) AS total FROM facts JOIN dims ON facts.dim = dims.id GROUP BY dims.id, label".into(),
+        expected_commit: Some(DecimalU64::new(15)),
+    });
+    let prepared = state.prepare_view_lifecycle(build.clone()).unwrap();
+    let build_receipt = done(&mut state, prepared);
+    let prepared = state.prepare_view_lifecycle(old_replace.clone()).unwrap();
+    assert_eq!(done(&mut state, prepared).commit(), 14);
+    assert_eq!(
+        submit(&mut state, 6, 4, request(vec![upsert(1, row(1, 10, None))])).commit(),
+        15
+    );
+    let prepared = state.prepare_view_lifecycle(latest.clone()).unwrap();
+    let latest_receipt = done(&mut state, prepared);
+    assert_eq!(latest_receipt.commit(), 16);
+    let prepared = state
+        .prepare_view_lifecycle(ViewLifecycleRequest::Replace(ReplaceViewRequest {
+            operation_id: id(304),
+            view_id: id(4),
+            expected_generation: DecimalU64::new(1),
+            sql: "SELECT amount FROM facts".into(),
+            expected_commit: None,
+        }))
+        .unwrap();
+    assert_eq!(done(&mut state, prepared).commit(), 17);
+
+    let expected = state.database().snapshot(view.as_str()).unwrap();
+    assert_eq!(expected.generation, 3);
+    assert_eq!(
+        expected.result.rows(),
+        &BTreeMap::from([
+            (vec![Value::Text(Some("é".into())), Value::Int128(None)], 1),
+            (
+                vec![Value::Text(Some("é".into())), Value::Int128(Some(5))],
+                1
+            ),
+        ])
+    );
+    let snapshot = state.snapshot_state().unwrap();
+    assert!(!snapshot.catalog.iter().any(|record| record.commit() == 14));
+    let mut rebuilt = DurableState::from_snapshot(snapshot.clone(), Limits::default()).unwrap();
+    assert_eq!(
+        rebuilt.database().snapshot(view.as_str()).unwrap(),
+        expected
+    );
+    assert_eq!(rebuilt.snapshot_state().unwrap(), snapshot);
+    for (retry, receipt) in [(build, build_receipt), (latest, latest_receipt)] {
+        let DurablePreparation::Existing(retry_receipt) =
+            rebuilt.prepare_view_lifecycle(retry).unwrap()
+        else {
+            panic!("retained operation would be published twice");
+        };
+        assert_eq!(retry_receipt, receipt);
+    }
+    assert_eq!(
+        rebuilt
+            .prepare_view_lifecycle(old_replace)
+            .unwrap_err()
+            .code,
+        "CONFLICT"
+    );
+    let DurablePreparation::Existing(original) = rebuilt
+        .prepare_view(
+            id(4),
+            name("projected"),
+            "SELECT id, amount FROM facts".into(),
+        )
+        .unwrap()
+    else {
+        panic!("original Stage A registration would be recreated");
+    };
+    assert_eq!(original.commit(), 5);
+
+    let mut forged = snapshot;
+    let record = forged
+        .catalog
+        .iter_mut()
+        .find(|record| record.commit() == 16)
+        .unwrap();
+    let Transition::ViewLifecycle(payload) = record else {
+        panic!("replacement record");
+    };
+    let ViewLifecycleRequest::Replace(body) = &mut payload.request else {
+        panic!("replacement body");
+    };
+    body.expected_generation = DecimalU64::new(3);
+    payload.receipt.generation = DecimalU64::new(4);
+    payload.request_sha256 = payload.request.fingerprint().unwrap();
+    let producer = forged
+        .producers
+        .iter_mut()
+        .find(|producer| producer.producer_id == id(6))
+        .unwrap();
+    producer.high_water_sequence = DecimalU64::new(3);
+    // Keep the total history length valid by moving a submission to the view.
+    // Of cuts 14 and 15 between creation and replacement, cut 15 belongs to
+    // producer 6. Only one earlier replacement can have occupied this range.
+    assert_eq!(
+        DurableState::from_snapshot(forged, Limits::default())
+            .unwrap_err()
+            .code,
+        "CORRUPT_CHECKPOINT"
+    );
+
+    let instance = id(500);
+    let mut wire = Vec::new();
+    let written =
+        write_checkpoint(&mut wire, &instance, &state, CheckpointBudget::default()).unwrap();
+    assert_eq!(&wire[8..10], &2u16.to_le_bytes());
+    assert_eq!(&wire[40..44], &2u32.to_le_bytes());
+    let (mut streamed, read) =
+        read_checkpoint(&mut wire.as_slice(), &instance, 17, Limits::default()).unwrap();
+    assert_eq!(written, read);
+    assert_eq!(
+        streamed.database().snapshot(view.as_str()).unwrap(),
+        expected
+    );
+    for engine in [&mut rebuilt, &mut streamed, &mut state] {
+        submit(engine, 7, 3, request(vec![delete(2, 20)]));
+        let result = engine.database().snapshot(view.as_str()).unwrap();
+        assert_eq!(result.generation, 3);
+        assert_eq!(
+            result.result.rows(),
+            &BTreeMap::from([(vec![Value::Text(Some("é".into())), Value::Int128(None)], 1,)])
         );
     }
 }

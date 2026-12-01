@@ -1,7 +1,7 @@
 //! A private database under reconstruction; errors discard the whole builder.
 use super::*;
 use crate::{
-    durable::{CatalogDefinition, CatalogPayload, Id},
+    durable::{CatalogDefinition, DecimalU64, Id, Transition, ViewLifecycleRequest},
     operators::{RebuildBudget, WorkBudget},
     sql::Output,
 };
@@ -40,8 +40,8 @@ impl RestoreDatabase {
     pub(crate) fn estimated_bytes(&self) -> u64 {
         self.bytes
     }
-    pub(crate) fn catalog(&mut self, payload: &CatalogPayload, limits: &Limits) -> Result<()> {
-        let commit = payload.receipt.commit.get();
+    pub(crate) fn catalog(&mut self, record: &Transition, limits: &Limits) -> Result<()> {
+        let commit = record.commit();
         if commit == 0 || commit <= self.last_catalog_commit {
             return Err(Error::new(
                 "CORRUPT_CHECKPOINT",
@@ -51,23 +51,67 @@ impl RestoreDatabase {
         // Only a private recovering database has sparse creation positions.
         // No fake data/producer submissions are used to fill the gaps.
         self.database.commit = commit - 1;
-        let candidate = match &payload.definition {
-            CatalogDefinition::Table(table) => self.database.prepare_table(
-                payload.catalog_id.as_str(),
-                table.name.clone(),
-                table.schema()?,
-                limits,
-            )?,
-            CatalogDefinition::View(view) => self.database.prepare_view(
-                payload.catalog_id.as_str(),
-                view.name.clone(),
-                &view.sql,
-                limits,
-            )?,
+        let (id, candidate) = match record {
+            Transition::Catalog(payload) => {
+                let id = payload.catalog_id.as_str();
+                let candidate = match &payload.definition {
+                    CatalogDefinition::Table(table) => self.database.prepare_table(
+                        id,
+                        table.name.clone(),
+                        table.schema()?,
+                        limits,
+                    )?,
+                    CatalogDefinition::View(view) => {
+                        self.database
+                            .prepare_view(id, view.name.clone(), &view.sql, limits)?
+                    }
+                };
+                (id, candidate)
+            }
+            Transition::ViewLifecycle(payload) => {
+                let id = payload.receipt.view_id.as_str();
+                let candidate = match &payload.request {
+                    ViewLifecycleRequest::Build(body) => self.database.prepare_loaded_view(
+                        id,
+                        body.name.clone(),
+                        &body.sql,
+                        body.expected_commit.map(DecimalU64::get),
+                        limits,
+                    )?,
+                    ViewLifecycleRequest::Replace(body) => {
+                        let view = self.database.views.get_mut(id).ok_or_else(|| {
+                            Error::new("CORRUPT_CHECKPOINT", "replacement has no creation record")
+                        })?;
+                        if view.generation != 1 || view.name != payload.definition.name {
+                            return Err(Error::new(
+                                "CORRUPT_CHECKPOINT",
+                                "replacement differs from retained view identity",
+                            ));
+                        }
+                        // Sparse history validation checks that any omitted
+                        // intermediate generations can fit in their commit slots.
+                        view.generation = body.expected_generation.get();
+                        self.database.prepare_view_replacement(
+                            id,
+                            body.expected_generation.get(),
+                            &body.sql,
+                            body.expected_commit.map(DecimalU64::get),
+                            limits,
+                        )?
+                    }
+                };
+                (id, candidate)
+            }
+            _ => {
+                return Err(Error::new(
+                    "CORRUPT_CHECKPOINT",
+                    "record is not a catalog operation",
+                ));
+            }
         };
         self.database.publish_catalog(candidate)?;
-        if let CatalogDefinition::View(view) = &payload.definition {
-            let plan = self.database.view_plan(payload.catalog_id.as_str())?;
+        if let Some(view) = record.view_definition() {
+            let plan = self.database.view_plan(id)?;
             if !plan
                 .inputs
                 .iter()
@@ -258,10 +302,13 @@ fn restore_output(
     result.restore_add(output, 1)
 }
 impl Database {
-    pub(crate) fn checkpoint_views(&self) -> impl Iterator<Item = (&str, &[Column], &Relation)> {
+    pub(crate) fn checkpoint_views(
+        &self,
+    ) -> impl Iterator<Item = (&str, u64, &[Column], &Relation)> {
         self.views.iter().map(|(id, view)| {
             (
                 id.as_str(),
+                view.generation,
                 view.plan.output_schema.as_slice(),
                 &view.result,
             )

@@ -47,6 +47,67 @@ fn catalog_prefix(disk: &ModelFs, end: u64) -> EngineStore<ModelFs> {
 }
 
 #[test]
+fn view_lifecycle_io_failures_recover_a_whole_generation_and_the_exact_receipt() {
+    let mut boundaries = 0;
+    for (generation, request) in [(1, lifecycle_build()), (2, lifecycle_replace())] {
+        let reference = ModelFs::new();
+        let mut baseline = ready(&reference);
+        if generation == 2 {
+            success(baseline.apply_view_lifecycle(lifecycle_build()));
+        }
+        let base = baseline.base_snapshot();
+        let cut = baseline.published_commit();
+        reference.short_writes(31);
+        let start = reference.trace().len();
+        let receipt = success(baseline.apply_view_lifecycle(request.clone()));
+        assert_lifecycle(&baseline, generation);
+        let phases = reference.trace()[start..].to_vec();
+        drop(baseline);
+        for (offset, boundary) in phases.iter().enumerate() {
+            let disk = ModelFs::new();
+            let mut store = ready(&disk);
+            if generation == 2 {
+                success(store.apply_view_lifecycle(lifecycle_build()));
+            }
+            disk.short_writes(31);
+            disk.fail_at(disk.trace().len() + offset);
+            let outcome = store.apply_view_lifecycle(request.clone());
+            let ack = matches!(outcome, CommitOutcome::Committed(_));
+            assert_eq!(store.published_commit(), cut + u64::from(ack));
+            assert_lifecycle(&store, generation - u64::from(!ack));
+            drop(store);
+            disk.crash();
+            let mut recovered = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+            let recovered_cut = recovered.published_commit();
+            assert!(
+                [cut, cut + 1].contains(&recovered_cut),
+                "{generation}/{boundary}"
+            );
+            if ack {
+                assert_eq!(recovered_cut, cut + 1);
+            } else if matches!(outcome, CommitOutcome::Rejected(_)) {
+                assert_eq!(recovered_cut, cut);
+            }
+            assert_lifecycle(&recovered, generation - u64::from(recovered_cut == cut));
+            assert_eq!(recovered.base_snapshot(), base);
+            assert_eq!(
+                success(recovered.apply_view_lifecycle(request.clone())),
+                receipt
+            );
+            assert_eq!(
+                success(recovered.apply_view_lifecycle(request.clone())),
+                receipt
+            );
+            assert_eq!(recovered.published_commit(), cut + 1);
+            assert_lifecycle(&recovered, generation);
+            boundaries += 1;
+        }
+    }
+    assert!(boundaries > 0);
+    eprintln!("view lifecycle modeled I/O boundaries: {boundaries}");
+}
+
+#[test]
 fn catalog_and_registration_io_failures_replay_whole_metadata_and_original_receipts() {
     let mut count = 0;
     let mut client = oracle_support::OracleClient::new().unwrap();

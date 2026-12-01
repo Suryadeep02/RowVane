@@ -36,8 +36,22 @@ fn owned_crash_child() {
     );
     let phase = Phase::parse(&std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap())
         .expect("enumerated owned crash point");
+    let lifecycle = match fs::read(root.parent().unwrap().join("lifecycle-case")) {
+        Ok(body) if body == b"build" => Some(lifecycle_build()),
+        Ok(body) if body == b"replace" => Some(lifecycle_replace()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        other => panic!("unexpected owned crash case {other:?}"),
+    };
+    let before = if matches!(
+        lifecycle,
+        Some(rowvane_core::durable::ViewLifecycleRequest::Replace(_))
+    ) {
+        LIFECYCLE_BUILD_CUT
+    } else {
+        OLD_COMMIT
+    };
     let mut store = EngineStore::open(root, StoreOptions::default()).unwrap();
-    assert_eq!(store.published_commit(), OLD_COMMIT);
+    assert_eq!(store.published_commit(), before);
     store.set_observer(move |point, state| {
         let current = match point {
             CommitPoint::Prepared => Phase::Prepared,
@@ -50,10 +64,89 @@ fn owned_crash_child() {
             pause_at(phase, state.commit());
         }
     });
-    let receipt = success(store.submit(&id(PRODUCER), 2, request()));
-    assert_eq!(receipt.commit(), NEW_COMMIT);
+    let receipt = success(match lifecycle {
+        Some(request) => store.apply_view_lifecycle(request),
+        None => store.submit(&id(PRODUCER), 2, request()),
+    });
+    assert_eq!(receipt.commit(), before + 1);
     assert_eq!(phase, Phase::Response);
     pause_at(Phase::Response, receipt.commit());
+}
+
+#[test]
+fn owned_native_view_lifecycle_kills_resolve_the_committed_generation_and_receipt() {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    let executable = std::env::current_exe().unwrap();
+    for (mode, generation, operation) in [
+        ("build", 1, lifecycle_build()),
+        ("replace", 2, lifecycle_replace()),
+    ] {
+        for phase in Phase::ALL {
+            let temp = Temp::new();
+            fs::write(
+                temp.0.join("OWNED_TEST_DIRECTORY"),
+                b"rowvane disposable native crash test",
+            )
+            .unwrap();
+            fs::write(temp.0.join("lifecycle-case"), mode).unwrap();
+            let root = temp.0.join("db");
+            let mut store =
+                EngineStore::initialize(&root, id(INSTANCE), StoreOptions::default()).unwrap();
+            populate(&mut store);
+            if generation == 2 {
+                success(store.apply_view_lifecycle(lifecycle_build()));
+            }
+            let old_cut = store.published_commit();
+            let base = store.base_snapshot();
+            assert_lifecycle(&store, generation - 1);
+            drop(store);
+            let observed_cut =
+                old_cut + u64::from(matches!(phase, Phase::Published | Phase::Response));
+            let mut child = Supervisor::launch_controlled(
+                &executable,
+                &root,
+                "owned_crash_child",
+                phase.name(),
+                observed_cut,
+                &temp.0.join("child-stderr.log"),
+            );
+            let status = child.kill_and_wait();
+            assert!(!status.success());
+            #[cfg(unix)]
+            assert_eq!(status.signal(), Some(9));
+            let mut recovered = EngineStore::open(&root, StoreOptions::default()).unwrap();
+            let cut = recovered.published_commit();
+            match phase {
+                Phase::Prepared | Phase::BeforeAppend => assert_eq!(cut, old_cut),
+                Phase::Written => assert!([old_cut, old_cut + 1].contains(&cut)),
+                Phase::Synchronized | Phase::Published | Phase::Response => {
+                    assert_eq!(cut, old_cut + 1)
+                }
+            }
+            assert_lifecycle(&recovered, generation - u64::from(cut == old_cut));
+            assert_eq!(recovered.base_snapshot(), base);
+            let receipt = success(recovered.apply_view_lifecycle(operation.clone()));
+            assert_eq!(receipt.commit(), old_cut + 1);
+            assert_eq!(
+                success(recovered.apply_view_lifecycle(operation.clone())),
+                receipt
+            );
+            assert_lifecycle(&recovered, generation);
+            drop(recovered);
+            let mut reopened = EngineStore::open(&root, StoreOptions::default()).unwrap();
+            assert_lifecycle(&reopened, generation);
+            assert_eq!(
+                success(reopened.apply_view_lifecycle(operation.clone())),
+                receipt
+            );
+            assert_eq!(reopened.published_commit(), old_cut + 1);
+        }
+    }
+    eprintln!(
+        "view lifecycle native owned SIGKILL boundaries: {}",
+        2 * Phase::ALL.len()
+    );
 }
 
 #[test]

@@ -67,11 +67,8 @@ impl DurableState {
                     p.request.clone(),
                     true,
                 )?,
-                Transition::ViewLifecycle(_) => {
-                    return Err(Error::new(
-                        "UNSUPPORTED_SEMANTICS",
-                        "view lifecycle recovery requires generation-aware checkpoints",
-                    ));
+                Transition::ViewLifecycle(p) => {
+                    self.prepare_view_lifecycle_mode(p.request.clone(), true)?
                 }
             };
             let DurablePreparation::Pending(candidate) = preparation else {

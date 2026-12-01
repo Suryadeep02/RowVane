@@ -52,6 +52,11 @@ fn write_source<W: Write>(
     state: CheckpointSource<'_>,
     budget: CheckpointBudget,
 ) -> Result<CheckpointSummary> {
+    let version = if state.has_lifecycle() {
+        Version::V2
+    } else {
+        Version::V1
+    };
     let tables = state.checkpoint_tables().count();
     let control = 4096u64.saturating_add((tables as u64).saturating_mul(256));
     if control > budget.max_staged_bytes {
@@ -73,20 +78,20 @@ fn write_source<W: Write>(
         .max_staged_bytes
         .checked_sub(retained)
         .ok_or_else(memory)?;
-    let derived_sha256 = derived(instance, state, available)?;
+    let derived_sha256 = derived(instance, state, version, available)?;
     let mut records = Records {
         out: Output {
             inner: writer,
             hash: Sha256::new(),
             bytes: 0,
         },
-        logical: seed(b"rowvane-logical-state-v1\0", instance, state.commit()),
+        logical: seed(version.logical_domain(), instance, state.commit()),
         records: 0,
         budget: available,
     };
     records
         .out
-        .write_all(&header(instance, state.commit()))
+        .write_all(&header(instance, state.commit(), version))
         .map_err(|_| io_error())?;
     let catalog_records = catalog.len() as u64;
     for record in catalog {

@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
     Error, Result, canonical,
-    durable::{CatalogDefinition, CheckpointSource, DurableState, PreparedTransition, Transition},
+    durable::{
+        CatalogDefinition, CheckpointSource, DurableState, PreparedTransition, Transition,
+        ViewLifecycleRequest,
+    },
 };
 use std::collections::BTreeMap;
 #[derive(Clone, Debug)]
@@ -11,6 +14,7 @@ pub(crate) struct CheckpointSize {
     cut: u64,
     payload_bytes: u64,
     catalogs: u64,
+    replacements: BTreeMap<Id, u64>,
     producers: BTreeMap<Id, u64>,
     tables: BTreeMap<Id, u64>,
 }
@@ -25,11 +29,13 @@ fn length<T: Serialize + ?Sized>(value: &T, budget: u64) -> Result<u64> {
 }
 impl CheckpointSize {
     pub fn estimated_bytes(&self) -> u64 {
-        512u64
-            .saturating_add(((self.producers.len() + self.tables.len()) as u64).saturating_mul(256))
+        512u64.saturating_add(
+            ((self.producers.len() + self.tables.len() + self.replacements.len()) as u64)
+                .saturating_mul(256),
+        )
     }
-    fn preflight(producers: usize, tables: usize, budget: u64) -> Result<()> {
-        if 4096u64.saturating_add(((producers + tables) as u64).saturating_mul(768)) > budget {
+    fn preflight(entries: usize, budget: u64) -> Result<()> {
+        if 4096u64.saturating_add((entries as u64).saturating_mul(768)) > budget {
             return Err(Error::new(
                 "MEMORY_LIMIT",
                 "checkpoint size metadata exceeds staging estimate",
@@ -40,20 +46,21 @@ impl CheckpointSize {
     pub fn new(state: &DurableState, budget: u64) -> Result<Self> {
         let source = state.checkpoint_source();
         Self::preflight(
-            source.checkpoint_producers().count(),
-            source.checkpoint_tables().count(),
+            source.checkpoint_producers().count()
+                + source.checkpoint_tables().count()
+                + source.replacement_count(),
             budget,
         )?;
         let mut result = Self {
             cut: source.commit(),
             payload_bytes: 0,
             catalogs: 0,
+            replacements: BTreeMap::new(),
             producers: BTreeMap::new(),
             tables: BTreeMap::new(),
         };
         for record in source.checkpoint_catalog(budget)? {
-            result.add(length(record, budget)?)?;
-            result.catalogs += 1;
+            result.add_catalog(record, budget)?;
         }
         for producer in source.checkpoint_producers() {
             let n = length(&producer, budget)?;
@@ -85,6 +92,23 @@ impl CheckpointSize {
         self.payload_bytes = self.payload_bytes.checked_sub(n).ok_or_else(drift)?;
         Ok(())
     }
+    fn add_catalog(&mut self, record: &Transition, budget: u64) -> Result<()> {
+        let n = length(record, budget)?;
+        let prior = match record {
+            Transition::ViewLifecycle(payload)
+                if matches!(payload.request, ViewLifecycleRequest::Replace(_)) =>
+            {
+                self.replacements.insert(payload.receipt.view_id.clone(), n)
+            }
+            _ => None,
+        };
+        if let Some(previous) = prior {
+            self.subtract(previous)?;
+        } else {
+            self.catalogs = self.catalogs.checked_add(1).ok_or_else(drift)?;
+        }
+        self.add(n)
+    }
     fn replace_producer(
         &mut self,
         source: CheckpointSource<'_>,
@@ -102,14 +126,22 @@ impl CheckpointSize {
         self.add(n)
     }
     pub fn candidate(&self, candidate: &PreparedTransition, budget: u64) -> Result<Self> {
-        // This copy contains only per-table counts and per-producer lengths.
-        Self::preflight(self.producers.len() + 1, self.tables.len() + 1, budget)?;
+        // This copy contains only per-table counts and retained record lengths.
+        let adds_replacement = matches!(candidate.transition(), Transition::ViewLifecycle(payload)
+            if matches!(payload.request, ViewLifecycleRequest::Replace(_)) && !self.replacements.contains_key(&payload.receipt.view_id));
+        Self::preflight(
+            self.producers.len()
+                + self.tables.len()
+                + self.replacements.len()
+                + 2
+                + usize::from(adds_replacement),
+            budget,
+        )?;
         let mut next = self.clone();
         next.cut = candidate.receipt().commit();
         match candidate.transition() {
             Transition::Catalog(payload) => {
-                next.add(length(candidate.transition(), budget)?)?;
-                next.catalogs = next.catalogs.checked_add(1).ok_or_else(drift)?;
+                next.add_catalog(candidate.transition(), budget)?;
                 if matches!(payload.definition, CatalogDefinition::Table(_)) {
                     next.tables.insert(payload.catalog_id.clone(), 0);
                 }
@@ -147,13 +179,16 @@ impl CheckpointSize {
                 }
                 next.replace_producer(candidate.checkpoint_source(), &payload.producer_id, budget)?;
             }
-            Transition::ViewLifecycle(_) => return Err(drift()),
+            Transition::ViewLifecycle(_) => next.add_catalog(candidate.transition(), budget)?,
         }
         next.bytes(budget)?;
         Ok(next)
     }
     pub fn bytes(&self, budget: u64) -> Result<u64> {
-        Self::preflight(self.producers.len(), self.tables.len(), budget)?;
+        Self::preflight(
+            self.producers.len() + self.tables.len() + self.replacements.len(),
+            budget,
+        )?;
         let rows = self
             .tables
             .values()

@@ -13,6 +13,7 @@ pub(crate) struct SnapshotBuilder {
     limits: Limits,
     database: RestoreDatabase,
     catalog: BTreeMap<Id, Arc<Transition>>,
+    replacements: BTreeMap<Id, Arc<Transition>>,
     producers: BTreeMap<Id, Arc<Producer>>,
     commits: BTreeSet<u64>,
     table_sections: BTreeSet<Id>,
@@ -102,6 +103,7 @@ impl SnapshotBuilder {
             limits,
             database,
             catalog: BTreeMap::new(),
+            replacements: BTreeMap::new(),
             producers: BTreeMap::new(),
             commits: BTreeSet::new(),
             table_sections: BTreeSet::new(),
@@ -120,7 +122,7 @@ impl SnapshotBuilder {
         )
     }
     fn metadata_bytes(&self) -> u64 {
-        memory::metadata_bytes(&self.catalog, &self.producers)
+        memory::metadata_bytes(&self.catalog, &self.replacements, &self.producers)
     }
     fn workspace_bytes(&self) -> u64 {
         ((self.commits.len() + self.table_sections.len()) * 160 + std::mem::size_of::<Self>() + 256)
@@ -180,18 +182,51 @@ impl SnapshotBuilder {
         )
         .map_err(checkpoint_error)?;
         record.validate().map_err(checkpoint_error)?;
-        let Transition::Catalog(payload) = &record else {
-            return Err(Self::corrupt());
+        let (id, replacement) = match &record {
+            Transition::Catalog(payload) => (&payload.catalog_id, false),
+            Transition::ViewLifecycle(payload) => {
+                let id = &payload.receipt.view_id;
+                let replacement = matches!(payload.request, ViewLifecycleRequest::Replace(_));
+                if replacement {
+                    let original = self
+                        .catalog
+                        .get(id)
+                        .map(Arc::as_ref)
+                        .ok_or_else(Self::corrupt)?;
+                    if original.view_definition().is_none()
+                        || matches!(original, Transition::ViewLifecycle(creation) if creation.receipt.operation_id == payload.receipt.operation_id)
+                        || record
+                            .commit()
+                            .checked_sub(original.commit())
+                            .is_none_or(|difference| {
+                                difference < payload.receipt.generation.get() - 1
+                            })
+                    {
+                        return Err(Self::corrupt());
+                    }
+                }
+                (id, replacement)
+            }
+            _ => return Err(Self::corrupt()),
         };
-        if self.catalog.contains_key(&payload.catalog_id) {
+        let retained = if replacement {
+            &self.replacements
+        } else {
+            &self.catalog
+        };
+        if retained.contains_key(id) {
             return Err(Self::corrupt());
         }
-        self.receipt(payload.receipt.commit.get())?;
+        self.receipt(record.commit())?;
         self.database
-            .catalog(payload, &limits)
+            .catalog(&record, &limits)
             .map_err(checkpoint_error)?;
-        self.catalog
-            .insert(payload.catalog_id.clone(), Arc::new(record));
+        let retained = if replacement {
+            &mut self.replacements
+        } else {
+            &mut self.catalog
+        };
+        retained.insert(id.clone(), Arc::new(record));
         self.check_memory()
     }
     pub(crate) fn producer(&mut self, snapshot: ProducerSnapshot) -> Result<()> {
@@ -322,11 +357,10 @@ impl SnapshotBuilder {
         self.check_memory()
     }
     fn validate_sparse_history(&self) -> Result<()> {
-        // Each H>0 producer has H-1 unknown submissions strictly between its
-        // registration and retained latest receipt. Occupied catalog, register
-        // and latest positions cannot serve those submissions. Assign sparse
-        // free intervals by earliest deadline, never by iterating the cut.
-        self.working((self.producers.len() as u64).saturating_mul(96))?;
+        // A retained producer sequence or view generation accounts for omitted
+        // writes strictly between its creation and latest receipt. They compete
+        // for free positions. Assign those intervals by earliest deadline.
+        self.working(((self.producers.len() + self.replacements.len()) as u64).saturating_mul(96))?;
         let mut active = BTreeMap::<u64, u64>::new();
         let mut previous = 0u64;
         for &position in &self.commits {
@@ -364,6 +398,17 @@ impl SnapshotBuilder {
                         .insert(latest.receipt.commit.get(), producer.high_water - 1)
                         .is_some()
                     {
+                        return Err(Self::corrupt());
+                    }
+                }
+            }
+            for (id, record) in &self.replacements {
+                if self.catalog[id].commit() == position {
+                    let Transition::ViewLifecycle(payload) = record.as_ref() else {
+                        return Err(Self::corrupt());
+                    };
+                    let omitted = payload.receipt.generation.get() - 2;
+                    if omitted > 0 && active.insert(record.commit(), omitted).is_some() {
                         return Err(Self::corrupt());
                     }
                 }
@@ -411,6 +456,14 @@ impl SnapshotBuilder {
                 .checked_add(producer.high_water)
                 .ok_or_else(Self::corrupt)?;
         }
+        for record in self.replacements.values() {
+            let Transition::ViewLifecycle(payload) = record.as_ref() else {
+                return Err(Self::corrupt());
+            };
+            count = count
+                .checked_add(payload.receipt.generation.get() - 1)
+                .ok_or_else(Self::corrupt)?;
+        }
         if count != self.cut {
             return Err(Self::corrupt());
         }
@@ -423,7 +476,13 @@ impl SnapshotBuilder {
             .finish(self.cut, &limits)
             .map_err(checkpoint_error)?;
         Ok((
-            DurableState::reconstructed(database, self.limits, self.catalog, self.producers),
+            DurableState::reconstructed(
+                database,
+                self.limits,
+                self.catalog,
+                self.replacements,
+                self.producers,
+            ),
             work,
         ))
     }

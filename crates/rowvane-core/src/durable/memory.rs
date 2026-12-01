@@ -52,6 +52,14 @@ fn view_definition(definition: &ViewDefinition) -> u64 {
     }
     bytes
 }
+pub(super) fn lifecycle_request(request: &ViewLifecycleRequest) -> u64 {
+    match request {
+        ViewLifecycleRequest::Build(request) => {
+            (request.sql.capacity() + request.name.as_str().len() + 2 * 36) as u64
+        }
+        ViewLifecycleRequest::Replace(request) => (request.sql.capacity() + 2 * 36) as u64,
+    }
+}
 pub(super) fn transition(t: &Transition) -> u64 {
     let extra = match t {
         Transition::Catalog(p) => {
@@ -96,33 +104,27 @@ pub(super) fn transition(t: &Transition) -> u64 {
             }
             bytes
         }
-        Transition::ViewLifecycle(p) => {
-            let request_bytes = match &p.request {
-                ViewLifecycleRequest::Build(request) => {
-                    request.sql.capacity() + request.name.as_str().len()
-                }
-                ViewLifecycleRequest::Replace(request) => request.sql.capacity(),
-            };
-            view_definition(&p.definition).saturating_add(
+        Transition::ViewLifecycle(p) => view_definition(&p.definition)
+            .saturating_add(lifecycle_request(&p.request))
+            .saturating_add(
                 (size_of::<ViewLifecyclePayload>()
                     + p.payload_version.capacity()
                     + p.semantic_version.capacity()
                     + p.request_sha256.capacity()
-                    + request_bytes
-                    + 4 * 36) as u64,
-            )
-        }
+                    + 2 * 36) as u64,
+            ),
     };
     extra.saturating_add((size_of::<Transition>() + 32) as u64)
 }
 pub(super) fn metadata_bytes(
     catalog: &BTreeMap<Id, Arc<Transition>>,
+    replacements: &BTreeMap<Id, Arc<Transition>>,
     producers: &BTreeMap<Id, Arc<Producer>>,
 ) -> u64 {
     let mut bytes = (size_of::<DurableState>()
-        + (catalog.len() + producers.len()) * (size_of::<(Id, Arc<Transition>)>() + 36 + 80))
-        as u64;
-    for record in catalog.values() {
+        + (catalog.len() + replacements.len() + producers.len())
+            * (size_of::<(Id, Arc<Transition>)>() + 36 + 80)) as u64;
+    for record in catalog.values().chain(replacements.values()) {
         bytes = bytes.saturating_add(transition(record));
     }
     for producer in producers.values() {

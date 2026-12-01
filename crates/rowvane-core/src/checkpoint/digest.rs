@@ -49,10 +49,18 @@ struct ResultRef<'a> {
     multiplicity: String,
     values: &'a Row,
 }
-pub(super) fn derived(instance: &Id, state: CheckpointSource<'_>, budget: u64) -> Result<String> {
-    let mut hash = seed(b"rowvane-derived-state-v1\0", instance, state.commit());
-    for (id, columns, result) in state.database().checkpoint_views() {
+pub(super) fn derived(
+    instance: &Id,
+    state: CheckpointSource<'_>,
+    version: Version,
+    budget: u64,
+) -> Result<String> {
+    let mut hash = seed(version.derived_domain(), instance, state.commit());
+    for (id, generation, columns, result) in state.database().checkpoint_views() {
         hash.update(identity(&Id::new(id)?));
+        if version == Version::V2 {
+            hash.update(generation.to_le_bytes());
+        }
         let schema = canonical_payload(&SchemaRef(columns), budget)?;
         hash.update((schema.len() as u64).to_le_bytes());
         hash.update(&schema);

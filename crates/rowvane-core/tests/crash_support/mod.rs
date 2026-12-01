@@ -15,6 +15,51 @@ pub const OLD_COMMIT: u64 = 6;
 pub const NEW_COMMIT: u64 = 7;
 pub const JOIN_SQL: &str = "SELECT COUNT(*) AS n, SUM(facts.amount) AS total FROM facts JOIN labels ON facts.id = labels.id";
 pub const INSTANCE: &str = "55555555-5555-4555-8555-555555555555";
+pub const LIFECYCLE_VIEW: &str = "47800000-0000-4000-8000-000000000001";
+pub const LIFECYCLE_BUILD_CUT: u64 = OLD_COMMIT + 1;
+pub const LIFECYCLE_REPLACE_CUT: u64 = LIFECYCLE_BUILD_CUT + 1;
+
+pub fn lifecycle_build() -> ViewLifecycleRequest {
+    ViewLifecycleRequest::Build(BuildViewRequest {
+        operation_id: id("47800000-0000-4000-8000-000000000002"),
+        view_id: id(LIFECYCLE_VIEW),
+        name: name("loaded_facts"),
+        sql: "SELECT amount FROM facts".into(),
+        expected_commit: Some(DecimalU64::new(OLD_COMMIT)),
+    })
+}
+
+pub fn lifecycle_replace() -> ViewLifecycleRequest {
+    ViewLifecycleRequest::Replace(ReplaceViewRequest {
+        operation_id: id("47800000-0000-4000-8000-000000000003"),
+        view_id: id(LIFECYCLE_VIEW),
+        expected_generation: DecimalU64::new(1),
+        sql: JOIN_SQL.into(),
+        expected_commit: Some(DecimalU64::new(LIFECYCLE_BUILD_CUT)),
+    })
+}
+
+pub fn assert_lifecycle<F: StorageFs>(store: &EngineStore<F>, expected_generation: u64) {
+    if expected_generation == 0 {
+        assert_eq!(
+            store.snapshot(LIFECYCLE_VIEW).unwrap_err().code,
+            "UNKNOWN_VIEW"
+        );
+        return;
+    }
+    let snapshot = store.snapshot(LIFECYCLE_VIEW).unwrap();
+    assert_eq!(snapshot.generation, expected_generation);
+    assert_eq!(snapshot.commit, store.published_commit());
+    let expected = if expected_generation == 1 {
+        BTreeMap::from([
+            (vec![Value::Int64(None)], 1),
+            (vec![Value::Int64(Some(10))], 1),
+        ])
+    } else {
+        BTreeMap::from([(vec![Value::Int128(Some(2)), Value::Int128(Some(10))], 1)])
+    };
+    assert_eq!(snapshot.result.rows(), &expected);
+}
 pub fn id(value: &str) -> Id {
     Id::new(value).unwrap()
 }

@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     io::{ErrorKind, Read},
 };
-fn versions(value: &serde_json::Value) -> Result<()> {
+fn versions(value: &serde_json::Value, expected: &str) -> Result<()> {
     for (key, code) in [
         ("payload_version", "UNSUPPORTED_PAYLOAD_VERSION"),
         ("semantic_version", "UNSUPPORTED_SEMANTICS"),
@@ -17,7 +17,7 @@ fn versions(value: &serde_json::Value) -> Result<()> {
         if value
             .get(key)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|version| version != "1")
+            .is_some_and(|version| version != expected)
         {
             return Err(Error::new(code, "unsupported checkpoint record semantics"));
         }
@@ -65,12 +65,12 @@ fn read_inner<R: Read>(
     };
     let mut file_header = [0; 64];
     exact(&mut input, &mut file_header)?;
-    validate_header(&file_header, instance, cut)?;
+    let version = validate_header(&file_header, instance, cut)?;
     if limits.max_staged_bytes < 4096 {
         return Err(resource());
     }
     let mut builder = SnapshotBuilder::new(cut, limits.clone())?;
-    let mut logical = seed(b"rowvane-logical-state-v1\0", instance, cut);
+    let mut logical = seed(version.logical_domain(), instance, cut);
     let mut tables = BTreeMap::<Id, u64>::new();
     let mut ordinal = 0u64;
     let mut catalogs = 0u64;
@@ -116,7 +116,14 @@ fn read_inner<R: Read>(
                 if phase != 0 {
                     return Err(corrupt());
                 }
-                versions(&value)?;
+                let lifecycle =
+                    value.get("kind").and_then(serde_json::Value::as_str) == Some("view_lifecycle");
+                let expected = if lifecycle && version == Version::V2 {
+                    "2"
+                } else {
+                    "1"
+                };
+                versions(&value, expected)?;
                 let record: Transition = serde_json::from_value(value).map_err(|_| corrupt())?;
                 if let Transition::Catalog(catalog) = &record {
                     if matches!(&catalog.definition, CatalogDefinition::Table(_)) {
@@ -138,7 +145,8 @@ fn read_inner<R: Read>(
                             return Err(corrupt());
                         }
                     }
-                } else {
+                } else if !matches!(&record, Transition::ViewLifecycle(_) if version == Version::V2)
+                {
                     return Err(corrupt());
                 }
                 builder.catalog(record)?;
@@ -150,7 +158,7 @@ fn read_inner<R: Read>(
                 }
                 phase = 1;
                 if let Some(registration) = value.get("registration") {
-                    versions(registration)?;
+                    versions(registration, "1")?;
                 }
                 let producer: ProducerSnapshot =
                     serde_json::from_value(value).map_err(|_| corrupt())?;

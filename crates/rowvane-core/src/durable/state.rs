@@ -56,6 +56,7 @@ pub struct PreparedTransition {
     next_root: Arc<()>,
     engine: EngineCandidate,
     catalog: BTreeMap<Id, Arc<Transition>>,
+    replacements: BTreeMap<Id, Arc<Transition>>,
     producers: BTreeMap<Id, Arc<Producer>>,
     transition: Arc<Transition>,
     receipt: DurableReceipt,
@@ -68,6 +69,7 @@ impl PreparedTransition {
         super::snapshot::CheckpointSource {
             database: self.engine.database(),
             catalog: &self.catalog,
+            replacements: &self.replacements,
             producers: &self.producers,
             max_staged_bytes: u64::MAX,
         }
@@ -93,6 +95,7 @@ pub struct DurableState {
     pub(super) database: Database,
     pub(super) limits: Limits,
     pub(super) catalog: BTreeMap<Id, Arc<Transition>>,
+    pub(super) replacements: BTreeMap<Id, Arc<Transition>>,
     pub(super) producers: BTreeMap<Id, Arc<Producer>>,
     root: Arc<()>,
 }
@@ -101,12 +104,14 @@ impl DurableState {
         database: Database,
         limits: Limits,
         catalog: BTreeMap<Id, Arc<Transition>>,
+        replacements: BTreeMap<Id, Arc<Transition>>,
         producers: BTreeMap<Id, Arc<Producer>>,
     ) -> Self {
         Self {
             database,
             limits,
             catalog,
+            replacements,
             producers,
             root: Arc::new(()),
         }
@@ -116,6 +121,7 @@ impl DurableState {
             database: Database::new(limits.clone()),
             limits,
             catalog: BTreeMap::new(),
+            replacements: BTreeMap::new(),
             producers: BTreeMap::new(),
             root: Arc::new(()),
         }
@@ -132,7 +138,11 @@ impl DurableState {
     pub(crate) fn state_bytes_estimate(&self) -> u64 {
         self.database
             .estimated_bytes()
-            .saturating_add(metadata_bytes(&self.catalog, &self.producers))
+            .saturating_add(metadata_bytes(
+                &self.catalog,
+                &self.replacements,
+                &self.producers,
+            ))
     }
     pub fn publish(&mut self, candidate: PreparedTransition) -> Result<DurableReceipt> {
         if candidate.base_commit != self.commit() || !Arc::ptr_eq(&candidate.base_root, &self.root)
@@ -151,6 +161,7 @@ impl DurableState {
             }
         }
         self.catalog = candidate.catalog;
+        self.replacements = candidate.replacements;
         self.producers = candidate.producers;
         self.root = candidate.next_root;
         Ok(candidate.receipt)
@@ -161,11 +172,11 @@ impl DurableState {
         } else {
             self.limits.clone()
         });
-        budget.charge((1 + self.catalog.len() + self.producers.len()) as u64)?;
+        let metadata_entries = self.catalog.len() + self.replacements.len() + self.producers.len();
+        budget.charge((1 + metadata_entries) as u64)?;
         budget.reserve_bytes((std::mem::size_of::<PreparedTransition>() + 64) as u64)?;
         budget.reserve_bytes(
-            ((self.catalog.len() + self.producers.len())
-                * (std::mem::size_of::<(Id, Arc<Transition>)>() + 36 + 80)) as u64,
+            (metadata_entries * (std::mem::size_of::<(Id, Arc<Transition>)>() + 36 + 80)) as u64,
         )?;
         Ok(budget)
     }
@@ -190,10 +201,16 @@ impl DurableState {
         budget: WorkBudget,
     ) -> Result<DurablePreparation> {
         transition.validate()?;
+        let mut replacements = self.replacements.clone();
+        if let Transition::ViewLifecycle(payload) = transition.as_ref()
+            && matches!(payload.request, ViewLifecycleRequest::Replace(_))
+        {
+            replacements.insert(payload.receipt.view_id.clone(), transition.clone());
+        }
         let size = engine
             .database()
             .estimated_bytes()
-            .saturating_add(metadata_bytes(&catalog, &producers));
+            .saturating_add(metadata_bytes(&catalog, &replacements, &producers));
         if size > self.limits.max_state_bytes {
             return Err(Error::new(
                 "MEMORY_LIMIT",
@@ -207,6 +224,7 @@ impl DurableState {
             next_root: Arc::new(()),
             engine,
             catalog,
+            replacements,
             producers,
             transition,
             receipt,

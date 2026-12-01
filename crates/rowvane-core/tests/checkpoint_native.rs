@@ -41,18 +41,110 @@ fn owned_checkpoint_child() {
     );
     let phase = Phase::parse(&std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap())
         .expect("enumerated checkpoint point");
+    let expected_cut = if root
+        .parent()
+        .unwrap()
+        .join("lifecycle-checkpoint")
+        .is_file()
+    {
+        LIFECYCLE_REPLACE_CUT
+    } else {
+        NEW_COMMIT
+    };
     let mut store = EngineStore::open(root, StoreOptions::default()).unwrap();
-    assert_eq!(store.published_commit(), NEW_COMMIT);
+    assert_eq!(store.published_commit(), expected_cut);
     store.set_checkpoint_observer(move |point, state| {
         if Phase::from_point(point) == phase {
             pause(phase, state.commit());
         }
     });
     let report = completed(store.checkpoint());
-    assert_eq!(report.cut, NEW_COMMIT);
+    assert_eq!(report.cut, expected_cut);
     assert_eq!(report.retired_files, 2);
     assert_eq!(phase, Phase::Response);
     pause(Phase::Response, report.cut);
+}
+
+#[test]
+fn owned_generation_checkpoint_kills_keep_the_acknowledged_replacement_and_previous_checkpoint() {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    let executable = std::env::current_exe().unwrap();
+    for phase in Phase::ALL {
+        let temp = Temp::new();
+        fs::write(
+            temp.0.join("OWNED_TEST_DIRECTORY"),
+            b"rowvane disposable native crash test",
+        )
+        .unwrap();
+        fs::write(
+            temp.0.join("lifecycle-checkpoint"),
+            b"acknowledged replacement",
+        )
+        .unwrap();
+        let root = temp.0.join("db");
+        let mut store =
+            EngineStore::initialize(&root, id(INSTANCE), StoreOptions::default()).unwrap();
+        populate(&mut store);
+        completed(store.checkpoint());
+        let creation = success(store.apply_view_lifecycle(lifecycle_build()));
+        completed(store.checkpoint());
+        let replacement = success(store.apply_view_lifecycle(lifecycle_replace()));
+        let base = store.base_snapshot();
+        drop(store);
+        let mut child = Supervisor::launch_controlled(
+            &executable,
+            &root,
+            "owned_checkpoint_child",
+            phase.name(),
+            LIFECYCLE_REPLACE_CUT,
+            &temp.0.join("child-stderr.log"),
+        );
+        let status = child.kill_and_wait();
+        assert!(!status.success());
+        #[cfg(unix)]
+        assert_eq!(status.signal(), Some(9));
+        let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(store.published_commit(), LIFECYCLE_REPLACE_CUT);
+        assert_lifecycle(&store, 2);
+        assert_eq!(store.base_snapshot(), base);
+        let MetadataRecord::ManifestV3(manifest) = decode_metadata(
+            &fs::read(root.join("MANIFEST")).unwrap(),
+            MetadataKind::Manifest,
+        )
+        .unwrap() else {
+            panic!("checkpoint authority");
+        };
+        assert_eq!(
+            manifest.checkpoint.commit.get(),
+            if phase.manifest_replaced() {
+                LIFECYCLE_REPLACE_CUT
+            } else {
+                LIFECYCLE_BUILD_CUT
+            }
+        );
+        let prior = manifest.previous.unwrap().generation;
+        assert!(
+            root.join(StorageFile::Checkpoint(prior.checkpoint.commit.get()).relative())
+                .is_file()
+        );
+        assert!(
+            root.join(StorageFile::Wal(prior.wal.generation.get()).relative())
+                .is_file()
+        );
+        assert_eq!(
+            success(store.apply_view_lifecycle(lifecycle_build())),
+            creation
+        );
+        assert_eq!(
+            success(store.apply_view_lifecycle(lifecycle_replace())),
+            replacement
+        );
+    }
+    eprintln!(
+        "view lifecycle checkpoint native owned SIGKILL boundaries: {}",
+        Phase::ALL.len()
+    );
 }
 #[test]
 fn owned_checkpoint_sigkill_boundaries_preserve_acknowledged_state_previous_generation_and_progress()
