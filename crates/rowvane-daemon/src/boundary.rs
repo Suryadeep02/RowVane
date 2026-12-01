@@ -8,6 +8,8 @@ use subtle::ConstantTimeEq;
 pub(crate) struct Policy {
     authority: String,
     origin: String,
+    default_port_host: Option<String>,
+    default_port_origin: Option<String>,
     bearer: [u8; 64],
 }
 
@@ -15,7 +17,13 @@ impl Policy {
     pub(crate) fn new(address: SocketAddr, bearer: [u8; 64]) -> Self {
         let authority = address.to_string();
         let origin = format!("http://{authority}");
+        let default_port_host = authority.strip_suffix(":80").map(str::to_owned);
+        let default_port_origin = default_port_host
+            .as_ref()
+            .map(|host| format!("http://{host}"));
         Self {
+            default_port_host,
+            default_port_origin,
             authority,
             origin,
             bearer,
@@ -27,13 +35,27 @@ impl Policy {
         let uri = request.uri();
         let mut host = headers.get_all(HOST).iter();
         let mut origin = headers.get_all(ORIGIN).iter();
+        let host_allowed = host.next().is_some_and(|value| {
+            let bytes = value.as_bytes();
+            bytes == self.authority.as_bytes()
+                || self
+                    .default_port_host
+                    .as_ref()
+                    .is_some_and(|host| bytes == host.as_bytes())
+        });
+        let origin_allowed = origin.next().is_none_or(|value| {
+            let bytes = value.as_bytes();
+            bytes == self.origin.as_bytes()
+                || self
+                    .default_port_origin
+                    .as_ref()
+                    .is_some_and(|origin| bytes == origin.as_bytes())
+        });
         if uri.scheme().is_some()
             || uri.authority().is_some()
-            || host.next().map(|value| value.as_bytes()) != Some(self.authority.as_bytes())
+            || !host_allowed
             || host.next().is_some()
-            || origin
-                .next()
-                .is_some_and(|value| value.as_bytes() != self.origin.as_bytes())
+            || !origin_allowed
             || origin.next().is_some()
         {
             return Err(StatusCode::FORBIDDEN);
@@ -165,6 +187,20 @@ mod tests {
                 .body(())
                 .unwrap();
             assert_eq!(policy.allows(&req), expected);
+        }
+    }
+    #[test]
+    fn canonical_browser_authority_and_origin_work_on_default_http_port() {
+        for (address, host) in [("127.0.0.1:80", "127.0.0.1"), ("[::1]:80", "[::1]")] {
+            let policy = Policy::new(address.parse().unwrap(), [b'a'; 64]);
+            let request = Request::builder()
+                .uri("/api/v1/status")
+                .header(HOST, host)
+                .header(ORIGIN, format!("http://{host}"))
+                .header(AUTHORIZATION, format!("Bearer {}", "a".repeat(64)))
+                .body(())
+                .unwrap();
+            assert_eq!(policy.allows(&request), Ok(()));
         }
     }
 }

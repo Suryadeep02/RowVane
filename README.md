@@ -10,7 +10,7 @@ Rust 1.100.0 is pinned. In this checkout the toolchain lives in ignored `.tools/
 scripts/check
 ```
 
-This runs the workspace tests, formatting check and Clippy with warnings denied. The core library now maintains predicates, projections, exact SUM/COUNT and indexed inner joins through atomic keyed batches. It also has a single durable coordinator with strict recovery and retry metadata. It does not yet provide a query daemon or console. Durability evidence is limited to the documented persistence model and macOS process-crash tests; Linux and power-loss validation remain pending.
+This runs the workspace tests, formatting check and Clippy with warnings denied. The core library maintains predicates, projections, exact SUM/COUNT and indexed inner joins through atomic keyed batches. A single durable coordinator owns recovery and retry metadata. The loopback daemon exposes authenticated commands, complete bounded results and observational events. Durability evidence covers the documented persistence model and macOS process-crash tests. Linux and power-loss validation are pending. See the [local API guide](docs/api-v1.md) for startup and request examples.
 
 The test suite requires the independent Python oracle; missing setup fails explicitly. Create an isolated environment with Python 3.12 and install the pinned test dependency once:
 

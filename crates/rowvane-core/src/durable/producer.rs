@@ -1,6 +1,9 @@
 use super::{memory, state::EngineCandidate, *};
 use crate::{Error, Result, database::Batch};
 use std::sync::Arc;
+
+pub const MAX_PRODUCERS: usize = 64;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProducerStatus {
     pub published_commit: u64,
@@ -30,6 +33,10 @@ impl Producer {
     }
 }
 impl DurableState {
+    pub(crate) fn producer_count(&self) -> usize {
+        self.producers.len()
+    }
+
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         let p = self
             .producers
@@ -67,10 +74,10 @@ impl DurableState {
                 "producer has a different immutable registration definition",
             ));
         }
-        if !recovery && self.producers.len() >= 64 {
+        if !recovery && self.producer_count() >= MAX_PRODUCERS {
             return Err(Error::new(
                 "PRODUCER_LIMIT",
-                "all 64 producer slots are allocated",
+                "all producer slots are allocated",
             ));
         }
         let commit = self

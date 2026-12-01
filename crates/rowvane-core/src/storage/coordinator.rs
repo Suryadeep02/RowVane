@@ -276,6 +276,9 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn catalog_operations(&self) -> impl ExactSizeIterator<Item = &Transition> {
         self.state.catalog_operations()
     }
+    pub fn producer_count(&self) -> usize {
+        self.state.producer_count()
+    }
     pub fn options(&self) -> &StoreOptions {
         &self.options
     }

@@ -1,8 +1,7 @@
-use crate::{Server, session};
+use crate::{Server, api::CHECKPOINT_UNKNOWN, session};
 use rowvane_core::{
     canonical,
     durable::{DecimalU64, Id},
-    limits::Limits,
     storage::{
         BackupLimits, BackupReport, CheckpointOutcome, ColdSource, EngineStore, StoreOptions,
         restore_backup, verify_backup,
@@ -25,7 +24,8 @@ const USAGE: &str =
 rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT
 rowvane-daemon serve --config PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
-rowvane-daemon verify-backup --package PATH";
+rowvane-daemon verify-backup --package PATH
+Stopped commands also accept --config PATH. Restore always requires an explicit --data-dir.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -51,9 +51,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     let allowed: &[&str] = match command {
         "serve" => &["--data-dir", "--runtime-dir", "--bind", "--config"],
-        "backup" | "restore" => &["--data-dir", "--package"],
-        "verify-backup" => &["--package"],
-        "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => &["--data-dir"],
+        "backup" | "restore" => &["--data-dir", "--package", "--config"],
+        "verify-backup" => &["--package", "--config"],
+        "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
+            &["--data-dir", "--config"]
+        }
         _ => return Err("unknown command. See --help".into()),
     };
     let mut flags = BTreeMap::new();
@@ -73,14 +75,32 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
-    let options = StoreOptions::default();
+    if command == "serve" && flags.contains_key("--config") && flags.len() != 1 {
+        return Err("use --config alone or supply explicit server options".into());
+    }
+    let config = flags
+        .get("--config")
+        .map(|path| ServeConfig::read(Path::new(path)))
+        .transpose()?;
+    let data_dir = || {
+        flags
+            .get("--data-dir")
+            .map(Path::new)
+            .or_else(|| config.as_ref().map(|config| config.data_dir.as_path()))
+            .ok_or("missing --data-dir")
+    };
+    let options = config
+        .as_ref()
+        .map(|config| config.limits.store_options())
+        .unwrap_or_default();
+    let backup_limits = BackupLimits {
+        max_staged_bytes: options.limits.max_staged_bytes,
+        ..BackupLimits::default()
+    };
     match command {
         "serve" => {
-            let config = if let Some(path) = flags.get("--config") {
-                if flags.len() != 1 {
-                    return Err("use --config alone or supply explicit server options".into());
-                }
-                ServeConfig::read(Path::new(path))?
+            let config = if let Some(config) = config {
+                config
             } else {
                 ServeConfig {
                     data_dir: get("--data-dir")?.into(),
@@ -99,11 +119,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
         "init" => {
             let id = Id::new(&session::random_id()?)?;
-            let store = EngineStore::initialize(get("--data-dir")?, id, options)?;
+            let store = EngineStore::initialize(data_dir()?, id, options)?;
             output(json!({"instance_id":store.instance_id(),"published_commit":"0"}))?;
         }
         "status" | "inspect-log" | "export-diagnostics" => {
-            let source = ColdSource::open(get("--data-dir")?, Limits::default())?;
+            let source = ColdSource::open(data_dir()?, options.limits)?;
             let info = source.report();
             output(json!({
                 "instance_id":info.instance_id,
@@ -117,35 +137,38 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             }))?;
         }
         "checkpoint" => {
-            let mut store = EngineStore::open(get("--data-dir")?, options)?;
+            let mut store = EngineStore::open(data_dir()?, options)?;
             match store.checkpoint() {
                 CheckpointOutcome::Completed(report) => output(json!({
                     "instance_id":store.instance_id(),"cut":report.cut.to_string(),
                     "bytes":report.bytes.to_string(),"generation":report.generation.to_string(),
                     "already_current":report.already_current,
                 }))?,
-                CheckpointOutcome::Rejected(error) | CheckpointOutcome::Unknown(error) => {
-                    return Err(error.into());
+                CheckpointOutcome::Rejected(error) => return Err(error.into()),
+                CheckpointOutcome::Unknown(_) => {
+                    return Err(
+                        rowvane_core::Error::new("OUTCOME_UNKNOWN", CHECKPOINT_UNKNOWN).into(),
+                    );
                 }
             };
         }
         "backup" => {
-            let source = ColdSource::open(get("--data-dir")?, Limits::default())?;
+            let source = ColdSource::open(data_dir()?, options.limits)?;
             output(backup_json(
-                source.backup_to(get("--package")?, BackupLimits::default())?,
+                source.backup_to(get("--package")?, backup_limits)?,
             ))?;
         }
         "verify-backup" => output(backup_json(verify_backup(
             get("--package")?,
-            Limits::default(),
-            BackupLimits::default(),
+            options.limits,
+            backup_limits,
         )?))?,
         "restore" => {
             let report = restore_backup(
                 get("--package")?,
                 get("--data-dir")?,
                 options,
-                BackupLimits::default(),
+                backup_limits,
             )?;
             output(json!({
                 "backup":backup_json(report.backup),
@@ -204,27 +227,33 @@ impl ServeConfig {
     }
 }
 
+impl ApiLimits {
+    fn store_options(&self) -> StoreOptions {
+        let mut options = StoreOptions::default();
+        if let Some(n) = self.max_batch_ops {
+            options.limits.max_batch_ops = n;
+        }
+        if let Some(n) = self.max_state_bytes {
+            options.limits.max_state_bytes = n.get();
+        }
+        if let Some(n) = self.max_staged_bytes {
+            options.limits.max_staged_bytes = n.get();
+        }
+        if let Some(n) = self.checkpoint_wal_bytes {
+            options.checkpoint_wal_bytes = n.get();
+        }
+        if let Some(n) = self.checkpoint_commits {
+            options.checkpoint_commits = n.get();
+        }
+        options
+    }
+}
+
 async fn serve(config: ServeConfig) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut options = StoreOptions::default();
-    let limits = config.limits;
-    if let Some(n) = limits.max_batch_ops {
-        options.limits.max_batch_ops = n;
-    }
-    if let Some(n) = limits.max_state_bytes {
-        options.limits.max_state_bytes = n.get();
-    }
-    if let Some(n) = limits.max_staged_bytes {
-        options.limits.max_staged_bytes = n.get();
-    }
-    if let Some(n) = limits.checkpoint_wal_bytes {
-        options.checkpoint_wal_bytes = n.get();
-    }
-    if let Some(n) = limits.checkpoint_commits {
-        options.checkpoint_commits = n.get();
-    }
+    let options = config.limits.store_options();
     let server =
         Server::bind_options(config.bind, &config.data_dir, &config.runtime_dir, options).await?;
     output(json!({"listening":server.local_addr().to_string(),"api_major":1}))?;

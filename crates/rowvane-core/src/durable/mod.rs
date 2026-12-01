@@ -15,7 +15,7 @@ mod wire;
 pub use codec::{decode_transition, encode_transition, request_bytes, request_sha256};
 pub(crate) use codec::{decode_transition_limited, encode_transition_limited};
 pub use payload::*;
-pub use producer::ProducerStatus;
+pub use producer::{MAX_PRODUCERS, ProducerStatus};
 pub use snapshot::{ProducerSnapshot, SnapshotTable, StateSnapshot};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use wire::{DecimalU64, Id};

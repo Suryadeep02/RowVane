@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::DirBuilderExt,
@@ -135,12 +136,78 @@ async fn binary_serves_from_strict_config_with_private_runtime() {
     assert_eq!(session["address"], address);
     let bearer = session["bearer_token"].as_str().unwrap();
     tokio::time::timeout(Duration::from_secs(5),async {
-        let mut conn=tokio::net::TcpStream::connect(address).await.unwrap();
-        conn.write_all(format!("GET /api/v1/ready HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {bearer}\r\n\r\n").as_bytes()).await.unwrap();
-        let mut response=String::new();
-        conn.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "));
-        let (_,body)=response.split_once("\r\n\r\n").unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap()["ready"],true);
+        loop {
+            let mut conn=tokio::net::TcpStream::connect(address).await.unwrap();
+            conn.write_all(format!("GET /api/v1/ready HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {bearer}\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response=String::new();
+            conn.read_to_string(&mut response).await.unwrap();
+            let (head,body)=response.split_once("\r\n\r\n").unwrap();
+            let body: Value = serde_json::from_str(body).unwrap();
+            if head.starts_with("HTTP/1.1 200 ") {
+                assert_eq!(body["ready"], true);
+                break;
+            }
+            assert!(head.starts_with("HTTP/1.1 503 "));
+            assert_eq!(body["error"]["code"], "NOT_READY");
+            assert_eq!(body["error"]["retryable"], true);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }).await.unwrap();
+}
+
+#[test]
+fn stopped_operator_commands_use_the_same_recovery_preset_as_serve() {
+    let root = Root::new();
+    success(run(&root.0, &["init", "--data-dir", "source"]));
+    fs::write(root.0.join("tiny.json"),br#"{"bind":"127.0.0.1:0","data_dir":"source","runtime_dir":"runtime","limits":{"max_staged_bytes":"100"}}"#).unwrap();
+    let refused = run(&root.0, &["inspect-log", "--config", "tiny.json"]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("RECOVERY_RESOURCE_INCOMPATIBLE"),
+        "{stderr}"
+    );
+    fs::write(root.0.join("adequate.json"),br#"{"bind":"127.0.0.1:0","data_dir":"source","runtime_dir":"runtime","limits":{"max_staged_bytes":"67108864"}}"#).unwrap();
+    assert_eq!(
+        success(run(&root.0, &["inspect-log", "--config", "adequate.json"]))["published_commit"],
+        "0"
+    );
+    success(run(
+        &root.0,
+        &["backup", "--config", "adequate.json", "--package", "bundle"],
+    ));
+    success(run(
+        &root.0,
+        &[
+            "verify-backup",
+            "--config",
+            "adequate.json",
+            "--package",
+            "bundle",
+        ],
+    ));
+    let missing_destination = run(
+        &root.0,
+        &[
+            "restore",
+            "--config",
+            "adequate.json",
+            "--package",
+            "bundle",
+        ],
+    );
+    assert!(!missing_destination.status.success());
+    assert!(String::from_utf8_lossy(&missing_destination.stderr).contains("missing --data-dir"));
+    success(run(
+        &root.0,
+        &[
+            "restore",
+            "--config",
+            "adequate.json",
+            "--data-dir",
+            "restored",
+            "--package",
+            "bundle",
+        ],
+    ));
 }

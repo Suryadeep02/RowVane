@@ -61,6 +61,21 @@ async fn exchange(address: SocketAddr, request: &str) -> (u16, Value) {
     (status, serde_json::from_str(body).unwrap())
 }
 
+async fn wait_open(address: SocketAddr, auth: &str) {
+    timeout(std::time::Duration::from_secs(5), async {
+        let get = format!("GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+        loop {
+            match exchange(address, &get).await.0 {
+                200 => break,
+                503 => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                status => panic!("unexpected startup status {status}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn native_loopback_authenticates_before_routing_and_reports_current_run() {
     let roots = Roots::new();
@@ -97,6 +112,7 @@ async fn native_loopback_authenticates_before_routing_and_reports_current_run() 
             );
         }
         let auth = format!("Authorization: Bearer {bearer}\r\n");
+        wait_open(address, &auth).await;
         let (status, observed) = exchange(address, &get("/api/v1/status", &auth)).await;
         assert_eq!(status, 200);
         assert_eq!(observed["run_id"], run_id);
@@ -161,6 +177,7 @@ async fn durable_api_rejects_invalid_inputs_and_retains_one_receipt() {
     let server = tokio::spawn(server.run(async move {
         let _ = shutdown.await;
     }));
+    wait_open(address, &auth).await;
     let post = |path, body: &str, credential| {
         format!(
             "POST /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{credential}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -258,6 +275,7 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
     let server = tokio::spawn(server.run(async move {
         let _ = shutdown.await;
     }));
+    wait_open(address, &auth).await;
     let get = |path: &str| format!("GET /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
     let post = |path, body: Value| {
         let body = body.to_string();

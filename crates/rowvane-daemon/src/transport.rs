@@ -1,10 +1,9 @@
 use crate::{
-    api::{self, Envelope, Reply, Route},
+    api::{self, EngineTask, Envelope, Reply, Route, Startup},
     boundary::{self, Policy},
-    events::Events,
     session::{self, Session},
 };
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Body, Bytes, Incoming},
@@ -29,7 +28,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -52,7 +51,7 @@ struct App {
     ids: AtomicU64,
     bodies: Arc<Semaphore>,
     large_replies: Arc<Semaphore>,
-    events: Arc<Events>,
+    startup: watch::Receiver<Startup>,
     streams: Arc<Semaphore>,
 }
 
@@ -67,17 +66,28 @@ impl Server {
         runtime: &Path,
         options: StoreOptions,
     ) -> io::Result<Self> {
+        let data_path = data.to_owned();
+        Self::bind_with(address, data, runtime, move || {
+            EngineStore::open(data_path, options)
+        })
+        .await
+    }
+
+    async fn bind_with(
+        address: SocketAddr,
+        data: &Path,
+        runtime: &Path,
+        open: impl FnOnce() -> rowvane_core::Result<EngineStore> + Send + 'static,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(boundary::loopback(address)?).await?;
         let address = listener.local_addr()?;
-        let store = EngineStore::open(data, options).map_err(io::Error::other)?;
         let session = session::start(runtime, data, address)?;
         let policy = Policy::new(address, session.bearer);
-        let events = Arc::new(Events::new(
-            store.published_commit(),
-            session.run_id.clone(),
-            store.instance_id().clone(),
-        ));
-        let (engine, owner) = api::start(store, Arc::clone(&events))?;
+        let EngineTask {
+            commands: engine,
+            startup,
+            thread: owner,
+        } = api::start(open, session.run_id.clone())?;
         let app = Arc::new(App {
             _session: session,
             policy,
@@ -85,7 +95,7 @@ impl Server {
             ids: AtomicU64::new(0),
             bodies: Arc::new(Semaphore::new(16 * BODY_LIMIT)),
             large_replies: Arc::new(Semaphore::new(4)),
-            events,
+            startup,
             streams: Arc::new(Semaphore::new(16)),
         });
         Ok(Self {
@@ -109,9 +119,12 @@ impl Server {
         } = self;
         let mut tasks = JoinSet::new();
         let mut shutdown = std::pin::pin!(shutdown);
+        let opening_error = std::pin::pin!(opening_failure(app.startup.clone()));
+        let mut opening_error = opening_error;
         let result = loop {
             tokio::select! {
                 _ = &mut shutdown => break Ok(()),
+                error = &mut opening_error => break Err(error),
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 next = listener.accept(), if tasks.len() < 64 => {
                     let (stream, peer) = match next { Ok(next) => next, Err(error) => break Err(error) };
@@ -184,6 +197,12 @@ impl App {
                 ))
             }
             Ok(())
+                if !boundary::is_health(&request)
+                    && !matches!(&*self.startup.borrow(), Startup::Open(_)) =>
+            {
+                Err(unavailable())
+            }
+            Ok(())
                 if request.method() == Method::GET && request.uri().path() == "/api/v1/events" =>
             {
                 match self.subscribe(&request, id) {
@@ -226,8 +245,11 @@ impl App {
         let permit = Arc::clone(&self.streams)
             .try_acquire_owned()
             .map_err(|_| overloaded())?;
-        let body = self
-            .events
+        let startup = self.startup.borrow();
+        let Startup::Open(events) = &*startup else {
+            return Err(unavailable());
+        };
+        let body = events
             .subscribe(request.uri().query().unwrap_or(""), permit)
             .ok_or_else(|| {
                 Reply::error(
@@ -288,11 +310,7 @@ impl App {
             reply_budget,
             reply,
         };
-        match self.engine.try_send(envelope) {
-            Ok(()) => response.await.map_err(|_| unavailable()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(overloaded()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(unavailable()),
-        }
+        send_command(&self.engine, envelope, response).await
     }
 
     async fn collect(
@@ -326,11 +344,7 @@ impl App {
         let mut permit = Arc::clone(&self.bodies)
             .try_acquire_many_owned(capacity)
             .map_err(|_| overloaded())?;
-        let collection = timeout(
-            BODY_TIME,
-            Limited::new(request.into_body(), capacity as usize).collect(),
-        )
-        .await;
+        let collection = timeout(BODY_TIME, assemble(request.into_body(), capacity as usize)).await;
         let bytes = match collection {
             Err(_) => {
                 return Err(Reply::error(
@@ -340,19 +354,76 @@ impl App {
                     true,
                 ));
             }
-            Ok(Err(e)) if e.is::<LengthLimitError>() => return Err(body_limit()),
-            Ok(Err(_)) => {
-                return Err(Reply::error(
-                    StatusCode::BAD_REQUEST,
-                    "INVALID_BODY",
-                    "request body could not be read",
-                    false,
-                ));
-            }
-            Ok(Ok(body)) => body.to_bytes(),
+            Ok(result) => result?,
         };
-        let budget = permit.split(bytes.len());
-        Ok((bytes, budget))
+        let budget = permit.split(bytes.capacity());
+        Ok((Bytes::from(bytes), budget))
+    }
+}
+
+async fn assemble<B>(mut body: B, limit: usize) -> Result<Vec<u8>, Reply>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    let mut bytes = Vec::<u8>::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| invalid_body())?;
+        if let Ok(data) = frame.into_data() {
+            let needed = bytes
+                .len()
+                .checked_add(data.len())
+                .filter(|n| *n <= limit)
+                .ok_or_else(body_limit)?;
+            if needed > bytes.capacity() {
+                let capacity = bytes.capacity().saturating_mul(2).max(needed).min(limit);
+                bytes
+                    .try_reserve_exact(capacity - bytes.len())
+                    .map_err(|_| overloaded())?;
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes)
+}
+
+fn invalid_body() -> Reply {
+    Reply::error(
+        StatusCode::BAD_REQUEST,
+        "INVALID_BODY",
+        "request body could not be read",
+        false,
+    )
+}
+
+async fn opening_failure(mut startup: watch::Receiver<Startup>) -> io::Error {
+    let failure = match startup
+        .wait_for(|s| !matches!(s, Startup::Recovering))
+        .await
+    {
+        Ok(state) => match &*state {
+            Startup::Failed(error) => Some(io::Error::other(error.clone())),
+            _ => None,
+        },
+        Err(_) => Some(io::Error::other(
+            "engine startup ended before recovery completed",
+        )),
+    };
+    match failure {
+        Some(error) => error,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_command(
+    engine: &mpsc::Sender<Envelope>,
+    envelope: Envelope,
+    response: oneshot::Receiver<(Reply, Option<OwnedSemaphorePermit>)>,
+) -> Result<(Reply, Option<OwnedSemaphorePermit>), Reply> {
+    let unanswered = envelope.route.unanswered().unwrap_or(unavailable);
+    match engine.try_send(envelope) {
+        Ok(()) => response.await.map_err(|_| unanswered()),
+        Err(mpsc::error::TrySendError::Full(_)) => Err(overloaded()),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(unavailable()),
     }
 }
 
@@ -409,4 +480,194 @@ fn not_found() -> Reply {
         "no such API route",
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unanswered_admitted_write_is_unknown_but_refused_send_is_definitive() {
+        let (send, mut commands) = mpsc::channel(1);
+        let (reply, response) = oneshot::channel();
+        let envelope = Envelope {
+            route: Route::Submit,
+            id: 1,
+            body: Bytes::new(),
+            body_budget: None,
+            reply_budget: None,
+            reply,
+        };
+        let (result, ()) = tokio::join!(send_command(&send, envelope, response), async {
+            drop(commands.recv().await.unwrap());
+        });
+        let Err(error) = result else {
+            panic!("lost reply")
+        };
+        let body = serde_json::from_slice::<serde_json::Value>(&error.into_parts(1).1).unwrap();
+        assert_eq!(body["error"]["code"], "OUTCOME_UNKNOWN");
+        drop(commands);
+        let (reply, response) = oneshot::channel();
+        let envelope = Envelope {
+            route: Route::Submit,
+            id: 2,
+            body: Bytes::new(),
+            body_budget: None,
+            reply_budget: None,
+            reply,
+        };
+        let Err(error) = send_command(&send, envelope, response).await else {
+            panic!("closed channel")
+        };
+        let body = serde_json::from_slice::<serde_json::Value>(&error.into_parts(2).1).unwrap();
+        assert_eq!(body["error"]["code"], "NOT_READY");
+    }
+
+    #[tokio::test]
+    async fn opening_engine_does_not_block_health_and_ready_is_explicitly_retryable() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct Root(std::path::PathBuf);
+        impl Drop for Root {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Root(std::env::temp_dir().join(session::random_id().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        let data = root.0.join("data");
+        let runtime = root.0.join("runtime");
+        fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        let id = rowvane_core::durable::Id::new("24460d1e-a893-4c7d-ad9d-f8ef93bf9a74").unwrap();
+        drop(EngineStore::initialize(&data, id, StoreOptions::default()).unwrap());
+        let (release, pause) = std::sync::mpsc::channel();
+        let path = data.clone();
+        let server =
+            Server::bind_with("127.0.0.1:0".parse().unwrap(), &data, &runtime, move || {
+                pause.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+                    rowvane_core::Error::new(
+                        "TEST_WAIT",
+                        "listener did not become available during opening",
+                    )
+                })?;
+                EngineStore::open(path, StoreOptions::default())
+            })
+            .await
+            .unwrap();
+        let address = server.local_addr();
+        let capability: serde_json::Value =
+            serde_json::from_slice(&fs::read(runtime.join("session.json")).unwrap()).unwrap();
+        let auth = format!(
+            "Authorization: Bearer {}\r\n",
+            capability["bearer_token"].as_str().unwrap()
+        );
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(server.run(async move {
+            let _ = shutdown.await;
+        }));
+        let exchange = |path: &'static str, auth: String| async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).await.unwrap();
+            text
+        };
+        let health = timeout(
+            Duration::from_secs(1),
+            exchange("/api/v1/health", String::new()),
+        )
+        .await
+        .unwrap();
+        assert!(health.starts_with("HTTP/1.1 200 "), "{health}");
+        let ready = timeout(
+            Duration::from_secs(1),
+            exchange("/api/v1/ready", auth.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(ready.starts_with("HTTP/1.1 503 "), "{ready}");
+        let (_, json) = ready.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["error"]["retryable"],
+            true
+        );
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if exchange("/api/v1/ready", auth.clone())
+                    .await
+                    .starts_with("HTTP/1.1 200 ")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+    #[tokio::test]
+    async fn fragmented_body_releases_each_frame_before_polling_next() {
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll};
+        struct Byte(Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Byte {
+            fn as_ref(&self) -> &[u8] {
+                b"x"
+            }
+        }
+        impl Drop for Byte {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        struct Frames {
+            left: usize,
+            live: Arc<AtomicUsize>,
+            peak: usize,
+        }
+        impl Body for Frames {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+                if self.left == 0 {
+                    return Poll::Ready(None);
+                }
+                self.left -= 1;
+                let live = self.live.fetch_add(1, Ordering::Relaxed) + 1;
+                self.peak = self.peak.max(live);
+                Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_owner(Byte(
+                    Arc::clone(&self.live),
+                ))))))
+            }
+        }
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut body = Frames {
+            left: 128,
+            live: Arc::clone(&live),
+            peak: 0,
+        };
+        let Ok(bytes) = assemble(&mut body, 128).await else {
+            panic!("valid body")
+        };
+        assert_eq!(bytes, b"x".repeat(128));
+        assert_eq!(body.peak, 1);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+        assert!(
+            assemble(Full::new(Bytes::from_static(b"oversize")), 7)
+                .await
+                .is_err()
+        );
+    }
 }

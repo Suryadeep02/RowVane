@@ -37,11 +37,46 @@ fn permission(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
+#[cfg(target_os = "macos")]
+fn require_no_extended_acl(file: &File) -> io::Result<()> {
+    use std::{ffi::c_void, os::fd::AsRawFd};
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> libc::c_int;
+    }
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+
+    // SAFETY: the descriptor is borrowed from a live File and the type is Darwin's extended ACL.
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        // A live descriptor with no ACL reports ENOENT on Darwin.
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: acl_get_fd_np returned the working ACL allocation. It is freed once.
+    unsafe { acl_free(acl) };
+    Err(permission("runtime paths must have no extended ACL"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn require_no_extended_acl(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Result<Session> {
     let meta = fs::symlink_metadata(runtime)?;
     if !meta.is_dir() || !private(&meta, 0o700) {
         return Err(permission("runtime must be an owner-only directory (0700)"));
     }
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(runtime)?;
+    require_no_extended_acl(&directory)?;
     let runtime = runtime.canonicalize()?;
     let data = data.canonicalize()?;
     if runtime.starts_with(&data) || data.starts_with(&runtime) {
@@ -62,6 +97,7 @@ pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Res
     if !meta.is_file() || !private(&meta, 0o600) || meta.nlink() != 1 {
         return Err(permission("runtime lock must be a private regular file"));
     }
+    require_no_extended_acl(&lock)?;
     lock.try_lock().map_err(|err| match err {
         std::fs::TryLockError::WouldBlock => io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -72,7 +108,13 @@ pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Res
 
     let path = runtime.join("session.json");
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && private(&meta, 0o600) && meta.nlink() == 1 => {}
+        Ok(meta) if meta.is_file() && private(&meta, 0o600) && meta.nlink() == 1 => {
+            let credential = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            require_no_extended_acl(&credential)?;
+        }
         Ok(_) => return Err(permission("session file must be a private regular file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -93,6 +135,10 @@ pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Res
         .mode(0o600)
         .open(&temp)?;
     let install = (|| {
+        if !private(&file.metadata()?, 0o600) {
+            return Err(permission("cannot make session file owner-only"));
+        }
+        require_no_extended_acl(&file)?;
         serde_json::to_writer(
             &mut file,
             &serde_json::json!({
@@ -197,5 +243,24 @@ mod tests {
         symlink(&evidence, runtime.join("session.json")).unwrap();
         assert!(start(&runtime, &data, addr).is_err());
         assert_eq!(fs::read(&evidence).unwrap(), b"retain");
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extended_acl_refuses_session_before_credential_publication() {
+        let roots = Roots::new();
+        let data = roots.dir("data", 0o700);
+        let runtime = roots.dir("runtime", 0o700);
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow list,search"])
+            .arg(&runtime)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(start(&runtime, &data, "127.0.0.1:8011".parse().unwrap()).is_err());
+        assert!(!runtime.join("session.json").exists());
     }
 }
