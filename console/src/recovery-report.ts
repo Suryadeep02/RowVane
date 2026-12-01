@@ -1,5 +1,5 @@
 import type { Receipt } from "./write-resolution.ts";
-import { REVENUE_FIXTURE_SHA256, revenueSample } from "./sample.ts";
+import { REVENUE_FIXTURE_SHA256, REVENUE_S1_BAG_KEY, revenueSample } from "./sample.ts";
 
 type RevenueRow = {
   values: [
@@ -46,12 +46,6 @@ export const RECOVERY_REPORT_BYTES = 32_768;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const I128 = (1n << 127n) - 1n;
-const EXPECTED_S1 = [
-  ["Business", "20000", "2", "1"],
-  ["Retail", "21500", "3", "3"],
-].map(([segment, ...values]) => JSON.stringify([
-  [["text", segment], ...values.map((value) => ["int128", value])], "1",
-])).sort();
 
 function require(condition: unknown): asserts condition {
   if (!condition) throw new Error("The file does not match the supported recovery report.");
@@ -130,8 +124,7 @@ export function parseRecoveryReport(text: string): RecoveryReport | RecoveryFail
     comparison.kind === "canonical_fixture" && comparison.outcome === "matched" && comparison.commit === cut &&
     comparison.view_id === revenueSample.view.view_id && comparison.generation === "1"
   );
-  const expected = JSON.stringify(EXPECTED_S1);
-  require(JSON.stringify(canonicalRows(comparison.expected_rows)) === expected &&
-          JSON.stringify(canonicalRows(comparison.observed_rows)) === expected);
+  require(JSON.stringify(canonicalRows(comparison.expected_rows)) === REVENUE_S1_BAG_KEY &&
+          JSON.stringify(canonicalRows(comparison.observed_rows)) === REVENUE_S1_BAG_KEY);
   return report as RecoveryReport;
 }

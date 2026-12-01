@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, LocalClient } from "./client.ts";
@@ -7,6 +7,7 @@ import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { TraceTimeline } from "./trace-timeline.tsx";
 import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
+import { EvidencePanel } from "./evidence-panel.tsx";
 import "./style.css";
 
 const pages = ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"] as const;
@@ -129,8 +130,15 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
   const [inspection, setInspection] = useState<Inspection>({ status, selected: "" });
   const [busy, setBusy] = useState(false);
   const [refreshError, setRefreshError] = useState<string>();
+  const [observed, setObserved] = useState<Cut>();
+  const [traceUncertain, setTraceUncertain] = useState(false);
   const active = useRef<AbortController | null>(null);
   const content = useRef<HTMLElement | null>(null);
+  const observeCommit = useCallback((candidate: Cut) => {
+    setObserved((old) => old?.run_id === candidate.run_id &&
+      BigInt(old.published_commit) >= BigInt(candidate.published_commit) ? old : candidate);
+  }, []);
+  const markTraceUncertain = useCallback(() => setTraceUncertain(true), []);
 
   async function refresh(viewId?: string) {
     const controller = new AbortController();
@@ -138,6 +146,7 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
     active.current = controller;
     setBusy(true);
     setRefreshError(undefined);
+    setTraceUncertain(false);
     if (viewId !== undefined) {
       setInspection((old) => ({
         ...old,
@@ -186,6 +195,8 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
     BigInt(candidate.published_commit) > BigInt(latest.published_commit)
       ? candidate : latest, status);
   const visibleCommit = snapshot?.published_commit ?? catalog?.published_commit ?? inspection.status.published_commit;
+  const evidenceLatest = observed?.instance_id === cut.instance_id && observed.run_id === cut.run_id &&
+    BigInt(observed.published_commit) > BigInt(cut.published_commit) ? observed : cut;
   const views = catalog?.operations.filter((entry) => entry.operation === "register_view") ?? [];
   const selected = views.find((entry) => entry.catalog_id === inspection.selected);
   const lifecycle = inspection.status.lifecycle.replaceAll("_", " ");
@@ -206,7 +217,10 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
       <div className="layout">
         <nav aria-label="Workspace">
           {pages.map((item) => (
-            <button key={item} type="button" aria-current={page === item ? "page" : undefined} onClick={() => setPage(item)}>
+            <button key={item} type="button" aria-current={page === item ? "page" : undefined} onClick={() => {
+              setPage(item);
+              if (item === "Evidence" && page !== "Evidence") void refresh();
+            }}>
               {item}
             </button>
           ))}
@@ -275,7 +289,8 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
           </div>
 
           <div hidden={page !== "Trace"}>
-            <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status} />
+            <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status}
+              onCommit={observeCommit} onUncertain={markTraceUncertain} />
             <RecordedInspector />
           </div>
 
@@ -283,12 +298,9 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
             <RecoveryLab status={inspection.status} />
           </div>
 
-          {page === "Evidence" && (
-            <section className="panel">
-              <h2>Independent comparison</h2>
-              <p>{snapshot ? `No oracle result is available for commit ${snapshot.published_commit}.` : "Select a materialized view to see its published cut."}</p>
-            </section>
-          )}
+          <div hidden={page !== "Evidence"}>
+            <EvidencePanel snapshot={snapshot} latest={evidenceLatest} connected={!busy && !refreshError && !traceUncertain} />
+          </div>
         </main>
       </div>
     </div>

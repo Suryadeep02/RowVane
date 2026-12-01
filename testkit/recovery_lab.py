@@ -20,6 +20,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 DAEMON = ROOT / "target/debug/rowvane-daemon"
 FIXTURE = ROOT / "fixtures/revenue.json"
+CONSOLE = ROOT / "console/dist"
 PRODUCER = "260e7ee4-bd42-4a8f-bd95-60690adda150"
 
 
@@ -221,14 +222,19 @@ def wait_ready(daemon, instance, timeout=6):
 
 
 class Daemon:
-    def __init__(self, lab, instance, port=0):
+    def __init__(self, lab, instance, port=0, console=None):
         self.lab = lab
         self.instance = instance
         lab.verify(instance)
-        self.child = subprocess.Popen([
+        command = [
             DAEMON, "serve", "--data-dir", "data", "--runtime-dir", "runtime",
             "--bind", f"127.0.0.1:{port}",
-        ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **lab.child_scope())
+        ]
+        if console is not None:
+            command.extend(["--console-dir", console])
+        self.child = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **lab.child_scope(),
+        )
         self.port = 0
         self.run_id = ""
         self.capability = ""
@@ -344,7 +350,7 @@ def expected_revenue():
     ]
 
 
-def run(lab):
+def run(lab, keep_open=False):
     executable_hash = sha256(DAEMON)
     fixture_bytes = FIXTURE.read_bytes()
     fixture = json.loads(fixture_bytes)
@@ -388,7 +394,7 @@ def run(lab):
     lab.verify(instance)
     require(sha256(DAEMON) == executable_hash, "LAB_EXECUTABLE_CHANGED")
     lab.phase = "reopen_readiness"
-    with Daemon(lab, instance, port) as after:
+    with Daemon(lab, instance, port, CONSOLE if keep_open else None) as after:
         lab.phase = "verify_recovered_cut"
         status = after.request("status")
         diagnostics = after.request("diagnostics/export", {})
@@ -424,30 +430,37 @@ def run(lab):
                            "view_id": recovered["view_id"], "generation": recovered["generation"],
                            "expected_rows": expected, "observed_rows": recovered["rows"]},
         }
-    lab.phase = "record_report"
-    save_report(lab, report, (before.capability, after.capability))
-    return report
+        lab.phase = "record_report"
+        save_report(lab, report, (before.capability, after.capability))
+        print(json.dumps({"report": "recovery.json", "mode": report["mode"],
+                          "recovered_commit": report["after"]["recovered_commit"]}), flush=True)
+        if keep_open:
+            sys.stdin.readline()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", required=True, type=Path, help="A new directory under an existing parent")
+    parser.add_argument("--keep-open", action="store_true",
+                        help="Serve the built local console on the recovered run until Enter or EOF")
     args = parser.parse_args()
     try:
         require(DAEMON.is_file() and os.access(DAEMON, os.X_OK), "LAB_BUILD_DAEMON_FIRST")
+        require(not args.keep_open or (CONSOLE / "index.html").is_file(), "LAB_BUILD_CONSOLE_FIRST")
         with Lab.create(args.workspace) as lab:
             try:
-                report = run(lab)
+                run(lab, args.keep_open)
             except LAB_ERRORS as error:
                 try:
                     save_failure(lab, error)
                 except LAB_ERRORS:
                     pass
                 raise
+    except KeyboardInterrupt:
+        return 130
     except LAB_ERRORS as error:
         print(f"Recovery lab stopped. {failure_code(error)}. Inspect the selected workspace for retained state.", file=sys.stderr)
         return 1
-    print(json.dumps({"report": "recovery.json", "mode": report["mode"], "recovered_commit": report["after"]["recovered_commit"]}))
     return 0
 
 

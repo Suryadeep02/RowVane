@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { LocalClient, Status } from "./client.ts";
+import type { Cut, LocalClient, Status } from "./client.ts";
 import { TraceDecoder } from "./trace-stream.ts";
 import type { TraceCursor, TraceEvent } from "./trace-stream.ts";
 
@@ -31,7 +31,9 @@ function statusCursor(status: Status): TraceCursor | null {
   };
 }
 
-export function TraceTimeline({ client, session }: { client: LocalClient; session: Status }) {
+export function TraceTimeline({ client, session, onCommit, onUncertain }: {
+  client: LocalClient; session: Status; onCommit: (cut: Cut) => void; onUncertain: () => void;
+}) {
   const [history, setHistory] = useState<{ events: TraceEvent[]; removed: number }>({ events: [], removed: 0 });
   const [phase, setPhase] = useState<Phase>("connecting");
   const [selected, setSelected] = useState<TraceEvent | null>(null);
@@ -88,7 +90,9 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
                   cursor.current = decoder.cursor;
                 }
               } finally {
-                if (updates.length) {
+                const latest = updates.at(-1);
+                if (latest) {
+                  onCommit({ instance_id: latest.instance_id, run_id: latest.run_id, published_commit: latest.commit_id });
                   setHistory((old) => {
                     const combined = [...old.events, ...updates];
                     const overflow = Math.max(0, combined.length - HISTORY_LIMIT);
@@ -106,6 +110,7 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
         }
       } catch (error) {
         if (signal.aborted) return;
+        onUncertain();
         const code = error instanceof ApiFailure ? error.code : "";
         setPhase(code === "RESNAPSHOT_REQUIRED" ? "gap" : code === "UNAUTHORIZED" ? "unauthorized" :
           code === "PROTOCOL_ERROR" || code === "INCOMPATIBLE_API" ? "incompatible" : "unavailable");
@@ -113,7 +118,7 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
     }
     void follow();
     return () => controller.abort();
-  }, [client, session, restart]);
+  }, [client, session, restart, onCommit, onUncertain]);
 
   async function reconnectTrace() {
     restartRequest.current?.abort();
@@ -128,6 +133,7 @@ export function TraceTimeline({ client, session }: { client: LocalClient; sessio
         setPhase("unauthorized");
         return;
       }
+      onCommit(latest);
       setRestart(base);
     } catch (error) {
       if (!request.signal.aborted) {
