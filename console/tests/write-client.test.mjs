@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ApiFailure, LocalClient } from "../src/client.ts";
+
+const token = "a".repeat(64);
+const table = "11111111-1111-4111-8111-111111111111";
+const key = "11111111-1111-4111-8111-111111111112";
+const producer = "260e7ee4-bd42-4a8f-bd95-60690adda150";
+const view = "33333333-3333-4333-8333-333333333333";
+const cut = {
+  instance_id: "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+  run_id: "30be0679-429d-4008-871f-a04271274c28",
+  published_commit: "9007199254740999",
+};
+const current = { ...cut, published_commit: "9007199254741000" };
+const receipt = { commit: current.published_commit, operation_count: "1", changed_key_count: "1" };
+const request = {
+  producer_id: producer,
+  sequence: "1",
+  expected_commit: cut.published_commit,
+  mutations: [{ op: "delete", table_id: table, key: { type: "int64", value: "9223372036854775807" } }],
+};
+
+test("fingerprint and submit use the same typed request and verify its identity", async () => {
+  const digest = "c".repeat(64);
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers["Content-Type"], "application/json");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.body, JSON.stringify(request));
+    if (path.endsWith("/fingerprint")) return Response.json({
+      ...cut, request_encoding: "1", request_sha256: digest, producer_id: producer, sequence: "1",
+    });
+    assert.equal(path, "/api/v1/transactions");
+    return Response.json({
+      ...current, outcome: "committed", commit_id: receipt.commit, receipt, producer_id: producer, sequence: "1",
+    });
+  });
+  assert.equal((await client.fingerprint(request, cut)).request_sha256, digest);
+  assert.deepEqual((await client.submit(request, cut)).receipt, receipt);
+});
+
+test("producer status checks its latest receipt and zero observation", async () => {
+  const zero = {
+    ...cut, producer_id: producer, high_water_sequence: "0", latest_request_sha256: null, latest_receipt: null,
+  };
+  for (const [value, valid] of [
+    [zero, true],
+    [{ ...zero, latest_request_sha256: "c".repeat(64) }, false],
+    [{ ...zero, producer_id: table }, false],
+    [{ ...zero, high_water_sequence: "1", latest_request_sha256: "c".repeat(64), latest_receipt: receipt }, false],
+    [{ ...zero, ...current, high_water_sequence: "1", latest_request_sha256: "c".repeat(64), latest_receipt: receipt }, true],
+  ]) {
+    const client = new LocalClient(token, async (path) => {
+      assert.equal(path, `/api/v1/producers/${producer}/status`);
+      return Response.json(value);
+    });
+    if (valid) assert.deepEqual(await client.producerStatus(producer, cut), value);
+    else await assert.rejects(client.producerStatus(producer, cut), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+test("catalog supplies checked source schema for composing typed changes", async () => {
+  const operation = {
+    operation: "create_table", catalog_id: table,
+    definition: {
+      name: "orders", primary_key_column_id: key,
+      columns: [{ column_id: key, name: "id", type: "int64", nullable: false }],
+    },
+  };
+  const good = new LocalClient(token, async () => Response.json({ ...cut, operations: [operation] }));
+  assert.deepEqual((await good.catalog(cut)).operations, [operation]);
+  const malformed = {
+    ...operation, definition: { ...operation.definition, primary_key_column_id: view },
+  };
+  const bad = new LocalClient(token, async () => Response.json({ ...cut, operations: [malformed] }));
+  await assert.rejects(bad.catalog(cut), { code: "PROTOCOL_ERROR" });
+});
+
+test("SQL validation keeps server byte spans and registration identity", async () => {
+  const failed = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/queries/validate");
+    assert.deepEqual(JSON.parse(init.body), { sql: "SELECT nope FROM orders" });
+    return Response.json({
+      error: { code: "UNKNOWN_COLUMN", message: "the engine refused the request", details: { start: 7, end: 11 } },
+    }, { status: 400 });
+  });
+  await assert.rejects(failed.validateSql("SELECT nope FROM orders", cut), (error) =>
+    error instanceof ApiFailure && error.code === "UNKNOWN_COLUMN" &&
+    error.span?.start === 7 && error.span.end === 11);
+  const input = { view_id: view, name: "totals", sql: "SELECT COUNT(*) FROM orders" };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/catalog/views");
+    assert.deepEqual(JSON.parse(init.body), input);
+    return Response.json({ ...current, view_id: view, outcome: "committed", commit_id: current.published_commit });
+  });
+  assert.equal((await client.registerView(input, cut)).commit_id, current.published_commit);
+});

@@ -30,6 +30,7 @@ pub(crate) enum Route {
     RegisterView,
     RegisterProducer,
     Submit,
+    RequestFingerprint,
     ProducerStatus(Id),
     Plan(Id),
     Snapshot(Id),
@@ -48,6 +49,7 @@ impl Route {
             (&Method::POST, "/api/v1/catalog/views") => Self::RegisterView,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
             (&Method::POST, "/api/v1/transactions") => Self::Submit,
+            (&Method::POST, "/api/v1/transactions/fingerprint") => Self::RequestFingerprint,
             (&Method::POST, "/api/v1/admin/checkpoints") => Self::Checkpoint,
             (&Method::POST, "/api/v1/diagnostics/export") => Self::Diagnostics,
             (&Method::GET, path) => {
@@ -345,7 +347,7 @@ fn execute_inner(
                 json!({
                     "api_major":1,
                     "lifecycle":lifecycle(store),
-                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events"],
+                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint"],
                     "limits":{
                         "request_bytes":1_048_576,
                         "max_batch_ops": options.limits.max_batch_ops.to_string(),
@@ -492,24 +494,39 @@ fn execute_inner(
                 json!({"producer_id":input.producer_id}),
             )
         }
-        Route::Submit => {
-            let input: TransactionInput = decode(body)?;
+        Route::Submit | Route::RequestFingerprint => {
+            let TransactionInput {
+                producer_id,
+                sequence,
+                expected_commit,
+                mutations,
+            } = decode(body)?;
+            let request = Request {
+                expected_commit,
+                operations: mutations,
+            };
+            if matches!(route, Route::RequestFingerprint) {
+                return Ok(published(
+                    store,
+                    run,
+                    id,
+                    json!({
+                        "producer_id":producer_id,
+                        "sequence":sequence,
+                        "request_encoding":"1",
+                        "request_sha256":rowvane_core::durable::request_sha256(&request)?,
+                    }),
+                ));
+            }
             let before = store.published_commit();
-            let result = store.submit(
-                &input.producer_id,
-                input.sequence.get(),
-                Request {
-                    expected_commit: input.expected_commit,
-                    operations: input.mutations,
-                },
-            );
+            let result = store.submit(&producer_id, sequence.get(), request);
             committed(
                 store,
                 run,
                 id,
                 before,
                 result,
-                json!({"producer_id":input.producer_id,"sequence":input.sequence}),
+                json!({"producer_id":producer_id,"sequence":sequence}),
             )
         }
         Route::Checkpoint => {

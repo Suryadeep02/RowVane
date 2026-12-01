@@ -1,3 +1,5 @@
+import type { ProducerObservation, Receipt } from "./write-resolution.ts";
+
 export type Cut = {
   instance_id: string;
   run_id: string;
@@ -9,11 +11,28 @@ export type Status = Cut & {
   lifecycle: "ready" | "faulted" | "reconciliation_required";
   capabilities: string[];
   replayed_frames?: string;
+  limits?: { producer_slots: number; max_batch_ops: string };
+  usage?: { registered_producers: number };
 };
 
 export type DataType = "bool" | "int64" | "int128" | "text";
 
 export type Cell = { type: DataType; value: boolean | string | null };
+
+export type InputColumn = { column_id: string; name: string; type: Exclude<DataType, "int128">; nullable: boolean };
+export type TableDefinition = { name: string; primary_key_column_id: string; columns: InputColumn[] };
+export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition };
+export type ViewRegistration = { view_id: string; name: string; sql: string };
+export type Mutation =
+  | { op: "insert" | "upsert"; table_id: string; row: Cell[] }
+  | { op: "delete"; table_id: string; key: Cell };
+
+export type Transaction = {
+  producer_id: string;
+  sequence: string;
+  expected_commit: string | null;
+  mutations: Mutation[];
+};
 
 export type Snapshot = Cut & {
   view_id: string;
@@ -25,23 +44,28 @@ export type Snapshot = Cut & {
 
 export type Catalog = Cut & {
   operations: (
-    | { operation: "create_table"; catalog_id: string; definition: { name: string } }
+    | CatalogTable
     | { operation: "register_view"; catalog_id: string; definition: { name: string; sql: string } }
   )[];
 };
 
 export class ApiFailure extends Error {
   readonly code: string;
+  readonly span?: { start: number; end: number };
+  readonly serverStatus?: number;
 
-  constructor(code: string) {
+  constructor(code: string, span?: { start: number; end: number }, serverStatus?: number) {
     super(code);
     this.code = code;
+    this.span = span;
+    this.serverStatus = serverStatus;
   }
 }
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX_U64 = (1n << 64n) - 1n;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
+const INPUT_TYPES: readonly string[] = ["int64", "text", "bool"];
 
 function object(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -96,6 +120,35 @@ function cellMatches(value: unknown, kind: DataType, nullable: boolean): boolean
   }
 }
 
+function checkedReceipt(value: unknown, published: unknown): Receipt {
+  const receipt = object(value);
+  if (
+    !integer(receipt.commit, 1n, MAX_U64) ||
+    !integer(receipt.operation_count, 0n, MAX_U64) ||
+    !integer(receipt.changed_key_count, 0n, MAX_U64) ||
+    !integer(published, BigInt(receipt.commit), MAX_U64) ||
+    BigInt(receipt.changed_key_count) > BigInt(receipt.operation_count)
+  ) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { commit: receipt.commit, operation_count: receipt.operation_count, changed_key_count: receipt.changed_key_count };
+}
+
+function digest(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+function committedCut(value: Record<string, unknown>, field: string, identity: string) {
+  if (
+    value.outcome !== "committed" || value[field] !== identity ||
+    !integer(value.commit_id, 1n, MAX_U64) ||
+    !integer(value.published_commit, BigInt(value.commit_id), MAX_U64)
+  ) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return value as Cut & { commit_id: string };
+}
+
 export class LocalClient {
   #token: string;
   #fetcher: typeof fetch;
@@ -106,11 +159,16 @@ export class LocalClient {
     this.#fetcher = fetcher;
   }
 
-  async #get(path: string, signal?: AbortSignal): Promise<unknown> {
+  async #request(path: string, signal?: AbortSignal, body?: string): Promise<unknown> {
     let response: Response;
     try {
       response = await this.#fetcher("/api/v1" + path, {
-        headers: { Authorization: "Bearer " + this.#token, "X-RowVane-API-Major": "1" },
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          Authorization: "Bearer " + this.#token, "X-RowVane-API-Major": "1",
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body,
         cache: "no-store",
         redirect: "error",
         credentials: "omit",
@@ -121,23 +179,31 @@ export class LocalClient {
       throw new ApiFailure("UNAVAILABLE");
     }
 
-    if (response.status === 401) throw new ApiFailure("UNAUTHORIZED");
-    let body: unknown;
+    if (response.status === 401) throw new ApiFailure("UNAUTHORIZED", undefined, 401);
+    let payload: unknown;
     try {
-      body = await response.json();
+      payload = await response.json();
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new ApiFailure("PROTOCOL_ERROR");
     }
     if (!response.ok) {
-      const code = object(object(body).error).code;
-      throw new ApiFailure(typeof code === "string" && /^[A-Z_]{1,64}$/.test(code) ? code : "REQUEST_FAILED");
+      const problem = object(object(payload).error);
+      const code = typeof problem.code === "string" && /^[A-Z_]{1,64}$/.test(problem.code)
+        ? problem.code : "REQUEST_FAILED";
+      const details = problem.details === undefined ? undefined : object(problem.details);
+      const start = details?.start;
+      const end = details?.end;
+      const span = typeof start === "number" && typeof end === "number" &&
+        Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end >= start
+        ? { start, end } : undefined;
+      throw new ApiFailure(code, span, code === "REQUEST_FAILED" ? undefined : response.status);
     }
-    return body;
+    return payload;
   }
 
   async status(signal?: AbortSignal): Promise<Status> {
-    const value = cut(await this.#get("/status", signal));
+    const value = cut(await this.#request("/status", signal));
     if (value.api_major !== 1) throw new ApiFailure("INCOMPATIBLE_API");
     if (
       typeof value.lifecycle !== "string" ||
@@ -151,11 +217,20 @@ export class LocalClient {
     if (!value.capabilities.includes("typed_json") || !value.capabilities.includes("bounded_snapshot")) {
       throw new ApiFailure("INCOMPATIBLE_API");
     }
+    if (value.limits !== undefined) {
+      const limits = object(value.limits);
+      if (!Number.isSafeInteger(limits.producer_slots) || !integer(limits.max_batch_ops, 0n, MAX_U64)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+    }
+    if (value.usage !== undefined && !Number.isSafeInteger(object(value.usage).registered_producers)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
     return value as unknown as Status;
   }
 
   async catalog(expected: Cut, signal?: AbortSignal): Promise<Catalog> {
-    const value = cut(await this.#get("/catalog", signal), expected);
+    const value = cut(await this.#request("/catalog", signal), expected);
     if (!Array.isArray(value.operations)) throw new ApiFailure("PROTOCOL_ERROR");
     for (const raw of value.operations) {
       const entry = object(raw);
@@ -168,13 +243,33 @@ export class LocalClient {
       ) {
         throw new ApiFailure("PROTOCOL_ERROR");
       }
+      if (entry.operation === "create_table") {
+        if (!id(definition.primary_key_column_id) || !Array.isArray(definition.columns)) {
+          throw new ApiFailure("PROTOCOL_ERROR");
+        }
+        let foundKey = false;
+        for (const raw of definition.columns) {
+          const column = object(raw);
+          if (
+            !id(column.column_id) || typeof column.name !== "string" ||
+            typeof column.type !== "string" || !INPUT_TYPES.includes(column.type) ||
+            typeof column.nullable !== "boolean"
+          ) {
+            throw new ApiFailure("PROTOCOL_ERROR");
+          }
+          if (column.column_id === definition.primary_key_column_id) {
+            foundKey = !column.nullable && (column.type === "int64" || column.type === "text");
+          }
+        }
+        if (!foundKey) throw new ApiFailure("PROTOCOL_ERROR");
+      }
     }
     return value as unknown as Catalog;
   }
 
   async snapshot(viewId: string, expected: Cut, signal?: AbortSignal): Promise<Snapshot> {
     if (!id(viewId)) throw new ApiFailure("PROTOCOL_ERROR");
-    const value = cut(await this.#get("/views/" + viewId + "/snapshot", signal), expected);
+    const value = cut(await this.#request("/views/" + viewId + "/snapshot", signal), expected);
     const cursor = object(value.event_cursor);
     if (
       value.view_id !== viewId ||
@@ -187,7 +282,7 @@ export class LocalClient {
     ) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
-    const kinds: readonly string[] = ["bool", "int64", "int128", "text"];
+    const kinds = [...INPUT_TYPES, "int128"];
     const columns = value.columns.map((raw) => {
       const column = object(raw);
       if (
@@ -213,5 +308,59 @@ export class LocalClient {
       }
     }
     return value as unknown as Snapshot;
+  }
+
+  async validateSql(sql: string, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request("/queries/validate", signal, JSON.stringify({ sql })), expected);
+    return { ...value as Cut, plan: object(value.plan) };
+  }
+
+  async registerView(input: ViewRegistration, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request("/catalog/views", signal, JSON.stringify(input)), expected);
+    return committedCut(value, "view_id", input.view_id);
+  }
+
+  async registerProducer(producerId: string, expected: Cut, signal?: AbortSignal) {
+    const request = { producer_id: producerId, definition: { label: "RowVane console" } };
+    const value = cut(await this.#request("/producers", signal, JSON.stringify(request)), expected);
+    return committedCut(value, "producer_id", producerId);
+  }
+
+  async producerStatus(producerId: string, expected: Cut, signal?: AbortSignal): Promise<ProducerObservation & Cut> {
+    if (!id(producerId)) throw new ApiFailure("PROTOCOL_ERROR");
+    const value = cut(await this.#request("/producers/" + producerId + "/status", signal), expected);
+    if (value.producer_id !== producerId || !integer(value.high_water_sequence, 0n, MAX_U64)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    if (value.high_water_sequence === "0") {
+      if (value.latest_request_sha256 !== null || value.latest_receipt !== null) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+    } else {
+      if (!digest(value.latest_request_sha256)) throw new ApiFailure("PROTOCOL_ERROR");
+      checkedReceipt(value.latest_receipt, value.published_commit);
+    }
+    return value as ProducerObservation & Cut;
+  }
+
+  async fingerprint(input: Transaction, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request("/transactions/fingerprint", signal, JSON.stringify(input)), expected);
+    if (
+      value.request_encoding !== "1" || value.producer_id !== input.producer_id ||
+      value.sequence !== input.sequence || !digest(value.request_sha256)
+    ) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { ...value as Cut, request_sha256: value.request_sha256 };
+  }
+
+  async submit(input: Transaction, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request("/transactions", signal, JSON.stringify(input)), expected);
+    const committed = committedCut(value, "producer_id", input.producer_id);
+    const receipt = checkedReceipt(value.receipt, value.published_commit);
+    if (value.sequence !== input.sequence || receipt.commit !== committed.commit_id) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { ...committed, receipt };
   }
 }

@@ -11,9 +11,9 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; }
-button, input, select { font: inherit; }
-button, input, select, .table-scroll { border-radius: .42rem; }
-button, input, select {
+button, input, select, textarea { font: inherit; }
+button, input, select, textarea, .table-scroll { border-radius: .42rem; }
+button, input, select, textarea {
   color: inherit;
   border: 1px solid var(--line);
   padding: .55rem .85rem;
@@ -92,6 +92,26 @@ th { background: #212637; font-weight: 600; }
 th span { display: block; color: var(--muted); font-weight: 400; font-size: .84rem; }
 .null { color: #d7c7fa; padding: .15rem .4rem; background: #332946; border-radius: .3rem; }
 .text-cell { white-space: break-spaces; }
+.editor { display: grid; gap: .85rem; }
+.editor h2 { margin: 0; }
+.editor > button, .editor > div > button { justify-self: start; }
+.editor input, .editor select, .editor textarea { min-width: 0; }
+.editor textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.editor summary { cursor: pointer; }
+.editor details > p, .editor details > pre, .panel details > pre { margin-top: .6rem; }
+.editor-actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+.editable-grid { display: grid; gap: .85rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.editable-grid > label, .typed-field { display: grid; gap: .35rem; align-content: start; }
+.cell-type { color: var(--muted); font-size: .86em; }
+.checkbox { display: flex; align-items: start; gap: .5rem; }
+.checkbox input { accent-color: var(--accent); }
+.batch-preview, .pending {
+  display: grid; gap: .65rem; border: 1px solid var(--line); border-radius: .4rem; padding: 1rem;
+}
+.batch-preview h3, .batch-preview ol { margin: 0; }
+.batch-preview ol { padding-inline-start: 1.5rem; }
+.batch-preview li { overflow-wrap: anywhere; margin-top: .25rem; }
+.pending { border-color: #7b4e5d; }
 .skip-link { position: absolute; inset: -.1rem auto auto 1rem; transform: translateY(-120%); padding: .5rem; background: var(--accent); color: #16121e; }
 .skip-link:focus { transform: translateY(0); }
 

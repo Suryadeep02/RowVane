@@ -1,0 +1,152 @@
+import { useEffect, useRef, useState } from "react";
+import { BrowserWriter } from "./browser-writer.ts";
+import { ApiFailure } from "./client.ts";
+import type { Catalog, Cut, LocalClient, Mutation, Status } from "./client.ts";
+import { MutationComposer } from "./mutation-composer.tsx";
+import { QueryEditor } from "./query-editor.tsx";
+import { matchesRevenueSample } from "./sample.ts";
+
+const writerMessages: Record<string, string> = {
+  WRITER_IN_ANOTHER_TAB: "Another tab holds this writer. This tab can still inspect the engine.",
+  WRITER_LOCK_UNAVAILABLE: "This browser cannot acquire an exclusive writer lock.",
+  WRITER_STORAGE_UNAVAILABLE: "This browser could not save the producer metadata.",
+  WRITER_METADATA_INVALID: "The stored producer metadata needs manual reconciliation.",
+  STALE_PREVIEW: "The published commit changed. Refresh and review the batch again.",
+  UNAUTHORIZED: "The local session expired. Reconnect using the current capability.",
+  UNAVAILABLE: "The local engine is unavailable.",
+  CONFLICT: "The engine refused this batch because the published state changed.",
+};
+
+function message(error: unknown) {
+  if (error instanceof ApiFailure) {
+    return writerMessages[error.code] ?? error.code.replaceAll("_", " ").toLowerCase() + ".";
+  }
+  return "The engine request was interrupted.";
+}
+
+export function WorkspaceWrites({ client, status, catalog, cut, onChanged }: {
+  client: LocalClient;
+  status: Status;
+  catalog?: Catalog;
+  cut: Cut;
+  onChanged: (viewId?: string) => void;
+}) {
+  const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
+    writer: null, busy: "", error: "",
+  });
+  const [registering, setRegistering] = useState(false);
+  const writerRef = useRef<BrowserWriter | null>(null);
+  const active = useRef(false);
+  const alive = useRef(false);
+  const supported = status.capabilities.includes("request_fingerprint") && status.capabilities.includes("durable_receipts");
+
+  async function enable(create: boolean) {
+    if (!supported || active.current) return;
+    active.current = true;
+    setView({ writer: writerRef.current, busy: "Checking writer", error: "" });
+    let failure = "";
+    try {
+      await writerRef.current?.close();
+      writerRef.current = null;
+      const candidate = await BrowserWriter.open(client, status, window.localStorage, navigator.locks, create);
+      if (alive.current) {
+        writerRef.current = candidate;
+        if (create && candidate?.metadata.registered) onChanged();
+      } else {
+        await candidate?.close();
+      }
+    } catch (error) {
+      failure = message(error);
+    } finally {
+      if (alive.current) setView({ writer: writerRef.current, busy: "", error: failure });
+      active.current = false;
+    }
+  }
+
+  useEffect(() => {
+    alive.current = true;
+    void enable(false);
+    return () => {
+      alive.current = false;
+      void writerRef.current?.close();
+    };
+  }, [client, supported]);
+
+  async function action(label: string, perform: (writer: BrowserWriter) => Promise<unknown>) {
+    const writer = writerRef.current;
+    if (!writer || active.current || registering) return;
+    active.current = true;
+    setView({ writer, busy: label, error: "" });
+    const oldReceipt = writer.receipt?.commit;
+    let failure = "";
+    try {
+      await perform(writer);
+      if (writer.state === "committed" && writer.receipt?.commit !== oldReceipt && alive.current) {
+        onChanged();
+      }
+    } catch (error) {
+      failure = message(error);
+    } finally {
+      if (alive.current) setView({ writer, busy: "", error: failure });
+      active.current = false;
+    }
+  }
+
+  const { writer, busy, error } = view;
+  const tables = catalog?.operations.filter((entry) => entry.operation === "create_table") ?? [];
+  const sample = matchesRevenueSample(tables);
+  const ready = status.lifecycle === "ready" && (writer?.state === "ready" || writer?.state === "committed");
+  const pending = writer?.metadata.pending;
+  const needsSetup = !writer || writer.state === "registration_required";
+
+  return (
+    <>
+      <section className="panel editor writer-panel">
+        <h2>Browser writer</h2>
+        {status.usage && status.limits && <p>{status.usage.registered_producers} of {status.limits.producer_slots} producer slots in use.</p>}
+        {!supported ? <p>Local writes require a daemon with durable receipts and request fingerprints.</p> : (
+          <>
+            {needsSetup && <button type="button" disabled={!!busy || status.lifecycle !== "ready"}
+              onClick={() => void enable(true)}>Enable writes in this tab</button>}
+            {writer && <>
+              <p className="result-instance">Producer <span className="numeric">{writer.metadata.producer_id}</span></p>
+              <p>Confirmed sequence <span className="numeric">{writer.metadata.high_water_sequence}</span>.</p>
+            </>}
+            {busy && <p role="status">{busy}…</p>}
+            {writer && (busy === "Submitting batch" || busy === "Retrying exact batch") && (
+              <div className="editor-actions">
+                <button type="button" onClick={() => writer.stopWaiting()}>Stop waiting</button>
+                <p>The engine may finish an accepted write.</p>
+              </div>
+            )}
+            {pending && <div className="pending">
+              <p role="status">Outcome unknown for sequence {pending.sequence}. Check the producer status before sending any other batch.</p>
+              <p>Closing this tab can lose the payload needed for an exact retry.</p>
+              <div className="editor-actions">
+                <button type="button" disabled={!!busy || registering} onClick={() => void action("Checking outcome", (writer) => writer.inspect())}>Check outcome</button>
+                {writer?.canRetry && <button type="button" disabled={!!busy || registering}
+                  onClick={() => void action("Retrying exact batch", (writer) => writer.retry())}>Retry exact batch</button>}
+              </div>
+            </div>}
+            {writer?.state === "history_regressed" && <p role="alert" className="error">Engine history is behind this producer’s recorded cut. Writes require reconciliation.</p>}
+            {writer?.state === "producer_changed" && <p role="alert" className="error">This producer no longer matches the local metadata. Writes require reconciliation.</p>}
+            {writer?.state === "digest_conflict" && <p role="alert" className="error">The engine reports a different request at this sequence.</p>}
+            {writer?.state === "receipt_unavailable" && <p role="alert" className="error">The retained history cannot prove the pending outcome.</p>}
+            {writer?.state === "engine_unavailable" && <p>The engine is accepting reads only.</p>}
+            {writer?.receipt && <p role="status">Last confirmed write committed at {writer.receipt.commit} and changed {writer.receipt.changed_key_count} source keys.</p>}
+            {error && <p role="alert" className="error">{error}</p>}
+          </>
+        )}
+      </section>
+      <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready && !pending}
+        otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
+        onRegistered={onChanged} />
+      <MutationComposer tables={tables} commit={cut.published_commit} sample={sample}
+        sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
+        confirmedSequence={writer?.metadata.high_water_sequence}
+        canSubmit={ready && !pending} busy={!!busy || registering || !!pending}
+        submit={(batch: Mutation[], expected: string | null) =>
+          action("Submitting batch", (writer) => writer.submit(batch, expected))} />
+    </>
+  );
+}

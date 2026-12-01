@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Snapshot, Status } from "./client.ts";
+import { WorkspaceWrites } from "./workspace-writes.tsx";
 import "./style.css";
 
 const pages = ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"] as const;
@@ -145,6 +146,7 @@ function WorkspaceApp({ client, status, disconnect }: {
   }, [client]);
 
   const { snapshot, catalog } = inspection;
+  const cut = snapshot ?? catalog ?? inspection.status;
   const visibleCommit = snapshot?.published_commit ?? catalog?.published_commit ?? inspection.status.published_commit;
   const views = catalog?.operations.filter((entry) => entry.operation === "register_view") ?? [];
   const selected = views.find((entry) => entry.catalog_id === inspection.selected);
@@ -196,6 +198,14 @@ function WorkspaceApp({ client, status, disconnect }: {
                   requestAnimationFrame(() => content.current?.focus());
                 }}>Open workspace</button>
               </section>
+              <section className="panel">
+                <h2>Revenue sample</h2>
+                <p>Start with empty synthetic Customers and Orders tables, then validate the query and explicitly load the sample rows in the workspace.</p>
+                <details>
+                  <summary>Create a fresh local sample</summary>
+                  <pre>rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH</pre>
+                </details>
+              </section>
             </>
           )}
 
@@ -219,6 +229,11 @@ function WorkspaceApp({ client, status, disconnect }: {
               {snapshot && <ResultTable snapshot={snapshot} />}
             </>
           )}
+
+          <div hidden={page !== "Workspace"}>
+            <WorkspaceWrites client={client} status={inspection.status} catalog={catalog} cut={cut}
+              onChanged={(id) => { void refresh(id); }} />
+          </div>
 
           {page === "Trace" && (
             <section className="panel">

@@ -1,31 +1,33 @@
 use crate::{Server, api::CHECKPOINT_UNKNOWN, session};
 use rowvane_core::{
     canonical,
-    durable::{DecimalU64, Id},
+    durable::{DecimalU64, Id, TableDefinition},
     storage::{
-        BackupLimits, BackupReport, CheckpointOutcome, ColdSource, EngineStore, StoreOptions,
-        restore_backup, verify_backup,
+        BackupLimits, BackupReport, CheckpointOutcome, ColdSource, CommitOutcome, EngineStore,
+        StoreOptions, restore_backup, verify_backup,
     },
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
-    fs::File,
+    ffi::{OsStr, OsString},
+    fs::{DirBuilder, File},
     io::{self, Read, Write},
     net::SocketAddr,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 const USAGE: &str =
     "rowvane-daemon init|status|checkpoint|inspect-log|export-diagnostics --data-dir PATH
+rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH
 rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH]
 rowvane-daemon serve --config PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
-Stopped commands also accept --config PATH. Restore always requires an explicit --data-dir.";
+Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -50,6 +52,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     let allowed: &[&str] = match command {
+        "demo-init" => &["--data-dir", "--sample"],
         "serve" => &[
             "--data-dir",
             "--runtime-dir",
@@ -129,6 +132,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             let store = EngineStore::initialize(data_dir()?, id, options)?;
             output(json!({"instance_id":store.instance_id(),"published_commit":"0"}))?;
         }
+        "demo-init" => output(initialize_demo(
+            Path::new(get("--data-dir")?),
+            get("--sample")?,
+            options,
+        )?)?,
         "status" | "inspect-log" | "export-diagnostics" => {
             let source = ColdSource::open(data_dir()?, options.limits)?;
             let info = source.report();
@@ -187,6 +195,58 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         _ => unreachable!("validated command"),
     }
     Ok(())
+}
+
+fn initialize_demo(
+    data: &Path,
+    sample: &OsStr,
+    options: StoreOptions,
+) -> Result<serde_json::Value> {
+    if sample != "revenue" {
+        return Err("unknown sample; use revenue".into());
+    }
+    #[derive(Deserialize)]
+    struct SampleTable {
+        table_id: Id,
+        definition: TableDefinition,
+    }
+    #[derive(Deserialize)]
+    struct Sample {
+        tables: Vec<SampleTable>,
+    }
+    let fixture: Sample = serde_json::from_str(include_str!("../../../fixtures/revenue.json"))?;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(data)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "DEMO_TARGET_EXISTS: select a fresh sample directory",
+                )
+            } else {
+                error
+            }
+        })?;
+    let id = Id::new(&session::random_id()?)?;
+    let mut store = EngineStore::initialize(data, id, options)?;
+    for table in fixture.tables {
+        match store.create_table(table.table_id, table.definition) {
+            CommitOutcome::Committed(_) => {}
+            CommitOutcome::Rejected(error) => return Err(error.into()),
+            CommitOutcome::Unknown(_) => {
+                return Err(rowvane_core::Error::new(
+                    "OUTCOME_UNKNOWN",
+                    "recover and inspect the sample directory before continuing",
+                )
+                .into());
+            }
+        }
+    }
+    Ok(json!({
+        "sample":"revenue", "instance_id":store.instance_id(),
+        "published_commit":store.published_commit().to_string(), "source_rows":"0",
+    }))
 }
 
 fn output(v: serde_json::Value) -> io::Result<()> {

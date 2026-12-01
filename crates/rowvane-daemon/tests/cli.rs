@@ -42,6 +42,67 @@ fn success(output: Output) -> serde_json::Value {
 }
 
 #[test]
+fn demo_setup_installs_only_empty_schemas_in_a_fresh_directory() {
+    use rowvane_core::storage::{EngineStore, StoreOptions};
+
+    let root = Root::new();
+    let demo = ["demo-init", "--sample", "revenue", "--data-dir", "sample"];
+    let result = success(run(&root.0, &demo));
+    assert_eq!(result["sample"], "revenue");
+    assert_eq!(result["published_commit"], "2");
+    assert_eq!(result["source_rows"], "0");
+
+    let store = EngineStore::open(root.0.join("sample"), StoreOptions::default()).unwrap();
+    assert_eq!(
+        store.instance_id().as_str(),
+        result["instance_id"].as_str().unwrap()
+    );
+    assert_eq!(store.published_commit(), 2);
+    assert_eq!(store.catalog_operations().len(), 2);
+    let sources = store.base_snapshot();
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().all(|source| source.rows.is_empty()));
+    assert!(
+        sources
+            .iter()
+            .any(|source| source.name.as_str() == "customers")
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|source| source.name.as_str() == "orders")
+    );
+    drop(store);
+
+    let refused = run(&root.0, &demo);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("DEMO_TARGET_EXISTS"));
+    let retained = success(run(&root.0, &["inspect-log", "--data-dir", "sample"]));
+    assert_eq!(retained["instance_id"], result["instance_id"]);
+    assert_eq!(retained["published_commit"], "2");
+
+    fs::create_dir(root.0.join("empty")).unwrap();
+    assert!(
+        !run(
+            &root.0,
+            &["demo-init", "--sample", "revenue", "--data-dir", "empty"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_dir(root.0.join("empty")).unwrap().count(), 0);
+    assert!(
+        !run(
+            &root.0,
+            &["demo-init", "--sample", "other", "--data-dir", "unused"]
+        )
+        .status
+        .success()
+    );
+    assert!(!root.0.join("unused").exists());
+}
+
+#[test]
 fn cli_can_initialize_verify_backup_and_open_a_guarded_replacement() {
     let root = Root::new();
     let initialized = success(run(&root.0, &["init", "--data-dir", "source"]));

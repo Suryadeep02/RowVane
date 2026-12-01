@@ -205,10 +205,30 @@ async fn durable_api_rejects_invalid_inputs_and_retains_one_receipt() {
     let body = format!(
         r#"{{"producer_id":"{producer}","sequence":"1","expected_commit":"1","mutations":[]}}"#
     );
+    let fingerprint = "transactions/fingerprint";
+    assert_eq!(
+        exchange(address, &post(fingerprint, &body, "")).await.0,
+        401
+    );
+    let (status, prepared) = exchange(address, &post(fingerprint, &body, &auth)).await;
+    assert_eq!(status, 200, "{prepared}");
+    assert_eq!(prepared["producer_id"], producer);
+    assert_eq!(prepared["sequence"], "1");
+    assert_eq!(prepared["published_commit"], "1");
+    assert_eq!(prepared["request_sha256"].as_str().unwrap().len(), 64);
+    let (_, unchanged) = exchange(address, &get(&producer_path)).await;
+    assert_eq!(unchanged["published_commit"], "1");
+    assert_eq!(unchanged["high_water_sequence"], "0");
     for invalid in [
         body.replace(r#""sequence":"1""#, r#""sequence":1"#),
         body.replace(r#""sequence":"1""#, r#""sequence":"1","sequence":"2""#),
     ] {
+        assert_eq!(
+            exchange(address, &post(fingerprint, &invalid, &auth))
+                .await
+                .0,
+            400
+        );
         assert_eq!(
             exchange(address, &post("transactions", &invalid, &auth))
                 .await
@@ -240,7 +260,7 @@ async fn durable_api_rejects_invalid_inputs_and_retains_one_receipt() {
     assert_eq!(current["published_commit"], "2");
     assert_eq!(current["high_water_sequence"], "1");
     assert_eq!(current["latest_receipt"]["commit"], "2");
-    assert!(current["latest_request_sha256"].is_string());
+    assert_eq!(current["latest_request_sha256"], prepared["request_sha256"]);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
     let store = EngineStore::open(roots.0.join("data"), StoreOptions::default()).unwrap();
