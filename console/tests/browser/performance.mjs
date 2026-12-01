@@ -8,15 +8,33 @@ async (page) => {
   await page.locator(".result").getByText("Commit 6 · Generation 1", { exact: true }).waitFor();
   const refresh = page.getByRole("button", { name: "Refresh", exact: true });
   await refresh.and(page.locator('[aria-disabled="false"]')).waitFor();
+  const assetDigests = await page.evaluate(async () => {
+    const entries = await Promise.all(["/", "/rowvane.js", "/rowvane.css"].map(async (path) => {
+      const resource = await fetch(path, { cache: "no-store", credentials: "omit" });
+      if (resource.status !== 200) throw new Error("Could not verify a served console asset");
+      const hash = await crypto.subtle.digest("SHA-256", await resource.arrayBuffer());
+      return [path, Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("")];
+    }));
+    return Object.fromEntries(entries);
+  });
 
   const result = await page.evaluate(async () => {
     const warmup = 3;
     const trials = 21;
     const button = document.querySelector(".page-header button");
-    const resultRows = document.querySelectorAll(".result tbody tr").length;
-    if (!(button instanceof HTMLButtonElement) || resultRows !== 2) {
-      throw new Error("Expected the two-row recovered Revenue view");
+    if (!(button instanceof HTMLButtonElement)) throw new Error("Missing Refresh control");
+    const expectedRows = JSON.stringify([
+      ['"Business"', "20000", "2", "1", "1"], ['"Retail"', "21500", "3", "3", "1"],
+    ]);
+    function verifyCut() {
+      const state = document.querySelector(".connection .state")?.textContent;
+      const cut = document.querySelector(".result .result-meta")?.textContent?.trim();
+      const rows = [...document.querySelectorAll(".result tbody tr")].map((row) => [...row.cells]
+        .map((cell) => cell.textContent)).sort();
+      if (state !== "Connected" || cut !== "Commit 6 · Generation 1" || JSON.stringify(rows) !== expectedRows)
+        throw new Error("Refresh did not render a fresh, exact commit-6 result");
     }
+    verifyCut();
     const paths = [
       "/api/v1/status",
       "/api/v1/catalog",
@@ -43,11 +61,14 @@ async (page) => {
       const nextFrame = await new Promise((resolve) => requestAnimationFrame(() => resolve(performance.now())));
       const entries = performance.getEntriesByType("resource");
       const requests = paths.map((path) => {
-        const matches = entries.filter((entry) => entry.startTime >= start && new URL(entry.name).pathname === path);
-        if (matches.length !== 1) throw new Error("Refresh did not issue exactly one " + path);
+        const matches = entries.filter((entry) => entry.startTime >= start && entry.name === location.origin + path);
+        if (matches.length !== 1 || matches[0].responseStatus !== 200)
+          throw new Error("Refresh did not receive one successful response for " + path);
         return matches[0];
       });
+      verifyCut();
       if (step >= warmup) samples.push({
+        status_codes: requests.map((request) => request.responseStatus),
         status_resource_ms: requests[0].duration,
         catalog_resource_ms: requests[1].duration,
         snapshot_resource_ms: requests[2].duration,
@@ -56,9 +77,10 @@ async (page) => {
         click_to_next_animation_frame_ms: nextFrame - start,
       });
     }
-    return { schema: 1, warmup, trials, rows: resultRows, width_css_px: window.innerWidth, samples };
+    return { schema: 1, warmup, trials, rows: 2, width_css_px: window.innerWidth, samples };
   });
   return "ROWVANE_CONSOLE_BENCH " + JSON.stringify({
     ...result, browser: page.context().browser().version(), published_commit: "6", view_generation: "1",
+    served_assets_sha256: assetDigests,
   });
 }

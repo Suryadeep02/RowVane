@@ -258,6 +258,21 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
                   <summary>Create a fresh local sample</summary>
                   <pre>rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH</pre>
                 </details>
+                <details>
+                  <summary>See an unmatched order example</summary>
+                  <p>In this fixture, order 101 references customer 7. The order stays in the source table while an inner join omits it whenever the customer is missing.</p>
+                  <div className="table-scroll" tabIndex={0} role="region" aria-label="Unmatched order fixture counts">
+                    <table>
+                      <caption>Fixture counts as customer 7 changes</caption>
+                      <thead><tr><th scope="col">Customer state</th><th scope="col">Base orders</th><th scope="col">Joined orders</th></tr></thead>
+                      <tbody>
+                        <tr><th scope="row">Missing</th><td>1</td><td>0</td></tr>
+                        <tr><th scope="row">Added</th><td>1</td><td>1</td></tr>
+                        <tr><th scope="row">Deleted</th><td>1</td><td>0</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </details>
               </section>
             </>
           )}

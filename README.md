@@ -20,6 +20,8 @@ Create tables and register their views before loading the referenced rows. Use t
 
 Results describe the current RowVane commit using the current keyed source rows. A dimension correction can change the grouping of an older fact. Stage C owns event-time history, source revision ordering, late-data policy and fixed-scale financial types. Stage B owns post-load query registration and bounded result paging. The listener serves only numeric loopback and each authorized run uses a local capability.
 
+Store a pre-attributed value such as `segment_at_sale` on a fact when the result should use its original attribution. For fixed-unit reporting, group integer minor units by currency. A cancellation can retain its source row and retract its contribution through a status filter. A separate signed refund row remains a counted fact.
+
 ## Verification
 
 The test suite requires the independent Python oracle; missing setup fails explicitly. Create an isolated environment with Python 3.12 and install the pinned test dependency once:

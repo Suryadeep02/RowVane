@@ -276,16 +276,78 @@ async fn durable_api_rejects_invalid_inputs_and_retains_one_receipt() {
     assert_eq!(current["high_water_sequence"], "1");
     assert_eq!(current["latest_receipt"]["commit"], "2");
     assert_eq!(current["latest_request_sha256"], prepared["request_sha256"]);
+
+    let table = "baec8b1d-4fd5-450f-a8ee-b89d0c4306d1";
+    let view = "baec8b1d-4fd5-450f-a8ee-b89d0c4306d2";
+    let pk = "baec8b1d-4fd5-450f-a8ee-b89d0c4306d3";
+    let payload = "baec8b1d-4fd5-450f-a8ee-b89d0c4306d4";
+    let sentinel = "SYNTHETIC_DELETED_PAYLOAD_A10";
+    use serde_json::json;
+    for (path, request, commit) in [
+        (
+            "catalog/tables",
+            json!({
+                "table_id": table,
+                "definition": { "name": "examples", "primary_key_column_id": pk, "columns": [
+                    { "column_id": pk, "name": "id", "type": "int64", "nullable": false },
+                    { "column_id": payload, "name": "payload", "type": "text", "nullable": false },
+                ] },
+            }),
+            "3",
+        ),
+        (
+            "catalog/views",
+            json!({ "view_id": view, "name": "visible", "sql": "SELECT payload FROM examples" }),
+            "4",
+        ),
+        (
+            "transactions",
+            json!({
+                "producer_id": producer, "sequence": "2", "expected_commit": "4", "mutations": [{
+                    "op": "insert", "table_id": table,
+                    "row": [{ "type": "int64", "value": "1" }, { "type": "text", "value": sentinel }],
+                }],
+            }),
+            "5",
+        ),
+    ] {
+        let (status, result) = exchange(address, &post(path, &request.to_string(), &auth)).await;
+        assert_eq!(status, 200);
+        assert_eq!(result["published_commit"], commit);
+    }
+    let snapshot_path = format!("views/{view}/snapshot");
+    let (status, before_delete) = exchange(address, &get(&snapshot_path)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        before_delete["rows"],
+        json!([{
+            "values": [{ "type": "text", "value": sentinel }], "multiplicity": "1",
+        }])
+    );
+    let deletion = json!({
+        "producer_id": producer, "sequence": "3", "expected_commit": "5",
+        "mutations": [{ "op": "delete", "table_id": table, "key": { "type": "int64", "value": "1" } }],
+    });
+    let (status, deleted) =
+        exchange(address, &post("transactions", &deletion.to_string(), &auth)).await;
+    assert_eq!(status, 200);
+    assert_eq!(deleted["published_commit"], "6");
+    let (_, after_delete) = exchange(address, &get(&snapshot_path)).await;
+    assert_eq!(after_delete["rows"], json!([]));
+    let (status, redacted) = exchange(address, &post("diagnostics/export", "{}", &auth)).await;
+    assert_eq!(status, 200);
+    assert_eq!(redacted["published_commit"], "6");
+    assert!(!redacted.to_string().contains(sentinel));
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
     let store = EngineStore::open(roots.0.join("data"), StoreOptions::default()).unwrap();
-    assert_eq!(store.published_commit(), 2);
+    assert_eq!(store.published_commit(), 6);
     assert_eq!(
         store
             .producer_status(&Id::new(producer).unwrap())
             .unwrap()
             .high_water_sequence,
-        1
+        3
     );
 }
 

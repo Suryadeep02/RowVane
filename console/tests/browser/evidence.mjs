@@ -77,6 +77,10 @@ async (page) => {
       await page.getByRole("heading", { name, level: 1, exact: true }).waitFor();
       if (!await item.evaluate((element) => document.activeElement === element))
         throw new Error("Navigation lost keyboard focus on " + name);
+      if (width === 390 && name === "Overview") {
+        await page.getByText("See an unmatched order example", { exact: true }).press("Enter");
+        await page.getByRole("table", { name: "Fixture counts as customer 7 changes" }).waitFor();
+      }
       if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth))
         throw new Error(name + " overflows at " + width + " CSS pixels");
     }

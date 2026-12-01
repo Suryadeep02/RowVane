@@ -86,6 +86,76 @@ fn accepted(
 }
 
 #[test]
+fn business_order_is_independent_of_a_producer_sequence_and_an_optimistic_commit_guard() {
+    let (mut state, _) = ready(Limits::default());
+    accepted(&mut state, 1, request(1, Some(100), Some(3)));
+    let (correction, _) = accepted(&mut state, 2, request(1, Some(200), Some(4)));
+    let corrected = state.database().snapshot(VIEW).unwrap();
+    assert_eq!(correction.commit(), 5);
+    assert_eq!(
+        corrected.result.rows().keys().next().unwrap()[1],
+        Value::Int128(Some(200))
+    );
+    let refused = state
+        .prepare_submit(&id(PRODUCER), 3, request(1, Some(100), Some(4)))
+        .unwrap_err();
+    assert_eq!(refused.code, "CONFLICT");
+    assert_eq!(state.database().snapshot(VIEW).unwrap(), corrected);
+    assert_eq!(
+        state
+            .producer_status(&id(PRODUCER))
+            .unwrap()
+            .high_water_sequence,
+        2
+    );
+
+    let stale_business_value = request(1, Some(100), None);
+    let (receipt, _) = accepted(&mut state, 3, stale_business_value.clone());
+    let stale = state.database().snapshot(VIEW).unwrap();
+    assert_eq!(
+        stale.result.rows().keys().next().unwrap()[1],
+        Value::Int128(Some(100))
+    );
+    let retry = state
+        .prepare_submit(&id(PRODUCER), 3, stale_business_value.clone())
+        .unwrap();
+    assert_eq!(commit(&mut state, retry), (receipt, None));
+    assert_eq!(state.database().snapshot(VIEW).unwrap(), stale);
+
+    let another = id("44444444-4444-4444-8444-444444444444");
+    let registered = state
+        .prepare_producer(
+            another.clone(),
+            RegistrationDefinition {
+                label: "second source writer".into(),
+            },
+        )
+        .unwrap();
+    let (registration, _) = commit(&mut state, registered);
+    let independent = state
+        .prepare_submit(&another, 1, stale_business_value)
+        .unwrap();
+    let (first, transition) = commit(&mut state, independent);
+    assert_eq!(first.commit(), registration.commit() + 1);
+    assert!(transition.is_some());
+    assert_eq!(
+        state.producer_status(&another).unwrap().high_water_sequence,
+        1
+    );
+    assert_eq!(
+        state
+            .producer_status(&id(PRODUCER))
+            .unwrap()
+            .high_water_sequence,
+        3
+    );
+    assert_eq!(
+        state.database().snapshot(VIEW).unwrap().result,
+        stale.result
+    );
+}
+
+#[test]
 fn producer_registration_retains_original_receipt_and_never_resets_high_water() {
     let (mut state, _) = ready(Limits::default());
     let status = state.producer_status(&id(PRODUCER)).unwrap();
