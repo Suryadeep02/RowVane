@@ -6,6 +6,10 @@ use crate::{
 };
 
 impl View {
+    pub(super) fn registration_sql(&self) -> &str {
+        self.original_sql.as_deref().unwrap_or(&self.sql)
+    }
+
     pub(super) fn maintain(
         &mut self,
         view_id: &str,

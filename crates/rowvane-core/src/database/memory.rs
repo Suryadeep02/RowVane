@@ -46,6 +46,7 @@ impl Database {
                         + view.receipt.id.len()
                         + view.name.as_str().len()
                         + view.sql.capacity()
+                        + view.original_sql.as_ref().map_or(0, String::capacity)
                         + std::mem::size_of::<View>()
                         + 64) as u64,
                 )

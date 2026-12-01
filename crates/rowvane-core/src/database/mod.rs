@@ -34,6 +34,12 @@ pub struct CatalogReceipt {
     pub id: String,
     pub commit: u64,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ViewChangeReceipt {
+    pub view_id: String,
+    pub commit: u64,
+    pub generation: u64,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BatchReceipt {
     pub commit: u64,
@@ -121,6 +127,8 @@ struct Table {
 struct View {
     name: Identifier,
     sql: String,
+    original_sql: Option<String>,
+    generation: u64,
     plan: Plan,
     result: Relation,
     aggregate: Option<AggregateState>,
@@ -184,7 +192,7 @@ impl Database {
             .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view not found"))?;
         Ok(SnapshotRef {
             view_id,
-            generation: 1,
+            generation: view.generation,
             commit: self.commit,
             columns: &view.plan.output_schema,
             result: &view.result,

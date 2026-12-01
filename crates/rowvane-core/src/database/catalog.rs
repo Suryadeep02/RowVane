@@ -1,5 +1,15 @@
 use super::*;
-use crate::sql::{self, CatalogTable, Output};
+use crate::{
+    bag::Delta,
+    sql::{self, CatalogTable, Output},
+};
+
+#[derive(Clone, Copy)]
+enum ViewAdmission<'a> {
+    Register,
+    Build,
+    Replace(&'a View),
+}
 
 fn valid_id(id: &str) -> Result<()> {
     let b = id.as_bytes();
@@ -30,6 +40,15 @@ impl Database {
     }
     fn name_exists(&self, name: &Identifier) -> bool {
         self.catalog.tables.contains_key(name) || self.views.values().any(|v| &v.name == name)
+    }
+    pub(super) fn check_expected_commit(&self, expected: Option<u64>) -> Result<()> {
+        if expected.is_some_and(|commit| commit != self.commit) {
+            return Err(Error::new(
+                "CONFLICT",
+                "expected commit differs from published root",
+            ));
+        }
+        Ok(())
     }
     pub fn create_table(
         &mut self,
@@ -122,7 +141,7 @@ impl Database {
         sql: &str,
     ) -> Result<CatalogReceipt> {
         if let Some(view) = self.views.get(id) {
-            if view.name == name && view.sql == sql {
+            if view.name == name && view.registration_sql() == sql {
                 return Ok(view.receipt.clone());
             }
             return Err(Error::new(
@@ -140,34 +159,147 @@ impl Database {
         sql: &str,
         limits: &Limits,
     ) -> Result<PreparedCatalog> {
-        valid_id(id)?;
-        if self.views.contains_key(id) || self.tables.contains_key(id) || self.name_exists(&name) {
+        self.prepare_view_candidate(id, name, sql, ViewAdmission::Register, limits)
+    }
+
+    pub fn build_view(
+        &mut self,
+        id: &str,
+        name: Identifier,
+        sql: &str,
+        expected_commit: Option<u64>,
+    ) -> Result<ViewChangeReceipt> {
+        let candidate = self.prepare_loaded_view(id, name, sql, expected_commit, &self.limits)?;
+        self.publish_view_change(candidate)
+    }
+
+    pub(crate) fn prepare_loaded_view(
+        &self,
+        id: &str,
+        name: Identifier,
+        sql: &str,
+        expected_commit: Option<u64>,
+        limits: &Limits,
+    ) -> Result<PreparedCatalog> {
+        self.check_expected_commit(expected_commit)?;
+        self.prepare_view_candidate(id, name, sql, ViewAdmission::Build, limits)
+    }
+
+    pub fn replace_view(
+        &mut self,
+        id: &str,
+        expected_generation: u64,
+        sql: &str,
+        expected_commit: Option<u64>,
+    ) -> Result<ViewChangeReceipt> {
+        let candidate = self.prepare_view_replacement(
+            id,
+            expected_generation,
+            sql,
+            expected_commit,
+            &self.limits,
+        )?;
+        self.publish_view_change(candidate)
+    }
+
+    pub(crate) fn prepare_view_replacement(
+        &self,
+        id: &str,
+        expected_generation: u64,
+        sql: &str,
+        expected_commit: Option<u64>,
+        limits: &Limits,
+    ) -> Result<PreparedCatalog> {
+        self.check_expected_commit(expected_commit)?;
+        let view = self
+            .views
+            .get(id)
+            .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view not found"))?;
+        if view.generation != expected_generation {
             return Err(Error::new(
-                "CATALOG_CONFLICT",
-                "catalog ID or normalized name already exists",
+                "VIEW_GENERATION_STALE",
+                "view generation changed",
             ));
         }
-        if self.views.len() >= limits.max_views {
-            return Err(Error::new("CATALOG_LIMIT", "view limit exceeded"));
+        self.prepare_view_candidate(
+            id,
+            view.name.clone(),
+            sql,
+            ViewAdmission::Replace(view),
+            limits,
+        )
+    }
+
+    fn publish_view_change(&mut self, candidate: PreparedCatalog) -> Result<ViewChangeReceipt> {
+        let generation = candidate.next.views[&candidate.receipt.id].generation;
+        let receipt = self.publish_catalog(candidate)?;
+        Ok(ViewChangeReceipt {
+            view_id: receipt.id,
+            commit: receipt.commit,
+            generation,
+        })
+    }
+
+    fn prepare_view_candidate(
+        &self,
+        id: &str,
+        name: Identifier,
+        sql: &str,
+        admission: ViewAdmission<'_>,
+        limits: &Limits,
+    ) -> Result<PreparedCatalog> {
+        valid_id(id)?;
+        if !matches!(admission, ViewAdmission::Replace(_)) {
+            if self.views.contains_key(id)
+                || self.tables.contains_key(id)
+                || self.name_exists(&name)
+            {
+                return Err(Error::new(
+                    "CATALOG_CONFLICT",
+                    "catalog ID or normalized name already exists",
+                ));
+            }
+            if self.views.len() >= limits.max_views {
+                return Err(Error::new("CATALOG_LIMIT", "view limit exceeded"));
+            }
         }
+        let (generation, original_sql) = match admission {
+            ViewAdmission::Replace(view) => {
+                let generation = view
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "view generation exhausted"))?;
+                (
+                    generation,
+                    (view.registration_sql() != sql).then_some(view.registration_sql()),
+                )
+            }
+            _ => (1, None),
+        };
         let mut budget = self.catalog_budget(limits)?;
         budget.reserve_bytes(
-            (3 * id.len() + name.as_str().len() + sql.len() + std::mem::size_of::<View>() + 64)
-                as u64,
+            (3 * id.len()
+                + name.as_str().len()
+                + sql.len()
+                + original_sql.map_or(0, str::len)
+                + std::mem::size_of::<View>()
+                + 64) as u64,
         )?;
         let plan = sql::bind(sql, &self.catalog)?;
         budget.charge((plan.outputs.len() + plan.group_by.len() + plan.inputs.len()) as u64)?;
         budget.reserve_bytes(crate::memory::plan(&plan))?;
-        for input in &plan.inputs {
-            let table = self
-                .tables
-                .get(&input.id)
-                .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
-            if !table.rows.is_empty() {
-                return Err(Error::new(
-                    "VIEW_REQUIRES_EMPTY_INPUT",
-                    "Stage A requires registration before input load",
-                ));
+        if matches!(admission, ViewAdmission::Register) {
+            for input in &plan.inputs {
+                let table = self
+                    .tables
+                    .get(&input.id)
+                    .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
+                if !table.rows.is_empty() {
+                    return Err(Error::new(
+                        "VIEW_REQUIRES_EMPTY_INPUT",
+                        "Stage A requires registration before input load",
+                    ));
+                }
             }
         }
         let aggregate = if plan
@@ -215,19 +347,43 @@ impl Database {
             id: id.into(),
             commit,
         };
+        let registration = match admission {
+            ViewAdmission::Replace(view) => view.receipt.clone(),
+            _ => receipt.clone(),
+        };
+        let mut view = View {
+            name,
+            sql: sql.into(),
+            original_sql: original_sql.map(str::to_owned),
+            generation,
+            plan,
+            result,
+            aggregate,
+            indexes,
+            receipt: registration,
+        };
+        if !matches!(admission, ViewAdmission::Register) {
+            let mut inputs = BTreeMap::new();
+            for input in &view.plan.inputs {
+                let table = self
+                    .tables
+                    .get(&input.id)
+                    .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
+                let mut additions = Delta::default();
+                for row in table.rows.values() {
+                    budget.emit_clone(&mut additions, row, 1)?;
+                }
+                if !additions.is_empty() {
+                    budget.reserve_bytes(input.id.len() as u64 + 80)?;
+                    inputs.insert(input.id.clone(), additions);
+                }
+            }
+            if !inputs.is_empty() {
+                view.maintain(id, &inputs, &mut budget, None)?;
+            }
+        }
         let mut next = self.clone();
-        next.views.insert(
-            id.into(),
-            View {
-                name,
-                sql: sql.into(),
-                plan,
-                result,
-                aggregate,
-                indexes,
-                receipt: receipt.clone(),
-            },
-        );
+        next.views.insert(id.into(), view);
         next.check_memory()?;
         next.commit = commit;
         next.root = Arc::new(());
@@ -249,5 +405,95 @@ impl Database {
         }
         *self = candidate.next;
         Ok(candidate.receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_generation_overflow_preserves_the_old_view() {
+        let table = "87000000-0000-4000-8000-000000000001";
+        let view = "87000000-0000-4000-8000-000000000002";
+        let name = |value| Identifier::new(value, false).unwrap();
+        let mut db = Database::new(Limits::default());
+        let schema = Schema::new(
+            vec![Column {
+                name: name("id"),
+                data_type: crate::DataType::Int64,
+                nullable: false,
+            }],
+            0,
+        )
+        .unwrap();
+        db.create_table(table, name("facts"), schema).unwrap();
+        db.register_view(view, name("ids"), "SELECT id FROM facts")
+            .unwrap();
+        db.views.get_mut(view).unwrap().generation = u64::MAX;
+        let original = db.snapshot(view).unwrap();
+        assert_eq!(
+            db.replace_view(view, u64::MAX, "SELECT COUNT(*) AS n FROM facts", None)
+                .unwrap_err()
+                .code,
+            "COUNTER_OVERFLOW"
+        );
+        assert_eq!(db.snapshot(view).unwrap(), original);
+    }
+
+    #[test]
+    fn materialization_checks_work_and_staged_bytes_before_publication() {
+        let table = "86000000-0000-4000-8000-000000000001";
+        let view = "86000000-0000-4000-8000-000000000002";
+        let name = |value| Identifier::new(value, false).unwrap();
+        let limits = Limits::default();
+        let mut db = Database::new(limits.clone());
+        db.create_table(
+            table,
+            name("facts"),
+            Schema::new(
+                vec![Column {
+                    name: name("id"),
+                    data_type: crate::DataType::Int64,
+                    nullable: false,
+                }],
+                0,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        db.apply_batch(&Batch {
+            expected_commit: None,
+            operations: (1..=4)
+                .map(|id| Mutation::Insert {
+                    table_id: table.into(),
+                    row: vec![Value::Int64(Some(id))],
+                })
+                .collect(),
+        })
+        .unwrap();
+        let sql = "SELECT COUNT(*) AS total FROM facts";
+        let candidate = db
+            .prepare_loaded_view(view, name("total"), sql, None, &limits)
+            .unwrap();
+        let lower_work = Limits {
+            max_work: candidate.work_units - 1,
+            ..limits.clone()
+        };
+        let lower_bytes = Limits {
+            max_staged_bytes: candidate.staged_bytes - 1,
+            ..limits
+        };
+        for (limits, code) in [(&lower_work, "WORK_LIMIT"), (&lower_bytes, "MEMORY_LIMIT")] {
+            assert_eq!(
+                db.prepare_loaded_view(view, name("total"), sql, None, limits)
+                    .unwrap_err()
+                    .code,
+                code
+            );
+            assert_eq!(db.snapshot(view).unwrap_err().code, "UNKNOWN_VIEW");
+            assert_eq!(db.commit(), 2);
+        }
+        assert_eq!(db.publish_view_change(candidate).unwrap().commit, 3);
     }
 }

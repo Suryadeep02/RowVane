@@ -47,12 +47,7 @@ impl Database {
         recovery: bool,
         mut trace: Option<&mut TraceBuilder>,
     ) -> Result<PreparedBatch> {
-        if batch.expected_commit.is_some_and(|n| n != self.commit) {
-            return Err(Error::new(
-                "CONFLICT",
-                "expected commit differs from published root",
-            ));
-        }
+        self.check_expected_commit(batch.expected_commit)?;
         if batch.operations.len() > limits.max_batch_ops {
             return Err(Error::new("BATCH_LIMIT", "batch operation limit exceeded"));
         }
