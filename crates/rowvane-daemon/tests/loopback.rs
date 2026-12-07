@@ -77,6 +77,178 @@ async fn wait_open(address: SocketAddr, auth: &str) {
 }
 
 #[tokio::test]
+async fn a_paged_lease_keeps_its_cut_and_generation_across_durable_replacement() {
+    use serde_json::json;
+    let roots = Roots::new();
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(roots.0.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    wait_open(address, &auth).await;
+    let request = |method: &str, path: &str, content: Option<Value>, authenticated: bool| {
+        let auth = if authenticated { auth.as_str() } else { "" };
+        let request = format!("{method} /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}");
+        let request = if let Some(content) = content {
+            let content = content.to_string();
+            format!(
+                "{request}Content-Length: {}\r\nContent-Type: application/json\r\n\r\n{content}",
+                content.len()
+            )
+        } else {
+            format!("{request}\r\n")
+        };
+        async move { exchange(address, &request).await }
+    };
+    let table = "0a2758bc-650e-4a0c-a7df-224c02089101";
+    let pk = "0a2758bc-650e-4a0c-a7df-224c02089102";
+    let amount = "0a2758bc-650e-4a0c-a7df-224c02089103";
+    let view = "0a2758bc-650e-4a0c-a7df-224c02089104";
+    let producer = "0a2758bc-650e-4a0c-a7df-224c02089105";
+    let rows = [None, Some("1"), Some("1"), Some("5"), Some("10")];
+    let inserts = rows
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            json!({
+                "op":"insert", "table_id":table,
+                "row":[{"type":"int64","value":index.to_string()},{"type":"int64","value":value}],
+            })
+        })
+        .collect::<Vec<_>>();
+    for (path, body) in [
+        (
+            "catalog/tables",
+            json!({"table_id":table,"definition":{"name":"items","primary_key_column_id":pk,"columns":[
+                {"column_id":pk,"name":"id","type":"int64","nullable":false},
+                {"column_id":amount,"name":"amount","type":"int64","nullable":true}
+            ]}}),
+        ),
+        (
+            "catalog/views",
+            json!({"view_id":view,"name":"amounts","sql":"SELECT amount FROM items"}),
+        ),
+        (
+            "producers",
+            json!({"producer_id":producer,"definition":{"label":"lease test"}}),
+        ),
+        (
+            "transactions",
+            json!({"producer_id":producer,"sequence":"1","expected_commit":"3","mutations":inserts}),
+        ),
+    ] {
+        let (status, body) = request("POST", path, Some(body), true).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let path = format!("views/{view}/snapshot-handles");
+    let open = json!({"page_size":"2"});
+    assert_eq!(
+        request("POST", &path, Some(open.clone()), false).await.0,
+        401
+    );
+    let (status, first) = request("POST", &path, Some(open.clone()), true).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["published_commit"], "4");
+    assert_eq!(first["total_rows"], "4");
+    assert_eq!(first["total_multiplicity"], "5");
+    assert_eq!(first["rows"][0]["values"][0]["value"], Value::Null);
+    assert_eq!(first["rows"][1]["multiplicity"], "2");
+    let lease = format!("snapshot-handles/{}", first["handle"].as_str().unwrap());
+    let next = format!("{lease}/pages/{}", first["next_cursor"].as_str().unwrap());
+    assert_eq!(request("GET", &next, None, false).await.0, 401);
+    for _ in 0..3 {
+        assert_eq!(
+            request("POST", &path, Some(open.clone()), true).await.0,
+            200
+        );
+    }
+    let (status, limited) = request("POST", &path, Some(open.clone()), true).await;
+    assert_eq!(status, 503);
+    assert_eq!(limited["error"]["code"], "SNAPSHOT_LEASE_LIMIT");
+    let (status, receipt) = request(
+        "POST",
+        "catalog/view-replacements",
+        Some(json!({
+            "view_id":view,"operation_id":"0a2758bc-650e-4a0c-a7df-224c02089106",
+            "expected_generation":"1","expected_commit":"4","sql":"SELECT COUNT(*) AS n FROM items",
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200, "{receipt}");
+    let (status, page) = request("GET", &next, None, true).await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["published_commit"], "4");
+    assert_eq!(page["generation"], "1");
+    assert_eq!(page["columns"][0]["name"], "amount");
+    assert_eq!(
+        page["rows"],
+        json!([
+            {"values":[{"type":"int64","value":"5"}],"multiplicity":"1"},
+            {"values":[{"type":"int64","value":"10"}],"multiplicity":"1"},
+        ])
+    );
+    let (_, repeated) = request("GET", &next, None, true).await;
+    assert_eq!(repeated["rows"], page["rows"]);
+    assert_eq!(repeated["offset"], page["offset"]);
+    assert_eq!(request("DELETE", &lease, None, false).await.0, 401);
+    assert_eq!(request("DELETE", &lease, None, true).await.0, 200);
+    let (status, expired) = request("GET", &next, None, true).await;
+    assert_eq!(status, 410);
+    assert_eq!(expired["error"]["code"], "SNAPSHOT_EXPIRED");
+    let (_, current) = request("POST", &path, Some(open), true).await;
+    assert_eq!(current["published_commit"], "5");
+    assert_eq!(current["generation"], "2");
+    assert_eq!(current["columns"][0]["name"], "n");
+    assert_eq!(current["rows"][0]["values"][0]["value"], "5");
+    let old_handle = current["handle"].as_str().unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(roots.0.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    wait_open(address, &auth).await;
+    assert_ne!(session["run_id"], current["run_id"]);
+    let request = format!(
+        "DELETE /api/v1/snapshot-handles/{old_handle} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"
+    );
+    let (status, expired) = exchange(address, &request).await;
+    assert_eq!(status, 410);
+    assert_eq!(expired["error"]["code"], "SNAPSHOT_EXPIRED");
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn native_loopback_authenticates_before_routing_and_reports_current_run() {
     let roots = Roots::new();
     let bind = "127.0.0.1:0".parse().unwrap();

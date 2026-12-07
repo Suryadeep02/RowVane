@@ -1,4 +1,5 @@
 use crate::events::{Cursor, Events};
+use crate::snapshot_leases::{MAX_PAGE_ROWS, SnapshotLeases, SnapshotPage};
 use hyper::{Method, StatusCode, body::Bytes};
 use rowvane_core::{
     Column, Error, Identifier, Row,
@@ -26,6 +27,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
+const SNAPSHOT_LEASE_BYTES: u64 = 64 * 1024 * 1024;
 const VIEW_BUILD_TIME: Duration = Duration::from_secs(30);
 pub(crate) const CHECKPOINT_UNKNOWN: &str =
     "recover the engine before checking checkpoint publication";
@@ -45,6 +47,9 @@ pub(crate) enum Route {
     ProducerStatus(Id),
     Plan(Id),
     Snapshot(Id),
+    OpenSnapshot(Id),
+    SnapshotPage { handle: Id, cursor: Id },
+    ReleaseSnapshot(Id),
     Checkpoint,
     Diagnostics,
 }
@@ -79,6 +84,26 @@ impl Route {
             (&Method::POST, "/api/v1/transactions/fingerprint") => Self::RequestFingerprint,
             (&Method::POST, "/api/v1/admin/checkpoints") => Self::Checkpoint,
             (&Method::POST, "/api/v1/diagnostics/export") => Self::Diagnostics,
+            (&Method::POST, path) if path.starts_with("/api/v1/views/") => {
+                let id = path
+                    .strip_prefix("/api/v1/views/")?
+                    .strip_suffix("/snapshot-handles")?;
+                Self::OpenSnapshot(Id::new(id).ok()?)
+            }
+            (&Method::GET, path) if path.starts_with("/api/v1/snapshot-handles/") => {
+                let (handle, cursor) = path
+                    .strip_prefix("/api/v1/snapshot-handles/")?
+                    .split_once("/pages/")?;
+                Self::SnapshotPage {
+                    handle: Id::new(handle).ok()?,
+                    cursor: Id::new(cursor).ok()?,
+                }
+            }
+            (&Method::DELETE, path) if path.starts_with("/api/v1/snapshot-handles/") => {
+                Self::ReleaseSnapshot(
+                    Id::new(path.strip_prefix("/api/v1/snapshot-handles/")?).ok()?,
+                )
+            }
             (&Method::GET, path) => {
                 if let Some(id) = path
                     .strip_prefix("/api/v1/producers/")
@@ -124,7 +149,19 @@ impl Route {
     pub(crate) fn large_reply(&self) -> bool {
         matches!(
             self,
-            Self::Catalog | Self::Validate | Self::Plan(_) | Self::Snapshot(_)
+            Self::Catalog
+                | Self::Validate
+                | Self::Plan(_)
+                | Self::Snapshot(_)
+                | Self::OpenSnapshot(_)
+                | Self::SnapshotPage { .. }
+        )
+    }
+
+    fn snapshot_lease(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenSnapshot(_) | Self::SnapshotPage { .. } | Self::ReleaseSnapshot(_)
         )
     }
 }
@@ -201,7 +238,6 @@ fn published(store: &EngineStore, run: &str, id: u64, body: impl Serialize) -> R
 }
 
 fn published_at(instance_id: &Id, commit: u64, run: &str, id: u64, body: impl Serialize) -> Reply {
-    let mut output = LimitedOutput(Vec::new());
     let document = PublishedReply {
         published: Published {
             instance_id,
@@ -211,6 +247,11 @@ fn published_at(instance_id: &Id, commit: u64, run: &str, id: u64, body: impl Se
         },
         body,
     };
+    encode_reply(document)
+}
+
+fn encode_reply(document: impl Serialize) -> Reply {
+    let mut output = LimitedOutput(Vec::new());
     match serde_json::to_writer(&mut output, &document) {
         Ok(()) => Reply::Encoded(output.0),
         Err(_) => Reply::error(
@@ -241,10 +282,20 @@ struct BuildProgress {
     started: Instant,
 }
 
-#[derive(Default)]
 pub(crate) struct EngineAccess {
     active: Mutex<Option<BuildProgress>>,
     published: RwLock<Option<(PublishedRead, Arc<Events>)>>,
+    snapshots: Mutex<SnapshotLeases>,
+}
+
+impl Default for EngineAccess {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(None),
+            published: RwLock::new(None),
+            snapshots: Mutex::new(SnapshotLeases::new(SNAPSHOT_LEASE_BYTES, LARGE_REPLY_BYTES)),
+        }
+    }
 }
 
 pub(crate) enum AdmissionError {
@@ -262,6 +313,9 @@ impl EngineAccess {
         let mut active = self.active.lock().expect("writer admission");
         if sender.is_closed() {
             return Err(AdmissionError::Closed);
+        }
+        if command.route.snapshot_lease() {
+            return Ok(Some(command));
         }
         if active.is_some() {
             return if command.route.unanswered().is_some() {
@@ -340,6 +394,10 @@ impl EngineAccess {
     }
 
     pub(crate) fn read(&self, command: Envelope) -> (Reply, Option<OwnedSemaphorePermit>) {
+        if command.route.snapshot_lease() {
+            let reply = self.leased_snapshot(&command).unwrap_or_else(engine_error);
+            return (reply, command.reply_budget);
+        }
         // Hold a shared borrow until serialization ends. A reply owns its bytes,
         // so slow connections cannot retain a succession of retired roots.
         let published = self.published.read().expect("published read root");
@@ -356,6 +414,75 @@ impl EngineAccess {
             .unwrap_or_else(engine_error);
         (reply, command.reply_budget)
     }
+
+    pub(crate) fn expire_snapshot_leases(&self) {
+        if let Ok(mut snapshots) = self.snapshots.try_lock() {
+            snapshots.purge(Instant::now());
+        }
+    }
+
+    fn leased_snapshot(&self, command: &Envelope) -> Result<Reply, Error> {
+        // Serialize lease operations before pinning a published root. Only one
+        // opening request can temporarily own an old engine root at a time.
+        let mut snapshots = self.snapshots.lock().expect("snapshot leases");
+        let published = self.published.read().expect("published read root");
+        let (root, events) = published.as_ref().expect("initialized published read root");
+        let instance = root.instance_id.clone();
+        let events = events.clone();
+        let current_commit = root.state.commit();
+        let reply = match &command.route {
+            Route::OpenSnapshot(view) => {
+                let state = root.state.clone();
+                drop(published);
+                let input: OpenSnapshot = decode(&command.body)?;
+                let width = usize::try_from(input.page_size.get()).map_err(|_| {
+                    Error::new(
+                        "INVALID_SNAPSHOT_PAGE_SIZE",
+                        "page size is outside the supported range",
+                    )
+                })?;
+                let snapshot = state.database().snapshot_ref(view.as_str())?;
+                let page = snapshots.open(snapshot, width, Instant::now())?;
+                drop(state);
+                lease_page(&instance, events.run_id(), command.id, page)
+            }
+            Route::SnapshotPage { handle, cursor } => {
+                drop(published);
+                let page = snapshots.page(handle, cursor, Instant::now())?;
+                lease_page(&instance, events.run_id(), command.id, page)
+            }
+            Route::ReleaseSnapshot(handle) => {
+                drop(published);
+                snapshots.release(handle, Instant::now())?;
+                published_at(
+                    &instance,
+                    current_commit,
+                    events.run_id(),
+                    command.id,
+                    json!({"handle":handle,"released":true}),
+                )
+            }
+            _ => unreachable!("only lease routes use the snapshot registry"),
+        };
+        Ok(reply)
+    }
+}
+
+fn lease_page(instance: &Id, run: &str, id: u64, page: SnapshotPage<'_>) -> Reply {
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        instance_id: &'a Id,
+        run_id: &'a str,
+        request_id: String,
+        #[serde(flatten)]
+        page: SnapshotPage<'a>,
+    }
+    encode_reply(Envelope {
+        instance_id: instance,
+        run_id: run,
+        request_id: id.to_string(),
+        page,
+    })
 }
 
 pub(crate) enum Startup {
@@ -473,6 +600,11 @@ struct TransactionInput {
 #[serde(deny_unknown_fields)]
 struct SqlInput {
     sql: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenSnapshot {
+    page_size: DecimalU64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -687,7 +819,7 @@ impl PublishedRead {
                     "view_build":progress,
                     "view_build_deadline_ms":VIEW_BUILD_TIME.as_millis().to_string(),
                     "lifecycle":lifecycle(self.lifecycle),
-                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint","live_commit_trace","view_lifecycle"],
+                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint","live_commit_trace","view_lifecycle","snapshot_paging"],
                     "event_cursor":events.cursor(self.state.commit()),
                     "limits":{
                         "request_bytes":1_048_576,
@@ -696,6 +828,8 @@ impl PublishedRead {
                         "max_staged_bytes": options.limits.max_staged_bytes.to_string(),
                         "max_wal_bytes": options.max_wal_bytes.to_string(),
                         "producer_slots": MAX_PRODUCERS,
+                        "snapshot_page_rows": MAX_PAGE_ROWS.to_string(),
+                        "snapshot_retained_bytes": SNAPSHOT_LEASE_BYTES.to_string(),
                     },
                     "usage":{"registered_producers":self.producer_count},
                     "checkpoint":{"cut": self.checkpoint_cut, "generation":self.wal_generation},
@@ -936,6 +1070,21 @@ fn engine_error(e: Error) -> Reply {
         "UNKNOWN_VIEW" | "UNKNOWN_PRODUCER" | "UNKNOWN_TABLE" => (
             StatusCode::NOT_FOUND,
             "the requested object was not found",
+            false,
+        ),
+        "SNAPSHOT_EXPIRED" => (
+            StatusCode::GONE,
+            "the snapshot lease expired or was released",
+            false,
+        ),
+        "SNAPSHOT_LEASE_LIMIT" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "snapshot count or retained bytes reached the limit",
+            true,
+        ),
+        "RESPONSE_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the complete page schema or a single row exceeds the byte limit",
             false,
         ),
         "SEQUENCE_GAP"
@@ -1358,11 +1507,61 @@ mod tests {
             CommitOutcome::Committed(_)
         ));
         let (status, body) =
-            execute(&mut store, &events, 1, Route::Snapshot(view), &[]).into_parts(1);
+            execute(&mut store, &events, 1, Route::Snapshot(view.clone()), &[]).into_parts(1);
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["code"], "SNAPSHOT_LIMIT");
         assert!(body.get("rows").is_none());
+
+        let access = EngineAccess::default();
+        access.refresh(&store, &Arc::new(events), false, || {});
+        let read = |route, body| {
+            let (reply, _) = oneshot::channel();
+            let command = Envelope {
+                id: 2,
+                route,
+                lifecycle: None,
+                body,
+                body_budget: None,
+                reply_budget: None,
+                reply,
+            };
+            let (response, _) = access.read(command);
+            let (status, bytes) = response.into_parts(2);
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let mut page = read(
+            Route::OpenSnapshot(view),
+            Bytes::from_static(br#"{"page_size":"1000"}"#),
+        );
+        let handle = Id::new(page["handle"].as_str().unwrap()).unwrap();
+        let mut expected = 0;
+        loop {
+            assert_eq!(page["published_commit"], "14");
+            assert_eq!(page["offset"], expected.to_string());
+            assert_eq!(page["total_rows"], "10001");
+            assert_eq!(page["total_multiplicity"], "10001");
+            for row in page["rows"].as_array().unwrap() {
+                assert_eq!(
+                    row["values"],
+                    json!([{"type":"int64","value":expected.to_string()}])
+                );
+                assert_eq!(row["multiplicity"], "1");
+                expected += 1;
+            }
+            let Some(cursor) = page["next_cursor"].as_str() else {
+                break;
+            };
+            page = read(
+                Route::SnapshotPage {
+                    handle: handle.clone(),
+                    cursor: Id::new(cursor).unwrap(),
+                },
+                Bytes::new(),
+            );
+        }
+        assert_eq!(expected, 10_001);
     }
 
     #[test]

@@ -65,6 +65,13 @@ pub struct SnapshotRef<'a> {
     pub columns: &'a [Column],
     pub result: &'a Relation,
 }
+impl SnapshotRef<'_> {
+    pub fn estimated_owned_bytes(&self) -> u64 {
+        crate::memory::columns(self.columns)
+            .saturating_add(crate::memory::relation(self.result))
+            .saturating_add((std::mem::size_of::<Snapshot>() + self.view_id.len()) as u64)
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BaseSnapshot {
     pub id: String,
