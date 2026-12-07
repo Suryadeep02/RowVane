@@ -16,16 +16,19 @@ const writerMessages: Record<string, string> = {
   UNAVAILABLE: "The local engine is unavailable.",
   CONFLICT: "The engine refused this batch because the published state changed.",
   VIEW_BUILDING: "A view operation has paused writes. Try again when it finishes.",
+  GATEWAY_HISTORY_CHANGED: "This client no longer matches the gateway’s retained history. Reconcile before writing.",
+  GATEWAY_FAULTED: "The gateway needs recovery before it can deliver more submissions.",
+  OUTCOME_UNKNOWN: "The submission outcome is unknown. Check the gateway before sending another batch.",
 };
 
-function message(error: unknown) {
+export function writerMessage(error: unknown) {
   if (error instanceof ApiFailure) {
     return writerMessages[error.code] ?? error.code.replaceAll("_", " ").toLowerCase() + ".";
   }
   return "The engine request was interrupted.";
 }
 
-export function WorkspaceWrites({ client, session, status, catalog, cut, selected, onChanged }: {
+export type WorkspaceWriteProps = {
   client: LocalClient;
   session: Cut;
   status: Status;
@@ -33,7 +36,9 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
   cut: Cut;
   selected?: CatalogView;
   onChanged: (viewId?: string) => void;
-}) {
+};
+
+export function WorkspaceWrites({ client, session, status, catalog, cut, selected, onChanged }: WorkspaceWriteProps) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
   });
@@ -62,7 +67,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
         await candidate?.close();
       }
     } catch (error) {
-      failure = message(error);
+      failure = writerMessage(error);
     } finally {
       if (alive.current) setView({ writer: writerRef.current, busy: "", error: failure });
       active.current = false;
@@ -104,7 +109,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
         onChanged();
       }
     } catch (error) {
-      failure = message(error);
+      failure = writerMessage(error);
     } finally {
       if (alive.current) setView({ writer, busy: "", error: failure });
       active.current = false;

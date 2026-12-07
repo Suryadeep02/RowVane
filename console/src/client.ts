@@ -16,6 +16,7 @@ export type Status = Cut & {
   usage?: { registered_producers: number };
   event_cursor?: { run_id: string; sequence: string };
   view_build?: { operation_id: string; view_id: string; phase: "queued" | "building" | "committing" } | null;
+  delivery_gateway?: { producer_id: string; health: "ready" | "faulted" | "reconciliation_required" };
 };
 
 export type DataType = "bool" | "int64" | "int128" | "text";
@@ -40,6 +41,30 @@ export type Transaction = {
   sequence: string;
   expected_commit: string | null;
   mutations: Mutation[];
+};
+
+export type GatewayIdentity = {
+  slot: string;
+  generation: string;
+  sequence: string;
+  submission_id: string;
+  sha256: string;
+};
+
+export type GatewayReceipt = ({ outcome: "committed" } & Receipt) | { outcome: "rejected"; code: string };
+
+export type GatewayDelivery = GatewayIdentity & {
+  state: "accepted" | "assigned" | "engine_committed" | "engine_rejected" | "acknowledged" | "not_accepted_fenced" | "not_found_at_read";
+  engine_sequence: string | null;
+  receipt: GatewayReceipt | null;
+};
+
+export type GatewayClientStatus = {
+  slot: string;
+  generation: string;
+  label: string;
+  high_water: string;
+  latest: GatewayDelivery | null;
 };
 
 export type MaterializedResult = Cut & {
@@ -109,6 +134,64 @@ function integer(value: unknown, min: bigint, max: bigint): value is string {
   }
   const number = BigInt(value);
   return number >= min && number <= max;
+}
+
+function gatewaySlot(value: unknown): value is string {
+  return integer(value, 1n, (1n << 32n) - 1n);
+}
+
+export function gatewayIdentity(raw: unknown): GatewayIdentity {
+  const identity = object(raw);
+  if (!gatewaySlot(identity.slot) || !integer(identity.generation, 1n, MAX_U64) ||
+      !integer(identity.sequence, 1n, MAX_U64) || !id(identity.submission_id) ||
+      !digest(identity.sha256)) throw new ApiFailure("PROTOCOL_ERROR");
+  const { slot, generation, sequence, submission_id, sha256 } = identity;
+  return { slot, generation, sequence, submission_id, sha256 };
+}
+
+function gatewayDelivery(raw: unknown, commit: string, expected?: GatewayIdentity): GatewayDelivery {
+  const value = object(raw);
+  const identity = gatewayIdentity(value);
+  if (expected && (identity.slot !== expected.slot || identity.generation !== expected.generation ||
+      identity.sequence !== expected.sequence || identity.submission_id !== expected.submission_id ||
+      identity.sha256 !== expected.sha256)) throw new ApiFailure("PROTOCOL_ERROR");
+  const { state } = value;
+  if (state === "not_found_at_read") {
+    if (value.receipt != null || value.engine_sequence != null) throw new ApiFailure("PROTOCOL_ERROR");
+    return { ...identity, state, engine_sequence: null, receipt: null };
+  }
+  if (state === "accepted" || state === "not_accepted_fenced" || state === "assigned") {
+    if (value.receipt !== null || (state === "assigned" ? !integer(value.engine_sequence, 1n, MAX_U64) : value.engine_sequence !== null)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { ...identity, state, engine_sequence: value.engine_sequence as string | null, receipt: null };
+  }
+  if ((state !== "engine_committed" && state !== "engine_rejected" && state !== "acknowledged") ||
+      !integer(value.engine_sequence, 1n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+  const receipt = object(value.receipt);
+  if (receipt.outcome === "committed" && state !== "engine_rejected") {
+    return { ...identity, state, engine_sequence: value.engine_sequence, receipt: {
+      outcome: "committed", ...checkedReceipt(receipt, commit),
+    } };
+  }
+  if (receipt.outcome === "rejected" && state !== "engine_committed" && typeof receipt.code === "string" &&
+      /^[A-Z_0-9]{1,64}$/.test(receipt.code)) {
+    return { ...identity, state, engine_sequence: value.engine_sequence, receipt: { outcome: "rejected", code: receipt.code } };
+  }
+  throw new ApiFailure("PROTOCOL_ERROR");
+}
+
+function checkedGatewayClient(raw: unknown, commit: string): GatewayClientStatus {
+  const value = object(raw);
+  const { slot, generation, label, high_water } = value;
+  if (!gatewaySlot(slot) || !integer(generation, 1n, MAX_U64) || typeof label !== "string" ||
+      !integer(high_water, 0n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+  const latest = value.latest === null ? null : gatewayDelivery(value.latest, commit);
+  if ((high_water === "0") !== (latest === null) ||
+      (latest && (latest.slot !== slot || latest.generation !== generation || latest.sequence !== high_water || latest.state === "not_found_at_read"))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { slot, generation, label, high_water, latest };
 }
 
 function cut(value: unknown, expected?: Cut): Record<string, unknown> {
@@ -312,6 +395,11 @@ export class LocalClient {
         throw new ApiFailure("PROTOCOL_ERROR");
       }
     }
+    if (value.capabilities.includes("delivery_gateway")) {
+      const gateway = object(value.delivery_gateway);
+      if (!id(gateway.producer_id) || (gateway.health !== "ready" && gateway.health !== "faulted" &&
+          gateway.health !== "reconciliation_required")) throw new ApiFailure("PROTOCOL_ERROR");
+    }
     return value as unknown as Status;
   }
 
@@ -361,6 +449,50 @@ export class LocalClient {
       }
     }
     return value as unknown as Catalog;
+  }
+
+  async gatewayClients(expected: Cut, signal?: AbortSignal): Promise<GatewayClientStatus[]> {
+    const value = cut(await this.#request("/clients", signal), expected);
+    if (!Array.isArray(value.clients)) throw new ApiFailure("PROTOCOL_ERROR");
+    const clients = value.clients.map((raw) => checkedGatewayClient(raw, String(value.published_commit)));
+    if (new Set(clients.map((client) => client.slot)).size !== clients.length) throw new ApiFailure("PROTOCOL_ERROR");
+    return clients;
+  }
+
+  async registerGatewayClient(operationId: string, label: string, expected: Cut, signal?: AbortSignal): Promise<GatewayClientStatus> {
+    if (!id(operationId)) throw new ApiFailure("PROTOCOL_ERROR");
+    const value = cut(await this.#request("/clients", signal, JSON.stringify({ operation_id: operationId, label })), expected);
+    return checkedGatewayClient(value, String(value.published_commit));
+  }
+
+  async gatewayClient(slot: string, expected: Cut, signal?: AbortSignal): Promise<GatewayClientStatus & Cut> {
+    if (!gatewaySlot(slot)) throw new ApiFailure("PROTOCOL_ERROR");
+    const value = cut(await this.#request(`/clients/${slot}`, signal), expected);
+    const client = checkedGatewayClient(value, String(value.published_commit));
+    if (client.slot !== slot) throw new ApiFailure("PROTOCOL_ERROR");
+    return { ...value as Cut, ...client };
+  }
+
+  async submitGateway(key: GatewayIdentity, expectedCommit: string | null, mutations: Mutation[],
+    expected: Cut, signal?: AbortSignal): Promise<GatewayDelivery> {
+    const { slot, ...identity } = gatewayIdentity(key);
+    const value = cut(await this.#request(`/clients/${slot}/submissions`, signal,
+      JSON.stringify({ ...identity, expected_commit: expectedCommit, mutations })), expected);
+    const delivery = gatewayDelivery(value, String(value.published_commit), key);
+    if (delivery.state === "not_found_at_read") throw new ApiFailure("PROTOCOL_ERROR");
+    return delivery;
+  }
+
+  async gatewaySubmission(action: "lookup" | "resolve-or-fence" | "acknowledgements", key: GatewayIdentity,
+    expected: Cut, signal?: AbortSignal): Promise<GatewayDelivery> {
+    const { slot, ...identity } = gatewayIdentity(key);
+    const value = cut(await this.#request(`/clients/${slot}/${action}`, signal, JSON.stringify(identity)), expected);
+    const delivery = gatewayDelivery(value, String(value.published_commit), key);
+    if ((action !== "lookup" && delivery.state === "not_found_at_read") ||
+        (action === "acknowledgements" && delivery.state !== "acknowledged" && delivery.state !== "not_accepted_fenced")) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return delivery;
   }
 
   async snapshot(viewId: string, expected: Cut, signal?: AbortSignal): Promise<Snapshot> {

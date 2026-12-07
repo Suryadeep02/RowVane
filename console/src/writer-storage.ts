@@ -94,11 +94,17 @@ export async function claimWriter(
   locks: WriterLocks | undefined,
   metadata: WriterMetadata,
 ): Promise<(() => Promise<void>) | null> {
+  return claimExclusiveWriter(locks, storageKey(metadata.instance_id) + ":" + metadata.producer_id);
+}
+
+export async function claimExclusiveWriter(
+  locks: WriterLocks | undefined,
+  key: string,
+): Promise<(() => Promise<void>) | null> {
   if (!locks) return null;
   return new Promise((resolve, reject) => {
     let release!: () => void;
     const held = new Promise<void>((done) => { release = done; });
-    const key = storageKey(metadata.instance_id) + ":" + metadata.producer_id;
     const task = locks.request(key, { mode: "exclusive", ifAvailable: true }, async (lock) => {
       if (!lock) {
         resolve(null);

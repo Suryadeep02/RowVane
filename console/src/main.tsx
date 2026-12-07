@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogViews, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
+import { GatewayWorkspace } from "./gateway-workspace.tsx";
 import { TraceTimeline } from "./trace-timeline.tsx";
 import type { TraceCursor } from "./trace-stream.ts";
 import { RecoveryLab } from "./recovery-lab.tsx";
@@ -350,8 +351,11 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
           )}
 
           <div hidden={page !== "Workspace"}>
-            <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
-              onChanged={(id) => { void refresh(id); }} />
+            {inspection.status.capabilities.includes("delivery_gateway")
+              ? <GatewayWorkspace client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
+                  onChanged={(id) => { void refresh(id); }} />
+              : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
+                  onChanged={(id) => { void refresh(id); }} />}
           </div>
 
           <div hidden={page !== "Trace"}>

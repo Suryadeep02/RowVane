@@ -1,0 +1,175 @@
+import { useEffect, useRef, useState } from "react";
+import { ApiFailure, catalogViews } from "./client.ts";
+import type { GatewayClientStatus, GatewayDelivery, LocalClient, Mutation, Status } from "./client.ts";
+import { GatewayWriter } from "./gateway-writer.ts";
+import { MutationComposer } from "./mutation-composer.tsx";
+import { QueryEditor } from "./query-editor.tsx";
+import { matchesRevenueSample, revenueSample } from "./sample.ts";
+import { writerMessage } from "./workspace-writes.tsx";
+import type { WorkspaceWriteProps } from "./workspace-writes.tsx";
+
+function description(delivery: GatewayDelivery | undefined, pending: string | undefined): string | undefined {
+  switch (delivery?.state) {
+    case "accepted": return `Gateway accepted submission ${delivery.sequence}. Awaiting the engine receipt.`;
+    case "assigned": return `Submission ${delivery.sequence} is assigned to the engine. Awaiting its receipt.`;
+    case "engine_committed":
+    case "acknowledged":
+      if (delivery.receipt?.outcome === "committed") return `Submission ${delivery.sequence} committed at ${delivery.receipt.commit}.`;
+      return `The engine rejected submission ${delivery.sequence}.`;
+    case "engine_rejected": {
+      const reason = delivery.receipt?.outcome === "rejected" ? writerMessage(new ApiFailure(delivery.receipt.code)) : "";
+      return `The engine rejected submission ${delivery.sequence}. ${reason} Acknowledge the result before sending another.`;
+    }
+    case "not_accepted_fenced": return `Submission ${delivery.sequence} was fenced before acceptance.`;
+    case "not_found_at_read": return `The gateway had no record of submission ${delivery.sequence} when checked. It could still arrive.`;
+    default: return pending ? `The outcome of submission ${pending} is unknown.` : undefined;
+  }
+}
+
+export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged }:
+  WorkspaceWriteProps & { session: Status }) {
+  const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
+  const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
+  const [selectedSlot, setSelectedSlot] = useState<string>();
+  const [registering, setRegistering] = useState(false);
+  const [viewPending, setViewPending] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const active = useRef(false);
+  const alive = useRef(false);
+  const writerRef = useRef<GatewayWriter | null>(null);
+  const attached = useRef<LocalClient | null>(null);
+
+  async function run(label: string, work: () => Promise<void>, observeOnly = false) {
+    if (active.current || registering || (viewPending && !observeOnly)) return;
+    active.current = true;
+    setView({ writer: writerRef.current, busy: label, error: "" });
+    const previous = writerRef.current?.delivery?.receipt;
+    let error = "";
+    try {
+      await work();
+      const receipt = writerRef.current?.delivery?.receipt;
+      if (alive.current && receipt?.outcome === "committed" &&
+          (previous?.outcome !== "committed" || previous.commit !== receipt.commit)) onChanged();
+    } catch (problem) {
+      if (problem instanceof Error && problem.name === "AbortError") {
+        setPaused(true);
+      } else {
+        error = writerMessage(problem);
+        setPaused(true);
+      }
+    } finally {
+      active.current = false;
+      if (alive.current) setView({ writer: writerRef.current, busy: "", error });
+    }
+  }
+
+  async function open(choice?: "new" | { slot: string }) {
+    const writer = writerRef.current;
+    if (writer) {
+      await writer.reconnect(client, session);
+      return;
+    }
+    const candidate = await GatewayWriter.open(client, session, window.localStorage, navigator.locks, choice);
+    if (!alive.current) {
+      await candidate?.close();
+      return;
+    }
+    writerRef.current = candidate;
+    if (!candidate) {
+      const known = await client.gatewayClients(session);
+      if (alive.current) setInventory(known);
+    }
+  }
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      void writerRef.current?.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (attached.current === client) return;
+    if (active.current || registering) {
+      writerRef.current?.stopWaiting();
+      return;
+    }
+    attached.current = client;
+    setPaused(false);
+    void run("Checking delivery gateway", () => open(), true);
+  }, [client, view.busy, registering]);
+
+  const { writer, busy, error } = view;
+  const pending = writer?.pending;
+  const delivery = writer?.delivery;
+  const delivering = delivery?.state === "accepted" || delivery?.state === "assigned";
+
+  useEffect(() => {
+    if (!writer || !pending || !delivering || paused || busy || attached.current !== client) return;
+    const timer = setTimeout(() => void run("Checking outcome", async () => { await writer.inspect(); }, true), 400);
+    return () => clearTimeout(timer);
+  }, [writer, pending, delivering, paused, busy, client]);
+
+  const clientSlot = selectedSlot ?? inventory[0]?.slot;
+  const ready = !!writer?.ready && status.delivery_gateway?.health === "ready" && attached.current === client;
+  const tables = catalog?.operations.filter((entry) => entry.operation === "create_table") ?? [];
+  const sample = matchesRevenueSample(tables);
+  const sampleViewRegistered = catalogViews(catalog).some((entry) =>
+    entry.view_id === revenueSample.view.view_id && entry.name === revenueSample.view.name && entry.sql === revenueSample.view.sql);
+  const statusText = description(delivery, pending?.sequence);
+
+  return <>
+    <section className="panel editor writer-panel" aria-label="Browser writer">
+      <h2>Browser writer</h2>
+      {writer?.client && <p>Client {writer.client.label} · Slot {writer.client.slot} · Confirmed sequence {writer.confirmedSequence}</p>}
+      {!writer && <div className="editor-actions">
+        {inventory.length > 0 && <>
+          <label htmlFor="gateway-client">Saved gateway client</label>
+          <select id="gateway-client" value={clientSlot} onChange={(event) => setSelectedSlot(event.target.value)}>
+            {inventory.map((entry) => <option key={entry.slot} value={entry.slot}>{entry.label} · Slot {entry.slot}</option>)}
+          </select>
+          <button type="button" disabled={!!busy || !clientSlot} onClick={() => {
+            if (clientSlot) void run("Connecting gateway client", () => open({ slot: clientSlot }));
+          }}>Connect gateway client</button>
+        </>}
+        <button type="button" disabled={!!busy || status.delivery_gateway?.health !== "ready"}
+          onClick={() => void run("Registering gateway client", () => open("new"))}>
+          {inventory.length ? "Create gateway client" : "Enable writes in this tab"}
+        </button>
+      </div>}
+      {status.delivery_gateway?.health !== "ready" && <p>The gateway is available for inspection only.</p>}
+      {busy && <p role="status">{busy}…</p>}
+      {statusText && <p role="status">{statusText}</p>}
+      {writer && pending && <div className="editor-actions">
+        {(busy || (delivering && !paused)) && <button type="button" onClick={() => {
+          setPaused(true);
+          writer.stopWaiting();
+        }}>Stop waiting</button>}
+        <button type="button" disabled={!!busy} onClick={() => {
+          setPaused(false);
+          void run("Checking outcome", async () => { await writer.inspect(); }, true);
+        }}>Check outcome</button>
+        {(!delivery || delivery.state === "not_found_at_read") && <button type="button" disabled={!!busy}
+          onClick={() => void run("Resolving submission", () => writer.resolveOrFence())}>Resolve or fence submission</button>}
+        {(delivery?.state === "engine_committed" || delivery?.state === "engine_rejected") && <button type="button" disabled={!!busy}
+          onClick={() => void run("Acknowledging result", () => writer.acknowledge())}>Acknowledge result</button>}
+      </div>}
+      {error && <p role="alert" className="error">{error}</p>}
+    </section>
+    <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready}
+      otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
+      lifecycle={status.capabilities.includes("view_lifecycle")} selected={selected} onLifecyclePending={setViewPending}
+      authorizeRegistration={() => {
+        if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
+        return writer.authorizeCatalogWrite();
+      }} onRegistered={onChanged} />
+    <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
+      sequence={ready ? writer?.nextSequence : undefined} confirmedSequence={writer?.confirmedSequence}
+      canSubmit={ready && !viewPending} busy={!!busy || registering || !!pending || viewPending}
+      submit={(batch: Mutation[], expected: string | null) => {
+        setPaused(false);
+        return run("Submitting batch", async () => { await writer?.submit(batch, expected); });
+      }} />
+  </>;
+}

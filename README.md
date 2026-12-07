@@ -22,6 +22,8 @@ Open the address printed by the daemon. Use the capability in `.tools/demo/runti
 
 Open a paged snapshot in Workspace to inspect a larger result or export all rows at that commit.
 
+For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
+
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
 ## Tests
