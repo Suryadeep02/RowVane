@@ -14,9 +14,6 @@ const MAX_HANDLES: usize = 4;
 pub(crate) const MAX_PAGE_ROWS: usize = 1_000;
 const IDLE: Duration = Duration::from_secs(30);
 const LIFETIME: Duration = Duration::from_secs(5 * 60);
-// IDs, cut, generation, offsets and the response envelope have bounded encodings.
-// Reserve their bytes separately from the exact encoded schema and rows.
-const ENVELOPE_BYTES: usize = 4_096;
 const LEASE_OVERHEAD: u64 = 1_024;
 
 pub(crate) struct SnapshotLeases {
@@ -27,6 +24,8 @@ pub(crate) struct SnapshotLeases {
 }
 
 struct Lease {
+    instance_id: Id,
+    run_id: String,
     view_id: Id,
     commit: u64,
     generation: u64,
@@ -34,7 +33,6 @@ struct Lease {
     rows: Vec<SnapshotRow>,
     total_multiplicity: String,
     page_size: usize,
-    row_byte_limit: usize,
     retained_bytes: u64,
     opened: Instant,
     touched: Instant,
@@ -69,6 +67,8 @@ fn decimal_weight<S: Serializer>(
 #[derive(Debug, Serialize)]
 pub(crate) struct SnapshotPage<'a> {
     pub(crate) handle: Id,
+    instance_id: &'a Id,
+    run_id: &'a str,
     view_id: &'a Id,
     pub(crate) published_commit: DecimalU64,
     generation: DecimalU64,
@@ -145,6 +145,8 @@ impl SnapshotLeases {
 
     pub(crate) fn open(
         &mut self,
+        instance_id: &Id,
+        run_id: &str,
         snapshot: SnapshotRef<'_>,
         page_size: usize,
         now: Instant,
@@ -166,10 +168,6 @@ impl SnapshotLeases {
         if self.leases.len() == MAX_HANDLES || admitted > self.max_retained_bytes {
             return Err(lease_limit());
         }
-        let row_byte_limit = self
-            .max_page_bytes
-            .checked_sub(ENVELOPE_BYTES.saturating_add(wire_size(snapshot.columns)?))
-            .ok_or_else(response_limit)?;
         let handle = token()?;
         if self.leases.contains_key(&handle) {
             return Err(Error::new(
@@ -190,6 +188,8 @@ impl SnapshotLeases {
             });
         }
         let mut lease = Lease {
+            instance_id: instance_id.clone(),
+            run_id: run_id.to_owned(),
             view_id: Id::new(snapshot.view_id)?,
             commit: snapshot.commit,
             generation: snapshot.generation,
@@ -197,14 +197,13 @@ impl SnapshotLeases {
             rows,
             total_multiplicity: total.to_string(),
             page_size,
-            row_byte_limit,
             retained_bytes,
             opened: now,
             touched: now,
             next: None,
             last: None,
         };
-        let end = lease.page_end(0)?;
+        let end = lease.page_end(&handle, 0, self.max_page_bytes)?;
         lease.next = lease.position(end)?;
         self.retained_bytes = admitted;
         self.leases.insert(handle.clone(), lease);
@@ -236,7 +235,7 @@ impl SnapshotLeases {
                     "cursor is outside the snapshot lease",
                 )
             })?;
-        let end = lease.page_end(offset)?;
+        let end = lease.page_end(handle, offset, self.max_page_bytes)?;
         let next = lease.position(end)?;
         if next.as_ref().is_some_and(|next| {
             &next.cursor == cursor
@@ -279,21 +278,30 @@ impl SnapshotLeases {
 }
 
 impl Lease {
-    fn page_end(&self, offset: usize) -> Result<usize> {
-        let mut remaining = self.row_byte_limit;
+    fn page_end(&self, handle: &Id, offset: usize, max_page_bytes: usize) -> Result<usize> {
+        let mut envelope = self.page_document(handle.clone(), offset, offset);
+        envelope.next_cursor = None;
+        let mut remaining = max_page_bytes
+            .checked_sub(wire_size(&envelope)?)
+            .ok_or_else(response_limit)?;
+        let cursor_bytes = wire_size(handle)? - b"null".len();
         let mut end = offset;
+        let mut fit = offset;
         for row in self.rows[offset..].iter().take(self.page_size) {
             let bytes = wire_size(row)?.saturating_add(usize::from(end > offset));
             if bytes > remaining {
-                if end == offset {
-                    return Err(response_limit());
-                }
                 break;
             }
             remaining -= bytes;
             end += 1;
+            if end == self.rows.len() || remaining >= cursor_bytes {
+                fit = end;
+            }
         }
-        Ok(end)
+        if fit == offset && offset != self.rows.len() {
+            return Err(response_limit());
+        }
+        Ok(fit)
     }
 
     fn position(&self, offset: usize) -> Result<Option<Position>> {
@@ -309,6 +317,8 @@ impl Lease {
     fn page_document(&self, handle: Id, offset: usize, end: usize) -> SnapshotPage<'_> {
         SnapshotPage {
             handle,
+            instance_id: &self.instance_id,
+            run_id: &self.run_id,
             view_id: &self.view_id,
             published_commit: DecimalU64::new(self.commit),
             generation: DecimalU64::new(self.generation),
@@ -330,6 +340,8 @@ mod tests {
         bag::{Delta, Relation},
     };
 
+    const INSTANCE: &str = "11111111-1111-4111-8111-111111111111";
+    const RUN: &str = "22222222-2222-4222-8222-222222222222";
     const VIEW: &str = "33333333-3333-4333-8333-333333333333";
 
     fn fixture(rows: &[(Option<i64>, i128)]) -> Relation {
@@ -370,7 +382,15 @@ mod tests {
         let old = fixture(&[(None, 1), (Some(1), 3), (Some(5), 2), (Some(10), 1)]);
         let new = fixture(&[(Some(8), 1)]);
         let mut leases = SnapshotLeases::new(64 * 1024 * 1024, 8 * 1024 * 1024);
-        let first = leases.open(pin(&old, &columns, 7, 1), 2, now).unwrap();
+        let first = leases
+            .open(
+                &Id::new(INSTANCE).unwrap(),
+                RUN,
+                pin(&old, &columns, 7, 1),
+                2,
+                now,
+            )
+            .unwrap();
         let first_wire = serde_json::to_value(&first).unwrap();
         let (handle, cursor) = (first.handle.clone(), first.next_cursor.clone().unwrap());
         assert_eq!(
@@ -381,7 +401,13 @@ mod tests {
             ])
         );
         let after = leases
-            .open(pin(&new, &columns, 8, 2), 2, now)
+            .open(
+                &Id::new(INSTANCE).unwrap(),
+                RUN,
+                pin(&new, &columns, 8, 2),
+                2,
+                now,
+            )
             .unwrap()
             .handle
             .clone();
@@ -418,23 +444,30 @@ mod tests {
     fn byte_limit_splits_pages_and_rejects_an_unfit_row_without_advancing() {
         let now = Instant::now();
         let columns = schema();
-        let short = wire_size(&SnapshotRow {
-            values: vec![Value::Int64(Some(1))],
-            multiplicity: 1,
-        })
-        .unwrap();
-        let bytes = ENVELOPE_BYTES + wire_size(&columns).unwrap() + short;
-        let mut leases = SnapshotLeases::new(64 * 1024 * 1024, bytes);
+        let instance = Id::new(INSTANCE).unwrap();
+        let wire_limit = |relation: &Relation| {
+            let mut broad = SnapshotLeases::new(64 * 1024 * 1024, 8 * 1024 * 1024);
+            let first = broad
+                .open(&instance, RUN, pin(relation, &columns, 4, 1), 1, now)
+                .unwrap();
+            wire_size(&first).unwrap()
+        };
         let relation = fixture(&[(Some(1), 1), (Some(2), 1)]);
-        let first = leases.open(pin(&relation, &columns, 4, 1), 2, now).unwrap();
+        let mut leases = SnapshotLeases::new(64 * 1024 * 1024, wire_limit(&relation));
+        let first = leases
+            .open(&instance, RUN, pin(&relation, &columns, 4, 1), 2, now)
+            .unwrap();
         assert_eq!(first.rows.len(), 1);
         let (handle, cursor) = (first.handle, first.next_cursor.unwrap());
         let second = leases.page(&handle, &cursor, now).unwrap();
         assert_eq!(second.rows[0].values, vec![Value::Int64(Some(2))]);
         assert!(second.next_cursor.is_none());
 
-        let relation = fixture(&[(Some(1), 1), (Some(i64::MAX), 1)]);
-        let first = leases.open(pin(&relation, &columns, 4, 1), 2, now).unwrap();
+        let relation = fixture(&[(Some(1), 1), (Some(i64::MAX), i128::MAX)]);
+        let mut leases = SnapshotLeases::new(64 * 1024 * 1024, wire_limit(&relation));
+        let first = leases
+            .open(&instance, RUN, pin(&relation, &columns, 4, 1), 2, now)
+            .unwrap();
         let (handle, cursor) = (first.handle, first.next_cursor.unwrap());
         for _ in 0..2 {
             assert_eq!(
@@ -442,11 +475,48 @@ mod tests {
                 "RESPONSE_LIMIT"
             );
         }
+        assert_eq!(leases.leases[&handle].next.as_ref().unwrap().cursor, cursor);
+    }
+
+    #[test]
+    fn a_complete_page_uses_the_actual_encoded_byte_limit() {
+        let now = Instant::now();
+        let instance = Id::new(INSTANCE).unwrap();
+        let columns = (0..86)
+            .map(|i| Column {
+                name: Identifier::new(&format!("value_{i}"), false).unwrap(),
+                data_type: DataType::Text,
+                nullable: false,
+            })
+            .collect::<Vec<_>>();
+        let relation = |tail: String| {
+            let mut values =
+                vec![Value::Text(Some("\u{1}".repeat(rowvane_core::types::MAX_TEXT_BYTES))); 85];
+            let tail = Value::Text(Some(tail));
+            tail.validate().unwrap();
+            values.push(tail);
+            let mut delta = Delta::default();
+            delta.add(values, 1).unwrap();
+            Relation::default().apply(&delta).unwrap()
+        };
+        let max = crate::api::LARGE_REPLY_BYTES;
+        let mut leases = SnapshotLeases::new(64 * 1024 * 1024, max);
+        let initial = relation(String::new());
+        let prefix = leases
+            .open(&instance, RUN, pin(&initial, &columns, 4, 1), 1, now)
+            .unwrap();
+        let remainder = max - wire_size(&prefix).unwrap();
+        let tail = "\u{1}".repeat(remainder / 6) + &"a".repeat(remainder % 6);
+        let matched = relation(tail.clone());
+        let page = leases
+            .open(&instance, RUN, pin(&matched, &columns, 4, 1), 1, now)
+            .unwrap();
+        assert_eq!(wire_size(&page).unwrap(), max);
+        let oversized = relation(tail + "a");
         let charged = leases.retained_bytes;
-        let relation = fixture(&[(Some(i64::MAX), 1)]);
         assert_eq!(
             leases
-                .open(pin(&relation, &columns, 4, 1), 2, now)
+                .open(&instance, RUN, pin(&oversized, &columns, 4, 1), 1, now)
                 .unwrap_err()
                 .code,
             "RESPONSE_LIMIT"
@@ -461,20 +531,48 @@ mod tests {
         let relation = fixture(&[(Some(1), 1), (Some(2), 1)]);
         let mut tiny = SnapshotLeases::new(1, 8 * 1024 * 1024);
         assert_eq!(
-            tiny.open(pin(&relation, &columns, 4, 1), 1, now)
-                .unwrap_err()
-                .code,
+            tiny.open(
+                &Id::new(INSTANCE).unwrap(),
+                RUN,
+                pin(&relation, &columns, 4, 1),
+                1,
+                now
+            )
+            .unwrap_err()
+            .code,
             "SNAPSHOT_LEASE_LIMIT"
         );
         let mut leases = SnapshotLeases::new(64 * 1024 * 1024, 8 * 1024 * 1024);
-        let first = leases.open(pin(&relation, &columns, 4, 1), 1, now).unwrap();
+        let first = leases
+            .open(
+                &Id::new(INSTANCE).unwrap(),
+                RUN,
+                pin(&relation, &columns, 4, 1),
+                1,
+                now,
+            )
+            .unwrap();
         let (handle, cursor) = (first.handle.clone(), first.next_cursor.clone().unwrap());
         for _ in 1..4 {
-            leases.open(pin(&relation, &columns, 4, 1), 1, now).unwrap();
+            leases
+                .open(
+                    &Id::new(INSTANCE).unwrap(),
+                    RUN,
+                    pin(&relation, &columns, 4, 1),
+                    1,
+                    now,
+                )
+                .unwrap();
         }
         assert_eq!(
             leases
-                .open(pin(&relation, &columns, 4, 1), 1, now)
+                .open(
+                    &Id::new(INSTANCE).unwrap(),
+                    RUN,
+                    pin(&relation, &columns, 4, 1),
+                    1,
+                    now
+                )
                 .unwrap_err()
                 .code,
             "SNAPSHOT_LEASE_LIMIT"
@@ -493,7 +591,13 @@ mod tests {
         );
         let made = now + Duration::from_secs(301);
         let idle = leases
-            .open(pin(&relation, &columns, 4, 1), 1, made)
+            .open(
+                &Id::new(INSTANCE).unwrap(),
+                RUN,
+                pin(&relation, &columns, 4, 1),
+                1,
+                made,
+            )
             .unwrap();
         let (handle, cursor) = (idle.handle.clone(), idle.next_cursor.clone().unwrap());
         assert_eq!(

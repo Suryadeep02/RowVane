@@ -1,5 +1,5 @@
 use crate::events::{Cursor, Events};
-use crate::snapshot_leases::{MAX_PAGE_ROWS, SnapshotLeases, SnapshotPage};
+use crate::snapshot_leases::{MAX_PAGE_ROWS, SnapshotLeases};
 use hyper::{Method, StatusCode, body::Bytes};
 use rowvane_core::{
     Column, Error, Identifier, Row,
@@ -442,14 +442,15 @@ impl EngineAccess {
                     )
                 })?;
                 let snapshot = state.database().snapshot_ref(view.as_str())?;
-                let page = snapshots.open(snapshot, width, Instant::now())?;
+                let page =
+                    snapshots.open(&instance, events.run_id(), snapshot, width, Instant::now())?;
                 drop(state);
-                lease_page(&instance, events.run_id(), command.id, page)
+                encode_reply(page)
             }
             Route::SnapshotPage { handle, cursor } => {
                 drop(published);
                 let page = snapshots.page(handle, cursor, Instant::now())?;
-                lease_page(&instance, events.run_id(), command.id, page)
+                encode_reply(page)
             }
             Route::ReleaseSnapshot(handle) => {
                 drop(published);
@@ -466,23 +467,6 @@ impl EngineAccess {
         };
         Ok(reply)
     }
-}
-
-fn lease_page(instance: &Id, run: &str, id: u64, page: SnapshotPage<'_>) -> Reply {
-    #[derive(Serialize)]
-    struct Envelope<'a> {
-        instance_id: &'a Id,
-        run_id: &'a str,
-        request_id: String,
-        #[serde(flatten)]
-        page: SnapshotPage<'a>,
-    }
-    encode_reply(Envelope {
-        instance_id: instance,
-        run_id: run,
-        request_id: id.to_string(),
-        page,
-    })
 }
 
 pub(crate) enum Startup {

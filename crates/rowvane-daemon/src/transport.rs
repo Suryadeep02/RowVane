@@ -134,11 +134,18 @@ impl Server {
         let opening_error = std::pin::pin!(opening_failure(app.startup.clone()));
         let mut opening_error = opening_error;
         let mut lease_expiry = tokio::time::interval(Duration::from_secs(1));
+        lease_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cleanup: Option<tokio::task::JoinHandle<()>> = None;
         let result = loop {
             tokio::select! {
                 _ = &mut shutdown => break Ok(()),
                 error = &mut opening_error => break Err(error),
-                _ = lease_expiry.tick() => app.engine_access.expire_snapshot_leases(),
+                _ = lease_expiry.tick() => {
+                    if cleanup.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+                        let access = Arc::clone(&app.engine_access);
+                        cleanup = Some(tokio::task::spawn_blocking(move || access.expire_snapshot_leases()));
+                    }
+                }
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 next = listener.accept(), if tasks.len() < 64 => {
                     let (stream, peer) = match next { Ok(next) => next, Err(error) => break Err(error) };
@@ -163,6 +170,9 @@ impl Server {
         };
         drop(listener);
         tasks.shutdown().await;
+        if let Some(cleanup) = cleanup {
+            let _ = cleanup.await;
+        }
         drop(app);
         tokio::task::spawn_blocking(move || owner.join())
             .await
