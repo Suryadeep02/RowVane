@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { ApiFailure, LocalClient } from "./client.ts";
+import { ApiFailure, catalogViews, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Cut, Snapshot, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { TraceTimeline } from "./trace-timeline.tsx";
+import type { TraceCursor } from "./trace-stream.ts";
 import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
@@ -141,7 +142,9 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
   const markTraceUncertain = useCallback(() => setTraceUncertain(true), []);
   const markTraceLive = useCallback(() => setTraceUncertain(false), []);
 
-  async function refresh(viewId?: string) {
+  const preferredView = useRef("");
+  async function refresh(viewId?: string): Promise<TraceCursor | null> {
+    if (viewId !== undefined) preferredView.current = viewId;
     const controller = new AbortController();
     active.current?.abort();
     active.current = controller;
@@ -159,30 +162,46 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
       if (freshStatus.instance_id !== status.instance_id || freshStatus.run_id !== status.run_id) {
         throw new ApiFailure("UNAUTHORIZED");
       }
-      if (controller.signal.aborted) return;
-      setInspection((old) => ({ ...old, status: freshStatus }));
+      if (controller.signal.aborted) return null;
       const catalog = await client.catalog(freshStatus, controller.signal);
-      const views = catalog.operations.filter((entry) => entry.operation === "register_view");
-      const selected = viewId ?? inspection.selected;
-      const target = views.find((view) => view.catalog_id === selected) ?? views[0];
-      if (controller.signal.aborted) return;
-      setInspection((old) => ({
-        status: freshStatus,
-        catalog,
-        snapshot: old.snapshot?.view_id === target?.catalog_id ? old.snapshot : undefined,
-        selected: target?.catalog_id ?? "",
-      }));
-      if (!target) return;
-      const snapshot = await client.snapshot(target.catalog_id, catalog, controller.signal);
-      if (!controller.signal.aborted) {
-        setInspection((old) => ({ ...old, snapshot }));
+      const views = catalogViews(catalog);
+      const selected = preferredView.current;
+      const target = views.find((view) => view.view_id === selected) ?? views[0];
+      if (controller.signal.aborted) return null;
+      if (!target) {
+        preferredView.current = "";
+        setInspection({ status: freshStatus, catalog, selected: "" });
+        return freshStatus.event_cursor ? { ...freshStatus, sequence: freshStatus.event_cursor.sequence } : null;
+      }
+      try {
+        const snapshot = await client.snapshot(target.view_id, catalog, controller.signal);
+        if (controller.signal.aborted) return null;
+        if (snapshot.generation !== target.generation) throw new ApiFailure("VIEW_GENERATION_STALE");
+        preferredView.current = target.view_id;
+        setInspection({ status: freshStatus, catalog, selected: target.view_id, snapshot });
+        return { ...snapshot, sequence: snapshot.event_cursor.sequence };
+      } catch (error) {
+        if (!controller.signal.aborted && error instanceof ApiFailure &&
+            (error.code === "SNAPSHOT_LIMIT" || error.code === "RESPONSE_LIMIT")) {
+          preferredView.current = target.view_id;
+          setInspection((old) => ({
+            status: freshStatus, catalog, selected: target.view_id,
+            snapshot: old.snapshot?.view_id === target.view_id && old.snapshot.generation === target.generation
+              ? old.snapshot : undefined,
+          }));
+        }
+        throw error;
       }
     } catch (error) {
       if (!controller.signal.aborted) setRefreshError(errorText(error));
+      return null;
     } finally {
       if (!controller.signal.aborted) setBusy(false);
     }
   }
+  const currentRefresh = useRef(refresh);
+  currentRefresh.current = refresh;
+  const resnapshot = useCallback(() => currentRefresh.current(), []);
 
   useEffect(() => {
     void refresh();
@@ -197,8 +216,8 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
   const visibleCommit = snapshot?.published_commit ?? catalog?.published_commit ?? inspection.status.published_commit;
   const evidenceLatest = observed?.instance_id === cut.instance_id && observed.run_id === cut.run_id &&
     BigInt(observed.published_commit) > BigInt(cut.published_commit) ? observed : cut;
-  const views = catalog?.operations.filter((entry) => entry.operation === "register_view") ?? [];
-  const selected = views.find((entry) => entry.catalog_id === inspection.selected);
+  const views = catalogViews(catalog);
+  const selected = views.find((entry) => entry.view_id === inspection.selected);
   const lifecycle = inspection.status.lifecycle.replaceAll("_", " ");
   const connection = refreshError ? "Stale" : busy ? "Refreshing" : "Connected";
 
@@ -284,14 +303,14 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
                 <div className="view-picker">
                   <label htmlFor="view">Materialized view</label>
                   <select id="view" value={inspection.selected} onChange={(event) => void refresh(event.target.value)}>
-                    {views.map((entry) => <option key={entry.catalog_id} value={entry.catalog_id}>{entry.definition.name}</option>)}
+                    {views.map((entry) => <option key={entry.view_id} value={entry.view_id}>{entry.name}</option>)}
                   </select>
                 </div>
               )}
               {selected && (
                 <section className="panel">
                   <h2>Registered SQL</h2>
-                  <pre><code>{selected.definition.sql}</code></pre>
+                  <pre><code>{selected.sql}</code></pre>
                 </section>
               )}
               {snapshot && <ResultTable snapshot={snapshot} />}
@@ -299,13 +318,13 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
           )}
 
           <div hidden={page !== "Workspace"}>
-            <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut}
+            <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
               onChanged={(id) => { void refresh(id); }} />
           </div>
 
           <div hidden={page !== "Trace"}>
             <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status}
-              onCommit={observeCommit} onLive={markTraceLive} onUncertain={markTraceUncertain} />
+              onCommit={observeCommit} onLive={markTraceLive} onUncertain={markTraceUncertain} onResnapshot={resnapshot} />
             <RecordedInspector />
           </div>
 

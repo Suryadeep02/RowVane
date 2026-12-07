@@ -96,3 +96,33 @@ test("SQL validation keeps server byte spans and registration identity", async (
   });
   assert.equal((await client.registerView(input, cut)).commit_id, current.published_commit);
 });
+
+test("view lifecycle uses stable request identity and exact generation counters", async () => {
+  const base = { operation_id: key, view_id: view, expected_commit: cut.published_commit, sql: "SELECT id FROM orders" };
+  const build = { ...base, name: "totals" };
+  const replace = { ...base, expected_generation: "9007199254740993" };
+  for (const [path, body, generation] of [
+    ["/api/v1/catalog/view-builds", build, "1"],
+    ["/api/v1/catalog/view-replacements", replace, "9007199254740994"],
+  ]) {
+    const reply = { ...current, outcome: "committed", commit_id: current.published_commit,
+      view_id: view, operation_id: key, generation, replayed_receipt: false };
+    const verify = (response) => new LocalClient(token, async (url, init) => {
+      assert.equal(url, path);
+      assert.deepEqual(JSON.parse(init.body), body);
+      return Response.json(response);
+    });
+    const send = (client) => body === build ? client.buildView(body, cut) : client.replaceView(body, cut);
+    assert.equal((await send(verify(reply))).generation, generation);
+    await assert.rejects(send(verify({ ...reply, operation_id: table })), { code: "PROTOCOL_ERROR" });
+    await assert.rejects(send(verify({ ...reply, generation: Number(generation) })), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+test("catalog validates and prefers current view definitions", async () => {
+  const views = [{ view_id: view, name: "totals", sql: "SELECT id FROM orders", generation: "2" }];
+  const client = (entries) => new LocalClient(token, async () => Response.json({ ...cut, operations: [], views: entries }));
+  assert.deepEqual((await client(views).catalog(cut)).views, views);
+  await assert.rejects(client([...views, ...views]).catalog(cut), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(client([{ ...views[0], generation: "0" }]).catalog(cut), { code: "PROTOCOL_ERROR" });
+});

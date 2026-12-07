@@ -1,5 +1,5 @@
 use crate::{
-    api::{self, EngineTask, Envelope, Reply, Route, Startup},
+    api::{self, AdmissionError, EngineAccess, EngineTask, Envelope, Reply, Route, Startup},
     boundary::{self, Policy},
     console::{CONTENT_POLICY, ConsoleAssets},
     session::{self, Session},
@@ -50,6 +50,7 @@ struct App {
     policy: Policy,
     console: Option<ConsoleAssets>,
     engine: mpsc::Sender<Envelope>,
+    engine_access: Arc<EngineAccess>,
     ids: AtomicU64,
     bodies: Arc<Semaphore>,
     large_replies: Arc<Semaphore>,
@@ -93,6 +94,7 @@ impl Server {
         let policy = Policy::new(address, session.bearer);
         let EngineTask {
             commands: engine,
+            access: engine_access,
             startup,
             thread: owner,
         } = api::start(open, session.run_id.clone())?;
@@ -101,6 +103,7 @@ impl Server {
             policy,
             console,
             engine,
+            engine_access,
             ids: AtomicU64::new(0),
             bodies: Arc::new(Semaphore::new(16 * BODY_LIMIT)),
             large_replies: Arc::new(Semaphore::new(4)),
@@ -340,6 +343,7 @@ impl App {
         };
         let (reply, response) = oneshot::channel();
         let envelope = Envelope {
+            lifecycle: route.view_request(&body)?,
             route,
             id,
             body,
@@ -347,7 +351,7 @@ impl App {
             reply_budget,
             reply,
         };
-        send_command(&self.engine, envelope, response).await
+        send_command(&self.engine, self.engine_access.clone(), envelope, response).await
     }
 
     async fn collect(
@@ -453,14 +457,19 @@ async fn opening_failure(mut startup: watch::Receiver<Startup>) -> io::Error {
 
 async fn send_command(
     engine: &mpsc::Sender<Envelope>,
+    access: Arc<EngineAccess>,
     envelope: Envelope,
     response: oneshot::Receiver<(Reply, Option<OwnedSemaphorePermit>)>,
 ) -> Result<(Reply, Option<OwnedSemaphorePermit>), Reply> {
     let unanswered = envelope.route.unanswered().unwrap_or(unavailable);
-    match engine.try_send(envelope) {
-        Ok(()) => response.await.map_err(|_| unanswered()),
-        Err(mpsc::error::TrySendError::Full(_)) => Err(overloaded()),
-        Err(mpsc::error::TrySendError::Closed(_)) => Err(unavailable()),
+    match access.admit(engine, envelope) {
+        Ok(None) => response.await.map_err(|_| unanswered()),
+        Ok(Some(read)) => tokio::task::spawn_blocking(move || access.read(read))
+            .await
+            .map_err(|_| unavailable()),
+        Err(AdmissionError::Building) => Err(api::view_building()),
+        Err(AdmissionError::Full) => Err(overloaded()),
+        Err(AdmissionError::Closed) => Err(unavailable()),
     }
 }
 
@@ -524,10 +533,193 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_preparing_replacement_refuses_writes_and_serves_the_old_complete_cut() {
+        use rowvane_core::{
+            DataType, Identifier,
+            durable::{Id, StoredColumn, TableDefinition},
+            storage::{CommitOutcome, CommitPoint},
+        };
+        use serde_json::{Value, json};
+        use std::{fs, os::unix::fs::DirBuilderExt, sync::mpsc as blocking};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Root(std::path::PathBuf);
+        impl Drop for Root {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Root(std::env::temp_dir().join(session::random_id().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        let data = root.0.join("data");
+        let runtime = root.0.join("runtime");
+        fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        let identify = |s| Id::new(s).unwrap();
+        let name = |s| Identifier::new(s, false).unwrap();
+        let view = "22345678-1234-4234-8234-123456789ab3";
+        let key = identify("22345678-1234-4234-8234-123456789ab1");
+        let mut store = EngineStore::initialize(
+            &data,
+            identify("22345678-1234-4234-8234-123456789ab0"),
+            StoreOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.create_table(
+                identify("22345678-1234-4234-8234-123456789ab2"),
+                TableDefinition {
+                    name: name("items"),
+                    primary_key_column_id: key.clone(),
+                    columns: vec![StoredColumn {
+                        column_id: key,
+                        name: name("id"),
+                        data_type: DataType::Int64,
+                        nullable: false
+                    }],
+                }
+            ),
+            CommitOutcome::Committed(_)
+        ));
+        assert!(matches!(
+            store.register_view(
+                identify(view),
+                name("chosen"),
+                "SELECT COUNT(*) AS total FROM items".into()
+            ),
+            CommitOutcome::Committed(_)
+        ));
+        drop(store);
+
+        let (entered, building) = oneshot::channel();
+        let (release, wait) = blocking::channel();
+        let open = data.clone();
+        let server = Server::bind_with(
+            "127.0.0.1:0".parse().unwrap(),
+            &data,
+            &runtime,
+            None,
+            move || {
+                let mut store = EngineStore::open(open, StoreOptions::default())?;
+                let mut entered = Some(entered);
+                store.set_observer(move |point, _| {
+                    if point == CommitPoint::Prepared
+                        && let Some(entered) = entered.take()
+                    {
+                        entered.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                });
+                Ok(store)
+            },
+        )
+        .await
+        .unwrap();
+        let address = server.local_addr();
+        let session: Value =
+            serde_json::from_slice(&fs::read(runtime.join("session.json")).unwrap()).unwrap();
+        let bearer = session["bearer_token"].as_str().unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(server.run(async move {
+            let _ = shutdown.await;
+        }));
+        let exchange = |path: &str, body: Option<Value>| {
+            let request = if let Some(body) = body {
+                let body = body.to_string();
+                format!(
+                    "POST /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                format!(
+                    "GET /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {bearer}\r\n\r\n"
+                )
+            };
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                (
+                    headers
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .parse::<u16>()
+                        .unwrap(),
+                    serde_json::from_str::<Value>(body).unwrap(),
+                )
+            }
+        };
+        timeout(Duration::from_secs(2), async {
+            while exchange("ready", None).await.0 != 200 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let building_request = tokio::spawn(exchange(
+            "catalog/view-replacements",
+            Some(json!({
+                "view_id": view, "operation_id": "22345678-1234-4234-8234-123456789ab4",
+                "expected_generation": "1", "sql": "SELECT id FROM items", "expected_commit": "2",
+            })),
+        ));
+        timeout(Duration::from_secs(2), building)
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, old) = timeout(
+            Duration::from_secs(1),
+            exchange(&format!("views/{view}/snapshot"), None),
+        )
+        .await
+        .expect("read bypasses paused writer");
+        assert_eq!(status, 200);
+        assert_eq!(old["published_commit"], "2");
+        assert_eq!(old["generation"], "1");
+        assert_eq!(old["columns"][0]["name"], "total");
+        assert_eq!(old["rows"][0]["values"][0]["value"], "0");
+        let (_, status) = timeout(Duration::from_secs(1), exchange("status", None))
+            .await
+            .unwrap();
+        assert_eq!(status["view_build"]["phase"], "building");
+        assert_eq!(status["view_build"]["view_id"], view);
+        let (status, conflict) = timeout(
+            Duration::from_secs(1),
+            exchange("transactions", Some(json!({}))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(conflict["error"]["code"], "VIEW_BUILDING");
+        assert_eq!(conflict["error"]["retryable"], true);
+        release.send(()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), building_request)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            200
+        );
+        let (_, next) = exchange(&format!("views/{view}/snapshot"), None).await;
+        assert_eq!(next["published_commit"], "3");
+        assert_eq!(next["generation"], "2");
+        assert_eq!(next["columns"][0]["name"], "id");
+        assert_eq!(next["rows"], json!([]));
+        let (_, status) = exchange("status", None).await;
+        assert_eq!(status["view_build"], Value::Null);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn unanswered_admitted_write_is_unknown_but_refused_send_is_definitive() {
         let (send, mut commands) = mpsc::channel(1);
         let (reply, response) = oneshot::channel();
         let envelope = Envelope {
+            lifecycle: None,
             route: Route::Submit,
             id: 1,
             body: Bytes::new(),
@@ -535,9 +727,12 @@ mod tests {
             reply_budget: None,
             reply,
         };
-        let (result, ()) = tokio::join!(send_command(&send, envelope, response), async {
-            drop(commands.recv().await.unwrap());
-        });
+        let (result, ()) = tokio::join!(
+            send_command(&send, Arc::new(EngineAccess::default()), envelope, response),
+            async {
+                drop(commands.recv().await.unwrap());
+            }
+        );
         let Err(error) = result else {
             panic!("lost reply")
         };
@@ -546,6 +741,7 @@ mod tests {
         drop(commands);
         let (reply, response) = oneshot::channel();
         let envelope = Envelope {
+            lifecycle: None,
             route: Route::Submit,
             id: 2,
             body: Bytes::new(),
@@ -553,7 +749,9 @@ mod tests {
             reply_budget: None,
             reply,
         };
-        let Err(error) = send_command(&send, envelope, response).await else {
+        let Err(error) =
+            send_command(&send, Arc::new(EngineAccess::default()), envelope, response).await
+        else {
             panic!("closed channel")
         };
         let body = serde_json::from_slice::<serde_json::Value>(&error.into_parts(2).1).unwrap();

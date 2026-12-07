@@ -19,8 +19,10 @@ export type TraceEvent = {
   run_id: string;
   commit_id: string;
   event_sequence: string;
-  view_generation: "1";
-  kind: "data_committed" | "table_created" | "view_registered" | "producer_registered";
+  view_generation: string;
+  view_id?: string;
+  code?: "GENERATION_CHANGED";
+  kind: "data_committed" | "table_created" | "view_registered" | "producer_registered" | "view_built" | "generation_changed";
   trace?: CommitTrace;
 };
 
@@ -107,23 +109,28 @@ export class TraceDecoder {
     if (event.kind === "resnapshot_required" && event.code === "RESNAPSHOT_REQUIRED") {
       throw new ApiFailure("RESNAPSHOT_REQUIRED");
     }
-    const { instance_id, run_id, commit_id, event_sequence, kind, view_generation } = event;
+    const { instance_id, run_id, commit_id, event_sequence, kind, view_generation, view_id, code } = event;
+    const lifecycle = kind === "view_built" || kind === "generation_changed";
     if (
       instance_id !== this.#cursor.instance_id || run_id !== this.#cursor.run_id ||
       !count(commit_id) || !count(event_sequence) ||
       (kind !== "data_committed" && kind !== "table_created" &&
-       kind !== "view_registered" && kind !== "producer_registered")
+       kind !== "view_registered" && kind !== "producer_registered" && !lifecycle)
     ) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
     if (
-      view_generation !== "1" || BigInt(commit_id) !== BigInt(this.#cursor.published_commit) + 1n ||
+      (!lifecycle && view_generation !== "1") || BigInt(commit_id) !== BigInt(this.#cursor.published_commit) + 1n ||
       BigInt(event_sequence) !== BigInt(this.#cursor.sequence) + 1n
     ) {
       throw new ApiFailure("RESNAPSHOT_REQUIRED");
     }
+    if (lifecycle && (typeof view_id !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(view_id) ||
+        !count(view_generation) || (kind === "view_built" ? view_generation !== "1" || code !== undefined
+          : BigInt(view_generation) < 2n || code !== "GENERATION_CHANGED"))) throw new ApiFailure("PROTOCOL_ERROR");
     const trace = event.trace === undefined ? undefined : checkedTrace(event.trace);
     this.#cursor = { instance_id, run_id, published_commit: commit_id, sequence: event_sequence };
-    return { instance_id, run_id, commit_id, event_sequence, kind, view_generation, trace };
+    return { instance_id, run_id, commit_id, event_sequence, kind, view_generation: view_generation as string, trace,
+      ...(lifecycle ? { view_id: view_id as string } : {}), ...(kind === "generation_changed" ? { code: "GENERATION_CHANGED" as const } : {}) };
   }
 }

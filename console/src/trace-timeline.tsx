@@ -9,12 +9,15 @@ const kindLabel: Record<TraceEvent["kind"], string> = {
   data_committed: "Data batch committed",
   table_created: "Source table created",
   view_registered: "View registered",
+  view_built: "View built",
+  generation_changed: "View generation changed",
   producer_registered: "Producer registered",
 };
 const phaseLabel = {
   connecting: "Connecting to the live trace",
   live: "Receiving live commits",
   gap: "The trace cursor expired or skipped an event.",
+  generation: "Refreshing after a view generation change.",
   unavailable: "The live trace is unavailable.",
   unauthorized: "Reconnect the session to follow this trace.",
   incompatible: "The engine returned an incompatible trace.",
@@ -31,8 +34,9 @@ function statusCursor(status: Status): TraceCursor | null {
   };
 }
 
-export function TraceTimeline({ client, session, onCommit, onLive, onUncertain }: {
+export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, onResnapshot }: {
   client: LocalClient; session: Status; onCommit: (cut: Cut) => void; onLive: () => void; onUncertain: () => void;
+  onResnapshot: () => Promise<TraceCursor | null>;
 }) {
   const [history, setHistory] = useState<{ events: TraceEvent[]; removed: number }>({ events: [], removed: 0 });
   const [phase, setPhase] = useState<Phase>("connecting");
@@ -89,6 +93,16 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain }
                   }
                   updates.push(event);
                   cursor.current = decoder.cursor;
+                  if (event.kind === "view_built") void onResnapshot();
+                  if (event.kind === "generation_changed") {
+                    onUncertain();
+                    setPhase("generation");
+                    const fresh = await onResnapshot();
+                    if (signal.aborted) return;
+                    if (fresh && BigInt(fresh.published_commit) >= BigInt(event.commit_id)) setRestart(fresh);
+                    else setPhase("gap");
+                    return;
+                  }
                 }
               } finally {
                 const latest = updates.at(-1);
@@ -119,7 +133,7 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain }
     }
     void follow();
     return () => controller.abort();
-  }, [client, session, restart, onCommit, onLive, onUncertain]);
+  }, [client, session, restart, onCommit, onLive, onUncertain, onResnapshot]);
 
   async function reconnectTrace() {
     restartRequest.current?.abort();

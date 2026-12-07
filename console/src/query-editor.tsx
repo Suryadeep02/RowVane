@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { Cut, LocalClient, ViewRegistration } from "./client.ts";
+import type { BuildPreview, CatalogView, Cut, LocalClient, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
 import { revenueSample } from "./sample.ts";
 
 function sqlProblem(error: unknown, sql: string) {
@@ -13,6 +13,10 @@ function sqlProblem(error: unknown, sql: string) {
     VIEW_REQUIRES_EMPTY_INPUT: "Register this query in a fresh workspace with empty source tables.",
     CATALOG_CONFLICT: "This view ID or name conflicts with the durable catalog.",
     OUTCOME_UNKNOWN: "Registration outcome is unknown. Retry the same definition.",
+    VIEW_BUILDING: "A view operation has paused writes. Try again when it finishes.",
+    VIEW_GENERATION_STALE: "The selected view changed. Refresh and validate your draft again.",
+    CONFLICT: "The published commit changed. Refresh and validate your draft again.",
+    VIEW_BUILD_TIMEOUT: "The view operation reached its deadline before it could commit.",
     UNAVAILABLE: "The local engine is unavailable.",
   };
   let message = error.code + ". " + (messages[error.code] ?? "The engine did not complete this SQL request.");
@@ -27,7 +31,7 @@ function sqlProblem(error: unknown, sql: string) {
   return message;
 }
 
-export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration }: {
+export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, selected, onLifecyclePending }: {
   client: LocalClient;
   cut: Cut;
   canWrite: boolean;
@@ -37,18 +41,44 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   onRegistering: (value: boolean) => void;
   onRegistered: (viewId: string) => void;
   authorizeRegistration: () => Promise<Cut>;
+  lifecycle: boolean;
+  selected?: CatalogView;
+  onLifecyclePending: (pending: boolean) => void;
 }) {
   const [sql, setSql] = useState("");
   const [name, setName] = useState("");
-  const [validated, setValidated] = useState<{ sql: string; plan: Record<string, unknown>; commit: string }>();
+  const [validated, setValidated] = useState<{ sql: string; plan: Record<string, unknown>; commit: string; buildPreview?: BuildPreview }>();
   const [notice, setNotice] = useState("");
   const [problem, setProblem] = useState("");
   const [pending, setPending] = useState<ViewRegistration | null>(null);
   const [released, setReleased] = useState<ViewRegistration | null>(null);
   const [validating, setValidating] = useState(false);
   const [sampleId, setSampleId] = useState("");
+  const [operation, setOperation] = useState<{ kind: "build"; body: ViewBuild } | { kind: "replace"; body: ViewReplacement } | null>(null);
+  const [progress, setProgress] = useState<Status["view_build"]>(null);
+  const waiting = useRef<AbortController | null>(null);
   const requestActive = useRef(false);
   const releasedMatch = released?.name === name.trim() && released.sql === sql ? released : null;
+  const canOperate = canWrite && !otherWrite && !registering && !validating && !pending;
+  const freshDraft = validated?.sql === sql && validated.commit === cut.published_commit;
+
+  useEffect(() => () => waiting.current?.abort(), []);
+  useEffect(() => {
+    if (!operation || !registering) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function observe() {
+      try {
+        const status = await client.status(controller.signal);
+        if (status.instance_id === cut.instance_id && status.view_build?.operation_id === operation?.body.operation_id) {
+          setProgress(status.view_build);
+        }
+      } catch { /* The operation response resolves the request. */ }
+      if (!controller.signal.aborted) timer = setTimeout(() => void observe(), 300);
+    }
+    void observe();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [client, cut.instance_id, operation, registering]);
 
   function loadSample() {
     setSql(revenueSample.view.sql);
@@ -67,13 +97,56 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     setNotice("");
     try {
       const preview = await client.validateSql(sql, cut);
-      setValidated({ sql, plan: preview.plan, commit: preview.published_commit });
+      setValidated({ sql, plan: preview.plan, commit: preview.published_commit, buildPreview: preview.buildPreview });
     } catch (error) {
       setValidated(undefined);
       setProblem(sqlProblem(error, sql));
     } finally {
       requestActive.current = false;
       setValidating(false);
+    }
+  }
+
+  async function changeView(kind: "build" | "replace") {
+    if (!lifecycle || !canOperate || requestActive.current) return;
+    if (!operation && (!freshDraft || (kind === "build" ? !name.trim() : !selected))) return;
+    const identity = { operation_id: crypto.randomUUID(), sql, expected_commit: validated?.commit ?? null };
+    const next = operation ?? (kind === "replace" && selected
+      ? { kind: "replace" as const, body: { ...identity, view_id: selected.view_id, expected_generation: selected.generation } }
+      : { kind: "build" as const, body: { ...identity, view_id: crypto.randomUUID(), name: name.trim() } });
+    const controller = new AbortController();
+    waiting.current = controller;
+    requestActive.current = true;
+    setOperation(next);
+    onLifecyclePending(true);
+    onRegistering(true);
+    setProgress(null);
+    setNotice("");
+    setProblem("");
+    let sent = false;
+    try {
+      const current = await authorizeRegistration();
+      controller.signal.throwIfAborted();
+      sent = true;
+      const receipt = next.kind === "build" ? await client.buildView(next.body, current, controller.signal)
+        : await client.replaceView(next.body, current, controller.signal);
+      setNotice("Generation " + receipt.generation + " committed at " + receipt.commit_id + ".");
+      setOperation(null);
+      onLifecyclePending(false);
+      onRegistered(next.body.view_id);
+    } catch (error) {
+      const refused = error instanceof ApiFailure && error.serverStatus !== undefined && error.code !== "OUTCOME_UNKNOWN";
+      if (!operation && (!sent || refused)) {
+        setOperation(null);
+        onLifecyclePending(false);
+      }
+      if (controller.signal.aborted) setNotice(sent || operation ? "Stopped waiting. Retry the exact operation to resolve its outcome." : "Stopped before sending the view operation.");
+      else if (sent && !refused) setProblem("View operation outcome is unknown. Retry the exact request.");
+      else setProblem(sqlProblem(error, next.body.sql));
+    } finally {
+      waiting.current = null;
+      requestActive.current = false;
+      onRegistering(false);
     }
   }
 
@@ -139,29 +212,44 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   return (
     <section className="panel editor">
       <h2>Query editor</h2>
-      {sample && <button type="button" disabled={pending !== null || validating || registering} onClick={loadSample}>
+      {sample && <button type="button" disabled={pending !== null || operation !== null || validating || registering} onClick={loadSample}>
         Use revenue query
       </button>}
       <label htmlFor="query-name">View name</label>
-      <input id="query-name" value={name} disabled={pending !== null || registering}
+      <input id="query-name" value={name} disabled={pending !== null || operation !== null || registering}
         onChange={(event) => { setName(event.target.value); setSampleId(""); }} />
       <label htmlFor="query-draft">SQL draft</label>
-      <textarea id="query-draft" rows={6} value={sql} spellCheck={false} disabled={pending !== null || registering}
+      <textarea id="query-draft" rows={6} value={sql} spellCheck={false} disabled={pending !== null || operation !== null || registering}
         onChange={(event) => { setSql(event.target.value); setSampleId(""); setProblem(""); }} />
       <details>
         <summary>Supported SELECT syntax</summary>
         <p>Start with a projection, optional WHERE, INNER JOIN on matching columns and GROUP BY with SUM or COUNT. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
       </details>
       <div className="editor-actions">
-        <button type="button" onClick={() => void validate()} disabled={pending !== null || validating || registering || !sql.trim()}>
+        <button type="button" onClick={() => void validate()} disabled={pending !== null || operation !== null || validating || registering || !sql.trim()}>
           {validating ? "Validating…" : "Validate SQL"}
         </button>
         <button type="button" className="primary" onClick={() => void register()}
-          disabled={!canWrite || otherWrite || registering || validating || (!pending && (!name.trim() || validated?.sql !== sql))}>
+          disabled={!canWrite || otherWrite || registering || validating || !!operation || (!pending && (!name.trim() || validated?.sql !== sql))}>
           {registering ? "Registering…" : pending ? "Retry exact registration" :
             releasedMatch ? "Retry released registration" : "Register view"}
         </button>
+        {lifecycle && !operation && <>
+          <button type="button" disabled={!canOperate || !freshDraft || !name.trim()} onClick={() => void changeView("build")}>Build view from loaded data</button>
+          {selected && <button type="button" disabled={!canOperate || !freshDraft} onClick={() => void changeView("replace")}>
+            Replace {selected.name} generation {selected.generation}
+          </button>}
+        </>}
       </div>
+      {operation && <div className="pending">
+        <p className="result-instance">View operation <span className="numeric">{operation.body.operation_id}</span>.</p>
+        {registering ? <>
+          <p role="status">{progress?.phase === "queued" ? "Waiting for earlier writes…" : progress?.phase === "building"
+            ? "Building the view…" : progress?.phase === "committing" ? "Committing the view…" : "Waiting for the engine…"}</p>
+          <button type="button" onClick={() => waiting.current?.abort()}>Stop waiting</button>
+          <p>The engine may finish an accepted operation.</p>
+        </> : <button type="button" disabled={!canOperate} onClick={() => void changeView(operation.kind)}>Retry exact view operation</button>}
+      </div>}
       {notice && <p role="status">{notice}</p>}
       {problem && <p className="error" role="alert">{problem}</p>}
       {pending && !registering && <div className="pending">
@@ -178,6 +266,10 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
       </div>}
       {validated?.sql === sql && <details open>
         <summary>Bound plan at commit {validated.commit}</summary>
+        {lifecycle && validated.buildPreview && <p>
+          Input rows {validated.buildPreview.inputs.map((input) => input.rows).join(" × ")}. Upper bound before filters {validated.buildPreview.candidate_rows_upper_bound}.
+          Build limits {validated.buildPreview.max_work} work units and {validated.buildPreview.max_staged_bytes} staging bytes.
+        </p>}
         <pre>{JSON.stringify(validated.plan, null, 2)}</pre>
       </details>}
     </section>

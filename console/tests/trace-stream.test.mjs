@@ -74,6 +74,17 @@ test("a trace line has a hard byte cap and cannot finish mid-frame", () => {
   assert.throws(() => partial.finish(), { code: "PROTOCOL_ERROR" });
 });
 
+test("view lifecycle events keep the affected identity and mark a generation boundary", () => {
+  const view = "33333333-3333-4333-8333-333333333333";
+  const changed = { ...record, kind: "generation_changed", code: "GENERATION_CHANGED", view_id: view, view_generation: "2" };
+  const built = { ...record, kind: "view_built", view_id: view };
+  assert.deepEqual([...new TraceDecoder(cursor).push(encode(changed))], [changed]);
+  assert.deepEqual([...new TraceDecoder(cursor).push(encode(built))], [built]);
+  for (const bad of [{ ...changed, code: undefined }, { ...changed, view_id: "wrong" }, { ...changed, view_generation: "1" }]) {
+    assert.throws(() => [...new TraceDecoder(cursor).push(encode(bad))], { code: "PROTOCOL_ERROR" });
+  }
+});
+
 test("stream authentication stays in headers and a rejected cursor is explicit", async () => {
   const token = "a".repeat(64);
   const cancel = new AbortController();

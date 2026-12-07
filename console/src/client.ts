@@ -15,6 +15,7 @@ export type Status = Cut & {
   limits?: { producer_slots: number; max_batch_ops: string };
   usage?: { registered_producers: number };
   event_cursor?: { run_id: string; sequence: string };
+  view_build?: { operation_id: string; view_id: string; phase: "queued" | "building" | "committing" } | null;
 };
 
 export type DataType = "bool" | "int64" | "int128" | "text";
@@ -25,6 +26,11 @@ export type InputColumn = { column_id: string; name: string; type: Exclude<DataT
 export type TableDefinition = { name: string; primary_key_column_id: string; columns: InputColumn[] };
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition };
 export type ViewRegistration = { view_id: string; name: string; sql: string };
+type ViewOperation = { operation_id: string; view_id: string; sql: string; expected_commit: string | null };
+export type ViewBuild = ViewOperation & { name: string };
+export type ViewReplacement = ViewOperation & { expected_generation: string };
+export type CatalogView = ViewRegistration & { generation: string };
+export type BuildPreview = { inputs: { table_id: string; rows: string }[]; candidate_rows_upper_bound: string; max_work: string; max_staged_bytes: string };
 export type Mutation =
   | { op: "insert" | "upsert"; table_id: string; row: Cell[] }
   | { op: "delete"; table_id: string; key: Cell };
@@ -45,11 +51,17 @@ export type Snapshot = Cut & {
 };
 
 export type Catalog = Cut & {
+  views?: CatalogView[];
   operations: (
     | CatalogTable
     | { operation: "register_view"; catalog_id: string; definition: { name: string; sql: string } }
   )[];
 };
+
+export function catalogViews(catalog?: Catalog): CatalogView[] {
+  return catalog?.views ?? catalog?.operations.flatMap((entry) => entry.operation === "register_view"
+    ? [{ view_id: entry.catalog_id, ...entry.definition, generation: "1" }] : []) ?? [];
+}
 
 export class ApiFailure extends Error {
   readonly code: string;
@@ -239,6 +251,13 @@ export class LocalClient {
         throw new ApiFailure("PROTOCOL_ERROR");
       }
     }
+    if (value.view_build != null) {
+      const progress = object(value.view_build);
+      if (!id(progress.view_id) || !id(progress.operation_id) ||
+          (progress.phase !== "queued" && progress.phase !== "building" && progress.phase !== "committing")) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+    }
     return value as unknown as Status;
   }
 
@@ -275,6 +294,16 @@ export class LocalClient {
           }
         }
         if (!foundKey) throw new ApiFailure("PROTOCOL_ERROR");
+      }
+    }
+    if (value.views !== undefined) {
+      if (!Array.isArray(value.views)) throw new ApiFailure("PROTOCOL_ERROR");
+      const seen = new Set<string>();
+      for (const raw of value.views) {
+        const view = object(raw);
+        if (!id(view.view_id) || seen.has(view.view_id) || typeof view.name !== "string" ||
+            typeof view.sql !== "string" || !integer(view.generation, 1n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+        seen.add(view.view_id);
       }
     }
     return value as unknown as Catalog;
@@ -325,12 +354,37 @@ export class LocalClient {
 
   async validateSql(sql: string, expected: Cut, signal?: AbortSignal) {
     const value = cut(await this.#request("/queries/validate", signal, JSON.stringify({ sql })), expected);
-    return { ...value as Cut, plan: object(value.plan) };
+    let buildPreview: BuildPreview | undefined;
+    if (value.build_preview !== undefined) {
+      const preview = object(value.build_preview);
+      if (!Array.isArray(preview.inputs) || preview.inputs.length < 1 || preview.inputs.length > 2 ||
+          !preview.inputs.every((raw) => { const input = object(raw); return id(input.table_id) && integer(input.rows, 0n, MAX_U64); }) ||
+          !integer(preview.candidate_rows_upper_bound, 0n, MAX_U64) || !integer(preview.max_work, 0n, MAX_U64) ||
+          !integer(preview.max_staged_bytes, 0n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+      buildPreview = preview as BuildPreview;
+    }
+    return { ...value as Cut, plan: object(value.plan), buildPreview };
   }
 
   async registerView(input: ViewRegistration, expected: Cut, signal?: AbortSignal) {
     const value = cut(await this.#request("/catalog/views", signal, JSON.stringify(input)), expected);
     return committedCut(value, "view_id", input.view_id);
+  }
+
+  async #viewOperation(path: string, input: ViewOperation, generation: bigint, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request(path, signal, JSON.stringify(input)), expected);
+    const committed = committedCut(value, "view_id", input.view_id);
+    if (value.operation_id !== input.operation_id || !integer(value.generation, 1n, MAX_U64) ||
+        BigInt(value.generation) !== generation) throw new ApiFailure("PROTOCOL_ERROR");
+    return { ...committed, generation: value.generation };
+  }
+
+  buildView(input: ViewBuild, expected: Cut, signal?: AbortSignal) {
+    return this.#viewOperation("/catalog/view-builds", input, 1n, expected, signal);
+  }
+
+  replaceView(input: ViewReplacement, expected: Cut, signal?: AbortSignal) {
+    return this.#viewOperation("/catalog/view-replacements", input, BigInt(input.expected_generation) + 1n, expected, signal);
   }
 
   async registerProducer(producerId: string, expected: Cut, signal?: AbortSignal) {

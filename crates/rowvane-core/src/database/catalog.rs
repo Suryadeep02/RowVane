@@ -409,14 +409,22 @@ impl Database {
         })
     }
     pub(crate) fn publish_catalog(&mut self, candidate: PreparedCatalog) -> Result<CatalogReceipt> {
+        let (next, receipt) = self.complete_catalog(candidate)?;
+        *self = next;
+        Ok(receipt)
+    }
+
+    pub(crate) fn complete_catalog(
+        &self,
+        candidate: PreparedCatalog,
+    ) -> Result<(Self, CatalogReceipt)> {
         if candidate.base_commit != self.commit || !Arc::ptr_eq(&candidate.base_token, &self.root) {
             return Err(Error::new(
                 "CONFLICT",
                 "prepared catalog is based on another published root",
             ));
         }
-        *self = candidate.next;
-        Ok(candidate.receipt)
+        Ok((candidate.next, candidate.receipt))
     }
 }
 

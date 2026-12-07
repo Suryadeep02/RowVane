@@ -6,18 +6,26 @@ use rowvane_core::{
     canonical,
     database::Mutation,
     durable::{
-        DecimalU64, DurableReceipt, Id, MAX_PRODUCERS, RegistrationDefinition, Request,
-        TableDefinition,
+        DecimalU64, DurableReceipt, DurableState, Id, MAX_PRODUCERS, RegistrationDefinition,
+        Request, TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
     },
     sql,
-    storage::{CheckpointOutcome, CommitOutcome, EngineStore, StoreLifecycle},
+    storage::{
+        CheckpointOutcome, CommitOutcome, EngineStore, RecoveryReport, StoreLifecycle, StoreOptions,
+    },
 };
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
 use serde_json::{Value, json};
-use std::{io, sync::Arc, thread};
+use std::{
+    io,
+    sync::{Arc, Mutex, RwLock},
+    thread,
+    time::{Duration, Instant},
+};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
+const VIEW_BUILD_TIME: Duration = Duration::from_secs(30);
 pub(crate) const CHECKPOINT_UNKNOWN: &str =
     "recover the engine before checking checkpoint publication";
 
@@ -28,6 +36,8 @@ pub(crate) enum Route {
     Validate,
     CreateTable,
     RegisterView,
+    BuildView,
+    ReplaceView,
     RegisterProducer,
     Submit,
     RequestFingerprint,
@@ -39,6 +49,20 @@ pub(crate) enum Route {
 }
 
 impl Route {
+    pub(crate) fn view_request(&self, body: &[u8]) -> Result<Option<ViewLifecycleRequest>, Reply> {
+        match self {
+            Self::BuildView => decode(body)
+                .map(ViewLifecycleRequest::Build)
+                .map(Some)
+                .map_err(engine_error),
+            Self::ReplaceView => decode(body)
+                .map(ViewLifecycleRequest::Replace)
+                .map(Some)
+                .map_err(engine_error),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn parse(method: &Method, path: &str) -> Option<Self> {
         Some(match (method, path) {
             (&Method::GET, "/api/v1/status") => Self::Status,
@@ -47,6 +71,8 @@ impl Route {
             (&Method::POST, "/api/v1/queries/validate") => Self::Validate,
             (&Method::POST, "/api/v1/catalog/tables") => Self::CreateTable,
             (&Method::POST, "/api/v1/catalog/views") => Self::RegisterView,
+            (&Method::POST, "/api/v1/catalog/view-builds") => Self::BuildView,
+            (&Method::POST, "/api/v1/catalog/view-replacements") => Self::ReplaceView,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
             (&Method::POST, "/api/v1/transactions") => Self::Submit,
             (&Method::POST, "/api/v1/transactions/fingerprint") => Self::RequestFingerprint,
@@ -77,6 +103,7 @@ impl Route {
             Self::CreateTable | Self::RegisterView | Self::RegisterProducer | Self::Submit => {
                 Some(outcome_unknown)
             }
+            Self::BuildView | Self::ReplaceView => Some(view_outcome_unknown),
             Self::Checkpoint => Some(checkpoint_outcome_unknown),
             _ => None,
         }
@@ -86,6 +113,8 @@ impl Route {
         match self {
             Self::CreateTable => "table_created",
             Self::RegisterView => "view_registered",
+            Self::BuildView => "view_built",
+            Self::ReplaceView => "generation_changed",
             Self::RegisterProducer => "producer_registered",
             _ => "data_committed",
         }
@@ -167,11 +196,15 @@ impl io::Write for LimitedOutput {
 }
 
 fn published(store: &EngineStore, run: &str, id: u64, body: impl Serialize) -> Reply {
+    published_at(store.instance_id(), store.published_commit(), run, id, body)
+}
+
+fn published_at(instance_id: &Id, commit: u64, run: &str, id: u64, body: impl Serialize) -> Reply {
     let mut output = LimitedOutput(Vec::new());
     let document = PublishedReply {
         published: Published {
-            instance_id: store.instance_id(),
-            published_commit: DecimalU64::new(store.published_commit()),
+            instance_id,
+            published_commit: DecimalU64::new(commit),
             run_id: run,
             request_id: id.to_string(),
         },
@@ -191,10 +224,126 @@ fn published(store: &EngineStore, run: &str, id: u64, body: impl Serialize) -> R
 pub(crate) struct Envelope {
     pub(crate) id: u64,
     pub(crate) route: Route,
+    pub(crate) lifecycle: Option<ViewLifecycleRequest>,
     pub(crate) body: Bytes,
     pub(crate) body_budget: Option<OwnedSemaphorePermit>,
     pub(crate) reply_budget: Option<OwnedSemaphorePermit>,
     pub(crate) reply: oneshot::Sender<(Reply, Option<OwnedSemaphorePermit>)>,
+}
+
+#[derive(Clone, Serialize)]
+struct BuildProgress {
+    view_id: Id,
+    operation_id: Id,
+    phase: &'static str,
+    #[serde(skip)]
+    started: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct EngineAccess {
+    active: Mutex<Option<BuildProgress>>,
+    published: RwLock<Option<(PublishedRead, Arc<Events>)>>,
+}
+
+pub(crate) enum AdmissionError {
+    Building,
+    Full,
+    Closed,
+}
+
+impl EngineAccess {
+    pub(crate) fn admit(
+        &self,
+        sender: &mpsc::Sender<Envelope>,
+        command: Envelope,
+    ) -> Result<Option<Envelope>, AdmissionError> {
+        let mut active = self.active.lock().expect("writer admission");
+        if sender.is_closed() {
+            return Err(AdmissionError::Closed);
+        }
+        if active.is_some() {
+            return if command.route.unanswered().is_some() {
+                Err(AdmissionError::Building)
+            } else {
+                Ok(Some(command))
+            };
+        }
+        let reserved = command.lifecycle.as_ref().map(|request| {
+            let (view_id, operation_id) = match request {
+                ViewLifecycleRequest::Build(request) => (&request.view_id, &request.operation_id),
+                ViewLifecycleRequest::Replace(request) => (&request.view_id, &request.operation_id),
+            };
+            BuildProgress {
+                view_id: view_id.clone(),
+                operation_id: operation_id.clone(),
+                phase: "queued",
+                started: Instant::now(),
+            }
+        });
+        // The writer takes this lock before staging, so it sees the reservation
+        // even if it receives the command immediately.
+        sender.try_send(command).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => AdmissionError::Full,
+            mpsc::error::TrySendError::Closed(_) => AdmissionError::Closed,
+        })?;
+        *active = reserved;
+        Ok(None)
+    }
+
+    fn begin(&self) {
+        self.active
+            .lock()
+            .expect("writer admission")
+            .as_mut()
+            .expect("reserved build")
+            .phase = "building";
+    }
+
+    fn before_append(&self, disconnected: bool) -> rowvane_core::Result<()> {
+        let mut active = self.active.lock().expect("writer admission");
+        let build = active.as_mut().expect("reserved build");
+        if disconnected {
+            return Err(Error::new(
+                "VIEW_BUILD_CANCELLED",
+                "view build cancelled before append",
+            ));
+        }
+        if build.started.elapsed() >= VIEW_BUILD_TIME {
+            return Err(Error::new(
+                "VIEW_BUILD_TIMEOUT",
+                "view build deadline elapsed before append",
+            ));
+        }
+        build.phase = "committing";
+        Ok(())
+    }
+
+    fn refresh(&self, store: &EngineStore, events: &Arc<Events>, build_finished: bool) {
+        let mut published = self.published.write().expect("published read root");
+        *published = Some((PublishedRead::capture(store), events.clone()));
+        if build_finished {
+            self.active.lock().expect("writer admission").take();
+        }
+    }
+
+    pub(crate) fn read(&self, command: Envelope) -> (Reply, Option<OwnedSemaphorePermit>) {
+        // Hold a shared borrow until serialization ends. A reply owns its bytes,
+        // so slow connections cannot retain a succession of retired roots.
+        let published = self.published.read().expect("published read root");
+        let (root, events) = published.as_ref().expect("initialized published read root");
+        let progress = self.active.lock().expect("writer admission").clone();
+        let reply = root
+            .read(
+                events,
+                command.id,
+                command.route,
+                &command.body,
+                progress.as_ref(),
+            )
+            .unwrap_or_else(engine_error);
+        (reply, command.reply_budget)
+    }
 }
 
 pub(crate) enum Startup {
@@ -205,6 +354,7 @@ pub(crate) enum Startup {
 
 pub(crate) struct EngineTask {
     pub(crate) commands: mpsc::Sender<Envelope>,
+    pub(crate) access: Arc<EngineAccess>,
     pub(crate) startup: watch::Receiver<Startup>,
     pub(crate) thread: thread::JoinHandle<()>,
 }
@@ -215,6 +365,8 @@ pub(crate) fn start(
 ) -> io::Result<EngineTask> {
     let (startup, watcher) = watch::channel(Startup::Recovering);
     let (tx, mut rx) = mpsc::channel::<Envelope>(32);
+    let access = Arc::new(EngineAccess::default());
+    let writer = access.clone();
     let owner = thread::Builder::new()
         .name("rowvane-engine".into())
         .spawn(move || {
@@ -231,10 +383,12 @@ pub(crate) fn start(
                 run_id,
                 store.instance_id().clone(),
             ));
+            writer.refresh(&store, &events, false);
             startup.send_replace(Startup::Open(Arc::clone(&events)));
             while let Some(Envelope {
                 id,
                 route,
+                lifecycle,
                 body,
                 body_budget,
                 reply_budget,
@@ -244,10 +398,27 @@ pub(crate) fn start(
                 // A waiter can disappear after admission. The engine still resolves the command.
                 let before = store.published_commit();
                 let kind = route.event_kind();
-                let result = execute(&mut store, &events, id, route, &body);
+                let writing = route.unanswered().is_some();
+                let build_finished = lifecycle.is_some();
+                let (result, lifecycle_receipt) = if let Some(request) = lifecycle {
+                    writer.begin();
+                    execute_lifecycle(&mut store, &events, id, request, || {
+                        writer.before_append(reply.is_closed())
+                    })
+                } else {
+                    (execute(&mut store, &events, id, route, &body), None)
+                };
                 if before != store.published_commit() {
                     let trace = store.take_commit_summary().map(|summary| (id, summary));
-                    events.publish(store.published_commit(), kind, trace);
+                    events.publish(
+                        store.published_commit(),
+                        kind,
+                        trace,
+                        lifecycle_receipt.as_ref(),
+                    );
+                }
+                if writing {
+                    writer.refresh(&store, &events, build_finished);
                 }
                 drop(body);
                 drop(body_budget);
@@ -256,6 +427,7 @@ pub(crate) fn start(
         })?;
     Ok(EngineTask {
         commands: tx,
+        access,
         startup: watcher,
         thread: owner,
     })
@@ -311,8 +483,8 @@ fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
         })
 }
 
-fn lifecycle(store: &EngineStore) -> &'static str {
-    match store.lifecycle() {
+fn lifecycle(status: StoreLifecycle) -> &'static str {
+    match status {
         StoreLifecycle::Ready => "ready",
         StoreLifecycle::Faulted => "faulted",
         StoreLifecycle::ReconciliationRequired => "reconciliation_required",
@@ -330,134 +502,11 @@ fn execute_inner(
     route: Route,
     body: &[u8],
 ) -> Result<Reply, Error> {
+    if route.unanswered().is_none() {
+        return PublishedRead::capture(store).read(events, id, route, body, None);
+    }
     let run = events.run_id();
     Ok(match route {
-        Route::Ready if store.lifecycle() != StoreLifecycle::Ready => Reply::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "NOT_READY",
-            "engine cannot admit writes",
-            false,
-        ),
-        Route::Ready => published(store, run, id, json!({"ready":true})),
-        Route::Status => {
-            let generation = store.checkpoint_generation();
-            let options = store.options();
-            published(
-                store,
-                run,
-                id,
-                json!({
-                    "api_major":1,
-                    "lifecycle":lifecycle(store),
-                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint","live_commit_trace"],
-                    "event_cursor":events.cursor(store.published_commit()),
-                    "limits":{
-                        "request_bytes":1_048_576,
-                        "max_batch_ops": options.limits.max_batch_ops.to_string(),
-                        "max_state_bytes": options.limits.max_state_bytes.to_string(),
-                        "max_staged_bytes": options.limits.max_staged_bytes.to_string(),
-                        "max_wal_bytes": options.max_wal_bytes.to_string(),
-                        "producer_slots": MAX_PRODUCERS,
-                    },
-                    "usage":{"registered_producers":store.producer_count()},
-                    "checkpoint":{"cut": generation.checkpoint.commit, "generation":generation.wal.generation},
-                    "replayed_frames":store.recovery_report().replayed_frames.to_string(),
-                }),
-            )
-        }
-        Route::Diagnostics => {
-            if !body.is_empty() {
-                let _: Empty = decode(body)?;
-            }
-            let recovery = store.recovery_report();
-            published(
-                store,
-                run,
-                id,
-                json!({
-                    "lifecycle":lifecycle(store),
-                    "recovery":{"replayed_frames":recovery.replayed_frames.to_string(),"repaired_tail_bytes":recovery.repaired_tail_bytes.to_string()},
-                }),
-            )
-        }
-        Route::Catalog => {
-            #[derive(Serialize)]
-            struct Catalog<'a> {
-                operations: Vec<&'a rowvane_core::durable::Transition>,
-            }
-            published(
-                store,
-                run,
-                id,
-                Catalog {
-                    operations: store.catalog_operations().collect(),
-                },
-            )
-        }
-        Route::Validate => {
-            let input: SqlInput = decode(body)?;
-            let plan = sql::bind(&input.sql, store.database().catalog())?;
-            #[derive(Serialize)]
-            struct Plan {
-                plan: sql::Plan,
-            }
-            published(store, run, id, Plan { plan })
-        }
-        Route::Plan(view_id) => {
-            #[derive(Serialize)]
-            struct Plan<'a> {
-                plan: &'a sql::Plan,
-                view_id: Id,
-                generation: DecimalU64,
-            }
-            let plan = store.database().view_plan(view_id.as_str())?;
-            published(
-                store,
-                run,
-                id,
-                Plan {
-                    plan,
-                    view_id,
-                    generation: DecimalU64::new(1),
-                },
-            )
-        }
-        Route::Snapshot(view_id) => {
-            let snapshot = store.database().snapshot_ref(view_id.as_str())?;
-            if snapshot.result.rows().len() > 10_000 {
-                Reply::error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "SNAPSHOT_LIMIT",
-                    "complete result exceeds the snapshot row bound",
-                    false,
-                )
-            } else {
-                published(
-                    store,
-                    run,
-                    id,
-                    SnapshotDocument {
-                        view_id: snapshot.view_id,
-                        generation: DecimalU64::new(snapshot.generation),
-                        columns: snapshot.columns,
-                        rows: SnapshotRows(snapshot.result),
-                        event_cursor: events.cursor(snapshot.commit),
-                    },
-                )
-            }
-        }
-        Route::ProducerStatus(producer_id) => {
-            let info = store.producer_status(&producer_id)?;
-            published(
-                store,
-                run,
-                id,
-                json!({
-                    "producer_id":producer_id,"high_water_sequence":info.high_water_sequence.to_string(),
-                    "latest_request_sha256":info.latest_request_sha256,"latest_receipt":info.latest_receipt,
-                }),
-            )
-        }
         Route::CreateTable => {
             let input: TableInput = decode(body)?;
             let before = store.published_commit();
@@ -497,30 +546,8 @@ fn execute_inner(
                 json!({"producer_id":input.producer_id}),
             )
         }
-        Route::Submit | Route::RequestFingerprint => {
-            let TransactionInput {
-                producer_id,
-                sequence,
-                expected_commit,
-                mutations,
-            } = decode(body)?;
-            let request = Request {
-                expected_commit,
-                operations: mutations,
-            };
-            if matches!(route, Route::RequestFingerprint) {
-                return Ok(published(
-                    store,
-                    run,
-                    id,
-                    json!({
-                        "producer_id":producer_id,
-                        "sequence":sequence,
-                        "request_encoding":"1",
-                        "request_sha256":rowvane_core::durable::request_sha256(&request)?,
-                    }),
-                ));
-            }
+        Route::Submit => {
+            let (producer_id, sequence, request) = transaction_request(body)?;
             let before = store.published_commit();
             let result = store.submit(&producer_id, sequence.get(), request);
             committed(
@@ -550,7 +577,261 @@ fn execute_inner(
                 CheckpointOutcome::Unknown(_) => checkpoint_outcome_unknown(),
             }
         }
+        _ => unreachable!("view lifecycle request is handled by the writer"),
     })
+}
+
+fn transaction_request(body: &[u8]) -> Result<(Id, DecimalU64, Request), Error> {
+    let TransactionInput {
+        producer_id,
+        sequence,
+        expected_commit,
+        mutations,
+    } = decode(body)?;
+    let request = Request {
+        expected_commit,
+        operations: mutations,
+    };
+    Ok((producer_id, sequence, request))
+}
+
+fn execute_lifecycle(
+    store: &mut EngineStore,
+    events: &Events,
+    id: u64,
+    request: ViewLifecycleRequest,
+    before_append: impl FnOnce() -> rowvane_core::Result<()>,
+) -> (Reply, Option<ViewLifecycleReceipt>) {
+    let before = store.published_commit();
+    match store.apply_view_lifecycle_guarded(request, before_append) {
+        CommitOutcome::Committed(DurableReceipt::ViewLifecycle(receipt)) => {
+            let reply = published(
+                store,
+                events.run_id(),
+                id,
+                json!({
+                    "outcome": "committed", "commit_id": receipt.commit,
+                    "generation": receipt.generation, "operation_id": receipt.operation_id,
+                    "view_id": receipt.view_id, "replayed_receipt": before == store.published_commit(),
+                }),
+            );
+            (reply, Some(receipt))
+        }
+        CommitOutcome::Rejected(error) => (engine_error(error), None),
+        _ => (view_outcome_unknown(), None),
+    }
+}
+
+struct PublishedRead {
+    state: Arc<DurableState>,
+    instance_id: Id,
+    lifecycle: StoreLifecycle,
+    options: StoreOptions,
+    recovery: RecoveryReport,
+    producer_count: usize,
+    checkpoint_cut: DecimalU64,
+    wal_generation: DecimalU64,
+}
+
+impl PublishedRead {
+    fn capture(store: &EngineStore) -> Self {
+        let checkpoint = store.checkpoint_generation();
+        Self {
+            state: store.pin_read_state(),
+            instance_id: store.instance_id().clone(),
+            lifecycle: store.lifecycle(),
+            options: store.options().clone(),
+            recovery: store.recovery_report().clone(),
+            producer_count: store.producer_count(),
+            checkpoint_cut: checkpoint.checkpoint.commit,
+            wal_generation: checkpoint.wal.generation,
+        }
+    }
+
+    fn reply(&self, run: &str, id: u64, body: impl Serialize) -> Reply {
+        published_at(&self.instance_id, self.state.commit(), run, id, body)
+    }
+
+    fn read(
+        &self,
+        events: &Events,
+        id: u64,
+        route: Route,
+        body: &[u8],
+        progress: Option<&BuildProgress>,
+    ) -> Result<Reply, Error> {
+        let run = events.run_id();
+        Ok(match route {
+            Route::Ready if progress.is_some() => view_building(),
+            Route::Ready if self.lifecycle != StoreLifecycle::Ready => Reply::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "NOT_READY",
+                "engine cannot admit writes",
+                false,
+            ),
+            Route::Ready => self.reply(run, id, json!({"ready":true})),
+            Route::Status => {
+                let options = &self.options;
+                self.reply(run, id,
+                json!({
+                    "api_major":1,
+                    "view_build":progress,
+                    "view_build_deadline_ms":VIEW_BUILD_TIME.as_millis().to_string(),
+                    "lifecycle":lifecycle(self.lifecycle),
+                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint","live_commit_trace","view_lifecycle"],
+                    "event_cursor":events.cursor(self.state.commit()),
+                    "limits":{
+                        "request_bytes":1_048_576,
+                        "max_batch_ops": options.limits.max_batch_ops.to_string(),
+                        "max_state_bytes": options.limits.max_state_bytes.to_string(),
+                        "max_staged_bytes": options.limits.max_staged_bytes.to_string(),
+                        "max_wal_bytes": options.max_wal_bytes.to_string(),
+                        "producer_slots": MAX_PRODUCERS,
+                    },
+                    "usage":{"registered_producers":self.producer_count},
+                    "checkpoint":{"cut": self.checkpoint_cut, "generation":self.wal_generation},
+                    "replayed_frames":self.recovery.replayed_frames.to_string(),
+                }),
+            )
+            }
+            Route::Diagnostics => {
+                if !body.is_empty() {
+                    let _: Empty = decode(body)?;
+                }
+                let recovery = &self.recovery;
+                self.reply(run, id,
+                json!({
+                    "lifecycle":lifecycle(self.lifecycle),
+                    "recovery":{"replayed_frames":recovery.replayed_frames.to_string(),"repaired_tail_bytes":recovery.repaired_tail_bytes.to_string()},
+                }),
+            )
+            }
+            Route::Catalog => {
+                #[derive(Serialize)]
+                struct Catalog<'a> {
+                    operations: Vec<&'a Transition>,
+                    views: Vec<CatalogView<'a>>,
+                }
+                #[derive(Serialize)]
+                struct CatalogView<'a> {
+                    view_id: &'a Id,
+                    name: &'a Identifier,
+                    sql: &'a str,
+                    generation: DecimalU64,
+                }
+                let state = &self.state;
+                self.reply(
+                    run,
+                    id,
+                    Catalog {
+                        operations: state
+                            .catalog_operations()
+                            .filter(|op| matches!(op, Transition::Catalog(_)))
+                            .collect(),
+                        views: state
+                            .catalog_views()
+                            .map(|(view_id, definition, generation)| CatalogView {
+                                view_id,
+                                name: &definition.name,
+                                sql: &definition.sql,
+                                generation: DecimalU64::new(generation),
+                            })
+                            .collect(),
+                    },
+                )
+            }
+            Route::Validate => {
+                let input: SqlInput = decode(body)?;
+                let database = self.state.database();
+                let plan = sql::bind(&input.sql, database.catalog())?;
+                let mut inputs = Vec::with_capacity(plan.inputs.len());
+                let mut candidate_rows = 1u64;
+                for input in &plan.inputs {
+                    let rows = database.table_rows(&input.id)?.len() as u64;
+                    inputs.push(json!({"table_id":input.id,"rows":DecimalU64::new(rows)}));
+                    candidate_rows = candidate_rows.saturating_mul(rows);
+                }
+                #[derive(Serialize)]
+                struct Plan {
+                    plan: sql::Plan,
+                    build_preview: Value,
+                }
+                self.reply(run, id, Plan { plan, build_preview: json!({
+                    "inputs": inputs,
+                    "candidate_rows_upper_bound": DecimalU64::new(candidate_rows),
+                    "max_work": DecimalU64::new(self.options.limits.max_work),
+                    "max_staged_bytes": DecimalU64::new(self.options.limits.max_staged_bytes),
+                }) })
+            }
+            Route::Plan(view_id) => {
+                #[derive(Serialize)]
+                struct Plan<'a> {
+                    plan: &'a sql::Plan,
+                    view_id: Id,
+                    generation: DecimalU64,
+                }
+                let plan = self.state.database().view_plan(view_id.as_str())?;
+                let generation = self
+                    .state
+                    .database()
+                    .snapshot_ref(view_id.as_str())?
+                    .generation;
+                self.reply(
+                    run,
+                    id,
+                    Plan {
+                        plan,
+                        view_id,
+                        generation: DecimalU64::new(generation),
+                    },
+                )
+            }
+            Route::Snapshot(view_id) => {
+                let snapshot = self.state.database().snapshot_ref(view_id.as_str())?;
+                if snapshot.result.rows().len() > 10_000 {
+                    Reply::error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "SNAPSHOT_LIMIT",
+                        "complete result exceeds the snapshot row bound",
+                        false,
+                    )
+                } else {
+                    self.reply(
+                        run,
+                        id,
+                        SnapshotDocument {
+                            view_id: snapshot.view_id,
+                            generation: DecimalU64::new(snapshot.generation),
+                            columns: snapshot.columns,
+                            rows: SnapshotRows(snapshot.result),
+                            event_cursor: events.cursor(snapshot.commit),
+                        },
+                    )
+                }
+            }
+            Route::ProducerStatus(producer_id) => {
+                let info = self.state.producer_status(&producer_id)?;
+                self.reply(run, id,
+                json!({
+                    "producer_id":producer_id,"high_water_sequence":info.high_water_sequence.to_string(),
+                    "latest_request_sha256":info.latest_request_sha256,"latest_receipt":info.latest_receipt,
+                }),
+            )
+            }
+            Route::RequestFingerprint => {
+                let (producer_id, sequence, request) = transaction_request(body)?;
+                self.reply(
+                    run,
+                    id,
+                    json!({
+                        "producer_id":producer_id, "sequence":sequence, "request_encoding":"1",
+                        "request_sha256":rowvane_core::durable::request_sha256(&request)?,
+                    }),
+                )
+            }
+            _ => unreachable!("published roots only answer read routes"),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -623,6 +904,24 @@ fn checkpoint_outcome_unknown() -> Reply {
     )
 }
 
+fn view_outcome_unknown() -> Reply {
+    Reply::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "OUTCOME_UNKNOWN",
+        "retry the same view operation and request body",
+        true,
+    )
+}
+
+pub(crate) fn view_building() -> Reply {
+    Reply::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "VIEW_BUILDING",
+        "a view build has paused writes",
+        true,
+    )
+}
+
 fn engine_error(e: Error) -> Reply {
     let (status, message, retryable) = match e.code.as_str() {
         "UNKNOWN_VIEW" | "UNKNOWN_PRODUCER" | "UNKNOWN_TABLE" => (
@@ -633,6 +932,7 @@ fn engine_error(e: Error) -> Reply {
         "SEQUENCE_GAP"
         | "SEQUENCE_EXPIRED"
         | "IDEMPOTENCY_CONFLICT"
+        | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
         | "PRODUCER_CONFLICT"
         | "CONFLICT" => (
@@ -643,6 +943,11 @@ fn engine_error(e: Error) -> Reply {
         "RESTORE_RECONCILIATION_REQUIRED" => (
             StatusCode::CONFLICT,
             "the restored engine requires reconciliation before writes",
+            false,
+        ),
+        "VIEW_BUILD_CANCELLED" | "VIEW_BUILD_TIMEOUT" => (
+            StatusCode::REQUEST_TIMEOUT,
+            "the view operation ended before append",
             false,
         ),
         "WRITER_FAULTED" => (
@@ -695,6 +1000,62 @@ mod tests {
     use rowvane_core::storage::{CommitPoint, StoreOptions};
     use std::{fs, path::PathBuf, sync::mpsc as channel, time::Duration};
 
+    #[test]
+    fn lifecycle_reservation_orders_earlier_work_and_checks_the_queued_deadline() {
+        let access = EngineAccess::default();
+        let (sender, mut receiver) = mpsc::channel(2);
+        let command = |id, route: Route, body: &[u8]| Envelope {
+            id,
+            lifecycle: route.view_request(body).ok().unwrap(),
+            route,
+            body: Bytes::copy_from_slice(body),
+            body_budget: None,
+            reply_budget: None,
+            reply: oneshot::channel().0,
+        };
+        let operation = br#"{"operation_id":"11111111-1111-4111-8111-111111111111","view_id":"22222222-2222-4222-8222-222222222222","name":"items","sql":"SELECT id FROM items","expected_commit":null}"#;
+        assert!(matches!(
+            access.admit(&sender, command(1, Route::Submit, b"{}")),
+            Ok(None)
+        ));
+        assert!(matches!(
+            access.admit(&sender, command(2, Route::BuildView, operation)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            access.admit(&sender, command(3, Route::Checkpoint, b"{}")),
+            Err(AdmissionError::Building)
+        ));
+        assert!(matches!(
+            access.admit(&sender, command(4, Route::BuildView, operation)),
+            Err(AdmissionError::Building)
+        ));
+        assert!(
+            matches!(access.admit(&sender, command(5, Route::Status, b"")), Ok(Some(read)) if read.id == 5)
+        );
+        assert_eq!(receiver.try_recv().unwrap().id, 1);
+        assert_eq!(receiver.try_recv().unwrap().id, 2);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            access.active.lock().unwrap().as_ref().unwrap().phase,
+            "queued"
+        );
+        access.begin();
+        assert_eq!(
+            access.before_append(true).unwrap_err().code,
+            "VIEW_BUILD_CANCELLED"
+        );
+        access.active.lock().unwrap().as_mut().unwrap().started = Instant::now() - VIEW_BUILD_TIME;
+        assert_eq!(
+            access.before_append(false).unwrap_err().code,
+            "VIEW_BUILD_TIMEOUT"
+        );
+        assert_eq!(
+            access.active.lock().unwrap().as_ref().unwrap().phase,
+            "building"
+        );
+    }
+
     struct Root(PathBuf);
     impl Root {
         fn new() -> Self {
@@ -736,6 +1097,7 @@ mod tests {
         let producer = "3cb75afa-9b8f-44be-9b80-4a4384978a5a";
         mailbox
             .try_send(Envelope {
+                lifecycle: None,
                 route: Route::RegisterProducer,
                 id: 0,
                 body: Bytes::from(
@@ -752,6 +1114,7 @@ mod tests {
             let (reply, response) = oneshot::channel();
             (
                 mailbox.try_send(Envelope {
+                    lifecycle: None,
                     route: Route::Status,
                     id,
                     body: Bytes::new(),

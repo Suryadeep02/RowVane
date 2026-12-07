@@ -419,3 +419,63 @@ fn each_tail_repair_io_failure_preserves_committed_prefix_and_recovers_after_fau
     }
     eprintln!("tail recovery fault boundaries: {}", phases.len());
 }
+
+#[test]
+fn pinned_read_state_and_pre_append_cancellation_keep_the_exact_published_generation() {
+    use rowvane_core::Error;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let disk = ModelFs::new();
+    let mut store = ready(&disk);
+    success(store.apply_view_lifecycle(lifecycle_build()));
+    let pin = store.pin_read_state();
+    let old = pin.database().snapshot(LIFECYCLE_VIEW).unwrap();
+    let image = disk.files();
+    let rejected = store.apply_view_lifecycle_guarded(lifecycle_replace(), || {
+        Err(Error::new(
+            "VIEW_BUILD_CANCELLED",
+            "owned test cancellation",
+        ))
+    });
+    assert!(
+        matches!(rejected, CommitOutcome::Rejected(error) if error.code == "VIEW_BUILD_CANCELLED")
+    );
+    assert_eq!(disk.files(), image);
+    assert_eq!(store.snapshot(LIFECYCLE_VIEW).unwrap(), old);
+    assert!(Arc::ptr_eq(&pin, &store.pin_read_state()));
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let during_append = cancelled.clone();
+    store.set_observer(move |point, _| {
+        if point == CommitPoint::Written {
+            during_append.store(true, Ordering::Release);
+        }
+    });
+    let receipt = success(store.apply_view_lifecycle_guarded(lifecycle_replace(), || {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(Error::new(
+                "VIEW_BUILD_CANCELLED",
+                "owned test cancellation",
+            ));
+        }
+        Ok(())
+    }));
+    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(receipt.commit(), LIFECYCLE_REPLACE_CUT);
+    assert_lifecycle(&store, 2);
+    assert_eq!(pin.database().snapshot(LIFECYCLE_VIEW).unwrap(), old);
+    assert_eq!(pin.commit(), LIFECYCLE_BUILD_CUT);
+    assert!(!Arc::ptr_eq(&pin, &store.pin_read_state()));
+    assert_eq!(
+        success(store.apply_view_lifecycle_guarded(lifecycle_replace(), || {
+            panic!("retained exact retry checked current admission")
+        })),
+        receipt
+    );
+    drop(store);
+    let reopened = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+    assert_lifecycle(&reopened, 2);
+}

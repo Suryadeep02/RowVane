@@ -132,6 +132,17 @@ impl DurableState {
     pub fn catalog_operations(&self) -> impl ExactSizeIterator<Item = &Transition> {
         self.catalog.values().map(Arc::as_ref)
     }
+    pub fn catalog_views(&self) -> impl Iterator<Item = (&Id, &ViewDefinition, u64)> {
+        self.catalog.iter().filter_map(|(id, creation)| {
+            let current = self.replacements.get(id).unwrap_or(creation).as_ref();
+            let definition = current.view_definition()?;
+            let generation = match current {
+                Transition::ViewLifecycle(payload) => payload.receipt.generation.get(),
+                _ => 1,
+            };
+            Some((id, definition, generation))
+        })
+    }
     pub fn database(&self) -> &Database {
         &self.database
     }
@@ -145,6 +156,11 @@ impl DurableState {
             ))
     }
     pub fn publish(&mut self, candidate: PreparedTransition) -> Result<DurableReceipt> {
+        let (next, receipt) = self.complete(candidate)?;
+        *self = next;
+        Ok(receipt)
+    }
+    pub(crate) fn complete(&self, candidate: PreparedTransition) -> Result<(Self, DurableReceipt)> {
         if candidate.base_commit != self.commit() || !Arc::ptr_eq(&candidate.base_root, &self.root)
         {
             return Err(Error::new(
@@ -152,19 +168,19 @@ impl DurableState {
                 "durable candidate is based on another published root",
             ));
         }
-        match candidate.engine {
-            EngineCandidate::Catalog(c) => {
-                self.database.publish_catalog(c)?;
-            }
-            EngineCandidate::Data(c) => {
-                self.database.publish(c)?;
-            }
-        }
-        self.catalog = candidate.catalog;
-        self.replacements = candidate.replacements;
-        self.producers = candidate.producers;
-        self.root = candidate.next_root;
-        Ok(candidate.receipt)
+        let database = match candidate.engine {
+            EngineCandidate::Catalog(c) => self.database.complete_catalog(c)?.0,
+            EngineCandidate::Data(c) => self.database.complete_batch(c)?.0,
+        };
+        let next = Self {
+            database,
+            limits: self.limits.clone(),
+            catalog: candidate.catalog,
+            replacements: candidate.replacements,
+            producers: candidate.producers,
+            root: candidate.next_root,
+        };
+        Ok((next, candidate.receipt))
     }
     pub(super) fn budget(&self, recovery: bool) -> Result<WorkBudget> {
         let mut budget = WorkBudget::new(&if recovery {

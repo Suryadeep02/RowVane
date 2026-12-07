@@ -6,7 +6,7 @@ use crate::{
     journal::{Frame, JournalWriter, MAX_FRAME_BYTES, WriterStatus},
     limits::Limits,
 };
-use std::{path::Path, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
@@ -84,7 +84,7 @@ pub(super) type CheckpointObserver = Box<dyn FnMut(CheckpointPoint, &DurableStat
 /// A single owner serializes all mutations. The writer drops before the lock.
 pub struct EngineStore<F: StorageFs = NativeFs> {
     pub(super) writer: JournalWriter<F::File>,
-    pub(super) state: DurableState,
+    pub(super) state: Arc<DurableState>,
     pub(super) options: StoreOptions,
     report: RecoveryReport,
     pub(super) restore_status: Option<RestoreStatus>,
@@ -138,7 +138,7 @@ impl<F: StorageFs> EngineStore<F> {
             restore_status,
             checkpoint_size,
             writer,
-            state,
+            state: Arc::new(state),
             options,
             report,
             faulted: false,
@@ -171,6 +171,15 @@ impl<F: StorageFs> EngineStore<F> {
         self.commit(prepared)
     }
     pub fn apply_view_lifecycle(&mut self, request: ViewLifecycleRequest) -> CommitOutcome {
+        self.apply_view_lifecycle_guarded(request, || Ok(()))
+    }
+    /// The guard can reject a new operation immediately before the journal
+    /// append. An exact retained receipt requires no new admission or append.
+    pub fn apply_view_lifecycle_guarded(
+        &mut self,
+        request: ViewLifecycleRequest,
+        before_append: impl FnOnce() -> Result<()>,
+    ) -> CommitOutcome {
         if self.restore_status.is_some() {
             return CommitOutcome::Rejected(super::restoration::required());
         }
@@ -178,7 +187,7 @@ impl<F: StorageFs> EngineStore<F> {
             return faulted();
         }
         let prepared = self.state.prepare_view_lifecycle(request);
-        self.commit(prepared)
+        self.commit_guarded(prepared, before_append)
     }
     pub fn register_producer(
         &mut self,
@@ -250,6 +259,13 @@ impl<F: StorageFs> EngineStore<F> {
         })
     }
     fn commit(&mut self, prepared: Result<DurablePreparation>) -> CommitOutcome {
+        self.commit_guarded(prepared, || Ok(()))
+    }
+    fn commit_guarded(
+        &mut self,
+        prepared: Result<DurablePreparation>,
+        before_append: impl FnOnce() -> Result<()>,
+    ) -> CommitOutcome {
         let candidate = match prepared {
             Err(error) => return CommitOutcome::Rejected(error),
             Ok(DurablePreparation::Existing(receipt)) => return CommitOutcome::Committed(receipt),
@@ -272,6 +288,9 @@ impl<F: StorageFs> EngineStore<F> {
             Err(error) => return CommitOutcome::Rejected(error),
         };
         self.observe(CommitPoint::BeforeAppend);
+        if let Err(error) = before_append() {
+            return CommitOutcome::Rejected(error);
+        }
         // Remains armed if a callback or publication unwinds after append begins.
         self.faulted = true;
         let state = &self.state;
@@ -290,8 +309,8 @@ impl<F: StorageFs> EngineStore<F> {
         let observation =
             observation.map(|(start, work, bytes)| (start, work, bytes, elapsed_us(start)));
         self.observe(CommitPoint::Synchronized);
-        let receipt = match self.state.publish(*candidate) {
-            Ok(receipt) => receipt,
+        let (next, receipt) = match self.state.complete(*candidate) {
+            Ok(published) => published,
             Err(_) => {
                 return CommitOutcome::Unknown(Error::new(
                     "OUTCOME_UNKNOWN",
@@ -299,6 +318,7 @@ impl<F: StorageFs> EngineStore<F> {
                 ));
             }
         };
+        self.state = Arc::new(next);
         self.checkpoint_size = future_size;
         self.faulted = false;
         self.commit_summary = observation.map(
@@ -326,6 +346,10 @@ impl<F: StorageFs> EngineStore<F> {
     }
     pub fn database(&self) -> &crate::database::Database {
         self.state.database()
+    }
+    /// A complete published cut. The serving layer limits simultaneous pins.
+    pub fn pin_read_state(&self) -> Arc<DurableState> {
+        Arc::clone(&self.state)
     }
     pub fn set_commit_summaries(&mut self, enabled: bool) {
         self.capture_commit_summaries = enabled;

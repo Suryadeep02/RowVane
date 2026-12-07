@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { BrowserWriter } from "./browser-writer.ts";
-import { ApiFailure } from "./client.ts";
-import type { Catalog, Cut, LocalClient, Mutation, Status } from "./client.ts";
+import { ApiFailure, catalogViews } from "./client.ts";
+import type { Catalog, CatalogView, Cut, LocalClient, Mutation, Status } from "./client.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
@@ -15,6 +15,7 @@ const writerMessages: Record<string, string> = {
   UNAUTHORIZED: "The local session expired. Reconnect using the current capability.",
   UNAVAILABLE: "The local engine is unavailable.",
   CONFLICT: "The engine refused this batch because the published state changed.",
+  VIEW_BUILDING: "A view operation has paused writes. Try again when it finishes.",
 };
 
 function message(error: unknown) {
@@ -24,18 +25,20 @@ function message(error: unknown) {
   return "The engine request was interrupted.";
 }
 
-export function WorkspaceWrites({ client, session, status, catalog, cut, onChanged }: {
+export function WorkspaceWrites({ client, session, status, catalog, cut, selected, onChanged }: {
   client: LocalClient;
   session: Cut;
   status: Status;
   catalog?: Catalog;
   cut: Cut;
+  selected?: CatalogView;
   onChanged: (viewId?: string) => void;
 }) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
   });
   const [registering, setRegistering] = useState(false);
+  const [viewPending, setViewPending] = useState(false);
   const writerRef = useRef<BrowserWriter | null>(null);
   const attachedClient = useRef<LocalClient | null>(null);
   const active = useRef(false);
@@ -90,7 +93,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, onChang
 
   async function action(label: string, perform: (writer: BrowserWriter) => Promise<unknown>) {
     const writer = writerRef.current;
-    if (!writer || active.current || registering) return;
+    if (!writer || active.current || registering || viewPending) return;
     active.current = true;
     setView({ writer, busy: label, error: "" });
     const oldReceipt = writer.receipt?.commit;
@@ -111,9 +114,8 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, onChang
   const { writer, busy, error } = view;
   const tables = catalog?.operations.filter((entry) => entry.operation === "create_table") ?? [];
   const sample = matchesRevenueSample(tables);
-  const sampleViewRegistered = !!catalog?.operations.some((entry) =>
-    entry.operation === "register_view" && entry.catalog_id === revenueSample.view.view_id &&
-    entry.definition.name === revenueSample.view.name && entry.definition.sql === revenueSample.view.sql);
+  const sampleViewRegistered = catalogViews(catalog).some((entry) =>
+    entry.view_id === revenueSample.view.view_id && entry.name === revenueSample.view.name && entry.sql === revenueSample.view.sql);
   const ready = supported && attachedClient.current === client && status.lifecycle === "ready" &&
     (writer?.state === "ready" || writer?.state === "committed");
   const pending = writer?.metadata.pending;
@@ -163,6 +165,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, onChang
       </section>
       <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready && !pending}
         otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
+        lifecycle={status.capabilities.includes("view_lifecycle")} selected={selected} onLifecyclePending={setViewPending}
         authorizeRegistration={() => {
           const writer = writerRef.current;
           if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
@@ -172,7 +175,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, onChang
       <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
         confirmedSequence={writer?.metadata.high_water_sequence}
-        canSubmit={ready && !pending} busy={!!busy || registering || !!pending}
+        canSubmit={ready && !pending && !viewPending} busy={!!busy || registering || !!pending || viewPending}
         submit={(batch: Mutation[], expected: string | null) =>
           action("Submitting batch", (writer) => writer.submit(batch, expected))} />
     </>

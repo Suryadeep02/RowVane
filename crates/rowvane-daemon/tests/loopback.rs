@@ -442,11 +442,11 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
             .1["error"]["code"],
         "RESNAPSHOT_REQUIRED"
     );
-    let doc = timeout(std::time::Duration::from_secs(5), async {
+    let stream_event = |after| async move {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream
-            .write_all(get(&format!("events?run_id={run}&after=3")).as_bytes())
+            .write_all(get(&format!("events?run_id={run}&after={after}")).as_bytes())
             .await
             .unwrap();
         let mut stream = BufReader::new(stream);
@@ -463,9 +463,10 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
         line.clear();
         stream.read_line(&mut line).await.unwrap();
         serde_json::from_str::<Value>(&line).unwrap()
-    })
-    .await
-    .unwrap();
+    };
+    let doc = timeout(std::time::Duration::from_secs(5), stream_event(3))
+        .await
+        .unwrap();
     assert_eq!(doc["event_sequence"], "4");
     let trace = &doc["trace"];
     assert_eq!(trace["schema_version"], "1");
@@ -506,6 +507,114 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
     assert!(synchronized <= published);
     assert_eq!(doc["commit_id"], "4");
     assert_eq!(doc["run_id"], run);
+
+    let loaded = "2d6f549d-f544-43bb-85a3-0cafbf928bb9";
+    let (status, preview) = exchange(
+        address,
+        &post("queries/validate", json!({"sql":"SELECT id FROM items"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(preview["published_commit"], "4");
+    assert_eq!(
+        preview["build_preview"]["inputs"],
+        json!([{"table_id":table,"rows":"1"}])
+    );
+    assert_eq!(preview["build_preview"]["candidate_rows_upper_bound"], "1");
+    assert!(
+        preview["build_preview"]["max_work"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    let build = json!({
+        "view_id": loaded, "operation_id": "2d6f549d-f544-43bb-85a3-0cafbf928bc0",
+        "name": "loaded", "sql": "SELECT id FROM items", "expected_commit": "4",
+    });
+    let unauthenticated = post("catalog/view-builds", build.clone()).replace(&auth, "");
+    assert_eq!(exchange(address, &unauthenticated).await.0, 401);
+    let mut missing_cut = build.clone();
+    missing_cut
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_commit");
+    assert_eq!(
+        exchange(address, &post("catalog/view-builds", missing_cut))
+            .await
+            .0,
+        400
+    );
+    let (status, created) = exchange(address, &post("catalog/view-builds", build.clone())).await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["commit_id"], "5");
+    assert_eq!(created["generation"], "1");
+    let loaded_path = format!("views/{loaded}/snapshot");
+    let (_, projected) = exchange(address, &get(&loaded_path)).await;
+    assert_eq!(
+        projected["rows"],
+        json!([{"values":[{"type":"int64","value":"9007199254740999"}],"multiplicity":"1"}])
+    );
+
+    let replacement = json!({
+        "view_id": loaded, "operation_id": "2d6f549d-f544-43bb-85a3-0cafbf928bc1",
+        "expected_generation": "1", "sql": "SELECT COUNT(*) AS n FROM items",
+        "expected_commit": "5",
+    });
+    let (status, replaced) = exchange(
+        address,
+        &post("catalog/view-replacements", replacement.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "{replaced}");
+    assert_eq!(replaced["commit_id"], "6");
+    assert_eq!(replaced["generation"], "2");
+    assert_eq!(replaced["operation_id"], replacement["operation_id"]);
+    for (path, body, commit) in [
+        ("catalog/view-builds", build, "5"),
+        ("catalog/view-replacements", replacement.clone(), "6"),
+    ] {
+        let (status, replayed) = exchange(address, &post(path, body)).await;
+        assert_eq!(status, 200);
+        assert_eq!(replayed["commit_id"], commit);
+        assert_eq!(replayed["published_commit"], "6");
+        assert_eq!(replayed["replayed_receipt"], true);
+    }
+    let mut changed = replacement.clone();
+    changed["sql"] = json!("SELECT id FROM items");
+    let (status, conflict) = exchange(address, &post("catalog/view-replacements", changed)).await;
+    assert_eq!(status, 409);
+    assert_eq!(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT");
+    let mut stale = replacement;
+    stale["expected_commit"] = Value::Null;
+    stale["operation_id"] = json!("2d6f549d-f544-43bb-85a3-0cafbf928bc2");
+    let (status, rejected) = exchange(address, &post("catalog/view-replacements", stale)).await;
+    assert_eq!(status, 409);
+    assert_eq!(rejected["error"]["code"], "VIEW_GENERATION_STALE");
+    let (_, final_snapshot) = exchange(address, &get(&loaded_path)).await;
+    assert_eq!(final_snapshot["published_commit"], "6");
+    assert_eq!(final_snapshot["generation"], "2");
+    assert_eq!(final_snapshot["columns"][0]["name"], "n");
+    assert_eq!(
+        final_snapshot["rows"],
+        json!([{"values":[{"type":"int128","value":"1"}],"multiplicity":"1"}])
+    );
+    assert_eq!(final_snapshot["event_cursor"]["sequence"], "6");
+    let (_, plan) = exchange(address, &get(&format!("views/{loaded}/plan"))).await;
+    assert_eq!(plan["generation"], "2");
+    let (_, catalog) = exchange(address, &get("catalog")).await;
+    assert!(catalog["views"].as_array().unwrap().contains(&json!({
+        "view_id": loaded, "name": "loaded", "sql": "SELECT COUNT(*) AS n FROM items", "generation": "2",
+    })));
+    let changed = timeout(std::time::Duration::from_secs(5), stream_event(5))
+        .await
+        .unwrap();
+    assert_eq!(changed["event_sequence"], "6");
+    assert_eq!(changed["kind"], "generation_changed");
+    assert_eq!(changed["code"], "GENERATION_CHANGED");
+    assert_eq!(changed["view_id"], loaded);
+    assert_eq!(changed["view_generation"], "2");
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }

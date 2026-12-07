@@ -1,6 +1,6 @@
 use hyper::body::{Body, Bytes, Frame};
 use rowvane_core::{
-    durable::{DecimalU64, Id},
+    durable::{DecimalU64, Id, ViewLifecycleReceipt},
     storage::CommitSummary,
 };
 use serde::Serialize;
@@ -76,7 +76,13 @@ impl Events {
         }
     }
 
-    pub(crate) fn publish(&self, cut: u64, kind: &str, trace: Option<(u64, CommitSummary)>) {
+    pub(crate) fn publish(
+        &self,
+        cut: u64,
+        kind: &str,
+        trace: Option<(u64, CommitSummary)>,
+        view: Option<&ViewLifecycleReceipt>,
+    ) {
         let sequence = cut - self.base;
         let mut content = json!({
             "event_sequence": sequence.to_string(),
@@ -86,6 +92,13 @@ impl Events {
             "kind": kind,
             "view_generation": "1",
         });
+        if let Some(view) = view {
+            content["view_id"] = json!(view.view_id);
+            content["view_generation"] = json!(view.generation);
+            if kind == "generation_changed" {
+                content["code"] = json!("GENERATION_CHANGED");
+            }
+        }
         if let Some((request_id, trace)) = trace {
             debug_assert_eq!(trace.commit, cut);
             let mut summary = json!({
@@ -246,7 +259,7 @@ mod tests {
             Id::new("b549dd7f-1abb-4afd-87ba-6fa6d1a9fc90").unwrap(),
         );
         for sequence in 1..=1027 {
-            events.publish(17 + sequence, "committed", None);
+            events.publish(17 + sequence, "committed", None, None);
         }
         assert!(matches!(events.next(2), Next::Gap));
         assert!(matches!(events.next(1028), Next::Gap));
@@ -275,7 +288,7 @@ async fn idle_reader_does_not_pin_the_ring_and_gets_a_gap() {
         Id::new("b549dd7f-1abb-4afd-87ba-6fa6d1a9fc90").unwrap(),
     ));
     let permit = Arc::new(Semaphore::new(1));
-    events.publish(1, "committed", None);
+    events.publish(1, "committed", None, None);
     let mut body = events
         .subscribe(
             "run_id=run&after=0",
@@ -291,7 +304,7 @@ async fn idle_reader_does_not_pin_the_ring_and_gets_a_gap() {
     .await
     .unwrap();
     for sequence in 2..=1030 {
-        events.publish(sequence, "committed", None);
+        events.publish(sequence, "committed", None, None);
     }
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     let first: serde_json::Value = serde_json::from_slice(&first).unwrap();

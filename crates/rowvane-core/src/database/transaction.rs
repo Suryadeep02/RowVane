@@ -227,14 +227,18 @@ impl Database {
         })
     }
     pub fn publish(&mut self, candidate: PreparedBatch) -> Result<BatchReceipt> {
+        let (next, receipt) = self.complete_batch(candidate)?;
+        *self = next;
+        Ok(receipt)
+    }
+    pub(crate) fn complete_batch(&self, candidate: PreparedBatch) -> Result<(Self, BatchReceipt)> {
         if candidate.base_commit != self.commit || !Arc::ptr_eq(&candidate.base_token, &self.root) {
             return Err(Error::new(
                 "CONFLICT",
                 "prepared candidate is based on another published root",
             ));
         }
-        *self = candidate.next;
-        Ok(candidate.receipt)
+        Ok((candidate.next, candidate.receipt))
     }
     pub fn apply_batch(&mut self, batch: &Batch) -> Result<BatchReceipt> {
         let candidate = self.prepare(batch)?;
