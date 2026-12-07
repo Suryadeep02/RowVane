@@ -55,6 +55,12 @@ pub enum CommitPoint {
     Published,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecycleCheck {
+    BeforeStaging,
+    BeforeMaintenance,
+    BeforeAppend,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommitSummary {
     pub commit: u64,
     pub work_units: u64,
@@ -171,14 +177,14 @@ impl<F: StorageFs> EngineStore<F> {
         self.commit(prepared)
     }
     pub fn apply_view_lifecycle(&mut self, request: ViewLifecycleRequest) -> CommitOutcome {
-        self.apply_view_lifecycle_guarded(request, || Ok(()))
+        self.apply_view_lifecycle_controlled(request, |_| Ok(()))
     }
-    /// The guard can reject a new operation immediately before the journal
-    /// append. An exact retained receipt requires no new admission or append.
-    pub fn apply_view_lifecycle_guarded(
+    /// Control checks can refuse new work before append starts. An exact
+    /// retained receipt requires none of these admission checks.
+    pub fn apply_view_lifecycle_controlled(
         &mut self,
         request: ViewLifecycleRequest,
-        before_append: impl FnOnce() -> Result<()>,
+        mut check: impl FnMut(LifecycleCheck) -> Result<()>,
     ) -> CommitOutcome {
         if self.restore_status.is_some() {
             return CommitOutcome::Rejected(super::restoration::required());
@@ -186,8 +192,10 @@ impl<F: StorageFs> EngineStore<F> {
         if self.faulted {
             return faulted();
         }
-        let prepared = self.state.prepare_view_lifecycle(request);
-        self.commit_guarded(prepared, before_append)
+        let prepared = self
+            .state
+            .prepare_view_lifecycle_mode(request, false, || check(LifecycleCheck::BeforeStaging));
+        self.commit_guarded(prepared, check)
     }
     pub fn register_producer(
         &mut self,
@@ -259,12 +267,12 @@ impl<F: StorageFs> EngineStore<F> {
         })
     }
     fn commit(&mut self, prepared: Result<DurablePreparation>) -> CommitOutcome {
-        self.commit_guarded(prepared, || Ok(()))
+        self.commit_guarded(prepared, |_| Ok(()))
     }
     fn commit_guarded(
         &mut self,
         prepared: Result<DurablePreparation>,
-        before_append: impl FnOnce() -> Result<()>,
+        mut check: impl FnMut(LifecycleCheck) -> Result<()>,
     ) -> CommitOutcome {
         let candidate = match prepared {
             Err(error) => return CommitOutcome::Rejected(error),
@@ -283,12 +291,15 @@ impl<F: StorageFs> EngineStore<F> {
             Ok(frame) => frame,
             Err(error) => return CommitOutcome::Rejected(error),
         };
+        if let Err(error) = check(LifecycleCheck::BeforeMaintenance) {
+            return CommitOutcome::Rejected(error);
+        }
         let future_size = match self.maintain_before_append(&candidate, &mut frame) {
             Ok(size) => size,
             Err(error) => return CommitOutcome::Rejected(error),
         };
         self.observe(CommitPoint::BeforeAppend);
-        if let Err(error) = before_append() {
+        if let Err(error) = check(LifecycleCheck::BeforeAppend) {
             return CommitOutcome::Rejected(error);
         }
         // Remains armed if a callback or publication unwinds after append begins.

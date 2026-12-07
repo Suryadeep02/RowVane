@@ -85,15 +85,15 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
     }
     attachedClient.current = client;
     if (writerRef.current) {
-      void action("Checking writer", (writer) => writer.reconnect(client, session));
+      void action("Checking writer", (writer) => writer.reconnect(client, session), true);
     } else {
       void enable(false);
     }
   }, [client, supported, view.busy, registering]);
 
-  async function action(label: string, perform: (writer: BrowserWriter) => Promise<unknown>) {
+  async function action(label: string, perform: (writer: BrowserWriter) => Promise<unknown>, allowPendingView = false) {
     const writer = writerRef.current;
-    if (!writer || active.current || registering || viewPending) return;
+    if (!writer || active.current || registering || (viewPending && !allowPendingView)) return;
     active.current = true;
     setView({ writer, busy: label, error: "" });
     const oldReceipt = writer.receipt?.commit;

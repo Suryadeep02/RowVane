@@ -143,8 +143,21 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
   const markTraceLive = useCallback(() => setTraceUncertain(false), []);
 
   const preferredView = useRef("");
-  async function refresh(viewId?: string): Promise<TraceCursor | null> {
+  const refreshFlight = useRef<{ client: LocalClient; viewId: string; result: Promise<TraceCursor | null> } | null>(null);
+
+  function refresh(viewId?: string): Promise<TraceCursor | null> {
     if (viewId !== undefined) preferredView.current = viewId;
+    const selected = preferredView.current;
+    const pending = refreshFlight.current;
+    if (pending?.client === client && pending.viewId === selected) return pending.result;
+    const result = readWorkspace(viewId);
+    const flight = { client, viewId: selected, result };
+    refreshFlight.current = flight;
+    void result.then(() => { if (refreshFlight.current === flight) refreshFlight.current = null; });
+    return result;
+  }
+
+  async function readWorkspace(viewId?: string): Promise<TraceCursor | null> {
     const controller = new AbortController();
     active.current?.abort();
     active.current = controller;
@@ -201,7 +214,13 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
   }
   const currentRefresh = useRef(refresh);
   currentRefresh.current = refresh;
-  const resnapshot = useCallback(() => currentRefresh.current(), []);
+  const resnapshot = useCallback(async (commit: string) => {
+    const first = await currentRefresh.current();
+    if (first && BigInt(first.published_commit) >= BigInt(commit)) return first;
+    // An in-flight refresh may have started before this commit or been
+    // superseded by an explicit selection. Read the current selection again.
+    return currentRefresh.current();
+  }, []);
 
   useEffect(() => {
     void refresh();

@@ -153,13 +153,14 @@ impl DurableState {
         &self,
         request: ViewLifecycleRequest,
     ) -> Result<DurablePreparation> {
-        self.prepare_view_lifecycle_mode(request, false)
+        self.prepare_view_lifecycle_mode(request, false, || Ok(()))
     }
 
-    pub(super) fn prepare_view_lifecycle_mode(
+    pub(crate) fn prepare_view_lifecycle_mode(
         &self,
         request: ViewLifecycleRequest,
         recovery: bool,
+        before_staging: impl FnOnce() -> Result<()>,
     ) -> Result<DurablePreparation> {
         let (view_id, operation_id, sql) = match &request {
             ViewLifecycleRequest::Build(body) => (&body.view_id, &body.operation_id, &body.sql),
@@ -185,6 +186,7 @@ impl DurableState {
             }
         }
         request.validate()?;
+        before_staging()?;
         let id = view_id.as_str();
         match &request {
             ViewLifecycleRequest::Build(body) => self

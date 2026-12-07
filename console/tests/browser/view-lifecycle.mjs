@@ -80,5 +80,78 @@ async (page) => {
   await count("7", "2", "5");
   if (replies !== 2) throw new Error("Unexpected replacement request count.");
   await page.unroute(endpoint);
-  return "Loaded-data build, atomic replacement and exact lost-reply retry passed.";
+
+  await page.getByLabel("SQL draft").fill("SELECT COUNT(*) AS all_orders FROM orders");
+  await button("Validate SQL").click();
+  await page.getByText("Bound plan at commit 7", { exact: true }).waitFor();
+  let holdStatus = false;
+  let releaseStatus;
+  const statusReleased = new Promise((resolve) => { releaseStatus = resolve; });
+  const statusEndpoint = "**/api/v1/status";
+  await page.route(statusEndpoint, async (route) => {
+    if (holdStatus) await statusReleased;
+    await route.continue().catch(() => undefined);
+  });
+  await page.route(endpoint, async (route) => {
+    holdStatus = true;
+    const response = await route.fetch({ maxRedirects: 0 });
+    try {
+      await page.getByText("Refreshing after a view generation change.", { exact: true }).waitFor({ state: "attached" });
+      await route.fulfill({ response });
+      await page.getByText("Generation 3 committed at 8.", { exact: true }).waitFor();
+    } finally {
+      releaseStatus();
+    }
+  });
+  await button("Replace Order count generation 2").click();
+  await count("8", "3", "6");
+  await page.unroute(endpoint);
+  await page.unroute(statusEndpoint);
+  await button("Trace").click();
+  await page.getByText("Receiving live commits", { exact: true }).waitFor();
+  await button("Workspace").click();
+
+  await page.getByLabel("View name").fill("Stale build");
+  await button("Validate SQL").click();
+  await page.getByText("Bound plan at commit 8", { exact: true }).waitFor();
+  const buildEndpoint = "**/api/v1/catalog/view-builds";
+  await page.route(buildEndpoint, (route) => route.abort("connectionreset"));
+  await button("Build view from loaded data").click();
+  await button("Retry exact view operation").waitFor();
+  await page.unroute(buildEndpoint);
+  const advanced = await page.request.post(origin + "/api/v1/producers", {
+    headers: { Authorization: "Bearer " + capability },
+    data: { producer_id: "a23deec4-8290-4055-9f48-2ca731cf1f39", definition: { label: "lifecycle test" } },
+  });
+  if (advanced.status() !== 200) throw new Error("Independent writer failed to advance the cut.");
+  await button("Retry exact view operation").click();
+  await page.getByRole("alert").filter({ hasText: "CONFLICT" }).waitFor();
+  if (!await page.getByLabel("SQL draft").isEditable()) throw new Error("Rejected exact build left the editor locked.");
+  await button("Refresh").click();
+  await count("9", "3", "6");
+  await page.getByLabel("SQL draft").fill("SELECT COUNT(*) AS prior_count FROM orders");
+  await button("Validate SQL").click();
+  await page.getByText("Bound plan at commit 9", { exact: true }).waitFor();
+  let replacedView;
+  await page.route(endpoint, async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 });
+    const receipt = await response.json();
+    if (response.status() !== 200 || receipt.generation !== "4") throw new Error("Expected a committed replacement.");
+    replacedView = receipt.view_id;
+    await route.abort("connectionreset");
+  });
+  await button("Replace Order count generation 3").click();
+  await button("Retry exact view operation").waitFor();
+  await page.unroute(endpoint);
+  const later = await page.request.post(origin + "/api/v1/catalog/view-replacements", {
+    headers: { Authorization: "Bearer " + capability },
+    data: { view_id: replacedView, operation_id: "a23deec4-8290-4055-9f48-2ca731cf1f40",
+      expected_generation: "4", expected_commit: "10", sql: "SELECT COUNT(*) AS latest_count FROM orders" },
+  });
+  if (later.status() !== 200) throw new Error("Independent replacement did not supersede the unknown outcome.");
+  await button("Retry exact view operation").click();
+  await button("Release pending replacement").click();
+  await page.getByText("Pending replacement released. Its earlier outcome is unconfirmed.", { exact: true }).waitFor();
+  await count("11", "5", "6");
+  return "Loaded build, generation refresh, lost-reply retry, stale build and superseded replacement passed.";
 }

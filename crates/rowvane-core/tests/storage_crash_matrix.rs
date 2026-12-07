@@ -434,11 +434,14 @@ fn pinned_read_state_and_pre_append_cancellation_keep_the_exact_published_genera
     let pin = store.pin_read_state();
     let old = pin.database().snapshot(LIFECYCLE_VIEW).unwrap();
     let image = disk.files();
-    let rejected = store.apply_view_lifecycle_guarded(lifecycle_replace(), || {
-        Err(Error::new(
-            "VIEW_BUILD_CANCELLED",
-            "owned test cancellation",
-        ))
+    let rejected = store.apply_view_lifecycle_controlled(lifecycle_replace(), |point| {
+        if point == LifecycleCheck::BeforeAppend {
+            return Err(Error::new(
+                "VIEW_BUILD_CANCELLED",
+                "owned test cancellation",
+            ));
+        }
+        Ok(())
     });
     assert!(
         matches!(rejected, CommitOutcome::Rejected(error) if error.code == "VIEW_BUILD_CANCELLED")
@@ -454,15 +457,17 @@ fn pinned_read_state_and_pre_append_cancellation_keep_the_exact_published_genera
             during_append.store(true, Ordering::Release);
         }
     });
-    let receipt = success(store.apply_view_lifecycle_guarded(lifecycle_replace(), || {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(Error::new(
-                "VIEW_BUILD_CANCELLED",
-                "owned test cancellation",
-            ));
-        }
-        Ok(())
-    }));
+    let receipt = success(
+        store.apply_view_lifecycle_controlled(lifecycle_replace(), |_| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(Error::new(
+                    "VIEW_BUILD_CANCELLED",
+                    "owned test cancellation",
+                ));
+            }
+            Ok(())
+        }),
+    );
     assert!(cancelled.load(Ordering::Acquire));
     assert_eq!(receipt.commit(), LIFECYCLE_REPLACE_CUT);
     assert_lifecycle(&store, 2);
@@ -470,9 +475,11 @@ fn pinned_read_state_and_pre_append_cancellation_keep_the_exact_published_genera
     assert_eq!(pin.commit(), LIFECYCLE_BUILD_CUT);
     assert!(!Arc::ptr_eq(&pin, &store.pin_read_state()));
     assert_eq!(
-        success(store.apply_view_lifecycle_guarded(lifecycle_replace(), || {
-            panic!("retained exact retry checked current admission")
-        })),
+        success(
+            store.apply_view_lifecycle_controlled(lifecycle_replace(), |_| {
+                panic!("retained exact retry checked current admission")
+            })
+        ),
         receipt
     );
     drop(store);

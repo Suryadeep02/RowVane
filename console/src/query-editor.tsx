@@ -56,6 +56,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   const [sampleId, setSampleId] = useState("");
   const [operation, setOperation] = useState<{ kind: "build"; body: ViewBuild } | { kind: "replace"; body: ViewReplacement } | null>(null);
   const [progress, setProgress] = useState<Status["view_build"]>(null);
+  const [replacementUnconfirmed, setReplacementUnconfirmed] = useState(false);
   const waiting = useRef<AbortController | null>(null);
   const requestActive = useRef(false);
   const releasedMatch = released?.name === name.trim() && released.sql === sql ? released : null;
@@ -121,6 +122,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     onLifecyclePending(true);
     onRegistering(true);
     setProgress(null);
+    setReplacementUnconfirmed(false);
     setNotice("");
     setProblem("");
     let sent = false;
@@ -136,10 +138,14 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
       onRegistered(next.body.view_id);
     } catch (error) {
       const refused = error instanceof ApiFailure && error.serverStatus !== undefined && error.code !== "OUTCOME_UNKNOWN";
-      if (!operation && (!sent || refused)) {
+      const conflict = refused && (error.code === "CONFLICT" || error.code === "CATALOG_CONFLICT" || error.code === "VIEW_GENERATION_STALE");
+      // A successful build retains its creation receipt permanently. A stale
+      // replacement may have a receipt that was superseded by a later change.
+      if ((!operation && (!sent || refused)) || (operation && next.kind === "build" && sent && conflict)) {
         setOperation(null);
         onLifecyclePending(false);
       }
+      if (operation && next.kind === "replace" && sent && conflict) setReplacementUnconfirmed(true);
       if (controller.signal.aborted) setNotice(sent || operation ? "Stopped waiting. Retry the exact operation to resolve its outcome." : "Stopped before sending the view operation.");
       else if (sent && !refused) setProblem("View operation outcome is unknown. Retry the exact request.");
       else setProblem(sqlProblem(error, next.body.sql));
@@ -248,7 +254,18 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
             ? "Building the view…" : progress?.phase === "committing" ? "Committing the view…" : "Waiting for the engine…"}</p>
           <button type="button" onClick={() => waiting.current?.abort()}>Stop waiting</button>
           <p>The engine may finish an accepted operation.</p>
-        </> : <button type="button" disabled={!canOperate} onClick={() => void changeView(operation.kind)}>Retry exact view operation</button>}
+        </> : <>
+          <button type="button" disabled={!canOperate} onClick={() => void changeView(operation.kind)}>Retry exact view operation</button>
+          {replacementUnconfirmed && <>
+            <p>The current view cannot prove whether this replacement committed. Releasing the request lets you edit again.</p>
+            <button type="button" onClick={() => {
+              setOperation(null);
+              onLifecyclePending(false);
+              setProblem("");
+              setNotice("Pending replacement released. Its earlier outcome is unconfirmed.");
+            }}>Release pending replacement</button>
+          </>}
+        </>}
       </div>}
       {notice && <p role="status">{notice}</p>}
       {problem && <p className="error" role="alert">{problem}</p>}

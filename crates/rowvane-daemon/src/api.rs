@@ -11,7 +11,8 @@ use rowvane_core::{
     },
     sql,
     storage::{
-        CheckpointOutcome, CommitOutcome, EngineStore, RecoveryReport, StoreLifecycle, StoreOptions,
+        CheckpointOutcome, CommitOutcome, EngineStore, LifecycleCheck, RecoveryReport,
+        StoreLifecycle, StoreOptions,
     },
 };
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
@@ -300,7 +301,7 @@ impl EngineAccess {
             .phase = "building";
     }
 
-    fn before_append(&self, disconnected: bool) -> rowvane_core::Result<()> {
+    fn check_build(&self, point: LifecycleCheck, disconnected: bool) -> rowvane_core::Result<()> {
         let mut active = self.active.lock().expect("writer admission");
         let build = active.as_mut().expect("reserved build");
         if disconnected {
@@ -315,12 +316,23 @@ impl EngineAccess {
                 "view build deadline elapsed before append",
             ));
         }
-        build.phase = "committing";
+        if point == LifecycleCheck::BeforeAppend {
+            build.phase = "committing";
+        }
         Ok(())
     }
 
-    fn refresh(&self, store: &EngineStore, events: &Arc<Events>, build_finished: bool) {
+    fn refresh(
+        &self,
+        store: &EngineStore,
+        events: &Arc<Events>,
+        build_finished: bool,
+        announce: impl FnOnce(),
+    ) {
         let mut published = self.published.write().expect("published read root");
+        // A reader reacting to an event can only take the lock after its root
+        // is installed. An older reader cannot receive a future cursor.
+        announce();
         *published = Some((PublishedRead::capture(store), events.clone()));
         if build_finished {
             self.active.lock().expect("writer admission").take();
@@ -383,7 +395,7 @@ pub(crate) fn start(
                 run_id,
                 store.instance_id().clone(),
             ));
-            writer.refresh(&store, &events, false);
+            writer.refresh(&store, &events, false, || {});
             startup.send_replace(Startup::Open(Arc::clone(&events)));
             while let Some(Envelope {
                 id,
@@ -402,23 +414,20 @@ pub(crate) fn start(
                 let build_finished = lifecycle.is_some();
                 let (result, lifecycle_receipt) = if let Some(request) = lifecycle {
                     writer.begin();
-                    execute_lifecycle(&mut store, &events, id, request, || {
-                        writer.before_append(reply.is_closed())
+                    execute_lifecycle(&mut store, &events, id, request, |point| {
+                        writer.check_build(point, reply.is_closed())
                     })
                 } else {
                     (execute(&mut store, &events, id, route, &body), None)
                 };
-                if before != store.published_commit() {
-                    let trace = store.take_commit_summary().map(|summary| (id, summary));
-                    events.publish(
-                        store.published_commit(),
-                        kind,
-                        trace,
-                        lifecycle_receipt.as_ref(),
-                    );
-                }
                 if writing {
-                    writer.refresh(&store, &events, build_finished);
+                    let cut = store.published_commit();
+                    let trace = store.take_commit_summary().map(|summary| (id, summary));
+                    writer.refresh(&store, &events, build_finished, || {
+                        if before != cut {
+                            events.publish(cut, kind, trace, lifecycle_receipt.as_ref());
+                        }
+                    });
                 }
                 drop(body);
                 drop(body_budget);
@@ -600,10 +609,10 @@ fn execute_lifecycle(
     events: &Events,
     id: u64,
     request: ViewLifecycleRequest,
-    before_append: impl FnOnce() -> rowvane_core::Result<()>,
+    check: impl FnMut(LifecycleCheck) -> rowvane_core::Result<()>,
 ) -> (Reply, Option<ViewLifecycleReceipt>) {
     let before = store.published_commit();
-    match store.apply_view_lifecycle_guarded(request, before_append) {
+    match store.apply_view_lifecycle_controlled(request, check) {
         CommitOutcome::Committed(DurableReceipt::ViewLifecycle(receipt)) => {
             let reply = published(
                 store,
@@ -1042,18 +1051,50 @@ mod tests {
         );
         access.begin();
         assert_eq!(
-            access.before_append(true).unwrap_err().code,
+            access
+                .check_build(LifecycleCheck::BeforeAppend, true)
+                .unwrap_err()
+                .code,
             "VIEW_BUILD_CANCELLED"
         );
         access.active.lock().unwrap().as_mut().unwrap().started = Instant::now() - VIEW_BUILD_TIME;
         assert_eq!(
-            access.before_append(false).unwrap_err().code,
+            access
+                .check_build(LifecycleCheck::BeforeAppend, false)
+                .unwrap_err()
+                .code,
             "VIEW_BUILD_TIMEOUT"
         );
         assert_eq!(
             access.active.lock().unwrap().as_ref().unwrap().phase,
             "building"
         );
+        let root = Root::new();
+        let mut store = EngineStore::initialize(
+            root.0.join("data"),
+            Id::new("35bb9d51-0a1f-4762-a3ea-43c11a2b525c").unwrap(),
+            StoreOptions::default(),
+        )
+        .unwrap();
+        store.set_observer(|_, _| panic!("expired request reached coordinator staging"));
+        let events = Events::new(
+            store.published_commit(),
+            "run".into(),
+            store.instance_id().clone(),
+        );
+        let request = Route::BuildView
+            .view_request(operation)
+            .ok()
+            .flatten()
+            .unwrap();
+        let (reply, receipt) = execute_lifecycle(&mut store, &events, 2, request, |point| {
+            access.check_build(point, false)
+        });
+        assert!(receipt.is_none());
+        let (_, bytes) = reply.into_parts(2);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "VIEW_BUILD_TIMEOUT");
+        assert_eq!(store.published_commit(), 0);
     }
 
     struct Root(PathBuf);
@@ -1068,6 +1109,92 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn subscribers_wait_until_a_committed_cursor_can_be_served() {
+        use http_body_util::BodyExt;
+        use tokio::sync::Semaphore;
+        let root = Root::new();
+        let data = root.0.join("data");
+        let instance = Id::new("35bb9d51-0a1f-4762-a3ea-43c11a2b525c").unwrap();
+        let mut store = EngineStore::initialize(&data, instance, StoreOptions::default()).unwrap();
+        let (published, installed) = oneshot::channel();
+        let mut published = Some(published);
+        store.set_observer(move |point, _| {
+            if point == CommitPoint::Published
+                && let Some(published) = published.take()
+            {
+                published.send(()).unwrap();
+            }
+        });
+        let mut task = start(move || Ok(store), "run".into()).unwrap();
+        let events = loop {
+            if let Startup::Open(events) = &*task.startup.borrow() {
+                break events.clone();
+            }
+            task.startup.changed().await.unwrap();
+        };
+        let mut stream = events
+            .subscribe(
+                "run_id=run&after=0",
+                Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            )
+            .unwrap();
+        let (reply, response) = oneshot::channel();
+        let reader_access = task.access.clone();
+        let (reading, reader_ready) = oneshot::channel();
+        let (release, release_reader) = channel::channel();
+        let reader = thread::spawn(move || {
+            let read = reader_access.published.read().unwrap();
+            assert_eq!(read.as_ref().unwrap().0.state.commit(), 0);
+            reading.send(()).unwrap();
+            release_reader.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        reader_ready.await.unwrap();
+        assert!(task.commands.try_send(Envelope {
+            id: 1, route: Route::RegisterProducer, lifecycle: None,
+            body: Bytes::from_static(br#"{"producer_id":"22222222-2222-4222-8222-222222222222","definition":{"label":"writer"}}"#),
+            body_budget: None, reply_budget: None, reply,
+        }).is_ok());
+        tokio::time::timeout(Duration::from_secs(2), installed)
+            .await
+            .unwrap()
+            .unwrap();
+        let leaked = tokio::time::timeout(Duration::from_millis(120), stream.frame())
+            .await
+            .is_ok();
+        release.send(()).unwrap();
+        reader.join().unwrap();
+        let (reply, _) = tokio::time::timeout(Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.into_parts(1).0, StatusCode::OK);
+        assert!(
+            !leaked,
+            "event advertised a cursor while reads could still observe the old cut"
+        );
+        assert_eq!(
+            task.access
+                .published
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .0
+                .state
+                .commit(),
+            1
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stream.frame())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(task.commands);
+        task.thread.join().unwrap();
     }
 
     #[test]

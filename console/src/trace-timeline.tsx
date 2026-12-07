@@ -36,7 +36,7 @@ function statusCursor(status: Status): TraceCursor | null {
 
 export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, onResnapshot }: {
   client: LocalClient; session: Status; onCommit: (cut: Cut) => void; onLive: () => void; onUncertain: () => void;
-  onResnapshot: () => Promise<TraceCursor | null>;
+  onResnapshot: (commit: string) => Promise<TraceCursor | null>;
 }) {
   const [history, setHistory] = useState<{ events: TraceEvent[]; removed: number }>({ events: [], removed: 0 });
   const [phase, setPhase] = useState<Phase>("connecting");
@@ -93,11 +93,11 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, 
                   }
                   updates.push(event);
                   cursor.current = decoder.cursor;
-                  if (event.kind === "view_built") void onResnapshot();
+                  if (event.kind === "view_built") void onResnapshot(event.commit_id);
                   if (event.kind === "generation_changed") {
                     onUncertain();
                     setPhase("generation");
-                    const fresh = await onResnapshot();
+                    const fresh = await onResnapshot(event.commit_id);
                     if (signal.aborted) return;
                     if (fresh && BigInt(fresh.published_commit) >= BigInt(event.commit_id)) setRestart(fresh);
                     else setPhase("gap");

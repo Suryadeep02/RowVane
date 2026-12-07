@@ -10,8 +10,8 @@ mod recover;
 pub use authority::DirectoryAuthority;
 pub use checkpoint::{CheckpointOutcome, CheckpointPoint, CheckpointReport};
 pub use coordinator::{
-    CommitOutcome, CommitPoint, CommitSummary, EngineStore, RecoveryReport, StoreLifecycle,
-    StoreOptions,
+    CommitOutcome, CommitPoint, CommitSummary, EngineStore, LifecycleCheck, RecoveryReport,
+    StoreLifecycle, StoreOptions,
 };
 pub use directory::OwnedDirectory;
 pub use fs::{DirectoryLock, StorageDir, StorageEntry, StorageEntryKind, StorageFile, StorageFs};

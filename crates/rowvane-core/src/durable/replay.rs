@@ -68,7 +68,7 @@ impl DurableState {
                     true,
                 )?,
                 Transition::ViewLifecycle(p) => {
-                    self.prepare_view_lifecycle_mode(p.request.clone(), true)?
+                    self.prepare_view_lifecycle_mode(p.request.clone(), true, || Ok(()))?
                 }
             };
             let DurablePreparation::Pending(candidate) = preparation else {
