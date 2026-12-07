@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use sqlparser::ast::{Query, Select, SelectFlavor, SetExpr};
+use sqlparser::ast::{Distinct, Query, Select, SelectFlavor, SetExpr};
 
 pub(super) fn unsupported() -> Error {
     Error::new(
@@ -64,7 +64,7 @@ pub(super) fn select(query: &Query) -> Result<&Select> {
         flavor,
     } = select.as_ref();
     if !optimizer_hints.is_empty()
-        || distinct.is_some()
+        || matches!(distinct, Some(Distinct::All | Distinct::On(_)))
         || select_modifiers.is_some()
         || top.is_some()
         || exclude.is_some()

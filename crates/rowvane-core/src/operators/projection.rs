@@ -32,10 +32,10 @@ pub fn filter(delta: &Delta, plan: &Plan, budget: &mut WorkBudget) -> Result<Del
 }
 
 pub fn project(delta: &Delta, plan: &Plan, budget: &mut WorkBudget) -> Result<Delta> {
-    if plan.outputs.iter().any(|o| !matches!(o, Output::Column(_))) {
+    if plan.uses_group_state() {
         return Err(Error::new(
             "INVALID_PLAN",
-            "aggregate requires aggregate state",
+            "grouped or distinct projection requires aggregate state",
         ));
     }
     let filtered = filter(delta, plan, budget)?;

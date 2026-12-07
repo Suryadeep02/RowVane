@@ -63,6 +63,14 @@ pub enum ExprKind {
 pub enum AggregateKind {
     Count,
     Sum,
+    CountDistinct,
+    Min,
+    Max,
+}
+impl AggregateKind {
+    pub(crate) fn counts_values(self) -> bool {
+        matches!(self, Self::CountDistinct | Self::Min | Self::Max)
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum Output {
@@ -78,13 +86,38 @@ pub struct Plan {
     pub join: Option<Join>,
     pub predicate: Option<Expr>,
     pub group_by: Vec<usize>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub distinct: bool,
     pub outputs: Vec<Output>,
     pub output_schema: Vec<Column>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 impl Plan {
+    pub(crate) fn uses_group_state(&self) -> bool {
+        self.distinct
+            || self
+                .outputs
+                .iter()
+                .any(|output| matches!(output, Output::Aggregate { .. }))
+    }
+
+    pub(crate) fn uses_counted_state(&self) -> bool {
+        self.distinct
+            || self.outputs.iter().any(|output| {
+                matches!(output,
+                    Output::Aggregate { kind, .. } if kind.counts_values()
+                )
+            })
+    }
+
     pub(crate) fn semantic_version(&self) -> &'static str {
-        if self
+        if self.uses_counted_state() {
+            "3"
+        } else if self
             .join
             .as_ref()
             .is_some_and(|join| join.kind == JoinKind::Left)

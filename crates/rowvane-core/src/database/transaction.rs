@@ -150,6 +150,13 @@ impl Database {
         let mut staged_result_rows_copied: usize =
             self.views.values().map(|v| v.result.rows().len()).sum();
         budget.charge((staged_base_rows_copied + staged_result_rows_copied) as u64)?;
+        for aggregate in self
+            .views
+            .values()
+            .filter_map(|view| view.aggregate.as_ref())
+        {
+            budget.charge(aggregate.counted_copy_work())?;
+        }
         budget.reserve_bytes(self.estimated_bytes())?;
         let mut next = self.clone();
         for change in &changes {

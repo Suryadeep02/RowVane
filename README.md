@@ -1,6 +1,6 @@
 # RowVane
 
-RowVane is a local SQL engine that keeps query results up to date as rows change. It supports projections, filters, inner and left joins, and grouped SUM and COUNT. The console shows results at a specific commit. A journal keeps committed changes available after a restart.
+RowVane is a local SQL engine that keeps query results up to date as rows change. It supports projections, filters, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN and MAX. The console shows results at a specific commit. A journal keeps committed changes available after a restart.
 
 ## Run the sample
 

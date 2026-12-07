@@ -60,6 +60,144 @@ fn empty_global_aggregate_is_one_row_while_empty_grouped_result_is_absent() {
 }
 
 #[test]
+fn counted_value_costs_include_retained_entries_even_for_a_duplicate() {
+    let p = bind(
+        "SELECT MIN(amount) AS low, MAX(amount) AS high, COUNT(DISTINCT amount) AS n FROM orders",
+        &common::catalog(),
+    )
+    .unwrap();
+    let limits = Limits::default();
+    let mut observations = Vec::new();
+    for distinct in [1, 8, 32] {
+        let seed = delta(
+            (0..distinct)
+                .map(|value| (row(value, None, Some(value)), 1))
+                .collect(),
+        );
+        let (state, _) = AggregateState::new(&p)
+            .unwrap()
+            .apply(&seed, &p, &mut WorkBudget::new(&limits))
+            .unwrap();
+        let mut budget = WorkBudget::new(&limits);
+        let (_, change) = state
+            .apply(
+                &delta(vec![(row(1_000, None, Some(0)), 1)]),
+                &p,
+                &mut budget,
+            )
+            .unwrap();
+        assert!(change.is_empty());
+        assert!(budget.used() >= 3 * distinct as u64);
+        observations.push((3 * distinct, budget.used(), budget.staged_bytes()));
+    }
+    assert!(
+        observations
+            .windows(2)
+            .all(|pair| pair[0].1 < pair[1].1 && pair[0].2 < pair[1].2)
+    );
+    eprintln!("retained counted entries, duplicate-update work and staged bytes: {observations:?}");
+}
+
+#[test]
+fn stateful_distinct_and_counted_values_refuse_incompatible_operator_paths() {
+    let catalog = common::catalog();
+    let min_sql = "SELECT MIN(amount) AS low FROM orders";
+    let first = bind(min_sql, &catalog).unwrap();
+    let limits = Limits::default();
+    let input = delta(vec![
+        (row(1, Some(7), Some(42)), 1),
+        (row(2, Some(7), Some(42)), 1),
+    ]);
+    let (state, _) = AggregateState::new(&first)
+        .unwrap()
+        .apply(&input, &first, &mut WorkBudget::new(&limits))
+        .unwrap();
+    let mut different = catalog.clone();
+    let orders = different
+        .tables
+        .values_mut()
+        .find(|table| table.name.as_str() == "orders")
+        .unwrap();
+    let mut columns = orders.schema.columns().to_vec();
+    columns[2].data_type = rowvane_core::DataType::Text;
+    orders.schema = rowvane_core::Schema::new(columns, 0).unwrap();
+    let second = bind(min_sql, &different).unwrap();
+    assert_eq!(
+        state.initial_result(&second).unwrap_err().code,
+        "INVALID_PLAN"
+    );
+    let distinct = bind("SELECT DISTINCT amount FROM orders", &catalog).unwrap();
+    assert_eq!(
+        rowvane_core::operators::project(&input, &distinct, &mut WorkBudget::new(&limits))
+            .unwrap_err()
+            .code,
+        "INVALID_PLAN"
+    );
+}
+
+#[test]
+fn projected_distinct_limit_refuses_a_whole_batch() {
+    use rowvane_core::{
+        Identifier,
+        database::{Batch, Database, Mutation},
+    };
+    let table = "c3d9ee0d-d97d-47e5-8e0d-9116c29de6b0";
+    let view = "1d48fd88-e19b-473f-b78a-3f26d1fe174e";
+    let name = |text| Identifier::new(text, false).unwrap();
+    let mut db = Database::new(Limits {
+        max_groups: 1,
+        ..Limits::default()
+    });
+    db.create_table(
+        table,
+        name("orders"),
+        common::catalog().tables[&name("orders")].schema.clone(),
+    )
+    .unwrap();
+    db.register_view(
+        view,
+        name("customers"),
+        "SELECT DISTINCT customer_id FROM orders",
+    )
+    .unwrap();
+    let insert = |key, customer, amount| Mutation::Insert {
+        table_id: table.into(),
+        row: row(key, Some(customer), Some(amount)),
+    };
+    let remove = |key| Mutation::Delete {
+        table_id: table.into(),
+        key: Value::Int64(Some(key)),
+    };
+    db.apply_batch(&Batch {
+        operations: vec![insert(1, 7, 20), insert(2, 7, 25)],
+        expected_commit: None,
+    })
+    .unwrap();
+    let before = db.base_snapshot();
+    let result = db.snapshot(view).unwrap();
+    assert_eq!(
+        db.apply_batch(&Batch {
+            operations: vec![remove(1), insert(3, 9, 10)],
+            expected_commit: Some(result.commit)
+        })
+        .unwrap_err()
+        .code,
+        "GROUP_LIMIT"
+    );
+    assert_eq!(db.base_snapshot(), before);
+    assert_eq!(db.snapshot(view).unwrap(), result);
+    db.apply_batch(&Batch {
+        operations: vec![remove(1), remove(2), insert(3, 9, 10)],
+        expected_commit: Some(result.commit),
+    })
+    .unwrap();
+    assert_eq!(
+        entries(&db.snapshot(view).unwrap().result),
+        vec![(vec![key(Some(9))], 1)]
+    );
+}
+
+#[test]
 fn null_zero_and_last_member_are_distinct_group_states() {
     let p = plan(true);
     let mut state = AggregateState::new(&p).unwrap();

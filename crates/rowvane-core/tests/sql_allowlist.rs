@@ -26,7 +26,7 @@ fn recursively_rejects_every_unselected_production_without_catalog_changes() {
     for sql in [
         "SELECT * FROM orders",
         "SELECT o.* FROM orders o",
-        "SELECT DISTINCT id FROM orders",
+        "SELECT DISTINCT ON (id) id FROM orders",
         "SELECT id FROM orders ORDER BY id",
         "SELECT id FROM orders LIMIT 1",
         "SELECT id FROM orders OFFSET 1",
@@ -46,7 +46,8 @@ fn recursively_rejects_every_unselected_production_without_catalog_changes() {
         "SELECT id FROM orders WHERE id IN (1,2)",
         "SELECT id FROM orders WHERE id BETWEEN 1 AND 2",
         "SELECT id FROM orders WHERE active IS TRUE",
-        "SELECT COUNT(DISTINCT amount) AS n FROM orders",
+        "SELECT COUNT(DISTINCT *) AS n FROM orders",
+        "SELECT SUM(DISTINCT amount) AS n FROM orders",
         "SELECT SUM(amount+1) AS total FROM orders",
         "SELECT COUNT(1) AS n FROM orders",
         "SELECT COUNT(*) FILTER (WHERE active = TRUE) AS n FROM orders",

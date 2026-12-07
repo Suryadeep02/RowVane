@@ -401,6 +401,160 @@ fn left_join_view_semantics_survive_replay_and_checkpoint_and_fence_the_previous
     );
     assert_eq!(success(store.apply_view_lifecycle(replace)), receipt);
 }
+
+#[test]
+fn counted_values_preserve_the_commit_on_capacity_refusal_and_recover_exactly() {
+    use rowvane_core::{
+        Identifier, Value,
+        database::Mutation,
+        durable::{BuildViewRequest, ReplaceViewRequest, Request, ViewLifecycleRequest},
+    };
+    let temp = Temp::new();
+    let root = temp.0.join("engine");
+    let mut options = StoreOptions::default();
+    options.limits.max_groups = 3;
+    let check_predecessor = |expect_success: bool| {
+        if let Some(binary) = std::env::var_os("ROWVANE_COUNTED_PREDECESSOR") {
+            let before = tree(&root);
+            let output = std::process::Command::new(binary)
+                .args(["status", "--data-dir"])
+                .arg(&root)
+                .output()
+                .unwrap();
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.success(), expect_success, "{error}");
+            if !expect_success {
+                assert!(error.contains("UNSUPPORTED_SEMANTICS"), "{error}");
+            }
+            assert_eq!(tree(&root), before);
+        }
+    };
+    let mut store = EngineStore::initialize(&root, id(INSTANCE), options.clone()).unwrap();
+    populate(&mut store);
+    drop(store);
+    check_predecessor(true);
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    success(store.apply_view_lifecycle(ViewLifecycleRequest::Build(BuildViewRequest {
+        operation_id: id("47800000-0000-4000-8000-000000000081"),
+        view_id: id(LIFECYCLE_VIEW),
+        name: Identifier::new("extremes", false).unwrap(),
+        sql: "SELECT MIN(amount) AS low, MAX(amount) AS high, COUNT(DISTINCT amount) AS prices FROM facts".into(),
+        expected_commit: Some(DecimalU64::new(store.published_commit())),
+    })));
+    let replace = ViewLifecycleRequest::Replace(ReplaceViewRequest {
+        operation_id: id("47800000-0000-4000-8000-000000000082"),
+        view_id: id(BASE_VIEW),
+        expected_generation: DecimalU64::new(1),
+        sql: "SELECT DISTINCT amount FROM facts".into(),
+        expected_commit: Some(DecimalU64::new(store.published_commit())),
+    });
+    let replacement_receipt = success(store.apply_view_lifecycle(replace.clone()));
+    let producer = id(PRODUCER);
+    let cut = store.published_commit();
+    let before = store.base_snapshot();
+    let original = store.snapshot(LIFECYCLE_VIEW).unwrap();
+    let prior = store.producer_status(&producer).unwrap();
+    let mut request = Request {
+        expected_commit: Some(DecimalU64::new(cut)),
+        operations: vec![
+            Mutation::Delete {
+                table_id: TABLE.into(),
+                key: Value::Int64(Some(1)),
+            },
+            Mutation::Insert {
+                table_id: TABLE.into(),
+                row: row(3, Some(20)),
+            },
+        ],
+    };
+    let mut oversized = request.clone();
+    oversized.operations.push(Mutation::Insert {
+        table_id: TABLE.into(),
+        row: row(4, Some(30)),
+    });
+    assert!(
+        matches!(store.submit(&producer, 2, oversized), CommitOutcome::Rejected(error)
+        if error.code == "AGGREGATE_VALUE_LIMIT")
+    );
+    assert_eq!(store.published_commit(), cut);
+    assert_eq!(store.producer_status(&producer).unwrap(), prior);
+    assert_eq!(store.base_snapshot(), before);
+    assert_eq!(store.snapshot(LIFECYCLE_VIEW).unwrap(), original);
+    // A second row of the same value consumes multiplicity without another distinct slot.
+    request.operations.push(Mutation::Insert {
+        table_id: TABLE.into(),
+        row: row(4, Some(20)),
+    });
+    let receipt = success(store.submit(&producer, 2, request.clone()));
+    let check = |store: &EngineStore| {
+        assert_eq!(
+            store.snapshot(LIFECYCLE_VIEW).unwrap().result.rows(),
+            &BTreeMap::from([(
+                vec![
+                    Value::Int64(Some(20)),
+                    Value::Int64(Some(20)),
+                    Value::Int128(Some(1))
+                ],
+                1,
+            )])
+        );
+        assert_eq!(
+            store.snapshot(BASE_VIEW).unwrap().result.rows(),
+            &BTreeMap::from([
+                (vec![Value::Int64(None)], 1),
+                (vec![Value::Int64(Some(20))], 1),
+            ])
+        );
+        let state = store.pin_read_state();
+        for (view, generation) in [(LIFECYCLE_VIEW, 1), (BASE_VIEW, 2)] {
+            let (_, definition, actual_generation) = state
+                .catalog_views()
+                .find(|(id, _, _)| id.as_str() == view)
+                .unwrap();
+            assert_eq!(definition.plan_semantic_version, "3");
+            assert_eq!(actual_generation, generation);
+        }
+    };
+    check(&store);
+    drop(store);
+    check_predecessor(false);
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    check(&store);
+    assert_eq!(
+        success(store.submit(&producer, 2, request.clone())),
+        receipt
+    );
+    assert_eq!(
+        success(store.apply_view_lifecycle(replace.clone())),
+        replacement_receipt
+    );
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+    check_predecessor(false);
+    let mut recovered = EngineStore::open(&root, options.clone()).unwrap();
+    check(&recovered);
+    assert_eq!(success(recovered.submit(&producer, 2, request)), receipt);
+    assert_eq!(
+        success(recovered.apply_view_lifecycle(replace)),
+        replacement_receipt
+    );
+    drop(recovered);
+
+    let package = temp.0.join("package");
+    let backup = ColdSource::open(&root, options.limits.clone())
+        .unwrap()
+        .backup_to(&package, BackupLimits::default())
+        .unwrap();
+    assert_eq!(backup.commit, receipt.commit());
+    let target = temp.0.join("restored");
+    restore_backup(&package, &target, options.clone(), BackupLimits::default()).unwrap();
+    let restored = EngineStore::open(&target, options).unwrap();
+    assert_eq!(restored.lifecycle(), StoreLifecycle::ReconciliationRequired);
+    check(&restored);
+}
 #[test]
 fn cold_package_copies_every_regular_file_and_empty_directory_without_shared_inodes() {
     let temp = Temp::new();

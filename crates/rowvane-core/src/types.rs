@@ -22,6 +22,15 @@ pub enum Value {
 }
 
 impl Value {
+    pub(crate) fn typed_null(data_type: DataType) -> Self {
+        match data_type {
+            DataType::Int64 => Self::Int64(None),
+            DataType::Int128 => Self::Int128(None),
+            DataType::Text => Self::Text(None),
+            DataType::Bool => Self::Bool(None),
+        }
+    }
+
     pub fn parse_int64(input: &str) -> Result<Self> {
         parse_integer(input).map(|v| Self::Int64(Some(v)))
     }

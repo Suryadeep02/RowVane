@@ -32,7 +32,7 @@ function sqlProblem(error: unknown, sql: string) {
   return message;
 }
 
-export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, selected, onLifecyclePending }: {
+export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, selected, onLifecyclePending }: {
   client: LocalClient;
   cut: Cut;
   canWrite: boolean;
@@ -44,6 +44,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   authorizeRegistration: () => Promise<Cut>;
   lifecycle: boolean;
   leftJoin: boolean;
+  countedAggregates: boolean;
   selected?: CatalogView;
   onLifecyclePending: (pending: boolean) => void;
 }) {
@@ -251,7 +252,8 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
         onChange={(event) => { setSql(event.target.value); setSampleId(""); setProblem(""); }} />
       <details>
         <summary>Supported SELECT syntax</summary>
-        <p>Start with a projection, optional WHERE, {leftJoin ? "INNER or LEFT JOIN" : "INNER JOIN"} on matching columns and GROUP BY with SUM or COUNT. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
+        <p>Start with a projection, optional WHERE, {leftJoin ? "INNER or LEFT JOIN" : "INNER JOIN"} on matching columns and GROUP BY with {countedAggregates ? "SUM, COUNT, COUNT(DISTINCT column), MIN or MAX" : "SUM or COUNT"}. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
+        {countedAggregates && <p>Use SELECT DISTINCT to return one row per projected tuple.</p>}
       </details>
       <div className="editor-actions">
         <button type="button" onClick={() => void validate()} disabled={pending !== null || operation !== null || validating || registering || !sql.trim()}>

@@ -178,6 +178,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
       <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready && !pending}
         otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
         lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
+        countedAggregates={status.capabilities.includes("counted_aggregates")}
         selected={selected} onLifecyclePending={setViewPending}
         authorizeRegistration={() => {
           const writer = writerRef.current;

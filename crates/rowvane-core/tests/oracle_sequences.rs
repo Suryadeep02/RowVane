@@ -221,9 +221,9 @@ fn left_join_first_last_and_simultaneous_matches_agree_with_duckdb() {
         },
         Check {
             id: VIEW2,
-            sql: "SELECT o.id AS order_id, COUNT(*) AS rows, COUNT(c.id) AS matched FROM orders o LEFT OUTER JOIN customers c ON o.customer_id = c.customer_id GROUP BY o.id",
-            types: &["int64", "int128", "int128"],
-            nullable: &[false, false, false],
+            sql: "SELECT o.id AS order_id, COUNT(*) AS rows, COUNT(c.id) AS matched, MIN(c.segment) AS first, COUNT(DISTINCT c.segment) AS segments FROM orders o LEFT OUTER JOIN customers c ON o.customer_id = c.customer_id GROUP BY o.id",
+            types: &["int64", "int128", "int128", "text", "int128"],
+            nullable: &[false, false, false, true, false],
         },
         Check {
             id: "44444444-4444-4444-8444-444444444445",
@@ -345,6 +345,88 @@ fn revenue_templates_preserve_or_restate_attribution_as_declared() {
         &result("Business")
     );
     assert_eq!(db.snapshot(VIEW2).unwrap().result.rows(), &result("Retail"));
+}
+
+#[test]
+fn counted_aggregates_and_distinct_preserve_duplicates_and_nulls_under_retractions() {
+    let mut db = Database::new(Limits::default());
+    db.create_table(
+        ORDERS,
+        id("orders"),
+        schema(&[
+            ("id", DataType::Int64, false),
+            ("bucket", DataType::Int64, false),
+            ("amount", DataType::Int64, true),
+            ("segment", DataType::Text, true),
+        ]),
+    )
+    .unwrap();
+    let checks = [
+        Check {
+            id: VIEW,
+            sql: "SELECT bucket, MIN(amount) AS low, MAX(segment) AS high, COUNT(DISTINCT amount) AS prices, COUNT(DISTINCT segment) AS segments FROM orders GROUP BY bucket",
+            types: &["int64", "int64", "text", "int128", "int128"],
+            nullable: &[false, true, true, false, false],
+        },
+        Check {
+            id: VIEW2,
+            sql: "SELECT DISTINCT bucket, amount, segment FROM orders",
+            types: &["int64", "int64", "text"],
+            nullable: &[false, true, true],
+        },
+        Check {
+            id: "44444444-4444-4444-8444-444444444445",
+            sql: "SELECT MIN(segment) AS first, MAX(amount) AS high, COUNT(DISTINCT amount) AS prices FROM orders",
+            types: &["text", "int64", "int128"],
+            nullable: &[true, true, false],
+        },
+    ];
+    for (index, query) in checks.iter().enumerate() {
+        db.register_view(query.id, id(&format!("counted_{index}")), query.sql)
+            .unwrap();
+    }
+    let row = |id_value, bucket, amount, segment: Option<&str>| {
+        vec![
+            i(id_value),
+            i(bucket),
+            Value::Int64(amount),
+            Value::Text(segment.map(str::to_owned)),
+        ]
+    };
+    let history = [
+        vec![
+            insert(ORDERS, row(1, 7, Some(-10), Some("Z"))),
+            insert(ORDERS, row(2, 7, Some(-10), Some("Z"))),
+            insert(ORDERS, row(3, 7, Some(10), Some("A"))),
+            insert(ORDERS, row(4, 7, None, None)),
+            insert(ORDERS, row(5, 7, None, None)),
+            insert(ORDERS, row(6, 9, None, None)),
+        ],
+        vec![delete(ORDERS, 1), delete(ORDERS, 4)],
+        vec![delete(ORDERS, 2)],
+        vec![
+            delete(ORDERS, 3),
+            insert(ORDERS, row(7, 7, Some(10), Some("A"))),
+            upsert(ORDERS, row(6, 7, Some(15), Some("Ö"))),
+        ],
+        vec![delete(ORDERS, 7), delete(ORDERS, 6)],
+        vec![delete(ORDERS, 5)],
+    ];
+    let mut model = Model::empty(&db);
+    let mut oracle = OracleClient::new().unwrap();
+    verify(&db, &model, &checks, &mut oracle, "counted-empty", &[]);
+    for (index, operations) in history.iter().enumerate() {
+        db.apply_batch(&batch(operations.clone())).unwrap();
+        model.apply(operations);
+        verify(
+            &db,
+            &model,
+            &checks,
+            &mut oracle,
+            &format!("counted-{index}"),
+            &history[..=index],
+        );
+    }
 }
 
 #[test]

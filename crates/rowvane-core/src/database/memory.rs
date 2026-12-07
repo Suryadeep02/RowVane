@@ -14,15 +14,17 @@ impl Database {
             .chain(self.views.values().map(|v| v.result.rows().len() as u64))
             .fold(1u64, u64::saturating_add);
         budget.charge(rows)?;
-        if copy_derived_state {
-            for view in self.views.values() {
-                if let Some(aggregate) = &view.aggregate {
-                    budget.charge(aggregate.copy_work())?;
-                }
-                if let Some((left, right)) = &view.indexes {
-                    budget.charge(left.copy_work())?;
-                    budget.charge(right.copy_work())?;
-                }
+        for view in self.views.values() {
+            if let Some(aggregate) = &view.aggregate {
+                budget.charge(if copy_derived_state {
+                    aggregate.copy_work()
+                } else {
+                    aggregate.counted_copy_work()
+                })?;
+            }
+            if copy_derived_state && let Some((left, right)) = &view.indexes {
+                budget.charge(left.copy_work())?;
+                budget.charge(right.copy_work())?;
             }
         }
         budget.reserve_bytes(self.estimated_bytes())?;

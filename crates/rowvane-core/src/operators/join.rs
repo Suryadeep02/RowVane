@@ -1,6 +1,6 @@
 use super::WorkBudget;
 use crate::{
-    Column, DataType, Error, Result, Row, Value,
+    Column, Error, Result, Row, Value,
     bag::{Delta, Relation},
     sql::Join,
 };
@@ -272,12 +272,7 @@ pub(crate) fn null_row(columns: &[Column], budget: &mut WorkBudget) -> Result<Ro
     )?;
     Ok(columns
         .iter()
-        .map(|column| match column.data_type {
-            DataType::Int64 => Value::Int64(None),
-            DataType::Int128 => Value::Int128(None),
-            DataType::Text => Value::Text(None),
-            DataType::Bool => Value::Bool(None),
-        })
+        .map(|column| Value::typed_null(column.data_type))
         .collect())
 }
 
@@ -347,7 +342,7 @@ pub(crate) fn left_join_delta(
 #[cfg(test)]
 mod left_join_tests {
     use super::*;
-    use crate::{Identifier, limits::Limits};
+    use crate::{DataType, Identifier, limits::Limits};
 
     #[test]
     fn exhausted_pair_work_is_refused_before_reserving_row_memory() {

@@ -226,12 +226,7 @@ impl Binder<'_> {
                         a::Value::Number(n, false) => Value::parse_int64(n)?,
                         a::Value::SingleQuotedString(s) => Value::Text(Some(s.clone())),
                         a::Value::Boolean(v) => Value::Bool(Some(*v)),
-                        a::Value::Null => match hint.unwrap_or(DataType::Int64) {
-                            DataType::Int64 => Value::Int64(None),
-                            DataType::Text => Value::Text(None),
-                            DataType::Bool => Value::Bool(None),
-                            DataType::Int128 => Value::Int128(None),
-                        },
+                        a::Value::Null => Value::typed_null(hint.unwrap_or(DataType::Int64)),
                         _ => return Err(unsupported()),
                     },
                     a::Expr::UnaryOp {
@@ -351,7 +346,7 @@ impl Binder<'_> {
             nullable,
         })
     }
-    fn aggregate(&mut self, function: &a::Function) -> Result<Output> {
+    fn aggregate(&mut self, function: &a::Function) -> Result<(Output, DataType, bool)> {
         let a::Function {
             name,
             uses_odbc_syntax,
@@ -372,11 +367,6 @@ impl Binder<'_> {
             return Err(unsupported());
         }
         let name = object(name)?;
-        let kind = match name.as_str() {
-            "sum" => AggregateKind::Sum,
-            "count" => AggregateKind::Count,
-            _ => return Err(unsupported()),
-        };
         let a::FunctionArguments::List(a::FunctionArgumentList {
             duplicate_treatment,
             args,
@@ -385,25 +375,38 @@ impl Binder<'_> {
         else {
             return Err(unsupported());
         };
-        if duplicate_treatment.is_some() || !clauses.is_empty() {
+        if !clauses.is_empty() {
             return Err(unsupported());
         }
+        let kind = match (name.as_str(), duplicate_treatment) {
+            ("sum", None) => AggregateKind::Sum,
+            ("count", None) => AggregateKind::Count,
+            ("count", Some(a::DuplicateTreatment::Distinct)) => AggregateKind::CountDistinct,
+            ("min", None) => AggregateKind::Min,
+            ("max", None) => AggregateKind::Max,
+            _ => return Err(unsupported()),
+        };
         let [a::FunctionArg::Unnamed(arg)] = args.as_slice() else {
             return Err(unsupported());
         };
-        let column = match arg {
-            a::FunctionArgExpr::Wildcard if kind == AggregateKind::Count => None,
+        let (column, input_type) = match arg {
+            a::FunctionArgExpr::Wildcard if kind == AggregateKind::Count => (None, DataType::Int64),
             a::FunctionArgExpr::Expr(expr) => {
                 self.tick(1)?;
                 let (index, col) = self.column(expr)?;
                 if kind == AggregateKind::Sum && col.data_type != DataType::Int64 {
                     return Err(Error::new("TYPE_MISMATCH", "SUM requires INT64"));
                 }
-                Some(index)
+                (Some(index), col.data_type)
             }
             _ => return Err(unsupported()),
         };
-        Ok(Output::Aggregate { kind, column })
+        let (data_type, nullable) = match kind {
+            AggregateKind::Count | AggregateKind::CountDistinct => (DataType::Int128, false),
+            AggregateKind::Sum => (DataType::Int128, true),
+            AggregateKind::Min | AggregateKind::Max => (input_type, true),
+        };
+        Ok((Output::Aggregate { kind, column }, data_type, nullable))
     }
 }
 
@@ -561,19 +564,12 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
                     "aggregate needs a unique output alias",
                 )
             })?;
-            let output = b.aggregate(f).map_err(|err| b.at(expr, err))?;
-            let nullable = matches!(
-                output,
-                Output::Aggregate {
-                    kind: AggregateKind::Sum,
-                    ..
-                }
-            );
+            let (output, data_type, nullable) = b.aggregate(f).map_err(|err| b.at(expr, err))?;
             (
                 output,
                 Column {
                     name,
-                    data_type: DataType::Int128,
+                    data_type,
                     nullable,
                 },
             )
@@ -596,7 +592,19 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
     let has_aggregate = outputs
         .iter()
         .any(|o| matches!(o, Output::Aggregate { .. }));
-    if (!group_by.is_empty() && !has_aggregate)
+    let distinct = select.distinct.is_some();
+    if distinct {
+        if has_aggregate || !group_by.is_empty() {
+            return Err(unsupported());
+        }
+        for output in &outputs {
+            if let Output::Column(index) = output
+                && !group_by.contains(index)
+            {
+                group_by.push(*index);
+            }
+        }
+    } else if (!group_by.is_empty() && !has_aggregate)
         || (has_aggregate
             && outputs
                 .iter()
@@ -612,6 +620,7 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
         join,
         predicate,
         group_by,
+        distinct,
         outputs,
         output_schema,
     })

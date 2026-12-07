@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     bag::Delta,
-    sql::{self, CatalogTable, Output},
+    sql::{self, CatalogTable},
 };
 
 #[derive(Clone, Copy)]
@@ -313,11 +313,7 @@ impl Database {
                 }
             }
         }
-        let aggregate = if plan
-            .outputs
-            .iter()
-            .any(|o| matches!(o, Output::Aggregate { .. }))
-        {
+        let aggregate = if plan.uses_group_state() {
             budget.reserve_bytes(AggregateState::initial_estimated_bytes(&plan))?;
             Some(AggregateState::new(&plan)?)
         } else {
@@ -431,6 +427,73 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_copy_charges_counted_values_for_an_empty_batch_and_table_creation() {
+        let table = "88000000-0000-4000-8000-000000000066";
+        let view = "88000000-0000-4000-8000-000000000067";
+        let next_table = "88000000-0000-4000-8000-000000000068";
+        let distinct = "88000000-0000-4000-8000-000000000069";
+        let name = |value| Identifier::new(value, false).unwrap();
+        let limits = Limits::default();
+        let mut db = Database::new(limits.clone());
+        let schema = Schema::new(
+            vec![Column {
+                name: name("id"),
+                data_type: crate::DataType::Int64,
+                nullable: false,
+            }],
+            0,
+        )
+        .unwrap();
+        db.create_table(table, name("facts"), schema.clone())
+            .unwrap();
+        db.register_view(
+            view,
+            name("unique_ids"),
+            "SELECT COUNT(DISTINCT id) AS n FROM facts",
+        )
+        .unwrap();
+        db.register_view(distinct, name("all_ids"), "SELECT DISTINCT id FROM facts")
+            .unwrap();
+        db.apply_batch(&Batch {
+            expected_commit: None,
+            operations: (1..=3)
+                .map(|id| Mutation::Insert {
+                    table_id: table.into(),
+                    row: vec![Value::Int64(Some(id))],
+                })
+                .collect(),
+        })
+        .unwrap();
+        let scoped = |max_work| Limits {
+            max_work,
+            ..limits.clone()
+        };
+        assert_eq!(
+            db.prepare_policy(&Batch::default(), &scoped(7), false)
+                .unwrap_err()
+                .code,
+            "WORK_LIMIT"
+        );
+        assert_eq!(
+            db.prepare_table(next_table, name("empty"), schema.clone(), &scoped(10))
+                .unwrap_err()
+                .code,
+            "WORK_LIMIT"
+        );
+        assert_eq!(
+            db.prepare(&Batch::default()).unwrap().receipt().work_units,
+            13
+        );
+        assert_eq!(
+            db.prepare_table(next_table, name("empty"), schema, &limits)
+                .unwrap()
+                .work_units,
+            16
+        );
+        assert_eq!(db.commit(), 4);
+    }
 
     #[test]
     fn loaded_build_charges_copies_of_hidden_join_rows_and_aggregate_groups() {

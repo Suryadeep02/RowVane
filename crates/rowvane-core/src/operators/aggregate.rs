@@ -1,15 +1,113 @@
 use super::WorkBudget;
 use crate::{
-    Error, Result, Row, Value,
+    DataType, Error, Result, Row, Value,
     bag::{Delta, Relation},
     sql::{AggregateKind, Output, Plan},
 };
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Cell {
     count: i128,
     sum: i128,
+    values: Option<BTreeMap<Value, i128>>,
+}
+impl Cell {
+    fn value_count(&self) -> usize {
+        self.values.as_ref().map_or(0, BTreeMap::len)
+    }
+
+    fn estimated_values(&self) -> u64 {
+        self.values
+            .iter()
+            .flat_map(|values| values.keys())
+            .map(value_bytes)
+            .sum()
+    }
+
+    fn comparison_work(&self, value: &Value) -> u64 {
+        let width = match value {
+            Value::Text(Some(text)) => text.len() as u64 + 1,
+            _ => 1,
+        };
+        width.saturating_mul(32 * u64::from(self.value_count().max(1).ilog2() + 1))
+    }
+
+    fn extreme(&self, kind: AggregateKind) -> Option<&Value> {
+        let values = self.values.as_ref()?;
+        match kind {
+            AggregateKind::Min => values.first_key_value(),
+            AggregateKind::Max => values.last_key_value(),
+            _ => None,
+        }
+        .map(|(value, _)| value)
+    }
+
+    fn update(
+        &mut self,
+        kind: AggregateKind,
+        value: Option<&Value>,
+        weight: i128,
+        reserve: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<()> {
+        if value.is_none_or(|value| !value.is_null()) {
+            self.count = self
+                .count
+                .checked_add(weight)
+                .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "non-null count overflow"))?;
+        }
+        if kind == AggregateKind::Sum {
+            let Some(Value::Int64(value)) = value else {
+                return Err(Error::new("TYPE_MISMATCH", "SUM requires INT64"));
+            };
+            if let Some(value) = value {
+                let change = i128::from(*value)
+                    .checked_mul(weight)
+                    .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "weighted SUM overflow"))?;
+                self.sum = self
+                    .sum
+                    .checked_add(change)
+                    .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "SUM overflow"))?;
+            }
+        } else if kind.counts_values()
+            && let Some(value) = value.filter(|value| !value.is_null())
+        {
+            let values = self.values.get_or_insert_with(BTreeMap::new);
+            if let Some(count) = values.get_mut(value) {
+                let new = count.checked_add(weight).ok_or_else(|| {
+                    Error::new("NUMERIC_OVERFLOW", "aggregate value count overflow")
+                })?;
+                if new < 0 {
+                    return Err(excess_retraction());
+                }
+                if new == 0 {
+                    values.remove(value);
+                } else {
+                    *count = new;
+                }
+            } else if weight < 0 {
+                return Err(excess_retraction());
+            } else if weight > 0 {
+                reserve(value_bytes(value))?;
+                values.insert(value.clone(), weight);
+            }
+            if values.is_empty() {
+                self.values = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn value_bytes(value: &Value) -> u64 {
+    crate::memory::value(value).saturating_add(96)
+}
+
+fn excess_retraction() -> Error {
+    Error::new(
+        "INVARIANT_VIOLATION",
+        "aggregate retracts more occurrences than it retains",
+    )
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Group {
@@ -20,15 +118,17 @@ impl Group {
     fn empty(width: usize) -> Self {
         Self {
             rows: 0,
-            cells: vec![Cell { count: 0, sum: 0 }; width],
+            cells: vec![Cell::default(); width],
         }
     }
     fn validate(&self) -> Result<()> {
         if self.rows < 0
-            || self
-                .cells
-                .iter()
-                .any(|c| c.count < 0 || c.count > self.rows || (c.count == 0 && c.sum != 0))
+            || self.cells.iter().any(|c| {
+                c.count < 0
+                    || c.count > self.rows
+                    || c.value_count() as i128 > c.count
+                    || (c.count == 0 && c.sum != 0)
+            })
         {
             return Err(Error::new(
                 "INVARIANT_VIOLATION",
@@ -63,11 +163,18 @@ impl Group {
                         .ok_or_else(|| Error::new("INVALID_PLAN", "aggregate cell missing"))?;
                     match kind {
                         AggregateKind::Count => Value::Int128(Some(cell.count)),
+                        AggregateKind::CountDistinct => {
+                            Value::Int128(Some(cell.value_count() as i128))
+                        }
                         AggregateKind::Sum => Value::Int128(if cell.count == 0 {
                             None
                         } else {
                             Some(cell.sum)
                         }),
+                        AggregateKind::Min | AggregateKind::Max => cell
+                            .extreme(*kind)
+                            .cloned()
+                            .unwrap_or_else(|| Value::typed_null(plan.output_schema[i].data_type)),
                     }
                 }
             });
@@ -76,7 +183,7 @@ impl Group {
     }
     fn reserve_output(&self, key: &Row, plan: &Plan, budget: &mut WorkBudget) -> Result<()> {
         let mut bytes = std::mem::size_of::<Row>() as u64;
-        for output in &plan.outputs {
+        for (index, output) in plan.outputs.iter().enumerate() {
             bytes = bytes.saturating_add(match output {
                 Output::Column(index) => {
                     let position = plan
@@ -89,7 +196,9 @@ impl Group {
                             .ok_or_else(|| Error::new("INVALID_PLAN", "missing group key"))?,
                     )
                 }
-                Output::Aggregate { .. } => std::mem::size_of::<Value>() as u64,
+                Output::Aggregate { kind, .. } => self.cells[index]
+                    .extreme(*kind)
+                    .map_or(std::mem::size_of::<Value>() as u64, crate::memory::value),
             });
         }
         budget.reserve_bytes(bytes)
@@ -101,7 +210,18 @@ pub struct AggregateState {
     groups: BTreeMap<Row, Group>,
     group_by: Vec<usize>,
     outputs: Vec<Output>,
+    distinct: bool,
+    bound_types: Option<Box<[DataType]>>,
 }
+
+fn plan_types(plan: &Plan) -> impl Iterator<Item = DataType> + '_ {
+    plan.inputs
+        .iter()
+        .flat_map(|input| input.schema.columns())
+        .chain(&plan.output_schema)
+        .map(|column| column.data_type)
+}
+
 impl AggregateState {
     pub(crate) fn restore_row(
         &mut self,
@@ -147,23 +267,7 @@ impl AggregateState {
                         .ok_or_else(|| Error::new("ROW_SHAPE", "aggregate argument missing"))
                 })
                 .transpose()?;
-            if value.is_none_or(|v| !v.is_null()) {
-                cell.count = cell
-                    .count
-                    .checked_add(1)
-                    .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "aggregate count overflow"))?;
-            }
-            if *kind == AggregateKind::Sum {
-                let Some(Value::Int64(v)) = value else {
-                    return Err(Error::new("TYPE_MISMATCH", "SUM requires INT64"));
-                };
-                if let Some(v) = v {
-                    cell.sum = cell
-                        .sum
-                        .checked_add(i128::from(*v))
-                        .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "SUM overflow"))?;
-                }
-            }
+            cell.update(*kind, value, 1, |bytes| state.reserve(bytes))?;
         }
         group.validate()
     }
@@ -187,8 +291,14 @@ impl AggregateState {
         Ok(())
     }
     pub(crate) fn initial_estimated_bytes(plan: &Plan) -> u64 {
+        let counted_types = if plan.uses_counted_state() {
+            plan_types(plan).count()
+        } else {
+            0
+        };
         let metadata = (std::mem::size_of::<Self>()
             + plan.group_by.len() * std::mem::size_of::<usize>()
+            + counted_types * std::mem::size_of::<DataType>()
             + plan.outputs.len() * std::mem::size_of::<Output>()) as u64;
         if plan.group_by.is_empty() {
             metadata.saturating_add(
@@ -204,23 +314,28 @@ impl AggregateState {
     pub(crate) fn estimated_bytes(&self) -> u64 {
         let metadata = (std::mem::size_of::<Self>()
             + self.group_by.len() * std::mem::size_of::<usize>()
+            + self
+                .bound_types
+                .as_ref()
+                .map_or(0, |types| std::mem::size_of_val(types.as_ref()))
             + self.outputs.len() * std::mem::size_of::<Output>()) as u64;
         self.groups
             .iter()
             .map(|(key, g)| {
-                crate::memory::row(key).saturating_add(
-                    (std::mem::size_of::<Group>()
-                        + g.cells.capacity() * std::mem::size_of::<Cell>()
-                        + 64) as u64,
-                )
+                crate::memory::row(key)
+                    .saturating_add(
+                        (std::mem::size_of::<Group>()
+                            + g.cells.capacity() * std::mem::size_of::<Cell>()
+                            + 64) as u64,
+                    )
+                    .saturating_add(g.cells.iter().map(Cell::estimated_values).sum())
             })
             .fold(metadata, u64::saturating_add)
     }
     pub fn new(plan: &Plan) -> Result<Self> {
-        if !plan
-            .outputs
-            .iter()
-            .any(|o| matches!(o, Output::Aggregate { .. }))
+        if !plan.uses_group_state()
+            || plan.output_schema.len() != plan.outputs.len()
+            || (plan.distinct && plan.group_by.is_empty())
             || plan
                 .outputs
                 .iter()
@@ -229,7 +344,10 @@ impl AggregateState {
                 matches!(
                     o,
                     Output::Aggregate {
-                        kind: AggregateKind::Sum,
+                        kind: AggregateKind::Sum
+                            | AggregateKind::Min
+                            | AggregateKind::Max
+                            | AggregateKind::CountDistinct,
                         column: None
                     }
                 )
@@ -248,10 +366,22 @@ impl AggregateState {
             groups,
             group_by: plan.group_by.clone(),
             outputs: plan.outputs.clone(),
+            distinct: plan.distinct,
+            bound_types: plan
+                .uses_counted_state()
+                .then(|| plan_types(plan).collect()),
         })
     }
     fn check_plan(&self, plan: &Plan) -> Result<()> {
-        if self.group_by != plan.group_by || self.outputs != plan.outputs {
+        if self.group_by != plan.group_by
+            || self.outputs != plan.outputs
+            || self.distinct != plan.distinct
+            || plan.output_schema.len() != plan.outputs.len()
+            || self
+                .bound_types
+                .as_ref()
+                .is_some_and(|types| !types.iter().copied().eq(plan_types(plan)))
+        {
             return Err(Error::new(
                 "INVALID_PLAN",
                 "aggregate state belongs to another plan",
@@ -269,7 +399,23 @@ impl AggregateState {
         Relation::default().apply(&delta)
     }
     pub(crate) fn copy_work(&self) -> u64 {
-        self.groups.len() as u64
+        (self.groups.len() as u64).saturating_add(self.retained_value_count() as u64)
+    }
+
+    pub(crate) fn counted_copy_work(&self) -> u64 {
+        if self.distinct {
+            self.copy_work()
+        } else {
+            self.retained_value_count() as u64
+        }
+    }
+
+    fn retained_value_count(&self) -> usize {
+        self.groups
+            .values()
+            .flat_map(|group| &group.cells)
+            .map(Cell::value_count)
+            .sum()
     }
 
     pub fn apply(
@@ -342,26 +488,12 @@ impl AggregateState {
                             .ok_or_else(|| Error::new("ROW_SHAPE", "aggregate argument missing"))
                     })
                     .transpose()?;
-                if value.is_none_or(|v| !v.is_null()) {
-                    cell.count = cell
-                        .count
-                        .checked_add(*weight)
-                        .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "non-null count overflow"))?;
+                if kind.counts_values()
+                    && let Some(value) = value.filter(|value| !value.is_null())
+                {
+                    budget.charge(cell.comparison_work(value))?;
                 }
-                if *kind == AggregateKind::Sum {
-                    let Some(Value::Int64(v)) = value else {
-                        return Err(Error::new("TYPE_MISMATCH", "SUM requires an INT64 cell"));
-                    };
-                    if let Some(v) = v {
-                        let change = i128::from(*v).checked_mul(*weight).ok_or_else(|| {
-                            Error::new("NUMERIC_OVERFLOW", "weighted SUM overflow")
-                        })?;
-                        cell.sum = cell
-                            .sum
-                            .checked_add(change)
-                            .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "SUM overflow"))?;
-                    }
-                }
+                cell.update(*kind, value, *weight, |bytes| budget.reserve_bytes(bytes))?;
             }
         }
         let mut output = Delta::default();
@@ -391,6 +523,12 @@ impl AggregateState {
         }
         if next.groups.len() > budget.limits.max_groups {
             return Err(Error::new("GROUP_LIMIT", "candidate group limit exceeded"));
+        }
+        if next.retained_value_count() > budget.limits.max_groups {
+            return Err(Error::new(
+                "AGGREGATE_VALUE_LIMIT",
+                "candidate retained distinct value limit exceeded",
+            ));
         }
         Ok((next, output))
     }
