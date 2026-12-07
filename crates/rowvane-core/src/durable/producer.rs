@@ -43,6 +43,12 @@ impl DurableState {
             .map(|producer| producer.registration().definition.label.as_str())
     }
 
+    pub(crate) fn producer_labels(&self) -> impl Iterator<Item = (&Id, &str)> {
+        self.producers
+            .iter()
+            .map(|(id, producer)| (id, producer.registration().definition.label.as_str()))
+    }
+
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         let p = self
             .producers

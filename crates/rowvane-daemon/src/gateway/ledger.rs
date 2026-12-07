@@ -1,3 +1,4 @@
+use super::GatewayDirectory;
 use crate::session;
 use rowvane_core::{
     Error, Result,
@@ -87,6 +88,7 @@ pub(super) struct EnginePosition {
     pub(super) registration_commit: Option<u64>,
     pub(super) high_water: u64,
     pub(super) last_sha256: Option<String>,
+    pub(super) last_receipt: Option<StableReceipt>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -102,48 +104,71 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
+    #[cfg(test)]
     pub(super) fn open(directory: &Path, instance: &Id) -> Result<Self> {
+        let directory = GatewayDirectory::open(directory).map_err(storage)?;
+        Self::open_for(&directory, instance, None)
+    }
+
+    pub(super) fn open_for(
+        directory: &GatewayDirectory,
+        instance: &Id,
+        producer: Option<&Id>,
+    ) -> Result<Self> {
         if rusqlite::version_number() < MIN_SQLITE_VERSION {
             return Err(Error::new(
                 "GATEWAY_FORMAT",
                 "SQLite version is too old for the delivery ledger",
             ));
         }
-        let folder = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(directory)
-            .map_err(storage)?;
+        directory.verify().map_err(storage)?;
+        let folder = &directory.folder;
         if !session::private(&folder.metadata().map_err(storage)?, 0o700) {
             return Err(Error::new(
                 "GATEWAY_STORAGE",
                 "gateway directory must be owner-only (0700)",
             ));
         }
-        session::require_no_extended_acl(&folder).map_err(storage)?;
-        let directory = directory.canonicalize().map_err(storage)?;
-        let lock = private_file(&directory.join(LOCK_FILE), true).map_err(storage)?;
+        session::require_no_extended_acl(folder).map_err(storage)?;
+        let path = directory.path.join(LEDGER_FILE);
+        let sidecars = ["-wal", "-shm", "-journal"]
+            .map(|suffix| directory.path.join(format!("{LEDGER_FILE}{suffix}")));
+        if path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            && (producer.is_some()
+                || sidecars.iter().any(|path| {
+                    !path
+                        .symlink_metadata()
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                }))
+        {
+            return Err(missing_ledger());
+        }
+        let lock = private_file(&directory.path.join(LOCK_FILE), true).map_err(storage)?;
         lock.try_lock().map_err(|error| match error {
             fs::TryLockError::WouldBlock => {
                 Error::new("GATEWAY_IN_USE", "gateway ledger is already open")
             }
             fs::TryLockError::Error(error) => storage(error),
         })?;
-        let path = directory.join(LEDGER_FILE);
-        private_file(&path, true).map_err(storage)?;
-        for suffix in ["-wal", "-shm", "-journal"] {
-            match private_file(&directory.join(format!("{LEDGER_FILE}{suffix}")), false) {
+        directory.verify().map_err(storage)?;
+        private_file(&path, producer.is_none()).map_err(storage)?;
+        for sidecar in sidecars {
+            match private_file(&sidecar, false) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(storage(error)),
             }
         }
 
+        directory.verify().map_err(storage)?;
         let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(sql)?;
+        directory.verify().map_err(storage)?;
         connection
             .busy_timeout(Duration::from_millis(500))
             .map_err(sql)?;
@@ -160,6 +185,9 @@ impl Ledger {
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .map_err(sql)?;
         let fresh = if app == 0 && format == 0 {
+            if producer.is_some() {
+                return Err(missing_ledger());
+            }
             let objects = connection
                 .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
                     row.get::<_, i64>(0)
@@ -183,6 +211,15 @@ impl Ledger {
                     "delivery ledger belongs to a different engine",
                 ));
             }
+            if let Some(expected) = producer
+                && &engine_position(&connection)?.producer != expected
+            {
+                return Err(Error::new(
+                    "GATEWAY_ENGINE_MISMATCH",
+                    "delivery ledger belongs to a different engine producer",
+                ));
+            }
+            verify_contents(&connection)?;
             false
         } else {
             return Err(format_error());
@@ -223,7 +260,9 @@ impl Ledger {
                 producer_registration_commit BLOB CHECK (length(producer_registration_commit) = 8),
                 producer_high_water BLOB NOT NULL CHECK (length(producer_high_water) = 8),
                 producer_sha256 TEXT CHECK (length(producer_sha256) = 64),
-                CHECK ((producer_high_water = zeroblob(8)) = (producer_sha256 IS NULL))
+                producer_receipt TEXT,
+                CHECK ((producer_high_water = zeroblob(8)) = (producer_sha256 IS NULL)),
+                CHECK ((producer_sha256 IS NULL) = (producer_receipt IS NULL))
             ) STRICT;
             CREATE TABLE clients (
                 slot INTEGER PRIMARY KEY CHECK (slot > 0),
@@ -250,7 +289,7 @@ impl Ledger {
                 .map_err(sql)?;
             transaction
                 .execute(
-                    "INSERT INTO ledger VALUES (1, ?1, ?2, NULL, ?3, NULL)",
+                    "INSERT INTO ledger VALUES (1, ?1, ?2, NULL, ?3, NULL, NULL)",
                     params![instance.as_str(), producer.as_str(), &0_u64.to_be_bytes()],
                 )
                 .map_err(sql)?;
@@ -262,6 +301,7 @@ impl Ledger {
                 .map_err(sql)?;
             transaction.commit().map_err(sql)?;
         }
+        directory.verify().map_err(storage)?;
         folder.sync_all().map_err(storage)?;
         Ok(Self {
             connection,
@@ -527,20 +567,7 @@ impl Ledger {
                 ));
             }
         }
-        let bytes = tx
-            .query_row(
-                "SELECT body FROM submissions WHERE slot = ?1",
-                [submission.client.slot],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .map_err(sql)?;
-        if format!("{:x}", Sha256::digest(&bytes)) != submission.sha256 {
-            return Err(format_error());
-        }
-        let request: Request = serde_json::from_slice(&bytes).map_err(|_| format_error())?;
-        if request_bytes(&request)? != bytes {
-            return Err(format_error());
-        }
+        let request = canonical_body(&tx, submission)?;
         tx.commit().map_err(sql)?;
         Ok(Assignment {
             submission: submission.clone(),
@@ -607,10 +634,11 @@ impl Ledger {
         .map_err(sql)?;
         if matches!(receipt, Receipt::Committed(_)) {
             tx.execute(
-                "UPDATE ledger SET producer_high_water = ?1, producer_sha256 = ?2 WHERE id = 1",
+                "UPDATE ledger SET producer_high_water = ?1, producer_sha256 = ?2, producer_receipt = ?3 WHERE id = 1",
                 params![
                     assignment.sequence.to_be_bytes(),
-                    assignment.submission.sha256
+                    assignment.submission.sha256,
+                    serialized,
                 ],
             )
             .map_err(sql)?;
@@ -649,9 +677,9 @@ impl Ledger {
 }
 
 fn engine_position(connection: &Connection) -> Result<EnginePosition> {
-    let (producer, registration_commit, high_water, last_sha256) = connection
+    let (producer, registration_commit, high_water, last_sha256, receipt) = connection
         .query_row(
-            "SELECT engine_producer,producer_registration_commit,producer_high_water,producer_sha256 FROM ledger WHERE id = 1",
+            "SELECT engine_producer,producer_registration_commit,producer_high_water,producer_sha256,producer_receipt FROM ledger WHERE id = 1",
             [],
             |row| {
                 Ok((
@@ -659,16 +687,136 @@ fn engine_position(connection: &Connection) -> Result<EnginePosition> {
                     row.get::<_, Option<[u8; 8]>>(1)?.map(u64::from_be_bytes),
                     u64::from_be_bytes(row.get(2)?),
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .map_err(sql)?;
+    let last_receipt = receipt
+        .map(|json| match serde_json::from_str::<Receipt>(&json) {
+            Ok(Receipt::Committed(receipt))
+                if receipt.commit.get() > 0
+                    && receipt.changed_key_count <= receipt.operation_count =>
+            {
+                Ok(receipt)
+            }
+            _ => Err(format_error()),
+        })
+        .transpose()?;
     Ok(EnginePosition {
         producer: Id::new(&producer)?,
         registration_commit,
         high_water,
         last_sha256,
+        last_receipt,
     })
+}
+
+fn canonical_body(connection: &Connection, submission: &Submission) -> Result<Request> {
+    let bytes = connection
+        .query_row(
+            "SELECT body FROM submissions WHERE slot = ?1 AND length(body) <= ?2",
+            params![submission.client.slot, MAX_SUBMISSION_BYTES as i64],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .map_err(sql)?;
+    if format!("{:x}", Sha256::digest(&bytes)) != submission.sha256 {
+        return Err(format_error());
+    }
+    let request: Request = serde_json::from_slice(&bytes).map_err(|_| format_error())?;
+    if request_bytes(&request)? != bytes {
+        return Err(format_error());
+    }
+    Ok(request)
+}
+
+fn verify_contents(connection: &Connection) -> Result<()> {
+    let check = connection
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+        .map_err(sql)?;
+    let foreign = connection
+        .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
+        .optional()
+        .map_err(sql)?;
+    let bodies = connection
+        .query_row(
+            "SELECT COALESCE(sum(length(body)),0) FROM submissions",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(sql)?;
+    if check != "ok" || foreign.is_some() || bodies > MAX_PENDING_BYTES {
+        return Err(format_error());
+    }
+    let engine = engine_position(connection)?;
+    if engine
+        .last_sha256
+        .as_ref()
+        .is_some_and(|sha256| !valid_digest(sha256))
+    {
+        return Err(format_error());
+    }
+    let mut statement = connection
+        .prepare("SELECT slot,generation,label,high_water FROM clients ORDER BY slot")
+        .map_err(sql)?;
+    let clients = statement.query_map([], decode_client).map_err(sql)?;
+    for client in clients {
+        let client = client.map_err(sql)?;
+        if client.key.slot > MAX_CLIENTS
+            || client.key.generation == 0
+            || client.label.trim().is_empty()
+            || client.label.len() > 128
+        {
+            return Err(format_error());
+        }
+        let Some(delivery) = latest_for(connection, &client)? else {
+            let unexpected = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM submissions WHERE slot = ?1)",
+                    [client.key.slot],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql)?;
+            if unexpected {
+                return Err(format_error());
+            }
+            continue;
+        };
+        if !valid_digest(&delivery.submission.sha256)
+            || (delivery.state == DeliveryState::Assigned
+                && engine.high_water.checked_add(1) != delivery.engine_sequence)
+        {
+            return Err(format_error());
+        }
+        if let Some(Receipt::Committed(receipt)) = &delivery.receipt {
+            let sequence = delivery.engine_sequence.ok_or_else(format_error)?;
+            let latest = engine.last_receipt.as_ref().ok_or_else(format_error)?;
+            if sequence > engine.high_water
+                || receipt.commit.get() == 0
+                || receipt.commit > latest.commit
+                || receipt.changed_key_count > receipt.operation_count
+                || (sequence == engine.high_water
+                    && (receipt != latest
+                        || engine.last_sha256.as_deref() != Some(&delivery.submission.sha256)))
+            {
+                return Err(format_error());
+            }
+        }
+        if matches!(
+            delivery.state,
+            DeliveryState::Accepted | DeliveryState::Assigned | DeliveryState::Terminal
+        ) {
+            canonical_body(connection, &delivery.submission)?;
+        }
+    }
+    Ok(())
+}
+
+fn valid_digest(sha256: &str) -> bool {
+    sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn retained(connection: &Connection, key: &Submission) -> Result<Delivery> {
@@ -713,12 +861,7 @@ fn client_slot(connection: &Connection, slot: u32) -> Result<Client> {
 }
 
 fn observe(connection: &Connection, client: &Client, key: &Submission) -> Result<Option<Delivery>> {
-    if key.sha256.len() != 64
-        || !key
-            .sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !valid_digest(&key.sha256) {
         return Err(Error::new(
             "CLIENT_DIGEST_INVALID",
             "expected a lowercase SHA-256 digest",
@@ -825,6 +968,13 @@ fn sql(_error: rusqlite::Error) -> Error {
 
 fn format_error() -> Error {
     Error::new("GATEWAY_FORMAT", "delivery ledger format is unsupported")
+}
+
+fn missing_ledger() -> Error {
+    Error::new(
+        "GATEWAY_LEDGER_MISSING",
+        "use the existing delivery ledger for this engine producer",
+    )
 }
 
 #[cfg(test)]

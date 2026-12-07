@@ -271,3 +271,36 @@ fn opening_after_a_rollback_past_producer_registration_does_not_register_or_repl
     );
     assert_eq!(rolled_back.published_commit(), 0);
 }
+
+#[test]
+fn missing_or_different_ledger_does_not_allocate_another_managed_producer() {
+    let root = Root::new();
+    let mut store = EngineStore::open(root.0.join("data"), StoreOptions::default()).unwrap();
+    let another = root.0.join("new_gateway");
+    fs::DirBuilder::new().mode(0o700).create(&another).unwrap();
+    assert_eq!(
+        Gateway::open(&another, &mut store).err().unwrap().code,
+        "GATEWAY_LEDGER_MISSING"
+    );
+    assert_eq!(fs::read_dir(&another).unwrap().count(), 0);
+
+    let unchecked = Ledger::open(&another, store.instance_id()).unwrap();
+    drop(unchecked);
+    assert_eq!(
+        Gateway::open(&another, &mut store).err().unwrap().code,
+        "GATEWAY_ENGINE_MISMATCH"
+    );
+
+    let original = root.0.join("gateway");
+    fs::rename(
+        original.join("delivery.sqlite3"),
+        original.join("retained.sqlite3"),
+    )
+    .unwrap();
+    assert_eq!(
+        Gateway::open(&original, &mut store).err().unwrap().code,
+        "GATEWAY_LEDGER_MISSING"
+    );
+    assert_eq!(store.published_commit(), CUT);
+    assert!(!original.join("delivery.sqlite3").exists());
+}

@@ -3,6 +3,7 @@ use crate::{
     boundary::{self, Policy},
     console::{CONTENT_POLICY, ConsoleAssets},
     events::ChunkBody,
+    gateway::GatewayDirectory,
     session::{self, Session},
 };
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
@@ -24,7 +25,7 @@ use std::{
     io,
     net::SocketAddr,
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -226,17 +227,20 @@ fn gateway_directory(
     data: &Path,
     runtime: &Path,
     console: Option<&Path>,
-) -> io::Result<PathBuf> {
-    let gateway = gateway.canonicalize()?;
+) -> io::Result<GatewayDirectory> {
+    let gateway = GatewayDirectory::open(gateway)?;
     for protected in [Some(data), Some(runtime), console].into_iter().flatten() {
         let protected = protected.canonicalize()?;
-        if contains_directory(&protected, &gateway)? || contains_directory(&gateway, &protected)? {
+        if contains_directory(&protected, &gateway.path)?
+            || contains_directory(&gateway.path, &protected)?
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "gateway directory must be disjoint from engine data, runtime and console assets",
             ));
         }
     }
+    gateway.verify()?;
     Ok(gateway)
 }
 
@@ -701,6 +705,60 @@ fn not_found() -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gateway_refuses_an_ancestor_replaced_after_directory_validation() {
+        use std::{
+            fs,
+            os::unix::fs::{DirBuilderExt, symlink},
+        };
+        struct Root(std::path::PathBuf);
+        impl Drop for Root {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Root(std::env::temp_dir().join(session::random_id().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        for name in [
+            "runtime",
+            "runtime/delivery",
+            "selected",
+            "selected/delivery",
+        ] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root.0.join(name))
+                .unwrap();
+        }
+        let data = root.0.join("data");
+        let runtime = root.0.join("runtime");
+        let selected = root.0.join("selected");
+        let gateway = selected.join("delivery");
+        let other = root.0.join("moved");
+        let instance = Id::new("2d933afa-55d6-4ed0-a1ee-d5d3364dd4f7").unwrap();
+        drop(EngineStore::initialize(&data, instance, StoreOptions::default()).unwrap());
+        let (open_data, redirect) = (data.clone(), runtime.clone());
+        let server = Server::bind_with(
+            "127.0.0.1:0".parse().unwrap(),
+            &data,
+            &runtime,
+            None,
+            Some(&gateway),
+            move || {
+                fs::rename(&selected, &other).unwrap();
+                symlink(redirect, selected).unwrap();
+                EngineStore::open(open_data, StoreOptions::default())
+            },
+        )
+        .await
+        .unwrap();
+        let result = timeout(Duration::from_secs(5), server.run(std::future::pending()))
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(runtime.join("delivery")).unwrap().count(), 0);
+    }
 
     #[tokio::test]
     async fn a_preparing_replacement_refuses_writes_and_serves_the_old_complete_cut() {

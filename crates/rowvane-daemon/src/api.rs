@@ -1,5 +1,5 @@
 use crate::events::{Cursor, Events};
-use crate::gateway::{Gateway, GatewayRoute, GatewayStatus};
+use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus};
 use crate::snapshot_export::MAX_EXPORT_BYTES;
 use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
 use hyper::{Method, StatusCode, body::Bytes};
@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::Seria
 use serde_json::{Value, json};
 use std::{
     io,
-    path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
@@ -510,7 +509,7 @@ pub(crate) struct EngineTask {
 pub(crate) fn start(
     open: impl FnOnce() -> rowvane_core::Result<EngineStore> + Send + 'static,
     run_id: String,
-    gateway_dir: Option<PathBuf>,
+    gateway_dir: Option<GatewayDirectory>,
 ) -> io::Result<EngineTask> {
     let (startup, watcher) = watch::channel(Startup::Recovering);
     let (tx, mut rx) = mpsc::channel::<Envelope>(32);
@@ -527,8 +526,8 @@ pub(crate) fn start(
                 }
             };
             let mut gateway = match gateway_dir
-                .as_deref()
-                .map(|path| Gateway::open(path, &mut store))
+                .as_ref()
+                .map(|directory| Gateway::open_bound(directory, &mut store))
                 .transpose()
             {
                 Ok(gateway) => gateway,

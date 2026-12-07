@@ -418,6 +418,9 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn producer_label(&self, id: &Id) -> Option<&str> {
         self.state.producer_label(id)
     }
+    pub fn producer_labels(&self) -> impl Iterator<Item = (&Id, &str)> {
+        self.state.producer_labels()
+    }
     pub fn set_observer(
         &mut self,
         observer: impl FnMut(CommitPoint, &DurableState) + Send + 'static,

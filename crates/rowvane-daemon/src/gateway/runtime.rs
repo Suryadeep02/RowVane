@@ -1,6 +1,9 @@
-use super::ledger::{
-    Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger, Receipt,
-    Submission,
+use super::{
+    GatewayDirectory,
+    ledger::{
+        Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger, Receipt,
+        Submission,
+    },
 };
 use crate::api::decode;
 use hyper::Method;
@@ -12,7 +15,6 @@ use rowvane_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
 
 const MANAGED_PRODUCER_PREFIX: &str = "RowVane managed delivery ";
 
@@ -72,13 +74,34 @@ pub(crate) struct Gateway {
 }
 
 impl Gateway {
-    pub(crate) fn open(path: &Path, store: &mut EngineStore) -> Result<Self> {
-        let mut ledger = Ledger::open(path, store.instance_id())?;
+    #[cfg(test)]
+    fn open(path: &std::path::Path, store: &mut EngineStore) -> Result<Self> {
+        let directory = GatewayDirectory::open(path)
+            .map_err(|_| Error::new("GATEWAY_STORAGE", "cannot open gateway directory"))?;
+        Self::open_bound(&directory, store)
+    }
+
+    pub(crate) fn open_bound(
+        directory: &GatewayDirectory,
+        store: &mut EngineStore,
+    ) -> Result<Self> {
+        let known = {
+            let mut managed = store
+                .producer_labels()
+                .filter(|(id, label)| Self::owns_label(id, label));
+            let first = managed.next().map(|(id, _)| id.clone());
+            if managed.next().is_some() {
+                return Err(engine_mismatch());
+            }
+            first
+        };
+        let mut ledger = Ledger::open_for(directory, store.instance_id(), known.as_ref())?;
         let EnginePosition {
             producer,
             registration_commit,
             high_water,
             last_sha256,
+            last_receipt,
         } = ledger.producer_position()?;
         if store.lifecycle() == StoreLifecycle::Ready {
             if store
@@ -115,7 +138,9 @@ impl Gateway {
                 return Err(engine_mismatch());
             }
             if engine.high_water_sequence == high_water {
-                if engine.latest_request_sha256 != last_sha256 {
+                if engine.latest_request_sha256 != last_sha256
+                    || engine.latest_receipt != last_receipt
+                {
                     return Err(engine_mismatch());
                 }
             } else {

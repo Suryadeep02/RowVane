@@ -324,8 +324,8 @@ fn exhausted_engine_sequence_never_wraps_or_discards_accepted_work() {
     ledger
         .connection
         .execute(
-            "UPDATE ledger SET producer_high_water = ?1, producer_sha256 = ?2",
-            params![u64::MAX.to_be_bytes(), "a".repeat(64)],
+            "UPDATE ledger SET producer_high_water = ?1, producer_sha256 = ?2, producer_receipt = ?3",
+            params![u64::MAX.to_be_bytes(), "a".repeat(64), r#"{"outcome":"committed","commit":"1","operation_count":"0","changed_key_count":"0"}"#],
         )
         .unwrap();
     let client = ledger.register(&id(81), "writer").unwrap();
@@ -339,5 +339,88 @@ fn exhausted_engine_sequence_never_wraps_or_discards_accepted_work() {
     assert_eq!(
         ledger.lookup(&first).unwrap().unwrap().state,
         DeliveryState::Accepted
+    );
+}
+
+#[test]
+fn reopen_refuses_corrupted_accepted_bodies_and_unreadable_receipts() {
+    let root = Root::new();
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    let client = ledger.register(&id(1000), "writer").unwrap();
+    let request = body(3);
+    let key = submission(client.key, 1, 1001, &request);
+    ledger.admit(&key, &request).unwrap();
+    ledger
+        .connection
+        .execute(
+            "UPDATE submissions SET body = ?1 WHERE slot = ?2",
+            params![request_bytes(&body(4)).unwrap(), client.key.slot],
+        )
+        .unwrap();
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(&root.0, &engine()).err().unwrap().code,
+        "GATEWAY_FORMAT"
+    );
+
+    let clean = Root::new();
+    let mut ledger = Ledger::open(&clean.0, &engine()).unwrap();
+    let client = ledger.register(&id(1000), "writer").unwrap();
+    let key = submission(client.key, 1, 1001, &request);
+    ledger.admit(&key, &request).unwrap();
+    let assigned = ledger.assign(&key).unwrap();
+    ledger
+        .record_terminal(
+            &assigned,
+            Receipt::Rejected {
+                code: "CONFLICT".to_owned(),
+            },
+        )
+        .unwrap();
+    ledger
+        .connection
+        .execute(
+            "UPDATE submissions SET receipt = 'invalid' WHERE slot = ?1",
+            [client.key.slot],
+        )
+        .unwrap();
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(&clean.0, &engine()).err().unwrap().code,
+        "GATEWAY_FORMAT"
+    );
+}
+
+#[test]
+fn reopen_refuses_a_valid_json_receipt_that_contradicts_the_retained_engine_receipt() {
+    use rowvane_core::durable::DecimalU64;
+    let root = Root::new();
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    let client = ledger.register(&id(1000), "writer").unwrap();
+    let request = body(3);
+    let key = submission(client.key, 1, 1001, &request);
+    ledger.admit(&key, &request).unwrap();
+    let assigned = ledger.assign(&key).unwrap();
+    ledger
+        .record_terminal(
+            &assigned,
+            Receipt::Committed(StableReceipt {
+                commit: DecimalU64::new(4),
+                operation_count: DecimalU64::new(1),
+                changed_key_count: DecimalU64::new(1),
+            }),
+        )
+        .unwrap();
+    ledger
+        .connection
+        .execute(
+            "UPDATE submissions SET receipt=json_set(receipt, '$.commit', '999') WHERE slot=?1",
+            [client.key.slot],
+        )
+        .unwrap();
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(&root.0, &engine()).err().unwrap().code,
+        "GATEWAY_FORMAT"
     );
 }
