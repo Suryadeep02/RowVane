@@ -11,6 +11,7 @@ use rowvane_core::{
     storage::{BackupLimits, ColdSource, StoreOptions, restore_backup},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     io::{Read, Write},
@@ -25,6 +26,12 @@ pub(crate) struct WorkspaceRestore {
     format_version: String,
     pub(super) backup: WorkspaceBackup,
     pub(super) reconciliation_required: bool,
+}
+
+impl WorkspaceRestore {
+    pub(super) fn has_bound_package(&self) -> bool {
+        self.format_version == "2"
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,14 +108,41 @@ pub(crate) fn workspace_restore_marker(
     let marker: WorkspaceRestore =
         serde_json::from_value(value).map_err(|_| invalid("paired restore marker is invalid"))?;
     if marker.kind != "rowvane_workspace_restore"
-        || marker.format_version != "1"
+        || !matches!(marker.format_version.as_str(), "1" | "2")
         || !marker.reconciliation_required
     {
         return Err(invalid("paired restore marker is invalid"));
     }
+    let binding = marker.has_bound_package().then(|| marker_digest(&bytes));
+    let binding = binding.as_deref().unwrap_or_default().as_bytes();
+    let engine = GatewayDirectory::open(&data)?;
+    verify_child_guard(&engine, ENGINE_PAIR_GUARD, binding)?;
+    verify_child_guard(gateway, GATEWAY_GUARD, binding)?;
     workspace.verify()?;
     gateway.verify()?;
     Ok(Some(marker))
+}
+
+fn marker_digest(encoded: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(encoded))
+}
+
+fn verify_child_guard(
+    directory: &GatewayDirectory,
+    name: &std::ffi::CStr,
+    binding: &[u8],
+) -> std::io::Result<()> {
+    let mut observed = Vec::new();
+    existing_file(directory, name, libc::O_RDONLY)?
+        .take(binding.len() as u64 + 1)
+        .read_to_end(&mut observed)?;
+    if binding != observed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "restore marker does not match its paired directories",
+        ));
+    }
+    directory.verify()
 }
 
 fn marker_exists(path: &Path) -> std::io::Result<bool> {
@@ -151,11 +185,12 @@ pub(super) fn restore_workspace_observed(
     let destination = create_child(&parent, &name)?;
     let report = WorkspaceRestore {
         kind: "rowvane_workspace_restore".into(),
-        format_version: "1".into(),
+        format_version: "2".into(),
         backup,
         reconciliation_required: true,
     };
     let encoded = canonical::encode(&serde_json::to_value(&report).map_err(|_| corrupt())?)?;
+    let binding = marker_digest(&encoded);
     create_guard(&parent, &destination, &encoded)?;
     observe(WorkspaceRestorePoint::GuardSynchronized);
 
@@ -177,7 +212,7 @@ pub(super) fn restore_workspace_observed(
     {
         return Err(corrupt());
     }
-    synchronize_child_guard(&engine_dir, ENGINE_PAIR_GUARD)?;
+    synchronize_child_guard(&engine_dir, ENGINE_PAIR_GUARD, binding.as_bytes())?;
     observe(WorkspaceRestorePoint::EngineRestored);
     let gateway = create_child(&destination, c"gateway")?;
     copy_restored_files(
@@ -186,7 +221,7 @@ pub(super) fn restore_workspace_observed(
         &report.backup.gateway.files,
         limits,
     )?;
-    synchronize_child_guard(&gateway, GATEWAY_GUARD)?;
+    synchronize_child_guard(&gateway, GATEWAY_GUARD, binding.as_bytes())?;
     observe(WorkspaceRestorePoint::GatewaySynchronized);
     engine_dir.verify().map_err(io)?;
     gateway.verify().map_err(io)?;
@@ -196,14 +231,19 @@ pub(super) fn restore_workspace_observed(
     Ok(report)
 }
 
-fn synchronize_child_guard(directory: &GatewayDirectory, name: &std::ffi::CStr) -> Result<()> {
-    let guard = open_at(
+fn synchronize_child_guard(
+    directory: &GatewayDirectory,
+    name: &std::ffi::CStr,
+    binding: &[u8],
+) -> Result<()> {
+    let mut guard = open_at(
         directory,
         name,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
     )
     .map_err(io)?;
     owner_file(&guard).map_err(io)?;
+    guard.write_all(binding).map_err(io)?;
     guard.sync_all().map_err(io)?;
     directory.folder.sync_all().map_err(io)
 }

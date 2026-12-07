@@ -1,5 +1,6 @@
 use super::{
     GatewayDirectory, WorkspaceRestore,
+    cold::{GatewayCapture, client_cuts},
     ledger::{
         Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger, Receipt,
         Submission,
@@ -130,23 +131,12 @@ impl Gateway {
             {
                 return Err(engine_mismatch());
             }
-            let ledger = Ledger::open_guarded(
+            let ledger = open_guarded_ledger(
                 directory,
                 store.instance_id(),
-                &captured.producer_id,
-                &captured.files,
+                captured,
+                &store.producer_status(&captured.producer_id)?,
             )?;
-            let position = ledger.producer_position()?;
-            let engine = store.producer_status(&captured.producer_id)?;
-            verify_engine_position(&ledger, &position, &engine)?;
-            if position.registration_commit != Some(captured.registration_commit.get())
-                || position.high_water != captured.ledger_high_water.get()
-                || engine.high_water_sequence != captured.engine_high_water.get()
-                || position.last_receipt != captured.ledger_receipt
-                || engine.latest_receipt != captured.engine_receipt
-            {
-                return Err(engine_mismatch());
-            }
             return Ok(Self {
                 ledger,
                 producer: captured.producer_id.clone(),
@@ -405,6 +395,27 @@ fn deliver_assigned(store: &mut EngineStore, assigned: &Assignment) -> Result<Re
             })
         }
     }
+}
+
+pub(super) fn open_guarded_ledger(
+    directory: &GatewayDirectory,
+    instance: &Id,
+    captured: &GatewayCapture,
+    engine: &ProducerStatus,
+) -> Result<Ledger> {
+    let ledger = Ledger::open_guarded(directory, instance, &captured.producer_id, &captured.files)?;
+    let position = ledger.producer_position()?;
+    verify_engine_position(&ledger, &position, engine)?;
+    if position.registration_commit != Some(captured.registration_commit.get())
+        || position.high_water != captured.ledger_high_water.get()
+        || engine.high_water_sequence != captured.engine_high_water.get()
+        || position.last_receipt != captured.ledger_receipt
+        || engine.latest_receipt != captured.engine_receipt
+        || client_cuts(&ledger)? != captured.clients
+    {
+        return Err(engine_mismatch());
+    }
+    Ok(ledger)
 }
 
 pub(super) fn verify_engine_position(

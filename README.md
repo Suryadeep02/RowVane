@@ -30,6 +30,8 @@ Stop RowVane before backing up the engine and gateway together. Run `rowvane-dae
 
 To restore, run `rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_WORKSPACE`. Start it with `--data-dir NEW_WORKSPACE/engine --gateway-dir NEW_WORKSPACE/gateway` and a separate runtime directory. The restored workspace opens for inspection with writes and delivery paused.
 
+With the restored workspace stopped, run `rowvane-daemon inspect-workspace-recovery --workspace-dir NEW_WORKSPACE` to see its last retained client submissions. Add `--comparison-package PATH` to include a newer backup of the same workspace.
+
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
 ## Tests

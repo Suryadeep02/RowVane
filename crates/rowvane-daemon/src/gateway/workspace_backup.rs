@@ -13,6 +13,7 @@ use rowvane_core::{
     storage::{BackupLimits, BackupReport, ColdSource, RestoreStatus, inspect_backup},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs,
@@ -44,14 +45,20 @@ pub(crate) struct WorkspaceBackup {
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EngineBackup {
-    instance_id: Id,
+    pub(super) instance_id: Id,
     pub(super) commit: DecimalU64,
     bytes: DecimalU64,
     files: DecimalU64,
     directories: DecimalU64,
-    logical_sha256: String,
-    derived_sha256: String,
-    index_sha256: String,
+    pub(super) logical_sha256: String,
+    pub(super) derived_sha256: String,
+    pub(super) index_sha256: String,
+}
+
+impl WorkspaceBackup {
+    pub(super) fn fingerprint(&self) -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(encode(self)?)))
+    }
 }
 
 impl From<BackupReport> for EngineBackup {
@@ -146,6 +153,15 @@ pub(crate) fn verify_workspace_backup(
     recovery: &Limits,
     limits: &BackupLimits,
 ) -> Result<WorkspaceBackup> {
+    verify_workspace_backup_protected(package, recovery, limits, &[])
+}
+
+pub(super) fn verify_workspace_backup_protected(
+    package: &Path,
+    recovery: &Limits,
+    limits: &BackupLimits,
+    protected: &[&Path],
+) -> Result<WorkspaceBackup> {
     let package = GatewayDirectory::open(package).map_err(io)?;
     owner_directory(&package)?;
     let manifest = read_completion(&package, c"COMPLETE", limits)?;
@@ -164,7 +180,7 @@ pub(crate) fn verify_workspace_backup(
     if members != 3 {
         return Err(corrupt());
     }
-    verify_components(&package, &manifest, recovery, limits, &[])?;
+    verify_components(&package, &manifest, recovery, limits, protected)?;
     package.verify().map_err(io)?;
     Ok(manifest)
 }

@@ -181,7 +181,20 @@ pub(super) fn inspect_capture(
     let position = ledger.producer_position()?;
     let registration = position.registration_commit.ok_or_else(engine_mismatch)?;
     verify_engine_position(&ledger, &position, &engine_status)?;
-    let clients = ledger
+    Ok(GatewayCapture {
+        producer_id: position.producer,
+        registration_commit: DecimalU64::new(registration),
+        ledger_high_water: DecimalU64::new(position.high_water),
+        engine_high_water: DecimalU64::new(engine_status.high_water_sequence),
+        ledger_receipt: position.last_receipt,
+        engine_receipt: engine_status.latest_receipt,
+        clients: client_cuts(&ledger)?,
+        files,
+    })
+}
+
+pub(super) fn client_cuts(ledger: &Ledger) -> Result<Vec<GatewayClientCut>> {
+    Ok(ledger
         .client_slots()?
         .into_iter()
         .map(|(entry, latest)| GatewayClientCut {
@@ -207,17 +220,7 @@ pub(super) fn inspect_capture(
                 .into()
             }),
         })
-        .collect();
-    Ok(GatewayCapture {
-        producer_id: position.producer,
-        registration_commit: DecimalU64::new(registration),
-        ledger_high_water: DecimalU64::new(position.high_water),
-        engine_high_water: DecimalU64::new(engine_status.high_water_sequence),
-        ledger_receipt: position.last_receipt,
-        engine_receipt: engine_status.latest_receipt,
-        clients,
-        files,
-    })
+        .collect())
 }
 
 pub(super) fn overlaps(left: &Path, right: &Path) -> Result<bool> {

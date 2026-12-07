@@ -207,7 +207,9 @@ impl Ledger {
         let lock = LedgerLock(lock);
         directory.verify().map_err(storage)?;
         match existing_file(directory, GATEWAY_GUARD, libc::O_RDONLY) {
-            Ok(guard) if protected.is_some() && guard.metadata().map_err(storage)?.len() == 0 => {}
+            Ok(guard)
+                if protected.is_some()
+                    && matches!(guard.metadata().map_err(storage)?.len(), 0 | 64) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound && protected.is_none() => {}
             _ => {
                 return Err(Error::new(

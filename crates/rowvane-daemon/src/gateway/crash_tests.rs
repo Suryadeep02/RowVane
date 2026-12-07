@@ -897,6 +897,161 @@ fn paired_restore_keeps_both_receipt_positions_after_restart() {
     }
 }
 
+#[test]
+fn reconciliation_report_is_stable_and_binds_only_verified_cuts() {
+    use super::super::{backup_workspace, inspect_reconciliation, restore_workspace};
+    use rowvane_core::{canonical, limits::Limits, storage::BackupLimits};
+    use sha2::{Digest, Sha256};
+    let root = Root::new();
+    let data = root.0.join("data");
+    let gateway_path = root.0.join("gateway");
+    let first = root.0.join("first-package");
+    let second = root.0.join("second-package");
+    let restored = root.0.join("restored");
+    let options = StoreOptions::default();
+    let limits = BackupLimits::default();
+    let capture = |path| {
+        backup_workspace(&data, &gateway_path, path, &Limits::default(), &limits).unwrap();
+    };
+    let (first_key, first_request) = request(1, 1122334455);
+    let (second_key, second_request) = request(2, 5544332211);
+    {
+        let mut store = EngineStore::open(&data, options.clone()).unwrap();
+        let mut gateway = Gateway::open(&gateway_path, &mut store).unwrap();
+        gateway.ledger.admit(&first_key, &first_request).unwrap();
+    }
+    capture(&first);
+    {
+        let mut store = EngineStore::open(&data, options.clone()).unwrap();
+        let mut gateway = Gateway::open(&gateway_path, &mut store).unwrap();
+        assert!(gateway.drive_one(&mut store));
+        gateway.ledger.acknowledge(&first_key).unwrap();
+        gateway.ledger.admit(&second_key, &second_request).unwrap();
+        assert!(gateway.drive_one(&mut store));
+    }
+    capture(&second);
+    restore_workspace(&first, &restored, &options, &limits).unwrap();
+
+    let report = || {
+        serde_json::to_value(
+            inspect_reconciliation(&restored, Some(&second), &options, &limits).unwrap(),
+        )
+        .unwrap()
+    };
+    let observation = report();
+    assert_eq!(report(), observation);
+    assert_eq!(observation["restored"]["engine_commit"], "3");
+    assert_eq!(observation["comparison"]["engine_commit"], "5");
+    assert_eq!(
+        observation["restored"]["clients"][0]["disposition"],
+        "accepted"
+    );
+    assert_eq!(
+        observation["comparison"]["clients"][0]["disposition"],
+        "committed"
+    );
+    assert_eq!(
+        observation["restored"]["clients"][0]["submission_id"],
+        json!(first_key.id)
+    );
+    assert_eq!(
+        observation["comparison"]["clients"][0]["submission_id"],
+        json!(second_key.id)
+    );
+    assert_eq!(
+        observation["submission_evidence"][0]["comparison_disposition"],
+        "unknown"
+    );
+    assert_eq!(
+        observation["submission_evidence"][1]["restored_disposition"],
+        "unknown"
+    );
+    assert!(!observation.to_string().contains("1122334455"));
+    assert!(!observation.to_string().contains("5544332211"));
+    let mut unsigned = observation;
+    let digest = unsigned
+        .as_object_mut()
+        .unwrap()
+        .remove("report_sha256")
+        .unwrap();
+    assert_eq!(
+        digest,
+        json!(format!(
+            "{:x}",
+            Sha256::digest(canonical::encode(&unsigned).unwrap())
+        ))
+    );
+    assert!(
+        serde_json::to_value(inspect_reconciliation(&restored, None, &options, &limits).unwrap())
+            .unwrap()["comparison"]
+            .is_null()
+    );
+
+    let later = root.0.join("later-restored");
+    restore_workspace(&second, &later, &options, &limits).unwrap();
+    let result = inspect_reconciliation(&later, Some(&first), &options, &limits);
+    assert_eq!(
+        result.err().unwrap().code,
+        "RECONCILIATION_HISTORY_MISMATCH"
+    );
+    let open = EngineStore::open(restored.join("engine"), options.clone()).unwrap();
+    assert_eq!(open.lifecycle(), StoreLifecycle::ReconciliationRequired);
+    assert!(inspect_reconciliation(&restored, None, &options, &limits).is_err());
+    drop(open);
+    fs::remove_file(second.join("COMPLETE")).unwrap();
+    assert!(inspect_reconciliation(&restored, Some(&second), &options, &limits).is_err());
+}
+
+#[test]
+fn reconciliation_report_refuses_a_changed_paired_marker_and_a_gateway_regression() {
+    use super::super::{backup_workspace, inspect_reconciliation, restore_workspace};
+    use rowvane_core::{canonical, limits::Limits, storage::BackupLimits};
+    let root = Root::new();
+    let executable = std::env::current_exe().unwrap();
+    let mut process = Supervisor::launch_controlled(
+        &executable,
+        &root.0,
+        "gateway::runtime::crash_tests::owned_gateway_child",
+        "engine_published",
+        CUT + 1,
+        &root.0.join("child.stderr"),
+    );
+    assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+    let source_engine = root.0.join("data");
+    let source_gateway = root.0.join("gateway");
+    let older = root.0.join("assigned-package");
+    let later = root.0.join("committed-package");
+    let workspace = root.0.join("restored");
+    let options = StoreOptions::default();
+    let limits = BackupLimits::default();
+    let capture = |package| {
+        backup_workspace(
+            &source_engine,
+            &source_gateway,
+            package,
+            &Limits::default(),
+            &limits,
+        )
+        .unwrap()
+    };
+    assert_eq!(capture(&older).gateway.ledger_high_water.get(), 0);
+    {
+        let mut store = EngineStore::open(&source_engine, options.clone()).unwrap();
+        let mut gateway = Gateway::open(&source_gateway, &mut store).unwrap();
+        assert!(gateway.drive_one(&mut store));
+        assert_eq!(store.published_commit(), CUT + 1);
+    }
+    assert_eq!(capture(&later).gateway.ledger_high_water.get(), 1);
+    restore_workspace(&later, &workspace, &options, &limits).unwrap();
+    assert!(inspect_reconciliation(&workspace, Some(&older), &options, &limits).is_err());
+    let marker = workspace.join("WORKSPACE_RESTORE");
+    let exact = fs::read(&marker).unwrap();
+    let mut tampered: Value = serde_json::from_slice(&exact).unwrap();
+    tampered["backup"]["engine"]["files"] = json!("9999");
+    fs::write(marker, canonical::encode(&tampered).unwrap()).unwrap();
+    assert!(inspect_reconciliation(&workspace, None, &options, &limits).is_err());
+}
+
 fn paired_restore_phases() -> [(
     super::super::workspace_restore::WorkspaceRestorePoint,
     &'static str,
