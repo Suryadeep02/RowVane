@@ -286,7 +286,8 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
     </section>
     <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready}
       otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
-      lifecycle={status.capabilities.includes("view_lifecycle")} selected={selected} onLifecyclePending={setViewPending}
+      lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
+      selected={selected} onLifecyclePending={setViewPending}
       authorizeRegistration={() => {
         if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
         return writer.authorizeCatalogWrite();

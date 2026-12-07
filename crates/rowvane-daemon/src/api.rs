@@ -1,5 +1,6 @@
 use crate::events::{Cursor, Events};
 use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
+use crate::relationships::Relationship;
 use crate::snapshot_export::MAX_EXPORT_BYTES;
 use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
 use hyper::{Method, StatusCode, body::Bytes};
@@ -40,6 +41,7 @@ pub(crate) enum Route {
     Ready,
     Catalog,
     Validate,
+    RelationshipCompleteness,
     CreateTable,
     RegisterView,
     BuildView,
@@ -89,6 +91,7 @@ impl Route {
             (&Method::GET, "/api/v1/ready") => Self::Ready,
             (&Method::GET, "/api/v1/catalog") => Self::Catalog,
             (&Method::POST, "/api/v1/queries/validate") => Self::Validate,
+            (&Method::POST, "/api/v1/relationships/check") => Self::RelationshipCompleteness,
             (&Method::POST, "/api/v1/catalog/tables") => Self::CreateTable,
             (&Method::POST, "/api/v1/catalog/views") => Self::RegisterView,
             (&Method::POST, "/api/v1/catalog/view-builds") => Self::BuildView,
@@ -203,6 +206,7 @@ impl Route {
             self,
             Self::Catalog
                 | Self::Validate
+                | Self::RelationshipCompleteness
                 | Self::Plan(_)
                 | Self::Snapshot(_)
                 | Self::OpenSnapshot(_)
@@ -1040,6 +1044,7 @@ impl PublishedRead {
                     "producer_slots",
                     "ordered_sources",
                     "left_join",
+                    "relationship_completeness",
                 ];
                 if self.gateway.is_some() {
                     capabilities.push("delivery_gateway");
@@ -1126,6 +1131,11 @@ impl PublishedRead {
                             .collect(),
                     },
                 )
+            }
+            Route::RelationshipCompleteness => {
+                let request: Relationship = decode(body)?;
+                let result = request.check(&self.state, &self.options.limits)?;
+                self.reply(run, id, result)
             }
             Route::Validate => {
                 let input: SqlInput = decode(body)?;
@@ -1377,6 +1387,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "EXPORT_LIMIT" => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "snapshot export exceeds the output byte limit",
+            false,
+        ),
+        "COMPLETENESS_LIMIT" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "relationship exceeds the bounded scan",
             false,
         ),
         "GATEWAY_BODY_LIMIT" => (

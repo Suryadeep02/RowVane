@@ -11,6 +11,7 @@ import type { TraceCursor } from "./trace-stream.ts";
 import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
+import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport } from "./snapshot-export.ts";
 import "./style.css";
 
@@ -249,6 +250,7 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
   const evidenceLatest = observed?.instance_id === cut.instance_id && observed.run_id === cut.run_id &&
     BigInt(observed.published_commit) > BigInt(cut.published_commit) ? observed : cut;
   const views = catalogViews(catalog);
+  const tables = catalog?.operations.filter((operation) => operation.operation === "create_table") ?? [];
   const selected = views.find((entry) => entry.view_id === inspection.selected);
   const lifecycle = inspection.status.lifecycle.replaceAll("_", " ");
   const connectionLabel = refreshError ? "Stale" : busy ? "Refreshing" : "Connected";
@@ -349,6 +351,9 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
                 viewId={selected.view_id} cut={cut} snapshot={snapshot} wholeLimit={inspection.wholeLimit}
                 paging={inspection.status.capabilities.includes("snapshot_paging")}
                 exporting={inspection.status.capabilities.includes("snapshot_export")} />}
+              {tables.length > 1 && writerStatus.capabilities.includes("relationship_completeness") &&
+                <RelationshipPanel key={status.run_id} client={client} cut={evidenceLatest} tables={tables}
+                  traceUncertain={traceUncertain} />}
             </>
           )}
 

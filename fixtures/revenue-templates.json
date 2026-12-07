@@ -1,0 +1,12 @@
+[
+  {
+    "label": "Revenue by current customer segment",
+    "name": "revenue_by_current_segment",
+    "sql": "SELECT c.segment AS segment, SUM(o.amount_minor) AS total_minor, COUNT(*) AS order_count FROM orders o LEFT JOIN customers c ON o.customer_id = c.id GROUP BY c.segment"
+  },
+  {
+    "label": "Revenue by segment at purchase",
+    "name": "revenue_by_segment_at_purchase",
+    "sql": "SELECT segment_at_purchase AS segment, SUM(amount_minor) AS total_minor, COUNT(*) AS order_count FROM orders GROUP BY segment_at_purchase"
+  }
+]

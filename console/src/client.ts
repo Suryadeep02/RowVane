@@ -37,6 +37,15 @@ export type Cell = { type: DataType; value: boolean | string | null };
 export type InputColumn = { column_id: string; name: string; type: Exclude<DataType, "int128">; nullable: boolean };
 export type TableDefinition = { name: string; primary_key_column_id: string; columns: InputColumn[] };
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition };
+export type RelationshipColumn = { table_id: string; column_id: string };
+export type Relationship = { fact: RelationshipColumn; dimension: RelationshipColumn };
+export type RelationshipCompleteness = Cut & {
+  total_facts: string;
+  matched_facts: string;
+  unmatched_facts: string;
+  key_type: InputColumn["type"];
+  missing_keys: Cell[];
+};
 export type ViewRegistration = { view_id: string; name: string; sql: string };
 type ViewOperation = { operation_id: string; view_id: string; sql: string; expected_commit: string | null };
 export type ViewBuild = ViewOperation & { name: string };
@@ -285,6 +294,10 @@ function cellMatches(value: unknown, kind: DataType, nullable: boolean): boolean
   }
 }
 
+export function validText(value: string): boolean {
+  return value.length <= 16_384 && !/\p{Surrogate}/u.test(value) && new TextEncoder().encode(value).length <= 16_384;
+}
+
 function checkedReceipt(value: unknown, published: unknown): Receipt {
   const receipt = object(value);
   if (
@@ -489,6 +502,28 @@ export class LocalClient {
       }
     }
     return value as unknown as Catalog;
+  }
+
+  async relationshipCompleteness(relationship: Relationship, expected: Cut, signal?: AbortSignal): Promise<RelationshipCompleteness> {
+    const { fact, dimension } = relationship;
+    if (fact.table_id === dimension.table_id ||
+        ![fact.table_id, fact.column_id, dimension.table_id, dimension.column_id].every(id)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const value = cut(await this.#request("/relationships/check", signal, JSON.stringify(relationship)), expected);
+    const { total_facts, matched_facts, unmatched_facts, key_type, missing_keys } = value;
+    if (!integer(total_facts, 0n, 100_000n) || !integer(matched_facts, 0n, BigInt(total_facts)) ||
+        !integer(unmatched_facts, 0n, BigInt(total_facts)) ||
+        BigInt(matched_facts) + BigInt(unmatched_facts) !== BigInt(total_facts) ||
+        typeof key_type !== "string" || !INPUT_TYPES.includes(key_type) ||
+        !Array.isArray(missing_keys) || missing_keys.length > 8 || BigInt(missing_keys.length) > BigInt(unmatched_facts) ||
+        (missing_keys.length === 0) !== (unmatched_facts === "0") ||
+        missing_keys.some((cell) => !cellMatches(cell, key_type as InputColumn["type"], true)) ||
+        (key_type === "text" && missing_keys.some((cell) => cell.value !== null && !validText(cell.value))) ||
+        new Set(missing_keys.map((cell: Cell) => cell.value)).size !== missing_keys.length) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return value as unknown as RelationshipCompleteness;
   }
 
   async gatewayClients(expected: Cut, signal?: AbortSignal): Promise<GatewayClientStatus[]> {

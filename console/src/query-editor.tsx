@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
 import type { BuildPreview, CatalogView, Cut, LocalClient, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
 import { revenueSample } from "./sample.ts";
+import revenueTemplates from "../../fixtures/revenue-templates.json" with { type: "json" };
 
 function sqlProblem(error: unknown, sql: string) {
   if (!(error instanceof ApiFailure)) return "The SQL request is unavailable.";
@@ -31,7 +32,7 @@ function sqlProblem(error: unknown, sql: string) {
   return message;
 }
 
-export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, selected, onLifecyclePending }: {
+export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, selected, onLifecyclePending }: {
   client: LocalClient;
   cut: Cut;
   canWrite: boolean;
@@ -42,6 +43,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   onRegistered: (viewId: string) => void;
   authorizeRegistration: () => Promise<Cut>;
   lifecycle: boolean;
+  leftJoin: boolean;
   selected?: CatalogView;
   onLifecyclePending: (pending: boolean) => void;
 }) {
@@ -85,6 +87,15 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     setSql(revenueSample.view.sql);
     setName(revenueSample.view.name);
     setSampleId(revenueSample.view.view_id);
+    setValidated(undefined);
+    setProblem("");
+    setNotice("");
+  }
+
+  function loadTemplate(template: (typeof revenueTemplates)[number]) {
+    setSql(template.sql);
+    setName(template.name);
+    setSampleId("");
     setValidated(undefined);
     setProblem("");
     setNotice("");
@@ -221,6 +232,17 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
       {sample && <button type="button" disabled={pending !== null || operation !== null || validating || registering} onClick={loadSample}>
         Use revenue query
       </button>}
+      {leftJoin && <details>
+        <summary>Revenue templates</summary>
+        <p>The current report uses each customer’s latest segment. The purchase report uses the segment captured in <code>orders.segment_at_purchase</code>.</p>
+        <div className="editor-actions">
+          {revenueTemplates.map((template) => (
+            <button type="button" key={template.name}
+              disabled={pending !== null || operation !== null || validating || registering}
+              onClick={() => loadTemplate(template)}>{template.label}</button>
+          ))}
+        </div>
+      </details>}
       <label htmlFor="query-name">View name</label>
       <input id="query-name" value={name} disabled={pending !== null || operation !== null || registering}
         onChange={(event) => { setName(event.target.value); setSampleId(""); }} />
@@ -229,7 +251,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
         onChange={(event) => { setSql(event.target.value); setSampleId(""); setProblem(""); }} />
       <details>
         <summary>Supported SELECT syntax</summary>
-        <p>Start with a projection, optional WHERE, INNER JOIN on matching columns and GROUP BY with SUM or COUNT. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
+        <p>Start with a projection, optional WHERE, {leftJoin ? "INNER or LEFT JOIN" : "INNER JOIN"} on matching columns and GROUP BY with SUM or COUNT. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
       </details>
       <div className="editor-actions">
         <button type="button" onClick={() => void validate()} disabled={pending !== null || operation !== null || validating || registering || !sql.trim()}>

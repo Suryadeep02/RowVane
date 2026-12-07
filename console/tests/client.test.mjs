@@ -19,6 +19,36 @@ const snapshot = {
 
 const reply = (value, options) => Response.json(value, options);
 
+test("relationship checks require one cut, consistent counts, and distinct typed missing keys", async () => {
+  const relationship = {
+    fact: { table_id: instance, column_id: run },
+    dimension: { table_id: view, column_id: run },
+  };
+  const completeness = {
+    ...cut, total_facts: "4", matched_facts: "1", unmatched_facts: "3", key_type: "int64",
+    missing_keys: [{ type: "int64", value: null }, { type: "int64", value: "9007199254740999" }],
+  };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/relationships/check");
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.deepEqual(JSON.parse(init.body), relationship);
+    return reply(completeness);
+  });
+  assert.deepEqual(await client.relationshipCompleteness(relationship, cut), completeness);
+  for (const bad of [
+    { ...completeness, published_commit: "24" },
+    { ...completeness, matched_facts: "2" },
+    { ...completeness, missing_keys: [{ type: "text", value: null }] },
+    { ...completeness, key_type: "text", missing_keys: [{ type: "text", value: "é".repeat(8193) }] },
+    { ...completeness, missing_keys: Array(2).fill(completeness.missing_keys[0]) },
+    { ...completeness, missing_keys: Array(9).fill(completeness.missing_keys[0]) },
+  ]) {
+    await assert.rejects(new LocalClient(token, async () => reply(bad))
+      .relationshipCompleteness(relationship, cut), { code: "PROTOCOL_ERROR" });
+  }
+});
+
 test("local connection uses a relative API route with redirect and credential controls", async () => {
   const client = new LocalClient(token, async (path, init) => {
     assert.equal(path, "/api/v1/status");

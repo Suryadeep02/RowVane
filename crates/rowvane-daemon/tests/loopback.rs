@@ -82,6 +82,140 @@ async fn wait_open(address: SocketAddr, auth: &str) {
 }
 
 #[tokio::test]
+async fn relationship_completeness_reads_one_authenticated_cut_and_counts_each_fact_once() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(roots.0.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    wait_open(address, &auth).await;
+    let post = |route: &str, body: Value| {
+        let body = body.to_string();
+        format!(
+            "POST /api/v1/{route} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let uuid = |value| format!("d21544b9-32e1-4422-aa01-{value:012x}");
+    let fact = uuid(1);
+    let dimension = uuid(2);
+    let fact_key = uuid(3);
+    let dimension_key = uuid(4);
+    let label = uuid(5);
+    for (table_id, name, option) in [
+        (&fact, "facts", &fact_key),
+        (&dimension, "dimensions", &dimension_key),
+    ] {
+        let primary = if name == "facts" { uuid(6) } else { uuid(7) };
+        let mut columns = vec![
+            json!({"column_id":primary,"name":"id","type":"int64","nullable":false}),
+            json!({"column_id":option,"name":"lookup","type":"int64","nullable":true}),
+        ];
+        if name == "dimensions" {
+            columns.push(json!({"column_id":label,"name":"label","type":"text","nullable":false}));
+        }
+        let (status, reply) = exchange(address, &post("catalog/tables", json!({
+            "table_id":table_id, "definition":{"name":name,"primary_key_column_id":primary,"columns":columns}
+        }))).await;
+        assert_eq!(status, 200, "{reply}");
+    }
+    let producer = uuid(8);
+    assert_eq!(
+        exchange(
+            address,
+            &post(
+                "producers",
+                json!({
+                    "producer_id":producer, "definition":{"label":"Owned completeness fixture"},
+                })
+            )
+        )
+        .await
+        .0,
+        200
+    );
+    fn int(value: Option<&str>) -> Value {
+        json!({"type":"int64","value":value})
+    }
+    let row = |table: &str, id, key: Option<&str>| {
+        let mut values = vec![int(Some(id)), int(key)];
+        if table == dimension {
+            values.push(json!({"type":"text","value":"label"}));
+        }
+        json!({"op":"insert","table_id":table,"row":values})
+    };
+    let initial = json!({
+        "producer_id":producer,"sequence":"1","expected_commit":"3",
+        "mutations":[
+            row(&fact, "1", Some("7")), row(&fact, "2", Some("7")), row(&fact, "3", None),
+            row(&fact, "4", Some("9")), row(&dimension, "1", Some("7")), row(&dimension, "2", Some("7")),
+            row(&dimension, "3", None),
+        ]
+    });
+    assert_eq!(
+        exchange(address, &post("transactions", initial)).await.0,
+        200
+    );
+    let check = json!({
+        "fact":{"table_id":fact,"column_id":fact_key},
+        "dimension":{"table_id":dimension,"column_id":dimension_key}
+    });
+    let request = post("relationships/check", check.clone());
+    assert_eq!(exchange(address, &request.replace(&auth, "")).await.0, 401);
+    let (status, reply) = exchange(address, &request).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["published_commit"], "4");
+    assert_eq!(reply["total_facts"], "4");
+    assert_eq!(reply["matched_facts"], "2");
+    assert_eq!(reply["unmatched_facts"], "2");
+    assert_eq!(reply["key_type"], "int64");
+    assert_eq!(reply["missing_keys"], json!([int(None), int(Some("9"))]));
+    let mut bad = check.clone();
+    bad["dimension"]["column_id"] = json!(label);
+    let (status, reply) = exchange(address, &post("relationships/check", bad)).await;
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(reply["error"]["code"], "TYPE_MISMATCH");
+    assert_eq!(
+        exchange(
+            address,
+            &post(
+                "transactions",
+                json!({
+                    "producer_id":producer,"sequence":"2","expected_commit":"4",
+                    "mutations":[row(&dimension, "4", Some("9"))]
+                })
+            )
+        )
+        .await
+        .0,
+        200
+    );
+    let (status, reply) = exchange(address, &request).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["published_commit"], "5");
+    assert_eq!(reply["matched_facts"], "3");
+    assert_eq!(reply["missing_keys"], json!([int(None)]));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn source_endpoints_authenticate_and_recover_lost_replies() {
     use rowvane_core::{DataType, Identifier, Value as Scalar, durable::StoredColumn};
     use serde_json::json;

@@ -105,6 +105,9 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .editor-actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
 .editable-grid { display: grid; gap: .85rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
 .editable-grid > label, .typed-field { display: grid; gap: .35rem; align-content: start; }
+.relationship-picker fieldset { min-inline-size: 0; margin: 0; display: grid; gap: .35rem; }
+.relationship-panel { grid-template-columns: minmax(0, 1fr); }
+.relationship-panel li code { display: block; max-block-size: 8rem; overflow: auto; overflow-wrap: anywhere; }
 .cell-type { color: var(--muted); font-size: .86em; }
 .checkbox { display: flex; align-items: start; gap: .5rem; }
 .checkbox input { accent-color: var(--accent); }

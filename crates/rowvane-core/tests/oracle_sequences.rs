@@ -70,9 +70,9 @@ impl Model {
     }
 }
 
-struct Check {
+struct Check<'a> {
     id: &'static str,
-    sql: &'static str,
+    sql: &'a str,
     types: &'static [&'static str],
     nullable: &'static [bool],
 }
@@ -88,7 +88,7 @@ fn type_name(ty: DataType) -> &'static str {
 fn verify(
     db: &Database,
     model: &Model,
-    checks: &[Check],
+    checks: &[Check<'_>],
     client: &mut OracleClient,
     context: &str,
     history: &[Vec<Mutation>],
@@ -271,6 +271,80 @@ fn left_join_first_last_and_simultaneous_matches_agree_with_duckdb() {
             &history[..=index],
         );
     }
+}
+
+#[test]
+fn revenue_templates_preserve_or_restate_attribution_as_declared() {
+    let mut db = Database::new(Limits::default());
+    db.create_table(
+        ORDERS,
+        id("orders"),
+        schema(&[
+            ("id", DataType::Int64, false),
+            ("customer_id", DataType::Int64, false),
+            ("amount_minor", DataType::Int64, true),
+            ("segment_at_purchase", DataType::Text, false),
+        ]),
+    )
+    .unwrap();
+    customers(&mut db);
+    let templates: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../../fixtures/revenue-templates.json")).unwrap();
+    assert_eq!(templates.len(), 2);
+    let checks = [
+        Check {
+            id: VIEW,
+            sql: templates[0]["sql"].as_str().unwrap(),
+            types: &["text", "int128", "int128"],
+            nullable: &[true, true, false],
+        },
+        Check {
+            id: VIEW2,
+            sql: templates[1]["sql"].as_str().unwrap(),
+            types: &["text", "int128", "int128"],
+            nullable: &[false, true, false],
+        },
+    ];
+    for (query, template) in checks.iter().zip(&templates) {
+        db.register_view(query.id, id(template["name"].as_str().unwrap()), query.sql)
+            .unwrap();
+    }
+    let history = [
+        vec![
+            insert(CUSTOMERS, vec![i(7), t("Retail")]),
+            insert(ORDERS, vec![i(1), i(7), i(1200), t("Retail")]),
+        ],
+        vec![upsert(CUSTOMERS, vec![i(7), t("Business")])],
+    ];
+    let mut model = Model::empty(&db);
+    let mut oracle = OracleClient::new().unwrap();
+    for (index, operations) in history.iter().enumerate() {
+        db.apply_batch(&batch(operations.clone())).unwrap();
+        model.apply(operations);
+        verify(
+            &db,
+            &model,
+            &checks,
+            &mut oracle,
+            &format!("revenue-templates-{index}"),
+            &history[..=index],
+        );
+    }
+    let result = |segment| {
+        BTreeMap::from([(
+            vec![
+                t(segment),
+                Value::Int128(Some(1200)),
+                Value::Int128(Some(1)),
+            ],
+            1,
+        )])
+    };
+    assert_eq!(
+        db.snapshot(VIEW).unwrap().result.rows(),
+        &result("Business")
+    );
+    assert_eq!(db.snapshot(VIEW2).unwrap().result.rows(), &result("Retail"));
 }
 
 #[test]

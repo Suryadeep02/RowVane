@@ -22,6 +22,10 @@ Open the address printed by the daemon. Use the capability in `.tools/demo/runti
 
 Open a paged snapshot in Workspace to inspect a larger result or export all rows at that commit.
 
+Use **Relationship completeness** in Workspace to count facts with a matching dimension and sample missing keys. The check reports its commit and scans up to 100,000 combined input rows within the configured work limit.
+
+The query editor has revenue templates for the current customer segment and the segment captured at purchase. For the purchase report, define a TEXT `segment_at_purchase` column on `orders` and include the captured value in every order upsert. A deliberate correction to that order can change its captured segment.
+
 For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
 
 Use **Manage client slots** in Workspace to retire a client after acknowledging its last result. You can then activate the slot’s next generation.
