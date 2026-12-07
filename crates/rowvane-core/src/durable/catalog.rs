@@ -300,6 +300,6 @@ fn bound_definition(
                 nullable: column.nullable,
             })
             .collect(),
-        plan_semantic_version: "1".into(),
+        plan_semantic_version: plan.semantic_version().into(),
     })
 }

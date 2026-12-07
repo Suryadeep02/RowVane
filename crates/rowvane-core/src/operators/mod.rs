@@ -1,7 +1,7 @@
 mod aggregate;
 mod join;
 pub use join::{Arrangement, join_delta};
-pub(crate) use join::{JoinProbe, join_delta_observed};
+pub(crate) use join::{JoinProbe, join_delta_observed, joined_row, left_join_delta, null_row};
 mod predicate;
 pub use aggregate::AggregateState;
 mod projection;
@@ -26,10 +26,22 @@ fn validate_input(row: &Row, plan: &crate::sql::Plan, budget: &mut WorkBudget) -
         ));
     }
     let mut offset = 0;
-    for input in &plan.inputs {
+    for (side, input) in plan.inputs.iter().enumerate() {
         let end = offset + input.schema.columns().len();
         budget.charge((end - offset) as u64)?;
-        input.schema.validate(&row[offset..end])?;
+        let values = &row[offset..end];
+        let null_extended = side == 1
+            && plan
+                .join
+                .as_ref()
+                .is_some_and(|join| join.kind == crate::sql::JoinKind::Left)
+            && values
+                .iter()
+                .zip(input.schema.columns())
+                .all(|(value, column)| value.is_null() && value.data_type() == column.data_type);
+        if !null_extended {
+            input.schema.validate(values)?;
+        }
         offset = end;
     }
     Ok(())
@@ -95,6 +107,9 @@ impl WorkBudget {
         weight: i128,
     ) -> Result<()> {
         self.charge(1)?;
+        self.emit_charged(delta, row, weight)
+    }
+    fn emit_charged(&self, delta: &mut Delta, row: Row, weight: i128) -> Result<()> {
         if weight != 0 && !delta.contains(&row) && delta.len() >= self.limits.max_delta_rows {
             return Err(Error::new(
                 "DELTA_LIMIT",

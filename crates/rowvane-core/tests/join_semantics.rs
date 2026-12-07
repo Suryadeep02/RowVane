@@ -3,7 +3,7 @@ use rowvane_core::{
     bag::Delta,
     limits::Limits,
     operators::{Arrangement, WorkBudget, join_delta},
-    sql::Join,
+    sql::{Join, JoinKind},
 };
 fn i(v: i64) -> Value {
     Value::Int64(Some(v))
@@ -34,7 +34,11 @@ fn empty() -> (Arrangement, Arrangement) {
     )
 }
 fn join() -> Join {
-    Join { left: 1, right: 3 }
+    Join {
+        left: 1,
+        right: 3,
+        kind: JoinKind::Inner,
+    }
 }
 fn entries(delta: &Delta) -> Vec<(Row, i128)> {
     delta.iter().map(|(r, w)| (r.clone(), *w)).collect()

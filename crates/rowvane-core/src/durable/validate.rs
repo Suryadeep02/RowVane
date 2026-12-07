@@ -165,7 +165,7 @@ impl TableDefinition {
 impl ViewDefinition {
     fn validate(&self) -> Result<()> {
         name(&self.name)?;
-        if self.plan_semantic_version != "1" {
+        if !matches!(self.plan_semantic_version.as_str(), "1" | "2") {
             return Err(Error::new(
                 "UNSUPPORTED_SEMANTICS",
                 "unsupported stored plan semantic version",

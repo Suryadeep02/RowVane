@@ -2,7 +2,8 @@ use super::recorded_trace::TraceBuilder;
 use super::*;
 use crate::{
     bag::Delta,
-    operators::{JoinProbe, WorkBudget, filter, join_delta, join_delta_observed, project},
+    operators::{JoinProbe, WorkBudget, filter, join_delta_observed, left_join_delta, project},
+    sql::JoinKind,
 };
 
 impl View {
@@ -27,14 +28,25 @@ impl View {
                 .indexes
                 .as_ref()
                 .ok_or_else(|| Error::new("INVALID_PLAN", "join arrangements missing"))?;
-            let joined = if let Some(trace) = trace.as_deref_mut() {
-                let mut observed = |probe: JoinProbe<'_>| trace.probe(view_id, probe);
-                let joined =
-                    join_delta_observed(left, right, dl, dr, join, budget, Some(&mut observed))?;
-                trace.delta(view_id, "join", &joined);
-                joined
+            let capturing = trace.is_some();
+            let mut observe = |probe: JoinProbe<'_>| {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.probe(view_id, probe);
+                }
+            };
+            let mut observed = capturing.then_some(&mut observe as &mut dyn FnMut(JoinProbe<'_>));
+            let joined = if join.kind == JoinKind::Inner {
+                Some(join_delta_observed(
+                    left,
+                    right,
+                    dl,
+                    dr,
+                    join,
+                    budget,
+                    observed.take(),
+                )?)
             } else {
-                join_delta(left, right, dl, dr, join, budget)?
+                None
             };
             let left_new = if dl.is_empty() {
                 None
@@ -46,6 +58,24 @@ impl View {
             } else {
                 Some(right.apply(dr, budget)?)
             };
+            let joined = if let Some(inner) = joined {
+                inner
+            } else {
+                left_join_delta(
+                    (left, right),
+                    (
+                        left_new.as_ref().unwrap_or(left),
+                        right_new.as_ref().unwrap_or(right),
+                    ),
+                    (dl, dr),
+                    self.plan.inputs[1].schema.columns(),
+                    budget,
+                    observed,
+                )?
+            };
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.delta(view_id, "join", &joined);
+            }
             let indexes = self
                 .indexes
                 .as_mut()

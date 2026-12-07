@@ -256,6 +256,151 @@ fn cold_restore_preserves_generation_fences_and_the_predecessor_refuses_new_hist
     assert_eq!(slot.receipt.producer_id, producer);
     assert!(!slot.receipt.active);
 }
+
+#[test]
+fn left_join_view_semantics_survive_replay_and_checkpoint_and_fence_the_previous_reader() {
+    use rowvane_core::{
+        Identifier, Value,
+        database::Mutation,
+        durable::{
+            BuildViewRequest, DurableState, ReplaceViewRequest, Request, Transition,
+            ViewLifecycleRequest,
+        },
+    };
+    let temp = Temp::new();
+    let root = temp.0.join("engine");
+    let options = StoreOptions::default();
+    let mut store = EngineStore::initialize(&root, id(INSTANCE), options.clone()).unwrap();
+    populate(&mut store);
+    drop(store);
+    let predecessor = std::env::var_os("ROWVANE_JOIN_PREDECESSOR");
+    let check_predecessor = |expect_success: bool| {
+        if let Some(binary) = &predecessor {
+            let before = tree(&root);
+            let output = std::process::Command::new(binary)
+                .args(["status", "--data-dir"])
+                .arg(&root)
+                .output()
+                .unwrap();
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.success(), expect_success, "{error}");
+            if !expect_success {
+                assert!(error.contains("UNSUPPORTED_SEMANTICS"), "{error}");
+            }
+            assert_eq!(tree(&root), before);
+        }
+    };
+    check_predecessor(true);
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    success(store.submit(
+        &id(PRODUCER),
+        2,
+        Request {
+            expected_commit: Some(DecimalU64::new(OLD_COMMIT)),
+            operations: vec![Mutation::Delete {
+                table_id: LABELS.into(),
+                key: Value::Int64(Some(2)),
+            }],
+        },
+    ));
+    let sql = "SELECT f.id, l.id AS label_id FROM facts f LEFT JOIN labels l ON f.id=l.id";
+    let build = ViewLifecycleRequest::Build(BuildViewRequest {
+        operation_id: id("47800000-0000-4000-8000-000000000002"),
+        view_id: id(LIFECYCLE_VIEW),
+        name: Identifier::new("left_facts", false).unwrap(),
+        sql: sql.into(),
+        expected_commit: Some(DecimalU64::new(store.published_commit())),
+    });
+    success(store.apply_view_lifecycle(build));
+    let replace = ViewLifecycleRequest::Replace(ReplaceViewRequest {
+        operation_id: id("47800000-0000-4000-8000-000000000003"),
+        view_id: id(VIEW),
+        expected_generation: DecimalU64::new(1),
+        sql: sql.into(),
+        expected_commit: Some(DecimalU64::new(store.published_commit())),
+    });
+    let receipt = success(store.apply_view_lifecycle(replace.clone()));
+    success(store.submit(
+        &id(PRODUCER),
+        3,
+        Request {
+            expected_commit: Some(DecimalU64::new(store.published_commit())),
+            operations: vec![Mutation::Insert {
+                table_id: LABELS.into(),
+                row: vec![Value::Int64(Some(2))],
+            }],
+        },
+    ));
+    let matched = vec![Value::Int64(Some(2)), Value::Int64(Some(2))];
+    for view in [LIFECYCLE_VIEW, VIEW] {
+        let snapshot = store.snapshot(view).unwrap();
+        assert_eq!(snapshot.result.rows().get(&matched), Some(&1));
+    }
+    let unmatch = Request {
+        expected_commit: Some(DecimalU64::new(store.published_commit())),
+        operations: vec![Mutation::Delete {
+            table_id: LABELS.into(),
+            key: Value::Int64(Some(2)),
+        }],
+    };
+    let unmatch_receipt = success(store.submit(&id(PRODUCER), 4, unmatch.clone()));
+    let check = |store: &EngineStore| {
+        for (view, generation) in [(LIFECYCLE_VIEW, 1), (VIEW, 2)] {
+            let snapshot = store.snapshot(view).unwrap();
+            assert_eq!(snapshot.generation, generation);
+            assert!(snapshot.columns[1].nullable);
+            assert_eq!(
+                snapshot.result.rows(),
+                &BTreeMap::from([
+                    (vec![Value::Int64(Some(1)), Value::Int64(Some(1))], 1),
+                    (vec![Value::Int64(Some(2)), Value::Int64(None)], 1),
+                ])
+            );
+            let state = store.pin_read_state();
+            let (_, definition, _) = state
+                .catalog_views()
+                .find(|(id, _, _)| id.as_str() == view)
+                .unwrap();
+            assert_eq!(definition.plan_semantic_version, "2");
+        }
+    };
+    check(&store);
+    let mut damaged = store.pin_read_state().snapshot_state().unwrap();
+    for entry in &mut damaged.catalog {
+        if let Transition::ViewLifecycle(view) = entry {
+            view.definition.plan_semantic_version = "1".into();
+        }
+    }
+    assert!(
+        matches!(DurableState::from_snapshot(damaged, options.limits.clone()),
+        Err(error) if error.code == "CORRUPT_CHECKPOINT")
+    );
+    drop(store);
+    check_predecessor(false);
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    check(&store);
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 4, unmatch.clone())),
+        unmatch_receipt
+    );
+    assert_eq!(
+        success(store.apply_view_lifecycle(replace.clone())),
+        receipt
+    );
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+    check_predecessor(false);
+    let mut store = EngineStore::open(&root, options).unwrap();
+    check(&store);
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 4, unmatch)),
+        unmatch_receipt
+    );
+    assert_eq!(success(store.apply_view_lifecycle(replace)), receipt);
+}
 #[test]
 fn cold_package_copies_every_regular_file_and_empty_directory_without_shared_inodes() {
     let temp = Temp::new();

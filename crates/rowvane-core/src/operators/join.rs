@@ -1,10 +1,10 @@
 use super::WorkBudget;
 use crate::{
-    Error, Result, Row, Value,
+    Column, DataType, Error, Result, Row, Value,
     bag::{Delta, Relation},
     sql::Join,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Arrangement {
@@ -151,14 +151,20 @@ fn pair(
     let product = lw
         .checked_mul(rw)
         .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "join multiplicity product overflow"))?;
+    budget.charge(1)?;
+    budget.reserve_bytes(80)?;
+    let row = joined_row(left, right, budget)?;
+    budget.emit_charged(output, row, product)
+}
+
+pub(crate) fn joined_row(left: &Row, right: &Row, budget: &mut WorkBudget) -> Result<Row> {
     let bytes = left
         .iter()
         .chain(right)
         .map(crate::memory::value)
         .fold(std::mem::size_of::<Row>() as u64, u64::saturating_add);
-    budget.reserve_bytes(bytes.saturating_add(80))?;
-    let row = left.iter().chain(right).cloned().collect();
-    budget.emit_reserved(output, row, product)
+    budget.reserve_bytes(bytes)?;
+    Ok(left.iter().chain(right).cloned().collect())
 }
 
 pub fn join_delta(
@@ -187,7 +193,9 @@ pub(crate) fn join_delta_observed(
     budget: &mut WorkBudget,
     mut observed: Option<&mut dyn FnMut(JoinProbe<'_>)>,
 ) -> Result<Delta> {
-    if join.left != left.key_column || left.width.checked_add(right.key_column) != Some(join.right)
+    if join.kind != crate::sql::JoinKind::Inner
+        || join.left != left.key_column
+        || left.width.checked_add(right.key_column) != Some(join.right)
     {
         return Err(Error::new(
             "INVALID_PLAN",
@@ -256,4 +264,172 @@ pub(crate) fn join_delta_observed(
         }
     }
     Ok(output)
+}
+
+pub(crate) fn null_row(columns: &[Column], budget: &mut WorkBudget) -> Result<Row> {
+    budget.reserve_bytes(
+        (std::mem::size_of::<Row>() + std::mem::size_of::<Value>() * columns.len()) as u64,
+    )?;
+    Ok(columns
+        .iter()
+        .map(|column| match column.data_type {
+            DataType::Int64 => Value::Int64(None),
+            DataType::Int128 => Value::Int128(None),
+            DataType::Text => Value::Text(None),
+            DataType::Bool => Value::Bool(None),
+        })
+        .collect())
+}
+
+pub(crate) fn left_join_delta(
+    old: (&Arrangement, &Arrangement),
+    next: (&Arrangement, &Arrangement),
+    changes: (&Delta, &Delta),
+    right_columns: &[Column],
+    budget: &mut WorkBudget,
+    mut observed: Option<&mut dyn FnMut(JoinProbe<'_>)>,
+) -> Result<Delta> {
+    let nulls = null_row(right_columns, budget)?;
+    let mut affected = BTreeSet::new();
+    let mut output = Delta::default();
+    for (left, arrangement, delta) in [(true, old.0, changes.0), (false, old.1, changes.1)] {
+        for (row, weight) in delta.iter() {
+            budget.charge(1)?;
+            let key = arrangement.key(row)?;
+            if key.is_null() {
+                if left {
+                    pair(row, &nulls, *weight, 1, &mut output, budget)?;
+                }
+            } else if !affected.contains(key) {
+                budget.reserve_bytes(64)?;
+                affected.insert(key);
+            }
+        }
+    }
+    for key in affected {
+        budget.charge(1)?;
+        let old_right = old.1.bucket(key);
+        if let Some(capture) = observed.as_mut() {
+            capture(JoinProbe {
+                arrangement: "old_right",
+                key,
+                matched_distinct_rows: old_right.map_or(0, |bucket| bucket.rows().len()),
+            });
+        }
+        for ((left, right), sign) in [
+            ((old.0.bucket(key), old_right), -1),
+            ((next.0.bucket(key), next.1.bucket(key)), 1),
+        ] {
+            let Some(left) = left else {
+                continue;
+            };
+            for (row, weight) in left.rows() {
+                if let Some(right) = right {
+                    for (matched, right_weight) in right.rows() {
+                        pair(
+                            row,
+                            matched,
+                            *weight * sign,
+                            *right_weight,
+                            &mut output,
+                            budget,
+                        )?;
+                    }
+                } else {
+                    pair(row, &nulls, *weight * sign, 1, &mut output, budget)?;
+                }
+            }
+        }
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod left_join_tests {
+    use super::*;
+    use crate::{Identifier, limits::Limits};
+
+    #[test]
+    fn exhausted_pair_work_is_refused_before_reserving_row_memory() {
+        let row = vec![Value::Text(Some("a value that would need a copy".into()))];
+        let mut output = Delta::default();
+        let mut budget = WorkBudget::new(&Limits {
+            max_work: 0,
+            max_staged_bytes: 0,
+            ..Limits::default()
+        });
+        let error = pair(&row, &row, 1, 1, &mut output, &mut budget).unwrap_err();
+        assert_eq!(error.code, "WORK_LIMIT");
+        assert_eq!(budget.staged_bytes(), 0);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn charges_first_match_fan_out_and_refuses_an_insufficient_budget() {
+        let limits = Limits::default();
+        let key = Value::Int64(Some(7));
+        let integer = |value| Value::Int64(Some(value));
+        let right_columns = [
+            Column {
+                name: Identifier::new("key", false).unwrap(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            Column {
+                name: Identifier::new("id", false).unwrap(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ];
+        let mut facts = Delta::default();
+        for id in 0..32 {
+            facts.add(vec![key.clone(), integer(id)], 1).unwrap();
+        }
+        let left = Arrangement::new(0, 2)
+            .unwrap()
+            .apply(&facts, &mut WorkBudget::new(&limits))
+            .unwrap();
+        let empty_right = Arrangement::new(0, 2).unwrap();
+        let empty = Delta::default();
+        let mut observations = Vec::new();
+        for matches in [1, 8, 32] {
+            let mut dimensions = Delta::default();
+            for id in 0..matches {
+                dimensions.add(vec![key.clone(), integer(id)], 1).unwrap();
+            }
+            let right = empty_right
+                .apply(&dimensions, &mut WorkBudget::new(&limits))
+                .unwrap();
+            let mut budget = WorkBudget::new(&limits);
+            let evaluate = |budget: &mut WorkBudget| {
+                left_join_delta(
+                    (&left, &empty_right),
+                    (&left, &right),
+                    (&empty, &dimensions),
+                    &right_columns,
+                    budget,
+                    None,
+                )
+            };
+            let delta = evaluate(&mut budget).unwrap();
+            let retractions = delta
+                .iter()
+                .filter(|(row, weight)| row[2..].iter().all(Value::is_null) && **weight == -1)
+                .count();
+            assert_eq!(retractions, 32);
+            assert_eq!(delta.len(), 32 * (matches as usize + 1));
+            let units = budget.used();
+            assert_eq!(units, matches as u64 + 1 + 32 + 32 * matches as u64);
+            let mut limited = WorkBudget::new(&Limits {
+                max_work: units - 1,
+                ..limits.clone()
+            });
+            assert_eq!(evaluate(&mut limited).unwrap_err().code, "WORK_LIMIT");
+            assert!(empty_right.bucket(&key).is_none());
+            observations.push((matches, units));
+        }
+        eprintln!(
+            "left join fan-out with 32 facts by right rows and charged work: {observations:?}"
+        );
+    }
 }

@@ -1262,6 +1262,40 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
     assert_eq!(changed["code"], "GENERATION_CHANGED");
     assert_eq!(changed["view_id"], loaded);
     assert_eq!(changed["view_generation"], "2");
+    let labels = "2d6f549d-f544-43bb-85a3-0cafbf928bc3";
+    let label_key = "2d6f549d-f544-43bb-85a3-0cafbf928bc4";
+    let (status, reply) = exchange(
+        address,
+        &post(
+            "catalog/tables",
+            json!({
+                "table_id": labels,
+                "definition":{
+                    "name":"labels",
+                    "primary_key_column_id":label_key,
+                    "columns":[{"column_id":label_key,"name":"id","type":"int64","nullable":false}]
+                }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    for (keyword, upper_bound) in [("INNER JOIN", "0"), ("LEFT JOIN", "1")] {
+        let sql = format!("SELECT i.id FROM items i {keyword} labels l ON i.id=l.id");
+        let (status, preview) =
+            exchange(address, &post("queries/validate", json!({"sql":sql}))).await;
+        assert_eq!(status, 200, "{preview}");
+        assert_eq!(
+            preview["build_preview"]["candidate_rows_upper_bound"],
+            upper_bound
+        );
+        assert_eq!(
+            preview["build_preview"]["inputs"],
+            json!([
+                {"table_id":table,"rows":"1"}, {"table_id":labels,"rows":"0"},
+            ])
+        );
+    }
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }

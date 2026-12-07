@@ -188,6 +188,92 @@ fn oracle_subprocess_returns_complete_typed_results_for_a_published_cut() {
 }
 
 #[test]
+fn left_join_first_last_and_simultaneous_matches_agree_with_duckdb() {
+    let mut db = Database::new(Limits::default());
+    for (table, name, columns) in [
+        (
+            ORDERS,
+            "orders",
+            [
+                ("id", DataType::Int64, false),
+                ("customer_id", DataType::Int64, true),
+                ("label", DataType::Text, false),
+            ],
+        ),
+        (
+            CUSTOMERS,
+            "customers",
+            [
+                ("id", DataType::Int64, false),
+                ("customer_id", DataType::Int64, true),
+                ("segment", DataType::Text, false),
+            ],
+        ),
+    ] {
+        db.create_table(table, id(name), schema(&columns)).unwrap();
+    }
+    let checks = [
+        Check {
+            id: VIEW,
+            sql: "SELECT o.id AS order_id, c.segment FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id",
+            types: &["int64", "text"],
+            nullable: &[false, true],
+        },
+        Check {
+            id: VIEW2,
+            sql: "SELECT o.id AS order_id, COUNT(*) AS rows, COUNT(c.id) AS matched FROM orders o LEFT OUTER JOIN customers c ON o.customer_id = c.customer_id GROUP BY o.id",
+            types: &["int64", "int128", "int128"],
+            nullable: &[false, false, false],
+        },
+        Check {
+            id: "44444444-4444-4444-8444-444444444445",
+            sql: "SELECT o.id AS order_id FROM orders o LEFT JOIN customers c ON o.customer_id = c.customer_id WHERE c.id IS NULL",
+            types: &["int64"],
+            nullable: &[false],
+        },
+    ];
+    for (idx, query) in checks.iter().enumerate() {
+        db.register_view(query.id, id(&format!("left_join_{idx}")), query.sql)
+            .unwrap();
+    }
+    let row = |key, foreign, label| vec![i(key), Value::Int64(foreign), t(label)];
+    let history = [
+        vec![
+            insert(ORDERS, row(1, Some(7), "first")),
+            insert(ORDERS, row(2, None, "null key")),
+            insert(CUSTOMERS, row(30, None, "null key")),
+        ],
+        vec![insert(CUSTOMERS, row(31, Some(7), "duplicate"))],
+        vec![insert(CUSTOMERS, row(32, Some(7), "duplicate"))],
+        vec![delete(CUSTOMERS, 31)],
+        vec![delete(CUSTOMERS, 32)],
+        vec![
+            upsert(ORDERS, row(1, Some(8), "moved")),
+            upsert(CUSTOMERS, row(30, Some(8), "new match")),
+        ],
+        vec![
+            upsert(ORDERS, row(1, Some(7), "moved again")),
+            upsert(CUSTOMERS, row(30, None, "null again")),
+            delete(ORDERS, 2),
+        ],
+    ];
+    let mut model = Model::empty(&db);
+    let mut oracle = OracleClient::new().unwrap();
+    for (index, operations) in history.iter().enumerate() {
+        db.apply_batch(&batch(operations.clone())).unwrap();
+        model.apply(operations);
+        verify(
+            &db,
+            &model,
+            &checks,
+            &mut oracle,
+            &format!("left-join-{index}"),
+            &history[..=index],
+        );
+    }
+}
+
+#[test]
 fn checker_failures_are_classified_without_becoming_successful_comparisons() {
     let mut client = OracleClient::new().unwrap();
     let response=client.exchange(&json!({"tables":[],"queries":[{"id":"q","sql":"SELECT * FROM read_csv('/private/tmp/oracle-private-sentinel.csv')","types":["int64"]}]})).unwrap();

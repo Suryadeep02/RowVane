@@ -42,6 +42,42 @@ fn binds_join_and_projection_to_stable_positions_and_precise_result_schema() {
 }
 
 #[test]
+fn left_join_preserves_input_schema_and_binds_nullable_right_references() {
+    let catalog = common::catalog();
+    for keyword in ["LEFT JOIN", "LEFT OUTER JOIN"] {
+        let query = format!(
+            "SELECT o.id, c.id AS customer FROM orders o {keyword} customers c \
+             ON c.id = o.customer_id WHERE c.id > 1"
+        );
+        let plan = bind(&query, &catalog).unwrap();
+        assert_eq!(
+            serde_json::to_value(&plan.join).unwrap(),
+            serde_json::json!({
+                "left": 1, "right": 4, "kind": "left",
+            })
+        );
+        assert!(!plan.inputs[1].schema.columns()[0].nullable);
+        assert!(!plan.output_schema[0].nullable);
+        assert!(plan.output_schema[1].nullable);
+        let predicate = plan.predicate.unwrap();
+        let ExprKind::Binary { left, right, .. } = predicate.kind else {
+            panic!("comparison missing");
+        };
+        assert!(predicate.nullable && left.nullable && !right.nullable);
+    }
+    let inner = bind(
+        "SELECT c.id FROM orders o JOIN customers c ON c.id = o.customer_id",
+        &catalog,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&inner.join).unwrap(),
+        serde_json::json!({"left":1,"right":4})
+    );
+    assert!(!inner.output_schema[0].nullable);
+}
+
+#[test]
 fn null_comparison_infers_the_other_operand_type_in_both_orders() {
     for sql in [
         "SELECT id FROM customers WHERE segment = NULL",

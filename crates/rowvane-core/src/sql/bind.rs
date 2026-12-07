@@ -104,6 +104,7 @@ fn source(factor: &a::TableFactor, catalog: &Catalog, offset: usize) -> Result<I
 
 struct Binder<'a> {
     inputs: Vec<Input>,
+    null_extend_right: bool,
     nodes: usize,
     sql: &'a str,
 }
@@ -150,13 +151,15 @@ impl Binder<'_> {
             _ => return Err(unsupported()),
         };
         let mut matches = Vec::new();
-        for input in &self.inputs {
+        for (side, input) in self.inputs.iter().enumerate() {
             if qualifier.as_ref().is_some_and(|q| q != &input.qualifier) {
                 continue;
             }
             for (i, col) in input.schema.columns().iter().enumerate() {
                 if col.name == name {
-                    matches.push((input.offset + i, col.clone()));
+                    let mut bound = col.clone();
+                    bound.nullable |= side == 1 && self.null_extend_right;
+                    matches.push((input.offset + i, bound));
                 }
             }
         }
@@ -486,14 +489,17 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
     }
     let mut b = Binder {
         inputs,
+        null_extend_right: false,
         nodes: 0,
         sql,
     };
     let join = if let Some(join) = table.joins.first() {
-        let (a::JoinOperator::Join(a::JoinConstraint::On(on))
-        | a::JoinOperator::Inner(a::JoinConstraint::On(on))) = &join.join_operator
-        else {
-            return Err(unsupported());
+        let (kind, on) = match &join.join_operator {
+            a::JoinOperator::Join(a::JoinConstraint::On(on))
+            | a::JoinOperator::Inner(a::JoinConstraint::On(on)) => (JoinKind::Inner, on),
+            a::JoinOperator::Left(a::JoinConstraint::On(on))
+            | a::JoinOperator::LeftOuter(a::JoinConstraint::On(on)) => (JoinKind::Left, on),
+            _ => return Err(unsupported()),
         };
         let a::Expr::BinaryOp {
             left,
@@ -513,11 +519,9 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
         if lc.data_type != rc.data_type {
             return Err(Error::new("TYPE_MISMATCH", "join key types differ"));
         }
-        Some(if l < cut {
-            Join { left: l, right: r }
-        } else {
-            Join { left: r, right: l }
-        })
+        b.null_extend_right = kind == JoinKind::Left;
+        let (left, right) = if l < cut { (l, r) } else { (r, l) };
+        Some(Join { left, right, kind })
     } else {
         None
     };

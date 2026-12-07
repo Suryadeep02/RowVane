@@ -1039,6 +1039,7 @@ impl PublishedRead {
                     "snapshot_export",
                     "producer_slots",
                     "ordered_sources",
+                    "left_join",
                 ];
                 if self.gateway.is_some() {
                     capabilities.push("delivery_gateway");
@@ -1132,10 +1133,18 @@ impl PublishedRead {
                 let plan = sql::bind(&input.sql, database.catalog())?;
                 let mut inputs = Vec::with_capacity(plan.inputs.len());
                 let mut candidate_rows = 1u64;
-                for input in &plan.inputs {
+                let left_join = plan
+                    .join
+                    .as_ref()
+                    .is_some_and(|join| join.kind == sql::JoinKind::Left);
+                for (side, input) in plan.inputs.iter().enumerate() {
                     let rows = database.table_rows(&input.id)?.len() as u64;
                     inputs.push(json!({"table_id":input.id,"rows":DecimalU64::new(rows)}));
-                    candidate_rows = candidate_rows.saturating_mul(rows);
+                    candidate_rows = candidate_rows.saturating_mul(if side == 1 && left_join {
+                        rows.max(1)
+                    } else {
+                        rows
+                    });
                 }
                 #[derive(Serialize)]
                 struct Plan {

@@ -13,6 +13,19 @@ pub struct Input {
 pub struct Join {
     pub left: usize,
     pub right: usize,
+    #[serde(skip_serializing_if = "JoinKind::is_inner")]
+    pub kind: JoinKind,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinKind {
+    Inner,
+    Left,
+}
+impl JoinKind {
+    fn is_inner(&self) -> bool {
+        *self == Self::Inner
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum BinaryOp {
@@ -67,4 +80,18 @@ pub struct Plan {
     pub group_by: Vec<usize>,
     pub outputs: Vec<Output>,
     pub output_schema: Vec<Column>,
+}
+
+impl Plan {
+    pub(crate) fn semantic_version(&self) -> &'static str {
+        if self
+            .join
+            .as_ref()
+            .is_some_and(|join| join.kind == JoinKind::Left)
+        {
+            "2"
+        } else {
+            "1"
+        }
+    }
 }

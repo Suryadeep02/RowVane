@@ -2,8 +2,8 @@
 use super::*;
 use crate::{
     durable::{CatalogDefinition, DecimalU64, Id, Transition, ViewLifecycleRequest},
-    operators::{RebuildBudget, WorkBudget},
-    sql::Output,
+    operators::{RebuildBudget, WorkBudget, joined_row, null_row},
+    sql::{JoinKind, Output},
 };
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ReconstructionWork {
@@ -112,11 +112,12 @@ impl RestoreDatabase {
         self.database.publish_catalog(candidate)?;
         if let Some(view) = record.view_definition() {
             let plan = self.database.view_plan(id)?;
-            if !plan
-                .inputs
-                .iter()
-                .map(|input| input.id.as_str())
-                .eq(view.bound_table_ids.iter().map(Id::as_str))
+            if plan.semantic_version() != view.plan_semantic_version
+                || !plan
+                    .inputs
+                    .iter()
+                    .map(|input| input.id.as_str())
+                    .eq(view.bound_table_ids.iter().map(Id::as_str))
                 || plan.output_schema.len() != view.output_schema.len()
                 || !plan
                     .output_schema
@@ -203,9 +204,6 @@ impl RestoreDatabase {
                 let right = &view.indexes.as_ref().expect("bound join indexes").1;
                 for l in left.rows.values() {
                     let key = &l[join.left];
-                    if key.is_null() {
-                        continue;
-                    }
                     if let Some(bucket) = right.bucket(key) {
                         for (r, weight) in bucket.rows() {
                             // Base keys make each indexed input row unique.
@@ -218,15 +216,15 @@ impl RestoreDatabase {
                             count(&mut self.work.joined_pairs)?;
                             count(&mut self.work.view_input_rows)?;
                             let mut work = state.work();
-                            let bytes = l
-                                .iter()
-                                .chain(r)
-                                .map(crate::memory::value)
-                                .fold(std::mem::size_of::<Row>() as u64, u64::saturating_add);
-                            work.reserve_bytes(bytes)?;
-                            let row = l.iter().chain(r).cloned().collect();
+                            let row = joined_row(l, r, &mut work)?;
                             restore_output(plan, aggregate, result, &row, &mut state, work)?;
                         }
+                    } else if join.kind == JoinKind::Left {
+                        count(&mut self.work.view_input_rows)?;
+                        let mut work = state.work();
+                        let right = null_row(plan.inputs[1].schema.columns(), &mut work)?;
+                        let row = joined_row(l, &right, &mut work)?;
+                        restore_output(plan, aggregate, result, &row, &mut state, work)?;
                     }
                 }
             } else {
