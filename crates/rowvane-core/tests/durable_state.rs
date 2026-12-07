@@ -89,6 +89,96 @@ fn accepted(
 }
 
 #[test]
+fn managed_batch_replay_requires_the_current_slot_generation() {
+    let (mut state, _) = ready(Limits::default());
+    let producer = id(PRODUCER);
+    let key = ProducerSlotKey {
+        slot: 1,
+        generation: DecimalU64::new(1),
+    };
+    let operations = [
+        (
+            key,
+            ProducerSlotAction::Adopt {
+                producer_id: producer.clone(),
+            },
+        ),
+        (
+            key,
+            ProducerSlotAction::Retire {
+                last_sequence: DecimalU64::new(0),
+                last_request_sha256: None,
+            },
+        ),
+        (
+            ProducerSlotKey {
+                generation: DecimalU64::new(2),
+                ..key
+            },
+            ProducerSlotAction::Activate {
+                producer_id: producer.clone(),
+                definition: RegistrationDefinition {
+                    label: "slot writer".into(),
+                },
+            },
+        ),
+    ];
+    let mut current = key;
+    for (key, action) in operations {
+        current = key;
+        let prepared = state
+            .prepare_producer_slot(ProducerSlotRequest {
+                key,
+                operation_id: id(&format!("11111111-1111-4111-8111-{:012x}", state.commit())),
+                expected_commit: DecimalU64::new(state.commit()),
+                action,
+            })
+            .unwrap();
+        commit(&mut state, prepared);
+    }
+    let input = request(1, Some(43), Some(6));
+    let prepared = state
+        .prepare_submit_in_slot(current, 1, input.clone())
+        .unwrap();
+    let DurablePreparation::Pending(prepared) = prepared else {
+        panic!("fresh managed batch")
+    };
+    let Transition::DataBatch(batch) = prepared.transition() else {
+        panic!("managed data record")
+    };
+    let before = state.snapshot_state().unwrap();
+    for wrong_key in [
+        Some(key),
+        Some(ProducerSlotKey { slot: 2, ..current }),
+        None,
+    ] {
+        let mut wrong = batch.clone();
+        wrong.slot = wrong_key;
+        if wrong_key.is_none() {
+            wrong.payload_version = "1".into();
+            wrong.semantic_version = "1".into();
+        }
+        assert_eq!(
+            state
+                .apply_replay(&Transition::DataBatch(wrong), 7)
+                .unwrap_err()
+                .code,
+            "REPLAY_MISMATCH"
+        );
+        assert_eq!(state.snapshot_state().unwrap(), before);
+    }
+    state.apply_replay(prepared.transition(), 7).unwrap();
+    assert_eq!(
+        state
+            .producer_status_in_slot(current)
+            .unwrap()
+            .latest_receipt
+            .as_ref(),
+        Some(&batch.receipt)
+    );
+}
+
+#[test]
 fn lifecycle_retries_resolve_exact_retained_bodies_before_stale_guards() {
     let (mut state, mut history) = ready(Limits::default());
     history.push(accepted(&mut state, 1, request(1, Some(13), Some(3))).1);

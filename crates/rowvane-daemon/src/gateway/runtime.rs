@@ -10,13 +10,14 @@ use hyper::Method;
 use rowvane_core::{
     Error, Result,
     database::Mutation,
-    durable::{DecimalU64, DurableReceipt, Id, RegistrationDefinition, Request},
+    durable::{
+        DELIVERY_PRODUCER_LABEL_PREFIX, DecimalU64, DurableReceipt, Id, RegistrationDefinition,
+        Request, delivery_producer_label_matches,
+    },
     storage::{CommitOutcome, EngineStore, StoreLifecycle},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-const MANAGED_PRODUCER_PREFIX: &str = "RowVane managed delivery ";
 
 pub(crate) enum GatewayRoute {
     Register,
@@ -120,7 +121,7 @@ impl Gateway {
                     match store.register_producer(
                         producer.clone(),
                         RegistrationDefinition {
-                            label: format!("{MANAGED_PRODUCER_PREFIX}{}", producer.as_str()),
+                            label: format!("{DELIVERY_PRODUCER_LABEL_PREFIX}{}", producer.as_str()),
                         },
                     ) {
                         CommitOutcome::Committed(DurableReceipt::Producer(_)) => {}
@@ -168,7 +169,7 @@ impl Gateway {
     }
 
     pub(crate) fn owns_label(producer: &Id, label: &str) -> bool {
-        label.strip_prefix(MANAGED_PRODUCER_PREFIX) == Some(producer.as_str())
+        delivery_producer_label_matches(producer, label)
     }
 
     pub(crate) fn status(&self, lifecycle: StoreLifecycle) -> GatewayStatus {

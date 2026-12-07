@@ -84,6 +84,38 @@ pub struct ProducerSlotReceipt {
     pub active: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ProducerInventoryEntry<'a> {
+    pub producer_id: &'a Id,
+    pub key: Option<ProducerSlotKey>,
+    pub active: bool,
+    pub label: Option<&'a str>,
+    pub gateway_managed: bool,
+    pub high_water_sequence: Option<DecimalU64>,
+    pub latest_request_sha256: Option<&'a str>,
+}
+
+impl<'a> ProducerInventoryEntry<'a> {
+    fn from_producer(
+        producer_id: &'a Id,
+        key: Option<ProducerSlotKey>,
+        producer: Option<&'a Producer>,
+    ) -> Self {
+        let label = producer.map(|p| p.registration().definition.label.as_str());
+        Self {
+            producer_id,
+            key,
+            active: producer.is_some(),
+            label,
+            gateway_managed: label
+                .is_some_and(|label| delivery_producer_label_matches(producer_id, label)),
+            high_water_sequence: producer.map(|p| DecimalU64::new(p.high_water)),
+            latest_request_sha256: producer
+                .and_then(|p| p.latest.as_ref().map(|latest| latest.sha256.as_str())),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProducerSlotPayload {
@@ -113,7 +145,7 @@ impl ProducerSlotPayload {
                 super::producer::validate_registration(definition)?;
                 receipt.active
                     && &receipt.producer_id == producer_id
-                    && !reserved_label(&definition.label)
+                    && !delivery_producer_label_matches(producer_id, &definition.label)
                     && (receipt.key.generation.get() != 1 || !self.adopted)
             }
             ProducerSlotAction::Retire { last_sequence, .. } => {
@@ -159,8 +191,8 @@ impl ProducerSlotPayload {
 
 pub(super) type ProducerSlots = BTreeMap<u8, Arc<ProducerSlotPayload>>;
 
-fn reserved_label(label: &str) -> bool {
-    label.starts_with(DELIVERY_PRODUCER_LABEL_PREFIX)
+pub fn delivery_producer_label_matches(producer: &Id, label: &str) -> bool {
+    label.strip_prefix(DELIVERY_PRODUCER_LABEL_PREFIX) == Some(producer.as_str())
 }
 
 fn stale() -> Error {
@@ -178,6 +210,20 @@ fn vacant() -> Error {
 }
 
 impl DurableState {
+    pub fn producer_inventory(&self) -> impl Iterator<Item = ProducerInventoryEntry<'_>> {
+        let direct = self
+            .producers
+            .iter()
+            .filter(|(id, _)| !self.slot_reserves(id))
+            .map(|(id, producer)| ProducerInventoryEntry::from_producer(id, None, Some(producer)));
+        let slots = self.producer_slots().map(|record| {
+            let receipt = &record.receipt;
+            let producer = self.producers.get(&receipt.producer_id).map(Arc::as_ref);
+            ProducerInventoryEntry::from_producer(&receipt.producer_id, Some(receipt.key), producer)
+        });
+        direct.chain(slots)
+    }
+
     pub fn producer_slots(&self) -> impl ExactSizeIterator<Item = &ProducerSlotPayload> {
         self.slots.values().map(Arc::as_ref)
     }
@@ -261,7 +307,7 @@ impl DurableState {
                 let label = self
                     .producer_label(producer_id)
                     .ok_or_else(|| Error::new("UNKNOWN_PRODUCER", "producer is not registered"))?;
-                if reserved_label(label) {
+                if delivery_producer_label_matches(producer_id, label) {
                     return Err(Error::new(
                         "PRODUCER_RESERVED",
                         "the delivery gateway owns this producer",
@@ -304,7 +350,7 @@ impl DurableState {
                     }
                     self.require_producer_capacity()?;
                 }
-                if reserved_label(&definition.label) {
+                if delivery_producer_label_matches(producer_id, &definition.label) {
                     return Err(Error::new(
                         "PRODUCER_RESERVED",
                         "the delivery gateway owns this label",
@@ -397,5 +443,72 @@ impl DurableState {
             Arc::new(slots),
             budget,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn producer_slot_history_and_reuse_refuse_overflow() {
+        let producer = Id::new("11111111-1111-4111-8111-111111111111").unwrap();
+        let operation = Id::new("11111111-1111-4111-8111-111111111112").unwrap();
+        let generation = u64::MAX / 2 + 1;
+        let key = ProducerSlotKey {
+            slot: 1,
+            generation: DecimalU64::new(generation),
+        };
+        let action = ProducerSlotAction::Activate {
+            producer_id: producer.clone(),
+            definition: RegistrationDefinition {
+                label: "writer".into(),
+            },
+        };
+        let mut record = ProducerSlotPayload {
+            payload_version: VERSION.into(),
+            semantic_version: VERSION.into(),
+            adopted: false,
+            retired_batches: DecimalU64::new(0),
+            request: ProducerSlotRequest {
+                key,
+                operation_id: operation.clone(),
+                expected_commit: DecimalU64::new(u64::MAX - 1),
+                action: action.clone(),
+            },
+            receipt: ProducerSlotReceipt {
+                key,
+                operation_id: operation,
+                producer_id: producer,
+                commit: DecimalU64::new(u64::MAX),
+                active: true,
+            },
+        };
+        assert_eq!(record.omitted_commits(), Some(u64::MAX - 1));
+        record.validate().unwrap();
+        record.retired_batches = DecimalU64::new(2);
+        assert_eq!(record.omitted_commits(), None);
+        assert!(record.validate().is_err());
+
+        // A normal engine reaches its commit ceiling before its generation
+        // ceiling. Inject the latter to exercise the separate reuse guard.
+        record.receipt.active = false;
+        let key = ProducerSlotKey {
+            slot: 1,
+            generation: DecimalU64::new(u64::MAX),
+        };
+        record.receipt.key = key;
+        let mut state = DurableState::new(crate::limits::Limits::default());
+        Arc::make_mut(&mut state.slots).insert(key.slot, Arc::new(record));
+        let error = state
+            .prepare_producer_slot(ProducerSlotRequest {
+                key,
+                operation_id: Id::new("11111111-1111-4111-8111-111111111113").unwrap(),
+                expected_commit: DecimalU64::new(0),
+                action,
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "COUNTER_OVERFLOW");
+        assert_eq!(state.commit(), 0);
     }
 }

@@ -19,8 +19,8 @@ pub(crate) use codec::{decode_transition_limited, encode_transition_limited};
 pub use payload::*;
 pub use producer::{MAX_PRODUCERS, ProducerStatus};
 pub use producer_slot::{
-    DELIVERY_PRODUCER_LABEL_PREFIX, ProducerSlotAction, ProducerSlotKey, ProducerSlotPayload,
-    ProducerSlotReceipt, ProducerSlotRequest,
+    DELIVERY_PRODUCER_LABEL_PREFIX, ProducerInventoryEntry, ProducerSlotAction, ProducerSlotKey,
+    ProducerSlotPayload, ProducerSlotReceipt, ProducerSlotRequest, delivery_producer_label_matches,
 };
 pub use snapshot::{ProducerSnapshot, SnapshotTable, StateSnapshot};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};

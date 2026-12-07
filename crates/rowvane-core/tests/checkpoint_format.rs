@@ -1,6 +1,13 @@
 mod checkpoint_support;
 use checkpoint_support::*;
-use rowvane_core::{checkpoint::*, durable::DurableState, limits::Limits};
+use rowvane_core::{
+    checkpoint::*,
+    durable::{
+        DecimalU64, DurablePreparation, DurableState, ProducerSlotAction, ProducerSlotKey,
+        ProducerSlotRequest,
+    },
+    limits::Limits,
+};
 use std::io::{self, Cursor, Read, Write};
 const EMPTY: &[u8] = include_bytes!("fixtures/checkpoint/empty-v1.bin");
 const STATE: &[u8] = include_bytes!("fixtures/checkpoint/state-v1.bin");
@@ -19,6 +26,59 @@ fn fix_header(bytes: &mut [u8], offset: usize) {
 fn fix_file_header(bytes: &mut [u8]) {
     let crc = crc32c::crc32c(&bytes[..60]);
     bytes[60..64].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn changing_a_producer_slot_record_invalidates_the_checkpoint_digest() {
+    let mut state = fixture();
+    let original = "11111111-1111-4111-8111-111111111115";
+    let replacement = "11111111-1111-4111-8111-111111111116";
+    let DurablePreparation::Pending(prepared) = state
+        .prepare_producer_slot(ProducerSlotRequest {
+            key: ProducerSlotKey {
+                slot: 1,
+                generation: DecimalU64::new(1),
+            },
+            operation_id: id(original),
+            expected_commit: DecimalU64::new(4),
+            action: ProducerSlotAction::Adopt {
+                producer_id: id(PRODUCER),
+            },
+        })
+        .unwrap()
+    else {
+        panic!("fresh slot adoption")
+    };
+    state.publish(*prepared).unwrap();
+    let mut bytes = Vec::new();
+    let summary = write_checkpoint(
+        &mut bytes,
+        &id(INSTANCE),
+        &state,
+        CheckpointBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(read(&bytes, 5).unwrap().1, summary);
+    let mut offset = 64;
+    loop {
+        let kind = u16::from_le_bytes(bytes[offset + 10..offset + 12].try_into().unwrap());
+        let length =
+            u32::from_le_bytes(bytes[offset + 24..offset + 28].try_into().unwrap()) as usize;
+        let start = offset + 32;
+        let end = start + length;
+        if kind == 5 {
+            let original_slot = std::str::from_utf8(&bytes[start..end]).unwrap();
+            assert_eq!(original_slot.matches(original).count(), 2);
+            let revised_slot = original_slot.replace(original, replacement);
+            bytes[start..end].copy_from_slice(revised_slot.as_bytes());
+            let checksum = crc32c::crc32c(revised_slot.as_bytes());
+            bytes[end + 8..end + 12].copy_from_slice(&checksum.to_le_bytes());
+            break;
+        }
+        offset = end + 16;
+        assert!(offset < bytes.len(), "missing slot record");
+    }
+    assert_eq!(read(&bytes, 5).unwrap_err().code, "CORRUPT_CHECKPOINT");
 }
 
 fn raw_records() -> Vec<(u16, Vec<u8>)> {

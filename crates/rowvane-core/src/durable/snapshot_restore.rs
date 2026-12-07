@@ -350,10 +350,10 @@ impl SnapshotBuilder {
             (ProducerSlotAction::Adopt { .. }, Some(producer)) => {
                 let registered = producer.registration();
                 if registered.receipt.registration_commit.get() >= commit
-                    || registered
-                        .definition
-                        .label
-                        .starts_with(DELIVERY_PRODUCER_LABEL_PREFIX)
+                    || delivery_producer_label_matches(
+                        &registered.producer_id,
+                        &registered.definition.label,
+                    )
                 {
                     return Err(Self::corrupt());
                 }

@@ -201,6 +201,14 @@ fn adopting_and_reusing_a_producer_slot_preserves_receipts_and_fences_old_writes
     fresh.expected_commit = Some(DecimalU64::new(7));
     let written = success(reopened.submit_in_slot(current, 1, fresh.clone()));
     assert_eq!(written.commit(), 8);
+    drop(reopened);
+    disk.crash();
+    let mut reopened = EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
+    assert_eq!(reopened.recovery_report().replayed_frames, 2);
+    assert_eq!(
+        success(reopened.submit_in_slot(current, 1, fresh.clone())),
+        written
+    );
     assert_eq!(checkpoint(&mut reopened).cut, 8);
     drop(reopened);
     disk.crash();
@@ -217,6 +225,45 @@ fn adopting_and_reusing_a_producer_slot_preserves_receipts_and_fences_old_writes
 }
 
 #[test]
+fn adoption_blocks_only_the_gateway_managed_identity() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    let ordinary = id("11111111-1111-4111-8111-111111111119");
+    let gateway = id("11111111-1111-4111-8111-111111111120");
+    let registration = |suffix: &str| RegistrationDefinition {
+        label: format!("{DELIVERY_PRODUCER_LABEL_PREFIX}{suffix}"),
+    };
+    success(store.register_producer(ordinary.clone(), registration("billing import")));
+    success(store.register_producer(gateway.clone(), registration(gateway.as_str())));
+    let mut adopt = ProducerSlotRequest {
+        key: ProducerSlotKey {
+            slot: 1,
+            generation: DecimalU64::new(1),
+        },
+        operation_id: id("11111111-1111-4111-8111-111111111115"),
+        expected_commit: DecimalU64::new(5),
+        action: ProducerSlotAction::Adopt {
+            producer_id: gateway,
+        },
+    };
+    let before = disk.trace();
+    assert_eq!(
+        rejection(store.apply_producer_slot(adopt.clone())),
+        "PRODUCER_RESERVED"
+    );
+    assert_eq!(disk.trace(), before);
+    adopt.action = ProducerSlotAction::Adopt {
+        producer_id: ordinary,
+    };
+    let receipt = success(store.apply_producer_slot(adopt.clone()));
+    assert_eq!(checkpoint(&mut store).cut, receipt.commit());
+    drop(store);
+    disk.crash();
+    let mut reopened = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+    assert_eq!(success(reopened.apply_producer_slot(adopt)), receipt);
+}
+
+#[test]
 fn full_legacy_inventory_reclaims_capacity_only_in_its_retired_slot() {
     let disk = ModelFs::new();
     let mut store = ready(disk.clone());
@@ -229,6 +276,13 @@ fn full_legacy_inventory_reclaims_capacity_only_in_its_retired_slot() {
         success(store.register_producer(id, definition.clone()));
     }
     assert_eq!(store.producer_count(), MAX_PRODUCERS);
+    assert_eq!(
+        store
+            .producer_inventory()
+            .filter(|entry| entry.active && entry.key.is_none())
+            .count(),
+        MAX_PRODUCERS
+    );
     let key = ProducerSlotKey {
         slot: 1,
         generation: DecimalU64::new(1),
@@ -262,6 +316,13 @@ fn full_legacy_inventory_reclaims_capacity_only_in_its_retired_slot() {
         },
     }));
     assert_eq!(store.producer_count(), MAX_PRODUCERS - 1);
+    let vacant = store
+        .producer_inventory()
+        .find(|entry| entry.key == Some(key))
+        .unwrap();
+    assert_eq!(vacant.producer_id, &producer);
+    assert!(!vacant.active);
+    assert_eq!(vacant.high_water_sequence, None);
     assert_eq!(
         rejection(store.register_producer(
             id("11111111-1111-4111-8111-111111111125"),
@@ -336,6 +397,104 @@ fn producer_retirement_replays_only_if_its_wal_sync_survived() {
             success(recovered.apply_producer_slot(retire.clone())),
             receipt
         );
+        assert_eq!(
+            rejection(recovered.submit_in_slot(key, 1, request(10))),
+            "PRODUCER_SLOT_VACANT"
+        );
+    }
+}
+
+#[test]
+fn producer_slot_checkpoint_refuses_when_the_same_staging_budget_cannot_rebuild_it() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    let key = ProducerSlotKey {
+        slot: 1,
+        generation: DecimalU64::new(1),
+    };
+    let adopted = success(store.apply_producer_slot(ProducerSlotRequest {
+        key,
+        operation_id: id("11111111-1111-4111-8111-111111111115"),
+        expected_commit: DecimalU64::new(3),
+        action: ProducerSlotAction::Adopt {
+            producer_id: id(PRODUCER),
+        },
+    }));
+    drop(store);
+    disk.crash();
+    let mut options = StoreOptions::default();
+    options.limits.max_staged_bytes = 40_000;
+    let mut store = EngineStore::open_with_fs(disk.clone(), options.clone()).unwrap();
+    let before = disk.files();
+    let result = store.checkpoint();
+    assert!(
+        matches!(&result, CheckpointOutcome::Rejected(error) if error.code == "CHECKPOINT_RECOVERY_LIMIT"),
+        "{result:?}"
+    );
+    assert_eq!(store.lifecycle(), StoreLifecycle::Ready);
+    assert_eq!(disk.files(), before);
+    drop(store);
+    disk.crash();
+    let store = EngineStore::open_with_fs(disk.clone(), options).unwrap();
+    assert_eq!(store.published_commit(), adopted.commit());
+    assert_eq!(store.producer_slots().next().unwrap().receipt.key, key);
+    drop(store);
+    let mut store = EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
+    assert_eq!(checkpoint(&mut store).cut, adopted.commit());
+    drop(store);
+    disk.crash();
+    let reopened = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+    assert_eq!(reopened.recovery_report().replayed_frames, 0);
+    assert_eq!(reopened.producer_slots().next().unwrap().receipt.key, key);
+}
+
+#[test]
+fn checkpoint_publication_interruptions_preserve_a_vacant_producer_fence() {
+    use CheckpointPoint::*;
+    for (stop, checkpoint_cut) in [
+        (CheckpointVerified, 0),
+        (ManifestReplaced, 0),
+        (RootSynchronized, 5),
+    ] {
+        let disk = ModelFs::new();
+        let mut store = ready(disk.clone());
+        let key = ProducerSlotKey {
+            slot: 1,
+            generation: DecimalU64::new(1),
+        };
+        success(store.apply_producer_slot(ProducerSlotRequest {
+            key,
+            operation_id: id("11111111-1111-4111-8111-111111111115"),
+            expected_commit: DecimalU64::new(3),
+            action: ProducerSlotAction::Adopt {
+                producer_id: id(PRODUCER),
+            },
+        }));
+        let retire = ProducerSlotRequest {
+            key,
+            operation_id: id("11111111-1111-4111-8111-111111111116"),
+            expected_commit: DecimalU64::new(4),
+            action: ProducerSlotAction::Retire {
+                last_sequence: DecimalU64::new(0),
+                last_request_sha256: None,
+            },
+        };
+        let receipt = success(store.apply_producer_slot(retire.clone()));
+        store.set_checkpoint_observer(move |point, _| {
+            assert_ne!(
+                point, stop,
+                "owned interruption during checkpoint publication"
+            );
+        });
+        assert!(catch_unwind(AssertUnwindSafe(|| store.checkpoint())).is_err());
+        drop(store);
+        disk.crash();
+        let mut recovered = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+        assert_eq!(
+            recovered.checkpoint_generation().checkpoint.commit.get(),
+            checkpoint_cut
+        );
+        assert_eq!(success(recovered.apply_producer_slot(retire)), receipt);
         assert_eq!(
             rejection(recovered.submit_in_slot(key, 1, request(10))),
             "PRODUCER_SLOT_VACANT"

@@ -44,6 +44,13 @@ fn owned_checkpoint_child() {
     let expected_cut = if root
         .parent()
         .unwrap()
+        .join("producer-slot-checkpoint")
+        .is_file()
+    {
+        OLD_COMMIT + 2
+    } else if root
+        .parent()
+        .unwrap()
         .join("lifecycle-checkpoint")
         .is_file()
     {
@@ -63,6 +70,92 @@ fn owned_checkpoint_child() {
     assert_eq!(report.retired_files, 2);
     assert_eq!(phase, Phase::Response);
     pause(Phase::Response, report.cut);
+}
+
+#[test]
+fn owned_producer_checkpoint_kills_preserve_the_retired_slot() {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    let executable = std::env::current_exe().unwrap();
+    let key = ProducerSlotKey {
+        slot: 1,
+        generation: DecimalU64::new(1),
+    };
+    for phase in [
+        Phase::Written,
+        Phase::Verified,
+        Phase::ManifestReplaced,
+        Phase::RootSynchronized,
+        Phase::RetiredWal,
+        Phase::Response,
+    ] {
+        let temp = Temp::new();
+        fs::write(
+            temp.0.join("OWNED_TEST_DIRECTORY"),
+            b"rowvane disposable native crash test",
+        )
+        .unwrap();
+        fs::write(
+            temp.0.join("producer-slot-checkpoint"),
+            b"acknowledged retirement",
+        )
+        .unwrap();
+        let root = temp.0.join("db");
+        let mut store =
+            EngineStore::initialize(&root, id(INSTANCE), StoreOptions::default()).unwrap();
+        populate(&mut store);
+        completed(store.checkpoint());
+        let producer = id(PRODUCER);
+        let current = store.producer_status(&producer).unwrap();
+        let adopted = success(store.apply_producer_slot(ProducerSlotRequest {
+            key,
+            operation_id: id("11111111-1111-4111-8111-111111111115"),
+            expected_commit: DecimalU64::new(OLD_COMMIT),
+            action: ProducerSlotAction::Adopt {
+                producer_id: producer,
+            },
+        }));
+        completed(store.checkpoint());
+        let retire = ProducerSlotRequest {
+            key,
+            operation_id: id("11111111-1111-4111-8111-111111111116"),
+            expected_commit: DecimalU64::new(adopted.commit()),
+            action: ProducerSlotAction::Retire {
+                last_sequence: DecimalU64::new(current.high_water_sequence),
+                last_request_sha256: current.latest_request_sha256,
+            },
+        };
+        let retired = success(store.apply_producer_slot(retire.clone()));
+        let before = store.base_snapshot();
+        drop(store);
+        let mut child = Supervisor::launch_controlled(
+            &executable,
+            &root,
+            "owned_checkpoint_child",
+            phase.name(),
+            retired.commit(),
+            &temp.0.join("child-stderr.log"),
+        );
+        let exit = child.kill_and_wait();
+        assert!(!exit.success());
+        #[cfg(unix)]
+        assert_eq!(exit.signal(), Some(9));
+        let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(store.base_snapshot(), before);
+        assert_eq!(store.published_commit(), retired.commit());
+        assert_eq!(
+            store.checkpoint_generation().checkpoint.commit.get(),
+            if phase.manifest_replaced() {
+                retired.commit()
+            } else {
+                adopted.commit()
+            }
+        );
+        assert_eq!(success(store.apply_producer_slot(retire)), retired);
+        assert!(
+            matches!(store.submit_in_slot(key, 2, request()), CommitOutcome::Rejected(error) if error.code == "PRODUCER_SLOT_VACANT")
+        );
+    }
 }
 
 #[test]

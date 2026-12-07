@@ -446,6 +446,9 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn producer_slots(&self) -> impl ExactSizeIterator<Item = &ProducerSlotPayload> {
         self.state.producer_slots()
     }
+    pub fn producer_inventory(&self) -> impl Iterator<Item = ProducerInventoryEntry<'_>> {
+        self.state.producer_inventory()
+    }
     pub fn producer_label(&self, id: &Id) -> Option<&str> {
         self.state.producer_label(id)
     }
