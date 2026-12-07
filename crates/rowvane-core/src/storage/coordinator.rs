@@ -127,6 +127,11 @@ impl<F: StorageFs> EngineStore<F> {
     pub(super) fn recover(mut directory: OwnedDirectory<F>, options: StoreOptions) -> Result<Self> {
         let (state, writer, report, checkpoint_summary) =
             super::recover::recover(&mut directory, &options)?;
+        if matches!(directory.metadata.manifest, MetadataRecord::ManifestV5(_)) {
+            // A previous attempt may have replaced the manifest before its
+            // directory synchronization returned. Stabilize it before use.
+            directory.fs.sync_dir(StorageDir::Root)?;
+        }
         let checkpoint_size =
             crate::checkpoint::CheckpointSize::new(&state, options.limits.max_staged_bytes)?;
         if state

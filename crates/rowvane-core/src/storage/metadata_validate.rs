@@ -30,6 +30,7 @@ pub(super) fn validate_record(record: &MetadataRecord) -> Result<()> {
     if (matches!(record, MetadataRecord::ManifestV2(_)) && format == 2)
         || (matches!(record, MetadataRecord::ManifestV3(_)) && format == 3)
         || (matches!(record, MetadataRecord::ManifestV4(_)) && format == 4)
+        || (matches!(record, MetadataRecord::ManifestV5(_)) && format == 5)
     {
         validate_versions(1, semantic)?;
     } else {
@@ -39,6 +40,7 @@ pub(super) fn validate_record(record: &MetadataRecord) -> Result<()> {
             MetadataRecord::ManifestV2(_)
                 | MetadataRecord::ManifestV3(_)
                 | MetadataRecord::ManifestV4(_)
+                | MetadataRecord::ManifestV5(_)
         ) {
             return Err(invalid());
         }
@@ -70,6 +72,20 @@ fn validate_body(record: &MetadataRecord) -> Result<()> {
                     | MetadataRecord::ManifestV3(_)
             ) || p.source_manifest.instance_id() != &p.instance_id
                 || !valid_digest(&p.restore_marker_sha256)
+            {
+                return Err(invalid());
+            }
+            validate_record(&p.source_manifest)?;
+        }
+        MetadataRecord::ManifestV5(p) => {
+            if !matches!(
+                p.source_manifest.as_ref(),
+                MetadataRecord::Manifest(_)
+                    | MetadataRecord::ManifestV2(_)
+                    | MetadataRecord::ManifestV3(_)
+            ) || p.source_manifest.instance_id() != &p.instance_id
+                || !valid_digest(&p.restore_marker_sha256)
+                || !valid_digest(&p.authority.decision_sha256)
             {
                 return Err(invalid());
             }

@@ -13,6 +13,102 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn restore_status(&self) -> Option<&RestoreStatus> {
         self.restore_status.as_ref()
     }
+
+    pub fn write_authority(&self) -> Option<&super::ReconciledWriteAuthority> {
+        match &self.directory.metadata.manifest {
+            super::MetadataRecord::ManifestV5(manifest) => Some(&manifest.authority),
+            _ => None,
+        }
+    }
+
+    /// The workspace coordinator supplies the exact guard and the digest of
+    /// its synchronized decision receipt after preparing the gateway authority.
+    pub fn authorize_reconciled_writes(
+        &mut self,
+        expected: &RestoreStatus,
+        epoch: Id,
+        decision_sha256: &str,
+    ) -> crate::Result<()> {
+        use super::{
+            MetadataKind, MetadataRecord, ReconciledManifest, ReconciledWriteAuthority, StorageDir,
+            StorageFile,
+            authority::hash,
+            checkpoint::available_slot,
+            directory::{read_record, write_record},
+        };
+        if self.faulted {
+            return Err(faulted());
+        }
+        let budget = self.options.limits.max_staged_bytes;
+        let guard_digest = hash(&encode_marker(expected, budget)?);
+        let authority = ReconciledWriteAuthority {
+            epoch,
+            restored_commit: DecimalU64::new(expected.commit),
+            decision_sha256: decision_sha256.into(),
+        };
+        let base = match &self.directory.metadata.manifest {
+            MetadataRecord::ManifestV5(current)
+                if current.authority == authority
+                    && current.restore_marker_sha256 == guard_digest =>
+            {
+                return self
+                    .directory
+                    .fs
+                    .sync_dir(StorageDir::Root)
+                    .map_err(|_| authority_unknown());
+            }
+            MetadataRecord::ManifestV4(current)
+                if current.restore_marker_sha256 == guard_digest
+                    && self.restore_status.as_ref() == Some(expected)
+                    && self.state.commit() == expected.commit =>
+            {
+                current.source_manifest.clone()
+            }
+            _ => {
+                return Err(Error::new(
+                    "RECONCILIATION_AUTHORITY_MISMATCH",
+                    "the supplied decision does not match the restored history and authority",
+                ));
+            }
+        };
+        let manifest = MetadataRecord::ManifestV5(ReconciledManifest {
+            format_version: DecimalU64::new(5),
+            semantic_version: DecimalU64::new(1),
+            instance_id: self.instance_id().clone(),
+            source_manifest: base,
+            restore_marker_sha256: guard_digest,
+            authority,
+        });
+        let generation = self.directory.metadata.current().wal.generation.get();
+        let fs = &mut self.directory.fs;
+        let pending = available_slot(fs, |slot| StorageFile::ManifestAttempt { generation, slot })?;
+        write_record(fs, pending, &manifest)?;
+        if read_record(fs, pending, MetadataKind::Manifest, budget)?.0 != manifest {
+            return Err(corrupt());
+        }
+        if fs.rename(pending, StorageFile::Manifest).is_err()
+            || fs.sync_dir(StorageDir::Root).is_err()
+        {
+            self.faulted = true;
+            return Err(authority_unknown());
+        }
+        self.directory.metadata.manifest = manifest;
+        self.directory.restore_status = None;
+        self.restore_status = None;
+        Ok(())
+    }
+}
+fn authority_unknown() -> crate::Error {
+    crate::Error::new(
+        "RECONCILIATION_OUTCOME_UNKNOWN",
+        "reopen before retrying the same write authority",
+    )
+}
+fn faulted() -> crate::Error {
+    crate::Error::new(
+        "WRITER_FAULTED",
+        "reopen the engine before authorizing writes",
+    )
 }
 #[cfg(test)]
 mod tests {

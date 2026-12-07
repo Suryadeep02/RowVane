@@ -24,12 +24,20 @@ pub(crate) struct ReconciliationReport {
 
 pub(super) struct StoppedReconciliation {
     pub(super) root: GatewayDirectory,
-    restored: WorkspaceRestore,
+    pub(super) restored: WorkspaceRestore,
     receipts: ClientReceipts,
     _ledger: Ledger,
     _engine: ColdSource,
 }
 
+pub(super) fn observed_restored_cut(restored: &WorkspaceRestore) -> Result<serde_json::Value> {
+    let cut = ObservedCut::from_backup(
+        &restored.backup,
+        ClientReceipts::new(),
+        restored.has_bound_package(),
+    )?;
+    serde_json::to_value(cut).map_err(|_| workspace_error())
+}
 impl ReconciliationReport {
     pub(super) fn decisions_needed(&self) -> impl Iterator<Item = &SubmissionEvidence> {
         self.observation
@@ -55,6 +63,8 @@ struct Observation {
 struct ObservedCut {
     cut_sha256: String,
     package_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authority_epoch: Option<Id>,
     engine_commit: DecimalU64,
     engine_high_water: DecimalU64,
     ledger_high_water: DecimalU64,
@@ -82,6 +92,7 @@ impl ObservedCut {
         Ok(Self {
             cut_sha256: digest(&cut)?,
             package_sha256: bound_package.then(|| backup.fingerprint()).transpose()?,
+            authority_epoch: backup.gateway.authority_epoch.clone(),
             engine_commit: backup.engine.commit,
             engine_high_water: backup.gateway.engine_high_water,
             ledger_high_water: backup.gateway.ledger_high_water,
@@ -95,6 +106,8 @@ impl ObservedCut {
 
 #[derive(Serialize)]
 pub(super) struct SubmissionEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) authority_epoch: Option<Id>,
     pub(super) slot: u32,
     pub(super) generation: DecimalU64,
     pub(super) sequence: DecimalU64,
@@ -127,6 +140,7 @@ fn submission_evidence(
                 &client.disposition,
             ) {
                 let key = (
+                    cut.authority_epoch.clone(),
                     client.slot,
                     client.generation.get(),
                     client.high_water.get(),
@@ -151,7 +165,7 @@ fn submission_evidence(
     seen.into_iter()
         .map(
             |(
-                (slot, generation, sequence, submission_id, request_sha256),
+                (authority_epoch, slot, generation, sequence, submission_id, request_sha256),
                 [restored, comparison],
             )| {
                 let later_rejected = matches!(comparison.receipt, Some(Receipt::Rejected { .. }))
@@ -168,6 +182,7 @@ fn submission_evidence(
                         _ => false,
                     };
                 SubmissionEvidence {
+                    authority_epoch,
                     slot,
                     generation: DecimalU64::new(generation),
                     sequence: DecimalU64::new(sequence),
@@ -295,19 +310,12 @@ pub(super) fn digest(value: &serde_json::Value) -> Result<String> {
 }
 
 fn validate_comparison(base: &WorkspaceBackup, other: &WorkspaceBackup) -> Result<()> {
+    let same_authority = base.gateway.authority_epoch == other.gateway.authority_epoch;
     if other.engine.instance_id != base.engine.instance_id
         || other.gateway.producer_id != base.gateway.producer_id
         || other.gateway.registration_commit != base.gateway.registration_commit
         || other.engine.commit.get() < base.engine.commit.get()
-        || other.gateway.engine_high_water.get() < base.gateway.engine_high_water.get()
-        || other.gateway.ledger_high_water.get() < base.gateway.ledger_high_water.get()
-        || !base.gateway.clients.iter().all(|previous| {
-            other
-                .gateway
-                .clients
-                .iter()
-                .any(|current| current.slot == previous.slot && follows_client(previous, current))
-        })
+        || (same_authority && !gateway_follows(base, other))
         || (other.engine.commit == base.engine.commit
             && (other.engine.logical_sha256 != base.engine.logical_sha256
                 || other.engine.derived_sha256 != base.engine.derived_sha256))
@@ -318,6 +326,18 @@ fn validate_comparison(base: &WorkspaceBackup, other: &WorkspaceBackup) -> Resul
         ));
     }
     Ok(())
+}
+
+fn gateway_follows(base: &WorkspaceBackup, other: &WorkspaceBackup) -> bool {
+    other.gateway.engine_high_water >= base.gateway.engine_high_water
+        && other.gateway.ledger_high_water >= base.gateway.ledger_high_water
+        && base.gateway.clients.iter().all(|previous| {
+            other
+                .gateway
+                .clients
+                .iter()
+                .any(|current| current.slot == previous.slot && follows_client(previous, current))
+        })
 }
 
 fn follows_client(previous: &GatewayClientCut, current: &GatewayClientCut) -> bool {

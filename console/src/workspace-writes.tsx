@@ -21,6 +21,9 @@ const writerMessages: Record<string, string> = {
   CLIENT_GENERATION_STALE: "The client generation changed. Use Manage client slots to inspect the current generation.",
   CLIENT_RECEIPT_CHANGED: "The client received newer work. Refresh client slots before retiring it.",
   GATEWAY_RECOVERY_REQUIRED: "Open the saved gateway client to inspect its pending work.",
+  REAPPLICATION_MISMATCH: "The current batch must match the reviewed request.",
+  REAPPLICATION_CONFLICT: "This reviewed request already has a new submission.",
+  WRITE_EPOCH_REQUIRED: "Reconnect to the current workspace before submitting.",
   GATEWAY_FAULTED: "The gateway needs recovery before it can deliver more submissions.",
   OUTCOME_UNKNOWN: "The submission outcome is unknown. Check the gateway before sending another batch.",
 };

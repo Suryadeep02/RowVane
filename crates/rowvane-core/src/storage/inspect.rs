@@ -119,6 +119,12 @@ impl<F: StorageFs> ColdSource<F> {
     pub fn restore_status(&self) -> Option<&RestoreStatus> {
         self.directory.restore_status.as_ref()
     }
+    pub fn write_authority(&self) -> Option<&ReconciledWriteAuthority> {
+        match &self.directory.metadata.manifest {
+            MetadataRecord::ManifestV5(manifest) => Some(&manifest.authority),
+            _ => None,
+        }
+    }
     pub fn instance_id(&self) -> &Id {
         self.directory.instance_id()
     }
@@ -252,6 +258,11 @@ pub(super) fn inspect_history<F: StorageFs>(
             limits,
             scan.incomplete_tail.capacity() as u64,
         )?;
+    }
+    if let MetadataRecord::ManifestV5(reconciled) = &directory.metadata.manifest
+        && state.commit() < reconciled.authority.restored_commit.get()
+    {
+        return Err(super::restoration::corrupt());
     }
     Ok(InspectedHistory {
         state,

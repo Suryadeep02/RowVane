@@ -356,7 +356,8 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
             {writerStatus.capabilities.includes("delivery_gateway")
               ? writerStatus.lifecycle === "reconciliation_required"
                 ? <GuardedGatewayWorkspace key={status.run_id} client={client} status={writerStatus} />
-                : <GatewayWorkspace client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
+                : <GatewayWorkspace key={writerStatus.authority_epoch ?? status.instance_id}
+                  client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
                   onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
               : hasGatewayHistory(status.instance_id)
                 ? <section className="panel" aria-label="Browser writer">

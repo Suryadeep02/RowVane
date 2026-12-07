@@ -1,16 +1,17 @@
 use super::{
-    GatewayDirectory,
+    GatewayDirectory, WorkspaceRestore,
     cold::{existing_file, open_at, owner_file},
     workspace_reconcile::{
-        ReconciliationReport, StoppedReconciliation, SubmissionEvidence, digest,
+        ReconciliationReport, SubmissionEvidence, digest, observed_restored_cut,
         open_reconciliation,
     },
+    workspace_restore_marker,
 };
 use crate::session;
 use rowvane_core::{
     Error, Result, canonical,
     durable::{DecimalU64, Id},
-    storage::{BackupLimits, StoreOptions},
+    storage::{BackupLimits, ColdSource, ReconciledWriteAuthority, StoreOptions},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -48,6 +49,8 @@ struct Confirmation {
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Decision {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authority_epoch: Option<Id>,
     slot: u32,
     generation: DecimalU64,
     sequence: DecimalU64,
@@ -71,16 +74,54 @@ pub(crate) struct DecisionReceipt {
     kind: String,
     format_version: String,
     operation_id: Id,
-    authority_epoch: Id,
+    pub(super) authority_epoch: Id,
     report_sha256: String,
     report: Value,
     decisions: Vec<Decision>,
-    receipt_sha256: String,
+    pub(super) receipt_sha256: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct ReviewedReapplication {
+    pub(super) review: u32,
+    pub(super) submission_id: Id,
+    pub(super) new_request_sha256: String,
+    pub(super) review_sha256: String,
+}
+
+impl DecisionReceipt {
+    pub(super) fn authority(&self, restored_commit: DecimalU64) -> ReconciledWriteAuthority {
+        ReconciledWriteAuthority {
+            epoch: self.authority_epoch.clone(),
+            restored_commit,
+            decision_sha256: self.receipt_sha256.clone(),
+        }
+    }
+
+    pub(super) fn reapplications(&self) -> Result<Vec<ReviewedReapplication>> {
+        self.decisions
+            .iter()
+            .enumerate()
+            .filter(|(_, decision)| decision.action == DecisionAction::Reapply)
+            .map(|(index, decision)| {
+                Ok(ReviewedReapplication {
+                    review: index as u32 + 1,
+                    submission_id: decision.submission_id.clone(),
+                    new_request_sha256: decision
+                        .new_request_sha256
+                        .clone()
+                        .ok_or_else(corrupt_receipt)?,
+                    review_sha256: digest(&serde_json::to_value(decision).map_err(|_| invalid())?)?,
+                })
+            })
+            .collect()
+    }
 }
 
 impl Decision {
     fn matches(&self, evidence: &SubmissionEvidence) -> bool {
-        self.slot == evidence.slot
+        self.authority_epoch == evidence.authority_epoch
+            && self.slot == evidence.slot
             && self.generation == evidence.generation
             && self.sequence == evidence.sequence
             && self.submission_id == evidence.submission_id
@@ -127,7 +168,7 @@ pub(super) fn record_decisions_observed(
     }
     match existing_file(root, DECISION_FILE, libc::O_RDONLY) {
         Ok(file) => {
-            let prior = verify_receipt(&stopped, file, options, limits)?;
+            let prior = verify_receipt(&stopped.restored, file)?;
             confirmation.decisions.sort();
             if prior.operation_id != confirmation.operation_id
                 || prior.report_sha256 != confirmation.report_sha256
@@ -166,25 +207,40 @@ pub(super) fn record_decisions_observed(
 pub(crate) fn inspect_reconciliation_decisions(
     workspace: &Path,
     options: &StoreOptions,
-    limits: &BackupLimits,
+    _limits: &BackupLimits,
 ) -> Result<DecisionReceipt> {
+    let root = GatewayDirectory::open(workspace).map_err(|_| storage())?;
+    let directory = GatewayDirectory::open(&root.path.join("gateway")).map_err(|_| storage())?;
+    let data = root.path.join("engine");
+    let restored = workspace_restore_marker(&data, Some(&directory))
+        .map_err(|_| storage())?
+        .ok_or_else(storage)?;
+    let engine = ColdSource::open(&data, options.limits.clone())?;
+    if let Some(authority) = engine.write_authority() {
+        let receipt = read_receipt(&root, &restored)?;
+        if &receipt.authority(restored.backup.engine.commit) != authority {
+            return Err(corrupt_receipt());
+        }
+        synchronize_receipt(&root)?;
+        return Ok(receipt);
+    }
+    drop(engine);
     let stopped = open_reconciliation(workspace, options)?;
-    let receipt =
-        existing_file(&stopped.root, DECISION_FILE, libc::O_RDONLY).map_err(|_| storage())?;
-    let receipt = verify_receipt(&stopped, receipt, options, limits)?;
+    let receipt = read_receipt(&stopped.root, &stopped.restored)?;
     synchronize_receipt(&stopped.root)?;
     Ok(receipt)
 }
 
-fn verify_receipt(
-    stopped: &StoppedReconciliation,
-    file: File,
-    options: &StoreOptions,
-    limits: &BackupLimits,
+pub(super) fn read_receipt(
+    root: &GatewayDirectory,
+    restored: &WorkspaceRestore,
 ) -> Result<DecisionReceipt> {
+    let file = existing_file(root, DECISION_FILE, libc::O_RDONLY).map_err(|_| storage())?;
+    verify_receipt(restored, file)
+}
+
+fn verify_receipt(restored: &WorkspaceRestore, file: File) -> Result<DecisionReceipt> {
     let (prior, bytes) = read_document::<DecisionReceipt>(file)?;
-    let current =
-        serde_json::to_value(stopped.report(None, options, limits)?).map_err(|_| invalid())?;
     let mut sealed_report = prior.report.clone();
     let report_digest = sealed_report
         .as_object_mut()
@@ -195,21 +251,25 @@ fn verify_receipt(
         || checksum(&prior)? != prior.receipt_sha256
         || report_digest.as_ref().and_then(Value::as_str) != Some(prior.report_sha256.as_str())
         || digest(&sealed_report)? != prior.report_sha256
-        || [
-            "instance_id",
-            "producer_id",
-            "registration_commit",
-            "restored",
-        ]
-        .into_iter()
-        .any(|key| sealed_report[key] != current[key])
+        || sealed_report["instance_id"].as_str()
+            != Some(restored.backup.engine.instance_id.as_str())
+        || sealed_report["producer_id"].as_str()
+            != Some(restored.backup.gateway.producer_id.as_str())
+        || sealed_report["registration_commit"]
+            != serde_json::to_value(restored.backup.gateway.registration_commit)
+                .map_err(|_| invalid())?
+        || sealed_report["restored"] != observed_restored_cut(restored)?
     {
-        return Err(Error::new(
-            "CORRUPT_RECONCILIATION_RECEIPT",
-            "the recorded decision receipt does not match the guarded workspace",
-        ));
+        return Err(corrupt_receipt());
     }
     Ok(prior)
+}
+
+fn corrupt_receipt() -> Error {
+    Error::new(
+        "CORRUPT_RECONCILIATION_RECEIPT",
+        "the recorded decision receipt does not match the restored workspace",
+    )
 }
 
 fn checksum(receipt: &DecisionReceipt) -> Result<String> {

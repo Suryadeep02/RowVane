@@ -38,6 +38,10 @@ Run `rowvane-daemon record-workspace-decisions --workspace-dir NEW_WORKSPACE --d
 
 Use `rowvane-daemon inspect-workspace-decisions --workspace-dir NEW_WORKSPACE` to retrieve the recorded receipt.
 
+With the workspace stopped, run `rowvane-daemon release-workspace --workspace-dir NEW_WORKSPACE --receipt-sha256 SHA256` using the receipt hash. Reconnect and enable writes in the console. To reapply a reviewed request, select it under **Submission intent** and submit the matching batch.
+
+A later backup captures the active engine and delivery ledger. Keep the earlier restored workspace to inspect its archived ledger and decision receipt.
+
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
 ## Tests

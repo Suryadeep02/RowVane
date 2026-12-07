@@ -57,6 +57,8 @@ pub(super) struct GatewayClientCut {
 #[serde(deny_unknown_fields)]
 pub(super) struct GatewayCapture {
     pub(super) producer_id: Id,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) authority_epoch: Option<Id>,
     pub(super) registration_commit: DecimalU64,
     pub(super) ledger_high_water: DecimalU64,
     pub(super) engine_high_water: DecimalU64,
@@ -123,7 +125,11 @@ impl ColdGateway {
             .map_err(|_| path_error())?;
         let destination = create_child(&parent, &name)?;
         let files = copy_files(&self.directory, &destination, limits)?;
-        inspect_capture(engine, &destination, files, limits, &[&self.directory.path])
+        let mut protected = vec![self.directory.path.as_path()];
+        if engine.write_authority().is_some() {
+            protected.push(self.directory.path.parent().ok_or_else(path_error)?);
+        }
+        inspect_capture(engine, &destination, files, limits, &protected)
     }
 }
 
@@ -186,12 +192,22 @@ pub(super) fn inspect_capture_with_receipts(
         return Err(engine_mismatch());
     }
     let engine_status = engine.producer_status(producer)?;
-    let ledger = Ledger::open_for(
-        recovered,
-        engine.instance_id(),
-        Some(producer),
-        Some(limits.max_staged_bytes),
-    )?;
+    let ledger = if let Some(authority) = engine.write_authority() {
+        Ledger::open_reconciled(
+            recovered,
+            engine.instance_id(),
+            producer,
+            authority,
+            Some(limits.max_staged_bytes),
+        )?
+    } else {
+        Ledger::open_for(
+            recovered,
+            engine.instance_id(),
+            Some(producer),
+            Some(limits.max_staged_bytes),
+        )?
+    };
     let position = ledger.producer_position()?;
     let registration = position.registration_commit.ok_or_else(engine_mismatch)?;
     verify_engine_position(&ledger, &position, &engine_status)?;
@@ -199,6 +215,7 @@ pub(super) fn inspect_capture_with_receipts(
     Ok((
         GatewayCapture {
             producer_id: position.producer,
+            authority_epoch: ledger.authority_epoch().cloned(),
             registration_commit: DecimalU64::new(registration),
             ledger_high_water: DecimalU64::new(position.high_water),
             engine_high_water: DecimalU64::new(engine_status.high_water_sequence),

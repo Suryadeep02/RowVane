@@ -5,6 +5,8 @@ use super::{
         Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger, Receipt,
         Submission,
     },
+    workspace_decisions::ReviewedReapplication,
+    workspace_release::open_active_gateway,
 };
 use crate::api::decode;
 use hyper::Method;
@@ -31,10 +33,15 @@ pub(crate) enum GatewayRoute {
     Lookup(u32),
     Fence(u32),
     Acknowledge(u32),
+    ReapplicationChoices,
+    Reapply(u32),
 }
 
 impl GatewayRoute {
     pub(crate) fn parse(method: &Method, path: &str) -> Option<Self> {
+        if method == Method::GET && path == "/api/v1/workspace/reapplications" {
+            return Some(Self::ReapplicationChoices);
+        }
         if method == Method::GET && path == "/api/v1/client-slots" {
             return Some(Self::SlotInventory);
         }
@@ -56,6 +63,7 @@ impl GatewayRoute {
             (&Method::POST, "retire") => Some(Self::RetireClient(slot)),
             (&Method::POST, "activate") => Some(Self::ActivateClient(slot)),
             (&Method::POST, "submissions") => Some(Self::Submit(slot)),
+            (&Method::POST, "reapply") => Some(Self::Reapply(slot)),
             (&Method::POST, "lookup") => Some(Self::Lookup(slot)),
             (&Method::POST, "resolve-or-fence") => Some(Self::Fence(slot)),
             (&Method::POST, "acknowledgements") => Some(Self::Acknowledge(slot)),
@@ -70,6 +78,7 @@ impl GatewayRoute {
                 | Self::RetireClient(_)
                 | Self::ActivateClient(_)
                 | Self::Submit(_)
+                | Self::Reapply(_)
                 | Self::Fence(_)
                 | Self::Acknowledge(_)
         )
@@ -97,6 +106,7 @@ pub(crate) struct Gateway {
     producer: Id,
     faulted: bool,
     restore_position: Option<RestorePosition>,
+    reapplications: Vec<ReviewedReapplication>,
 }
 
 impl Gateway {
@@ -122,6 +132,18 @@ impl Gateway {
             }
             first
         };
+        if let Some(authority) = store.write_authority() {
+            let restored = restored.ok_or_else(engine_mismatch)?;
+            let (ledger, reapplications) =
+                open_active_gateway(directory, store, restored, authority)?;
+            return Ok(Self {
+                ledger,
+                producer: restored.backup.gateway.producer_id.clone(),
+                faulted: false,
+                restore_position: None,
+                reapplications,
+            });
+        }
         if let Some(restored) = restored {
             let captured = &restored.backup.gateway;
             if !store
@@ -147,6 +169,7 @@ impl Gateway {
                     ledger_high_water: captured.ledger_high_water,
                     ledger_receipt_commit: captured.ledger_receipt.as_ref().map(|r| r.commit),
                 }),
+                reapplications: Vec::new(),
             });
         }
         let mut ledger = Ledger::open_for(directory, store.instance_id(), known.as_ref(), None)?;
@@ -192,6 +215,7 @@ impl Gateway {
             producer,
             faulted: false,
             restore_position: None,
+            reapplications: Vec::new(),
         })
     }
 
@@ -300,18 +324,41 @@ impl Gateway {
             }
             GatewayRoute::Submit(slot) => {
                 let input: SubmissionInput = decode(body)?;
-                let key = IdentityInput {
-                    generation: input.generation,
-                    sequence: input.sequence,
-                    submission_id: input.submission_id,
-                    sha256: input.sha256,
-                }
-                .into_submission(slot);
-                let request = Request {
-                    expected_commit: input.expected_commit,
-                    operations: input.mutations,
-                };
+                let (key, request) = input.into_parts(slot);
                 self.ledger.admit(&key, &request).map(delivery_document)
+            }
+            GatewayRoute::ReapplicationChoices => {
+                let choices: Result<Vec<Value>> = self
+                    .reapplications
+                    .iter()
+                    .map(|choice| {
+                        Ok(json!({
+                            "review": choice.review, "submission_id": choice.submission_id,
+                            "new_request_sha256": choice.new_request_sha256,
+                            "submitted": self.ledger.reapplication_taken(choice.review)?,
+                        }))
+                    })
+                    .collect();
+                Ok(json!({"reapplications": choices?}))
+            }
+            GatewayRoute::Reapply(slot) => {
+                let input: ReapplicationInput = decode(body)?;
+                let (key, request) = input.submission.into_parts(slot);
+                let reviewed = self
+                    .reapplications
+                    .iter()
+                    .find(|choice| choice.review == input.review);
+                let Some(reviewed) = reviewed.filter(|choice| {
+                    choice.new_request_sha256 == key.sha256 && choice.submission_id != key.id
+                }) else {
+                    return Err(Error::new(
+                        "REAPPLICATION_MISMATCH",
+                        "submission needs a fresh identity and the exact reviewed request",
+                    ));
+                };
+                self.ledger
+                    .reapply(reviewed, &key, &request)
+                    .map(delivery_document)
             }
             GatewayRoute::Lookup(slot)
             | GatewayRoute::Fence(slot)
@@ -408,6 +455,7 @@ pub(super) fn open_guarded_ledger(
     verify_engine_position(&ledger, &position, engine)?;
     let (clients, receipts) = client_observations(&ledger)?;
     if position.registration_commit != Some(captured.registration_commit.get())
+        || ledger.authority_epoch() != captured.authority_epoch.as_ref()
         || position.high_water != captured.ledger_high_water.get()
         || engine.high_water_sequence != captured.engine_high_water.get()
         || position.last_receipt != captured.ledger_receipt
@@ -517,6 +565,30 @@ struct SubmissionInput {
     sha256: String,
     expected_commit: Option<DecimalU64>,
     mutations: Vec<Mutation>,
+}
+
+impl SubmissionInput {
+    fn into_parts(self, slot: u32) -> (Submission, Request) {
+        let identity = IdentityInput {
+            generation: self.generation,
+            sequence: self.sequence,
+            submission_id: self.submission_id,
+            sha256: self.sha256,
+        }
+        .into_submission(slot);
+        let request = Request {
+            expected_commit: self.expected_commit,
+            operations: self.mutations,
+        };
+        (identity, request)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReapplicationInput {
+    review: u32,
+    submission: SubmissionInput,
 }
 
 fn client_document(client: Client, latest: Option<Delivery>) -> Value {

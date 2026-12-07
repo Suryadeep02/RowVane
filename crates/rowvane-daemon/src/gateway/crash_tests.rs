@@ -1285,6 +1285,257 @@ fn reconciliation_does_not_require_a_decision_for_a_verified_rejection() {
     }
 }
 
+fn release_phases() -> [(super::super::workspace_release::ReleasePoint, &'static str); 2] {
+    use super::super::workspace_release::ReleasePoint as Phase;
+    [
+        (Phase::GatewaySynchronized, "release_gateway"),
+        (Phase::EnginePublished, "release_engine"),
+    ]
+}
+
+#[test]
+fn owned_reconciled_release_child() {
+    use super::super::workspace_release::release_workspace_observed;
+    let Some(root) = std::env::var_os("ROWVANE_CRASH_CHILD_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root).canonicalize().unwrap();
+    assert!(root.starts_with(owned_parent().canonicalize().unwrap()));
+    assert_eq!(
+        fs::read_to_string(root.join("OWNED_TEST_DIRECTORY")).unwrap(),
+        MARKER
+    );
+    let phase = std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap();
+    let (boundary, label) = release_phases()
+        .into_iter()
+        .find(|&(_, label)| label == phase)
+        .unwrap();
+    let workspace = root.join(label);
+    let receipt = fs::read_to_string(workspace.join("expected-digest")).unwrap();
+    release_workspace_observed(&workspace, &receipt, StoreOptions::default(), |point| {
+        if point == boundary {
+            pause(label, CUT);
+        }
+    })
+    .unwrap();
+    panic!("owned release fixture did not reach {label}");
+}
+
+fn reapplication_request() -> Vec<u8> {
+    let (mut key, request) = request(1, 55);
+    key.id = id(986);
+    serde_json::to_vec(&json!({
+        "review":1,
+        "submission":{
+            "generation":"1","sequence":"1","submission_id":key.id,"sha256":key.sha256,
+            "expected_commit":request.expected_commit,"mutations":request.operations,
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn owned_reviewed_reapplication_child() {
+    let Some(root) = std::env::var_os("ROWVANE_CRASH_CHILD_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root).canonicalize().unwrap();
+    assert!(root.starts_with(owned_parent().canonicalize().unwrap()));
+    assert_eq!(
+        fs::read_to_string(root.join("OWNED_TEST_DIRECTORY")).unwrap(),
+        MARKER
+    );
+    let workspace = root.join("release_gateway");
+    let data = workspace.join("engine");
+    let gateway = GatewayDirectory::open(&workspace.join("gateway")).unwrap();
+    let marker = super::super::workspace_restore_marker(&data, Some(&gateway))
+        .unwrap()
+        .unwrap();
+    let mut engine = EngineStore::open(data, StoreOptions::default()).unwrap();
+    let mut gateway = Gateway::open_bound(&gateway, &mut engine, Some(&marker)).unwrap();
+    let result = gateway
+        .execute(
+            GatewayRoute::Reapply(1),
+            &reapplication_request(),
+            engine.lifecycle(),
+        )
+        .unwrap();
+    assert_eq!(result["state"], "accepted");
+    pause("reapplication_accepted", engine.published_commit());
+}
+
+#[test]
+fn reconciled_release_is_guarded_until_both_authorities_are_durable() {
+    use super::super::{
+        backup_workspace, inspect_reconciliation, inspect_reconciliation_decisions,
+        record_reconciliation_decisions, release_workspace, restore_workspace,
+        workspace_restore_marker,
+    };
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    let root = Root::new();
+    let package = root.0.join("package");
+    let options = StoreOptions::default();
+    let limits = BackupLimits::default();
+    let (old, request_body) = request(1, 42);
+    {
+        let mut engine = EngineStore::open(root.0.join("data"), options.clone()).unwrap();
+        let mut gateway = Gateway::open(&root.0.join("gateway"), &mut engine).unwrap();
+        gateway.ledger.admit(&old, &request_body).unwrap();
+    }
+    backup_workspace(
+        &root.0.join("data"),
+        &root.0.join("gateway"),
+        &package,
+        &Limits::default(),
+        &limits,
+    )
+    .unwrap();
+    let executable = std::env::current_exe().unwrap();
+    for (_, phase) in release_phases() {
+        let workspace = root.0.join(phase);
+        restore_workspace(&package, &workspace, &options, &limits).unwrap();
+        let report = inspect_reconciliation(&workspace, None, &options, &limits).unwrap();
+        let confirmation = workspace.join("confirmation.json");
+        fs::write(
+            &confirmation,
+            serde_json::to_vec(&json!({
+            "operation_id":id(907), "report_sha256":report.report_sha256, "decisions":[{
+                "slot":1, "generation":"1", "sequence":"1", "submission_id":old.id,
+                "request_sha256":old.sha256, "action":"reapply",
+                "new_request_sha256":request(1, 55).0.sha256,
+            }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let receipt =
+            record_reconciliation_decisions(&workspace, None, &confirmation, &options, &limits)
+                .unwrap();
+        fs::write(workspace.join("expected-digest"), &receipt.receipt_sha256).unwrap();
+        assert!(release_workspace(&workspace, &"f".repeat(64), options.clone()).is_err());
+        let mut process = Supervisor::launch_controlled(
+            &executable,
+            &root.0,
+            "gateway::runtime::crash_tests::owned_reconciled_release_child",
+            phase,
+            CUT,
+            &root.0.join(format!("{phase}.stderr")),
+        );
+        assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+        let data = workspace.join("engine");
+        let gateway = GatewayDirectory::open(&workspace.join("gateway")).unwrap();
+        let marker = workspace_restore_marker(&data, Some(&gateway))
+            .unwrap()
+            .unwrap();
+        let published = phase == "release_engine";
+        {
+            let mut engine = EngineStore::open(&data, options.clone()).unwrap();
+            let delivery = Gateway::open_bound(&gateway, &mut engine, Some(&marker)).unwrap();
+            assert_eq!(engine.published_commit(), CUT);
+            assert_eq!(engine.write_authority().is_some(), published);
+            assert_eq!(engine.lifecycle() == StoreLifecycle::Ready, published);
+            assert_eq!(
+                delivery.ledger.client_slots().unwrap().is_empty(),
+                published
+            );
+        }
+        let first = serde_json::to_value(
+            release_workspace(&workspace, &receipt.receipt_sha256, options.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["authority_epoch"], json!(receipt.authority_epoch));
+        assert_eq!(
+            inspect_reconciliation_decisions(&workspace, &options, &limits).unwrap(),
+            receipt
+        );
+        if phase == "release_gateway" {
+            {
+                let mut engine = EngineStore::open(&data, options.clone()).unwrap();
+                let mut active = Gateway::open_bound(&gateway, &mut engine, Some(&marker)).unwrap();
+                active.ledger.register(&id(912), "New browser").unwrap();
+            }
+            let mut process = Supervisor::launch_controlled(
+                &executable,
+                &root.0,
+                "gateway::runtime::crash_tests::owned_reviewed_reapplication_child",
+                "reapplication_accepted",
+                CUT,
+                &root.0.join("reapplication.stderr"),
+            );
+            assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+            let mut engine = EngineStore::open(&data, options.clone()).unwrap();
+            let mut active = Gateway::open_bound(&gateway, &mut engine, Some(&marker)).unwrap();
+            let request = reapplication_request();
+            let result = active
+                .execute(GatewayRoute::Reapply(1), &request, engine.lifecycle())
+                .unwrap();
+            assert_eq!(result["state"], "accepted");
+            let mut other: Value = serde_json::from_slice(&request).unwrap();
+            other["submission"]["submission_id"] = json!(id(987));
+            let rejected = active
+                .execute(
+                    GatewayRoute::Reapply(1),
+                    &serde_json::to_vec(&other).unwrap(),
+                    engine.lifecycle(),
+                )
+                .unwrap_err();
+            assert_eq!(rejected.code, "REAPPLICATION_CONFLICT");
+            assert!(active.drive_one(&mut engine));
+            assert!(!active.drive_one(&mut engine));
+            assert_eq!(engine.published_commit(), CUT + 1);
+            let result = active
+                .execute(GatewayRoute::Reapply(1), &request, engine.lifecycle())
+                .unwrap();
+            assert_eq!(result["receipt"]["commit"], "4");
+        }
+        let committed = root.0.join(format!("{phase}-active-package"));
+        backup_workspace(
+            &data,
+            &gateway.path,
+            &committed,
+            &Limits::default(),
+            &limits,
+        )
+        .unwrap();
+        let before_release = root.0.join(format!("{phase}-before-comparison"));
+        restore_workspace(&package, &before_release, &options, &limits).unwrap();
+        let comparison = serde_json::to_value(
+            inspect_reconciliation(&before_release, Some(&committed), &options, &limits).unwrap(),
+        )
+        .unwrap();
+        assert!(comparison["restored"]["authority_epoch"].is_null());
+        assert_eq!(
+            comparison["comparison"]["authority_epoch"],
+            json!(receipt.authority_epoch)
+        );
+        let restored = root.0.join(format!("{phase}-second-restore"));
+        restore_workspace(&committed, &restored, &options, &limits).unwrap();
+        let next_gateway = GatewayDirectory::open(&restored.join("gateway")).unwrap();
+        let next_data = restored.join("engine");
+        let next_marker = workspace_restore_marker(&next_data, Some(&next_gateway))
+            .unwrap()
+            .unwrap();
+        let mut next = EngineStore::open(next_data, options.clone()).unwrap();
+        assert!(next.write_authority().is_none());
+        assert_eq!(next.lifecycle(), StoreLifecycle::ReconciliationRequired);
+        assert!(Gateway::open_bound(&next_gateway, &mut next, Some(&next_marker)).is_ok());
+        if phase == "release_gateway" {
+            let ledger_path = gateway.path.join("active/delivery.sqlite3");
+            let ledger_file = rusqlite::Connection::open(&ledger_path).unwrap();
+            assert_eq!(
+                ledger_file
+                    .execute("UPDATE workspace_reapplications SET review = 2", [])
+                    .unwrap(),
+                1
+            );
+            drop(ledger_file);
+            let mut engine = EngineStore::open(&data, options.clone()).unwrap();
+            assert!(Gateway::open_bound(&gateway, &mut engine, Some(&marker)).is_err());
+            assert_eq!(engine.published_commit(), CUT + 1);
+        }
+    }
+}
+
 fn paired_restore_phases() -> [(
     super::super::workspace_restore::WorkspaceRestorePoint,
     &'static str,

@@ -1,12 +1,14 @@
 use super::{
     GatewayDirectory,
     cold::{GatewayFile, RESTORED_DATABASE, existing_file, verify_guarded_files},
+    workspace_decisions::ReviewedReapplication,
     workspace_restore::GATEWAY_GUARD,
 };
 use crate::session;
 use rowvane_core::{
     Error, Result,
-    durable::{Id, Request, StableReceipt, request_bytes},
+    durable::{Id, ProducerStatus, Request, StableReceipt, request_bytes},
+    storage::ReconciledWriteAuthority,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,7 @@ const LEDGER_FILE: &str = "delivery.sqlite3";
 const LOCK_FILE: &str = "gateway.lock";
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"RWVG");
 const FORMAT: u32 = 2;
+const RECONCILED_FORMAT: u32 = 3;
 const MIN_SQLITE_VERSION: i32 = 3_051_003;
 const MAX_CLIENTS: u32 = 16;
 const MAX_SUBMISSION_BYTES: usize = 1024 * 1024;
@@ -110,6 +113,7 @@ pub(super) struct Ledger {
     connection: Connection,
     _lock: LedgerLock,
     format: u32,
+    authority_epoch: Option<Id>,
 }
 
 struct LedgerLock(File);
@@ -137,7 +141,7 @@ impl Ledger {
         producer: Option<&Id>,
         inspection_budget: Option<u64>,
     ) -> Result<Self> {
-        Self::open_mode(directory, instance, producer, inspection_budget, None)
+        Self::open_mode(directory, instance, producer, inspection_budget, None, None)
     }
 
     pub(super) fn open_guarded(
@@ -152,7 +156,100 @@ impl Ledger {
             Some(producer),
             Some(rowvane_core::storage::BackupLimits::default().max_staged_bytes),
             Some(files),
+            None,
         )
+    }
+
+    pub(super) fn open_reconciled(
+        directory: &GatewayDirectory,
+        instance: &Id,
+        producer: &Id,
+        authority: &ReconciledWriteAuthority,
+        inspection_budget: Option<u64>,
+    ) -> Result<Self> {
+        Self::open_mode(
+            directory,
+            instance,
+            Some(producer),
+            inspection_budget,
+            None,
+            Some(authority),
+        )
+    }
+
+    pub(super) fn prepare_reconciled(
+        directory: &GatewayDirectory,
+        instance: &Id,
+        producer: &Id,
+        engine: &ProducerStatus,
+        authority: &ReconciledWriteAuthority,
+    ) -> Result<Self> {
+        match Self::open_reconciled(directory, instance, producer, authority, None) {
+            Ok(existing) => return Ok(existing),
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "GATEWAY_LEDGER_MISSING" | "GATEWAY_FORMAT"
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        let mut staged = Self::open_for(directory, instance, None, None)?;
+        let before = staged.producer_position()?;
+        if before.registration_commit.is_some()
+            || before.high_water != 0
+            || !staged.client_slots()?.is_empty()
+        {
+            return Err(format_error());
+        }
+        let receipt = engine
+            .latest_receipt
+            .clone()
+            .map(|receipt| serde_json::to_string(&Receipt::Committed(receipt)))
+            .transpose()
+            .map_err(|_| format_error())?;
+        let tx = staged
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        tx.execute_batch(
+            "CREATE TABLE write_authority (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                epoch TEXT NOT NULL CHECK (length(epoch) = 36),
+                decision_sha256 TEXT NOT NULL CHECK (length(decision_sha256) = 64)
+            ) STRICT;
+            CREATE TABLE workspace_reapplications (
+                review INTEGER PRIMARY KEY CHECK (review BETWEEN 1 AND 32),
+                slot INTEGER NOT NULL CHECK (slot BETWEEN 1 AND 16),
+                generation BLOB NOT NULL CHECK (length(generation) = 8),
+                sequence BLOB NOT NULL CHECK (length(sequence) = 8),
+                submission_id TEXT NOT NULL CHECK (length(submission_id) = 36),
+                sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+                review_sha256 TEXT NOT NULL CHECK (length(review_sha256) = 64),
+                UNIQUE (slot, generation, sequence)
+            ) STRICT",
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "INSERT INTO write_authority VALUES (1, ?1, ?2)",
+            params![authority.epoch.as_str(), authority.decision_sha256],
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "UPDATE ledger SET engine_producer = ?1, producer_registration_commit = ?2,
+                 producer_high_water = ?3, producer_sha256 = ?4, producer_receipt = ?5 WHERE id = 1",
+            params![
+                producer.as_str(), engine.registration_commit.to_be_bytes(),
+                engine.high_water_sequence.to_be_bytes(), engine.latest_request_sha256, receipt,
+            ],
+        ).map_err(sql)?;
+        tx.pragma_update(None, "user_version", RECONCILED_FORMAT)
+            .map_err(sql)?;
+        verify_contents(&tx, FORMAT)?;
+        directory.verify().map_err(storage)?;
+        tx.commit().map_err(sql)?;
+        directory.folder.sync_all().map_err(storage)?;
+        staged.authority_epoch = Some(authority.epoch.clone());
+        Ok(staged)
     }
 
     fn open_mode(
@@ -161,6 +258,7 @@ impl Ledger {
         producer: Option<&Id>,
         inspection_budget: Option<u64>,
         protected: Option<&[GatewayFile]>,
+        authority: Option<&ReconciledWriteAuthority>,
     ) -> Result<Self> {
         if rusqlite::version_number() < MIN_SQLITE_VERSION {
             return Err(Error::new(
@@ -272,6 +370,7 @@ impl Ledger {
         let format = connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .map_err(sql)?;
+        let mut authority_epoch = None;
         let fresh = if app == 0 && format == 0 {
             if producer.is_some() {
                 return Err(missing_ledger());
@@ -285,7 +384,13 @@ impl Ledger {
                 return Err(format_error());
             }
             true
-        } else if app == APPLICATION_ID && matches!(format, 1 | FORMAT) {
+        } else if app == APPLICATION_ID
+            && match format {
+                1 | FORMAT => authority.is_none(),
+                RECONCILED_FORMAT => authority.is_some() || protected.is_some(),
+                _ => false,
+            }
+        {
             let stored = connection
                 .query_row(
                     "SELECT engine_instance FROM ledger WHERE id = 1 AND length(CAST(engine_instance AS BLOB)) = 36",
@@ -307,7 +412,30 @@ impl Ledger {
                     "delivery ledger belongs to a different engine producer",
                 ));
             }
-            verify_contents(&connection, format)?;
+            if format == RECONCILED_FORMAT {
+                let (epoch, digest) = connection
+                    .query_row(
+                        "SELECT epoch, decision_sha256 FROM write_authority WHERE id = 1
+                         AND length(CAST(epoch AS BLOB)) = 36
+                         AND length(CAST(decision_sha256 AS BLOB)) = 64",
+                        [],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()
+                    .map_err(sql)?
+                    .ok_or_else(format_error)?;
+                let epoch = Id::new(&epoch)?;
+                if !valid_digest(&digest)
+                    || authority.is_some_and(|authority| {
+                        authority.epoch != epoch || authority.decision_sha256 != digest
+                    })
+                {
+                    return Err(format_error());
+                }
+                authority_epoch = Some(epoch);
+                verify_reapplications(&connection)?;
+            }
+            verify_contents(&connection, format.min(FORMAT))?;
             false
         } else {
             return Err(format_error());
@@ -403,7 +531,8 @@ impl Ledger {
         Ok(Self {
             connection,
             _lock: lock,
-            format: if fresh { FORMAT } else { format },
+            format: if fresh { FORMAT } else { format.min(FORMAT) },
+            authority_epoch,
         })
     }
 
@@ -442,6 +571,10 @@ impl Ledger {
 
     pub(super) fn producer_position(&self) -> Result<EnginePosition> {
         engine_position(&self.connection)
+    }
+
+    pub(super) fn authority_epoch(&self) -> Option<&Id> {
+        self.authority_epoch.as_ref()
     }
 
     pub(super) fn record_registration(&mut self, commit: u64) -> Result<()> {
@@ -542,38 +675,81 @@ impl Ledger {
     }
 
     pub(super) fn admit(&mut self, submission: &Submission, request: &Request) -> Result<Delivery> {
-        let bytes = request_bytes(request)?;
-        if bytes.len() > MAX_SUBMISSION_BYTES {
-            return Err(Error::new(
-                "GATEWAY_BODY_LIMIT",
-                "canonical submission exceeds the gateway byte limit",
-            ));
+        self.admit_or_fence(
+            submission,
+            Some(submission_bytes(submission, request)?),
+            None,
+        )
+    }
+
+    pub(super) fn reapply(
+        &mut self,
+        review: &ReviewedReapplication,
+        submission: &Submission,
+        request: &Request,
+    ) -> Result<Delivery> {
+        self.admit_or_fence(
+            submission,
+            Some(submission_bytes(submission, request)?),
+            Some(review),
+        )
+    }
+
+    pub(super) fn reapplication_taken(&self, review: u32) -> Result<bool> {
+        Ok(reapplication(&self.connection, review)?.is_some())
+    }
+
+    pub(super) fn verify_reviewed_reapplications(
+        &self,
+        choices: &[ReviewedReapplication],
+    ) -> Result<()> {
+        for (number, bound) in reapplications(&self.connection)? {
+            if !choices.iter().any(|choice| {
+                choice.review == number
+                    && choice.review_sha256 == bound.review_sha256
+                    && choice.new_request_sha256 == bound.submission.sha256
+                    && choice.submission_id != bound.submission.id
+            }) {
+                return Err(format_error());
+            }
         }
-        if format!("{:x}", Sha256::digest(&bytes)) != submission.sha256 {
-            return Err(Error::new(
-                "CLIENT_DIGEST_MISMATCH",
-                "submission digest does not match its typed request",
-            ));
-        }
-        self.admit_or_fence(submission, Some(bytes))
+        Ok(())
     }
 
     pub(super) fn resolve_or_fence(&mut self, submission: &Submission) -> Result<Delivery> {
-        self.admit_or_fence(submission, None)
+        self.admit_or_fence(submission, None, None)
     }
 
     fn admit_or_fence(
         &mut self,
         submission: &Submission,
         bytes: Option<Vec<u8>>,
+        review: Option<&ReviewedReapplication>,
     ) -> Result<Delivery> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
+        let fresh_review = if let Some(review) = review {
+            match reapplication(&tx, review.review)? {
+                Some(bound)
+                    if bound.submission != *submission
+                        || bound.review_sha256 != review.review_sha256 =>
+                {
+                    return Err(reapplication_conflict());
+                }
+                Some(_) => return retained(&tx, submission),
+                None => Some(review),
+            }
+        } else {
+            None
+        };
         let client = client_for(&tx, submission.client, FORMAT)?;
         if let Some(found) = observe(&tx, &client, submission)? {
             if found.submission.sequence == submission.sequence {
+                if fresh_review.is_some() {
+                    return Err(reapplication_conflict());
+                }
                 return Ok(found);
             }
             if !matches!(
@@ -618,6 +794,21 @@ impl Ledger {
             params![submission.sequence.to_be_bytes(), submission.client.slot],
         )
         .map_err(sql)?;
+        if let Some(review) = fresh_review {
+            tx.execute(
+                "INSERT INTO workspace_reapplications VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    review.review,
+                    submission.client.slot,
+                    submission.client.generation.to_be_bytes(),
+                    submission.sequence.to_be_bytes(),
+                    submission.id.as_str(),
+                    submission.sha256,
+                    review.review_sha256,
+                ],
+            )
+            .map_err(sql)?;
+        }
         tx.commit().map_err(sql)?;
         Ok(Delivery {
             submission: submission.clone(),
@@ -931,6 +1122,120 @@ fn valid_digest(sha256: &str) -> bool {
         && sha256
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn submission_bytes(submission: &Submission, request: &Request) -> Result<Vec<u8>> {
+    let bytes = request_bytes(request)?;
+    if bytes.len() > MAX_SUBMISSION_BYTES {
+        return Err(Error::new(
+            "GATEWAY_BODY_LIMIT",
+            "canonical submission exceeds the gateway byte limit",
+        ));
+    }
+    if format!("{:x}", Sha256::digest(&bytes)) != submission.sha256 {
+        return Err(Error::new(
+            "CLIENT_DIGEST_MISMATCH",
+            "submission digest does not match its typed request",
+        ));
+    }
+    Ok(bytes)
+}
+
+struct BoundReapplication {
+    submission: Submission,
+    review_sha256: String,
+}
+
+fn reapplication(connection: &Connection, review: u32) -> Result<Option<BoundReapplication>> {
+    let value = connection
+        .query_row(
+            "SELECT slot, generation, sequence, submission_id, sha256, review_sha256 FROM workspace_reapplications
+            WHERE review = ?1 AND length(CAST(submission_id AS BLOB)) = 36
+              AND length(CAST(sha256 AS BLOB)) = 64 AND length(CAST(review_sha256 AS BLOB)) = 64",
+            [review],
+            |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    u64::from_be_bytes(row.get(1)?),
+                    u64::from_be_bytes(row.get(2)?),
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql)?;
+    value
+        .map(|(slot, generation, sequence, id, sha256, review_sha256)| {
+            if !(1..=MAX_CLIENTS).contains(&slot)
+                || generation == 0
+                || sequence == 0
+                || !valid_digest(&sha256)
+                || !valid_digest(&review_sha256)
+            {
+                return Err(format_error());
+            }
+            Ok(BoundReapplication {
+                submission: Submission {
+                    client: ClientKey { slot, generation },
+                    sequence,
+                    id: Id::new(&id)?,
+                    sha256,
+                },
+                review_sha256,
+            })
+        })
+        .transpose()
+}
+
+fn reapplications(connection: &Connection) -> Result<Vec<(u32, BoundReapplication)>> {
+    let mut statement = connection
+        .prepare("SELECT review FROM workspace_reapplications LIMIT 33")
+        .map_err(sql)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, u32>(0))
+        .map_err(sql)?;
+    rows.map(|review| {
+        let review = review.map_err(sql)?;
+        if !(1..=32).contains(&review) {
+            return Err(format_error());
+        }
+        Ok((
+            review,
+            reapplication(connection, review)?.ok_or_else(format_error)?,
+        ))
+    })
+    .collect()
+}
+
+fn verify_reapplications(connection: &Connection) -> Result<()> {
+    for (_, bound) in reapplications(connection)? {
+        let submission = bound.submission;
+        let slot = slot_record(connection, submission.client.slot, FORMAT)
+            .map_err(|_| format_error())?
+            .client;
+        if slot.key.generation < submission.client.generation
+            || (slot.key.generation == submission.client.generation
+                && slot.high_water < submission.sequence)
+        {
+            return Err(format_error());
+        }
+        if slot.key == submission.client && slot.high_water == submission.sequence {
+            let delivery = latest_for(connection, &slot)?.ok_or_else(format_error)?;
+            if delivery.submission != submission || delivery.state == DeliveryState::Fenced {
+                return Err(format_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reapplication_conflict() -> Error {
+    Error::new(
+        "REAPPLICATION_CONFLICT",
+        "the reviewed reapplication is already bound to a different submission",
+    )
 }
 
 fn retained(connection: &Connection, key: &Submission) -> Result<Delivery> {

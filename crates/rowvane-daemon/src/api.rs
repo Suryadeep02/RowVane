@@ -338,6 +338,13 @@ pub(crate) enum AdmissionError {
 }
 
 impl EngineAccess {
+    pub(crate) fn write_epoch(&self) -> Option<Option<Id>> {
+        let published = self.published.read().expect("published write authority");
+        published
+            .as_ref()
+            .map(|(snapshot, _)| snapshot.authority_epoch.clone())
+    }
+
     pub(crate) fn admit(
         &self,
         sender: &mpsc::Sender<Envelope>,
@@ -925,6 +932,7 @@ struct PublishedRead {
     checkpoint_cut: DecimalU64,
     wal_generation: DecimalU64,
     restore_base_commit: Option<DecimalU64>,
+    authority_epoch: Option<Id>,
     gateway: Option<GatewayStatus>,
 }
 
@@ -943,6 +951,9 @@ impl PublishedRead {
             restore_base_commit: store
                 .restore_status()
                 .map(|status| DecimalU64::new(status.commit)),
+            authority_epoch: store
+                .write_authority()
+                .map(|authority| authority.epoch.clone()),
             gateway: gateway.map(|gateway| gateway.status(store.lifecycle())),
         }
     }
@@ -986,6 +997,9 @@ impl PublishedRead {
                 if self.gateway.is_some() {
                     capabilities.push("delivery_gateway");
                     capabilities.push("client_slots");
+                    if self.authority_epoch.is_some() {
+                        capabilities.push("reviewed_reapplication");
+                    }
                 }
                 let mut document = json!({
                     "api_major":1,
@@ -1014,6 +1028,9 @@ impl PublishedRead {
                 }
                 if let Some(commit) = self.restore_base_commit {
                     document["restore_base_commit"] = json!(commit);
+                }
+                if let Some(epoch) = &self.authority_epoch {
+                    document["authority_epoch"] = json!(epoch);
                 }
                 self.reply(run, id, document)
             }
@@ -1321,6 +1338,8 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "SEQUENCE_EXPIRED"
         | "IDEMPOTENCY_CONFLICT"
         | "GATEWAY_IDEMPOTENCY_CONFLICT"
+        | "REAPPLICATION_CONFLICT"
+        | "REAPPLICATION_MISMATCH"
         | "CLIENT_GENERATION_STALE"
         | "CLIENT_SEQUENCE_GAP"
         | "CLIENT_SEQUENCE_STALE"

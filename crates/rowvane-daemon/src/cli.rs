@@ -4,7 +4,8 @@ use crate::{
     demo,
     gateway::{
         backup_workspace, inspect_reconciliation, inspect_reconciliation_decisions,
-        record_reconciliation_decisions, restore_workspace, verify_workspace_backup,
+        record_reconciliation_decisions, release_workspace, restore_workspace,
+        verify_workspace_backup,
     },
     session, snapshot_export,
 };
@@ -42,6 +43,7 @@ rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_PATH
 rowvane-daemon inspect-workspace-recovery --workspace-dir PATH [--comparison-package PATH]
 rowvane-daemon record-workspace-decisions --workspace-dir PATH --decisions FILE [--comparison-package PATH]
 rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
+rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
@@ -89,6 +91,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--config",
         ],
         "inspect-workspace-decisions" => &["--workspace-dir", "--config"],
+        "release-workspace" => &["--workspace-dir", "--receipt-sha256", "--config"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "export-results" => &["--data-dir", "--config", "--view", "--commit", "--output"],
         "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
@@ -262,6 +265,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 Path::new(get("--workspace-dir")?),
                 &options,
                 &backup_limits,
+            )?)?)?
+        }
+        "release-workspace" => {
+            let hash = get("--receipt-sha256")?
+                .to_str()
+                .ok_or("receipt digest must be UTF-8")?;
+            output(serde_json::to_value(release_workspace(
+                Path::new(get("--workspace-dir")?),
+                hash,
+                options,
             )?)?)?
         }
         "restore" => {

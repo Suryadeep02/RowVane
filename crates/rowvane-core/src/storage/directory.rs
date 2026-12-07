@@ -243,14 +243,26 @@ impl<F: StorageFs> OwnedDirectory<F> {
             wal_header,
         };
         metadata.validate()?;
-        let restore_status = super::restoration::read_status(&mut fs, max_staged_bytes)?;
-        if let MetadataRecord::ManifestV4(p) = &metadata.manifest {
+        let mut restore_status = super::restoration::read_status(&mut fs, max_staged_bytes)?;
+        let expected_guard = match &metadata.manifest {
+            MetadataRecord::ManifestV4(p) => Some((&p.restore_marker_sha256, None)),
+            MetadataRecord::ManifestV5(p) => Some((&p.restore_marker_sha256, Some(&p.authority))),
+            _ => None,
+        };
+        if let Some((digest, authority)) = expected_guard {
             let status = restore_status
                 .as_ref()
                 .ok_or_else(super::restoration::corrupt)?;
             let marker = super::restoration::encode_marker(status, max_staged_bytes)?;
-            if super::authority::hash(&marker) != p.restore_marker_sha256 {
+            if super::authority::hash(&marker) != *digest
+                || authority
+                    .is_some_and(|authority| authority.restored_commit.get() != status.commit)
+                || &status.instance_id != metadata.identity.instance_id()
+            {
                 return Err(super::restoration::corrupt());
+            }
+            if authority.is_some() {
+                restore_status = None;
             }
         }
 

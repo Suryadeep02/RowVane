@@ -13,6 +13,7 @@ export type Status = Cut & {
   capabilities: string[];
   replayed_frames?: string;
   restore_base_commit?: string;
+  authority_epoch?: string;
   limits?: { producer_slots: number; max_batch_ops: string };
   usage?: { registered_producers: number };
   event_cursor?: { run_id: string; sequence: string };
@@ -78,6 +79,7 @@ export type GatewayClientStatus = {
 };
 
 export type GatewayClientSlot = GatewayClientStatus & { active: boolean; retirement_operation_id: string | null };
+export type ReviewedReapplication = { review: number; submission_id: string; new_request_sha256: string; submitted: boolean };
 
 export type MaterializedResult = Cut & {
   view_id: string;
@@ -315,6 +317,7 @@ function committedCut(value: Record<string, unknown>, field: string, identity: s
 export class LocalClient {
   #token: string;
   #fetcher: typeof fetch;
+  #writeEpoch?: string;
 
   constructor(token: string, fetcher: typeof fetch = globalThis.fetch.bind(globalThis)) {
     if (!/^[a-f0-9]{64}$/.test(token)) throw new ApiFailure("INVALID_CAPABILITY");
@@ -329,6 +332,7 @@ export class LocalClient {
         headers: {
           Authorization: "Bearer " + this.#token, "X-RowVane-API-Major": "1",
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...(method === "POST" && this.#writeEpoch ? { "X-RowVane-Write-Epoch": this.#writeEpoch } : {}),
         },
         body,
         cache: "no-store",
@@ -389,6 +393,10 @@ export class LocalClient {
         (value.lifecycle !== "reconciliation_required" || value.restore_base_commit !== value.published_commit)) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
+    const epoch = value.authority_epoch;
+    if (epoch !== undefined && (!id(epoch) || value.lifecycle === "reconciliation_required")) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
     if (value.limits !== undefined) {
       const limits = object(value.limits);
       if (!Number.isSafeInteger(limits.producer_slots) || !integer(limits.max_batch_ops, 0n, MAX_U64)) {
@@ -431,6 +439,7 @@ export class LocalClient {
         }
       }
     }
+    this.#writeEpoch = epoch;
     return value as unknown as Status;
   }
 
@@ -507,6 +516,19 @@ export class LocalClient {
     return slots;
   }
 
+  async gatewayReapplications(expected: Cut, signal?: AbortSignal): Promise<ReviewedReapplication[]> {
+    const value = cut(await this.#request("/workspace/reapplications", signal), expected);
+    if (!Array.isArray(value.reapplications) || value.reapplications.length > 32) throw new ApiFailure("PROTOCOL_ERROR");
+    const reviews = value.reapplications.map((raw) => {
+      const { review, submission_id, new_request_sha256, submitted } = object(raw);
+      if (!reviewNumber(review) || !id(submission_id) || !digest(new_request_sha256) ||
+          typeof submitted !== "boolean") throw new ApiFailure("PROTOCOL_ERROR");
+      return { review, submission_id, new_request_sha256, submitted };
+    });
+    if (new Set(reviews.map((choice) => choice.review)).size !== reviews.length) throw new ApiFailure("PROTOCOL_ERROR");
+    return reviews;
+  }
+
   async retireGatewayClient(client: GatewayClientStatus, operationId: string, expected: Cut, signal?: AbortSignal): Promise<void> {
     const { slot, generation, high_water: last_sequence } = client;
     if (!gatewaySlot(slot) || !integer(generation, 1n, MAX_U64) || !id(operationId)) throw new ApiFailure("PROTOCOL_ERROR");
@@ -546,6 +568,17 @@ export class LocalClient {
     const { slot, ...identity } = gatewayIdentity(key);
     const value = cut(await this.#request(`/clients/${slot}/submissions`, signal,
       JSON.stringify({ ...identity, expected_commit: expectedCommit, mutations })), expected);
+    const delivery = gatewayDelivery(value, String(value.published_commit), key);
+    if (delivery.state === "not_found_at_read") throw new ApiFailure("PROTOCOL_ERROR");
+    return delivery;
+  }
+
+  async reapplyGateway(review: number, key: GatewayIdentity, expectedCommit: string | null, mutations: Mutation[],
+    expected: Cut, signal?: AbortSignal): Promise<GatewayDelivery> {
+    if (!reviewNumber(review)) throw new ApiFailure("PROTOCOL_ERROR");
+    const { slot, ...identity } = gatewayIdentity(key);
+    const value = cut(await this.#request(`/clients/${slot}/reapply`, signal,
+      JSON.stringify({ review, submission: { ...identity, expected_commit: expectedCommit, mutations } })), expected);
     const delivery = gatewayDelivery(value, String(value.published_commit), key);
     if (delivery.state === "not_found_at_read") throw new ApiFailure("PROTOCOL_ERROR");
     return delivery;
@@ -712,4 +745,8 @@ export class LocalClient {
     }
     return response.body;
   }
+}
+
+function reviewNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 32;
 }

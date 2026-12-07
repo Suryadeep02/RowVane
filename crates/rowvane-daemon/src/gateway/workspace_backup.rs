@@ -5,6 +5,7 @@ use super::{
         inspect_capture_with_receipts, open_at, overlaps, owner_directory, owner_file,
     },
     contains_directory,
+    workspace_release::active_backup_directory,
 };
 use rowvane_core::{
     Error, Result, canonical,
@@ -59,6 +60,17 @@ impl WorkspaceBackup {
     pub(super) fn fingerprint(&self) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(encode(self)?)))
     }
+
+    pub(super) fn supported_format(&self) -> bool {
+        self.kind == KIND
+            && matches!(
+                (
+                    self.format_version.as_str(),
+                    self.gateway.authority_epoch.is_some()
+                ),
+                ("1", false) | ("2", true)
+            )
+    }
 }
 
 impl From<BackupReport> for EngineBackup {
@@ -105,7 +117,14 @@ pub(super) fn backup_workspace_observed(
     mut observe: impl FnMut(WorkspaceBackupPoint),
 ) -> Result<WorkspaceBackup> {
     let engine = ColdSource::open(data, recovery.clone())?;
-    let gateway = ColdGateway::lock(gateway)?;
+    let gateway_root = gateway;
+    let active;
+    let gateway = if engine.write_authority().is_some() {
+        active = active_backup_directory(&engine, gateway)?;
+        ColdGateway::lock(&active)?
+    } else {
+        ColdGateway::lock(gateway)?
+    };
     if overlaps(engine.source_path(), gateway.source_path())? {
         return Err(overlap());
     }
@@ -115,7 +134,7 @@ pub(super) fn backup_workspace_observed(
         .unwrap_or(Path::new("."));
     let parent = GatewayDirectory::open(parent).map_err(io)?;
     if contains_directory(engine.source_path(), &parent.path).map_err(io)?
-        || contains_directory(gateway.source_path(), &parent.path).map_err(io)?
+        || contains_directory(gateway_root, &parent.path).map_err(io)?
     {
         return Err(overlap());
     }
@@ -132,7 +151,12 @@ pub(super) fn backup_workspace_observed(
     observe(WorkspaceBackupPoint::EngineVerified);
     let manifest = WorkspaceBackup {
         kind: KIND.into(),
-        format_version: "1".into(),
+        format_version: if captured.authority_epoch.is_some() {
+            "2"
+        } else {
+            "1"
+        }
+        .into(),
         engine: report.into(),
         gateway: captured,
     };
@@ -142,7 +166,7 @@ pub(super) fn backup_workspace_observed(
         &manifest,
         recovery,
         limits,
-        &[&engine_path, gateway.source_path()],
+        &[&engine_path, gateway_root, gateway.source_path()],
         observe,
     )?;
     Ok(manifest)
@@ -319,7 +343,7 @@ fn read_completion(
     let value = canonical::parse_json(std::str::from_utf8(&bytes).map_err(|_| corrupt())?)
         .map_err(|_| corrupt())?;
     let manifest: WorkspaceBackup = serde_json::from_value(value).map_err(|_| corrupt())?;
-    if manifest.kind != KIND || manifest.format_version != "1" {
+    if !manifest.supported_format() {
         return Err(Error::new(
             "UNSUPPORTED_WORKSPACE_BACKUP",
             "workspace completion format is not supported",

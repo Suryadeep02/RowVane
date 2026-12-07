@@ -109,6 +109,7 @@ pub(crate) fn workspace_restore_marker(
         serde_json::from_value(value).map_err(|_| invalid("paired restore marker is invalid"))?;
     if marker.kind != "rowvane_workspace_restore"
         || !matches!(marker.format_version.as_str(), "1" | "2")
+        || !marker.backup.supported_format()
         || !marker.reconciliation_required
     {
         return Err(invalid("paired restore marker is invalid"));
@@ -236,14 +237,14 @@ fn synchronize_child_guard(
     name: &std::ffi::CStr,
     binding: &[u8],
 ) -> Result<()> {
-    let mut guard = open_at(
-        directory,
-        name,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-    )
-    .map_err(io)?;
+    let mut guard = open_at(directory, name, libc::O_WRONLY | libc::O_CREAT).map_err(io)?;
     owner_file(&guard).map_err(io)?;
-    guard.write_all(binding).map_err(io)?;
+    // A backup of a released workspace may carry the prior engine child
+    // guard. Replace that staged copy while the new root is still pending.
+    guard
+        .set_len(0)
+        .and_then(|_| guard.write_all(binding))
+        .map_err(io)?;
     guard.sync_all().map_err(io)?;
     directory.folder.sync_all().map_err(io)
 }

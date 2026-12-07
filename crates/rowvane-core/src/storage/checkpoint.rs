@@ -271,6 +271,15 @@ impl<F: StorageFs> EngineStore<F> {
             }),
             exhausted,
         });
+        let manifest = match &self.directory.metadata.manifest {
+            MetadataRecord::ManifestV5(existing) => {
+                MetadataRecord::ManifestV5(ReconciledManifest {
+                    source_manifest: Box::new(manifest),
+                    ..existing.clone()
+                })
+            }
+            _ => manifest,
+        };
         let authority = DirectoryAuthority {
             identity: self.directory.metadata.identity.clone(),
             manifest,
@@ -429,7 +438,7 @@ fn report(
         already_current,
     }
 }
-fn available_slot<F: StorageFs>(
+pub(super) fn available_slot<F: StorageFs>(
     fs: &mut F,
     role: impl Fn(u64) -> StorageFile,
 ) -> Result<StorageFile> {

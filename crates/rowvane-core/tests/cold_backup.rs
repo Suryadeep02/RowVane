@@ -72,6 +72,103 @@ fn source(root: &Path) {
     success(store.submit(&id(PRODUCER), 2, request()));
     drop(store);
 }
+
+#[test]
+fn reconciled_authority_survives_checkpoint_restart_and_a_new_restore() {
+    use rowvane_core::durable::RegistrationDefinition;
+    let temp = Temp::new();
+    let original = temp.0.join("original");
+    let package = temp.0.join("package");
+    let restored = temp.0.join("restored");
+    let next_package = temp.0.join("next-package");
+    let replacement = temp.0.join("replacement");
+    let options = StoreOptions::default();
+    let limits = BackupLimits::default();
+    source(&original);
+    ColdSource::open(&original, Limits::default())
+        .unwrap()
+        .backup_to(&package, limits.clone())
+        .unwrap();
+    restore_backup(&package, &restored, options.clone(), limits.clone()).unwrap();
+    let epoch = id("bcb37bd1-35bc-4188-9c5a-9a6572ff2d99");
+    let decision_hash = "a".repeat(64);
+    let probe = |code: &str| {
+        if let Some(executable) = std::env::var_os("ROWVANE_RELEASE_PREDECESSOR") {
+            let contents = tree(&restored);
+            let output = std::process::Command::new(executable)
+                .arg("status")
+                .arg("--data-dir")
+                .arg(&restored)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(code));
+            assert_eq!(tree(&restored), contents);
+        }
+    };
+    let restore_guard;
+    {
+        let mut store = EngineStore::open(&restored, options.clone()).unwrap();
+        restore_guard = store.restore_status().unwrap().clone();
+        assert_eq!(store.lifecycle(), StoreLifecycle::ReconciliationRequired);
+        let mut wrong = restore_guard.clone();
+        wrong.commit += 1;
+        assert!(
+            store
+                .authorize_reconciled_writes(&wrong, epoch.clone(), &decision_hash)
+                .is_err()
+        );
+        assert!(
+            store
+                .authorize_reconciled_writes(&restore_guard, epoch.clone(), "not-a-digest")
+                .is_err()
+        );
+        assert_eq!(store.lifecycle(), StoreLifecycle::ReconciliationRequired);
+        store
+            .authorize_reconciled_writes(&restore_guard, epoch.clone(), &decision_hash)
+            .unwrap();
+        assert_eq!(store.lifecycle(), StoreLifecycle::Ready);
+        assert_eq!(store.published_commit(), restore_guard.commit);
+        assert_eq!(store.write_authority().unwrap().epoch, epoch);
+    }
+    probe("UNSUPPORTED_STORAGE_FORMAT");
+    {
+        let mut store = EngineStore::open(&restored, options.clone()).unwrap();
+        store
+            .authorize_reconciled_writes(&restore_guard, epoch.clone(), &decision_hash)
+            .unwrap();
+        assert!(
+            store
+                .authorize_reconciled_writes(&restore_guard, epoch.clone(), &"b".repeat(64))
+                .is_err()
+        );
+        success(store.register_producer(
+            id("698510cf-2f2b-44f1-bae7-3e9881bd366d"),
+            RegistrationDefinition {
+                label: "post-restore".into(),
+            },
+        ));
+        assert!(matches!(
+            store.checkpoint(),
+            CheckpointOutcome::Completed(_)
+        ));
+    }
+    probe("UNSUPPORTED_STORAGE_FORMAT");
+    {
+        let store = EngineStore::open(&restored, options.clone()).unwrap();
+        assert_eq!(store.published_commit(), restore_guard.commit + 1);
+        assert_eq!(store.write_authority().unwrap().epoch, epoch);
+    }
+    ColdSource::open(&restored, Limits::default())
+        .unwrap()
+        .backup_to(&next_package, limits.clone())
+        .unwrap();
+    restore_backup(&next_package, &replacement, options.clone(), limits).unwrap();
+    let next = EngineStore::open(&replacement, options).unwrap();
+    assert_eq!(next.published_commit(), restore_guard.commit + 1);
+    assert_eq!(next.lifecycle(), StoreLifecycle::ReconciliationRequired);
+    assert!(next.write_authority().is_none());
+}
 #[test]
 fn cold_restore_preserves_generation_fences_and_the_predecessor_refuses_new_history() {
     let temp = Temp::new();

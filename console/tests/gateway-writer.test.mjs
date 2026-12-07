@@ -99,6 +99,56 @@ test("guarded reconnect and inspection keep the original browser evidence", asyn
   assert.deepEqual([...entries], captured);
 });
 
+test("a released workspace opens a separate browser outbox and keeps the previous intent", async () => {
+  const { client, storage, locks, entries } = fixture(true);
+  const original = await GatewayWriter.open(client, status, storage, locks, "new");
+  await assert.rejects(original.submit([change], "7"), { code: "OUTCOME_UNKNOWN" });
+  const [previous] = entries;
+  const released = { ...status, authority_epoch: "462cc7a1-60e7-403e-a641-77acf61ea615" };
+  await assert.rejects(original.reconnect(client, released), { code: "GATEWAY_HISTORY_CHANGED" });
+  await original.close();
+  const successor = {
+    async status() { return released; },
+    async gatewayClients() { return []; },
+    async gatewayClient() {
+      return { ...released, slot: "1", generation: "1", label: "After restore", high_water: "0", latest: null };
+    },
+    async registerGatewayClient() { return this.gatewayClient(); },
+  };
+  assert.equal(await GatewayWriter.open(successor, released, storage, locks), null);
+  const writer = await GatewayWriter.open(successor, released, storage, locks, "new");
+  assert.equal(writer.pending, null);
+  assert.equal(writer.nextSequence, "1");
+  assert.equal(entries.size, 2);
+  assert.equal(entries.get(previous[0]), previous[1]);
+  await writer.close();
+});
+
+test("reviewed reapplication checks the exact digest before creating a fresh browser submission", async () => {
+  const { client, storage, locks, entries } = fixture(false);
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const candidate = {
+    review: 2, submission_id: "462cc7a1-60e7-403e-a641-77acf61ea615",
+    new_request_sha256: "a".repeat(64), submitted: false,
+  };
+  const before = [...entries];
+  await assert.rejects(writer.submit([change], "7", candidate), { code: "REAPPLICATION_MISMATCH" });
+  assert.deepEqual([...entries], before);
+  client.submitGateway = async () => assert.fail("reviewed request entered ordinary submission");
+  client.reapplyGateway = async (review, key, expected, batch) => {
+    assert.equal(review, 2);
+    assert.notEqual(key.submission_id, candidate.submission_id);
+    assert.equal(key.sequence, "1");
+    assert.equal(expected, "7");
+    assert.deepEqual(batch, [change]);
+    assert.ok([...entries.values()].some((value) => value.includes(key.submission_id)));
+    return { ...key, state: "accepted", engine_sequence: null, receipt: null };
+  };
+  await writer.submit([change], "7", { ...candidate, new_request_sha256: "c".repeat(64) });
+  assert.equal(writer.delivery.state, "accepted");
+  await writer.close();
+});
+
 test("absence keeps an unresolved identity until a durable fence and inventory reconnects a lost local record", async () => {
   const { client, storage, locks, entries, created } = fixture(true);
   const first = await GatewayWriter.open(client, status, storage, locks, "new");

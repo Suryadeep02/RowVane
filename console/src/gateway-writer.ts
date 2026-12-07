@@ -1,9 +1,9 @@
 import { ApiFailure, gatewayIdentity } from "./client.ts";
-import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, Status } from "./client.ts";
+import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, ReviewedReapplication, Status } from "./client.ts";
 import { claimExclusiveWriter } from "./writer-storage.ts";
 
 type GatewayApi = Pick<LocalClient, "status" | "registerGatewayClient" | "gatewayClient" | "gatewayClients" | "gatewaySlots" |
-  "activateGatewayClient" | "fingerprint" | "submitGateway" | "gatewaySubmission">;
+  "activateGatewayClient" | "fingerprint" | "submitGateway" | "reapplyGateway" | "gatewaySubmission">;
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 type SlotIdentity = { slot: string; generation: string };
 export type GatewayChoice = "new" | { slot: string; generation?: string } | { reuse: SlotIdentity };
@@ -11,6 +11,7 @@ export type GatewayChoice = "new" | { slot: string; generation?: string } | { re
 type Metadata = {
   version: 1;
   instance_id: string;
+  authority_epoch?: string;
   producer_id: string;
   published_commit: string;
   registration_id: string | null;
@@ -25,8 +26,8 @@ type Metadata = {
 const MAX_U64 = (1n << 64n) - 1n;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
-function storageKey(instance: string) {
-  return `rowvane.delivery.v1:${instance}`;
+function storageKey(instance: string, epoch?: string) {
+  return `rowvane.delivery.v1:${instance}${epoch ? ":" + epoch : ""}`;
 }
 
 export function hasGatewayHistory(instance: string): boolean {
@@ -41,10 +42,10 @@ function counter(value: unknown, minimum = 0n): value is string {
   return typeof value === "string" && /^(?:0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) >= minimum && BigInt(value) <= MAX_U64;
 }
 
-function readMetadata(storage: Store, instance: string): Metadata | null {
+function readMetadata(storage: Store, instance: string, epoch?: string): Metadata | null {
   let raw: string | null;
   try {
-    raw = storage.getItem(storageKey(instance));
+    raw = storage.getItem(storageKey(instance, epoch));
   } catch {
     throw new ApiFailure("WRITER_STORAGE_UNAVAILABLE");
   }
@@ -52,7 +53,8 @@ function readMetadata(storage: Store, instance: string): Metadata | null {
   try {
     const value = JSON.parse(raw);
     const { client, registration_id, producer_id, published_commit, high_water, activation, registration_blocked } = value;
-    if (value.version !== 1 || value.instance_id !== instance || typeof producer_id !== "string" || !UUID.test(producer_id) ||
+    if (value.version !== 1 || value.instance_id !== instance || value.authority_epoch !== epoch ||
+        typeof producer_id !== "string" || !UUID.test(producer_id) ||
         !counter(published_commit) || !counter(high_water) || (client === null) === (registration_id === null) ||
         (registration_id !== null && (typeof registration_id !== "string" || !UUID.test(registration_id))) ||
         (client !== null && (!counter(client?.slot, 1n) || !counter(client?.generation, 1n)))) {
@@ -70,6 +72,7 @@ function readMetadata(storage: Store, instance: string): Metadata | null {
       throw new Error("invalid blocked registration");
     }
     return { version: 1, instance_id: instance, producer_id, published_commit, registration_id,
+      ...(epoch ? { authority_epoch: epoch } : {}),
       client: client === null ? null : { slot: client.slot, generation: client.generation }, high_water, pending,
       recovery_only: value.recovery_only, ...(activation ? { activation: { slot: activation.slot, generation: activation.generation } } : {}),
       ...(registration_blocked ? { registration_blocked: true } : {}) };
@@ -80,7 +83,7 @@ function readMetadata(storage: Store, instance: string): Metadata | null {
 
 function saveMetadata(storage: Store, metadata: Metadata) {
   try {
-    storage.setItem(storageKey(metadata.instance_id), JSON.stringify(metadata));
+    storage.setItem(storageKey(metadata.instance_id, metadata.authority_epoch), JSON.stringify(metadata));
   } catch {
     throw new ApiFailure("WRITER_STORAGE_UNAVAILABLE");
   }
@@ -93,7 +96,9 @@ function pendingDelivery(delivery: GatewayDelivery | null): GatewayIdentity | nu
 
 function initialMetadata(session: Status, producer_id: string): Metadata {
   return { version: 1, instance_id: session.instance_id, producer_id, published_commit: session.published_commit,
-    registration_id: null, client: null, high_water: "0", pending: null, recovery_only: false };
+    registration_id: null,
+    ...(session.authority_epoch ? { authority_epoch: session.authority_epoch } : {}),
+    client: null, high_water: "0", pending: null, recovery_only: false };
 }
 
 export class GatewayWriter {
@@ -123,15 +128,15 @@ export class GatewayWriter {
     if (session.lifecycle === "reconciliation_required") {
       throw new ApiFailure("RESTORE_RECONCILIATION_REQUIRED");
     }
-    if (!readMetadata(storage, session.instance_id) && !choice) return null;
+    if (!readMetadata(storage, session.instance_id, session.authority_epoch) && !choice) return null;
     if (!locks) throw new ApiFailure("WRITER_LOCK_UNAVAILABLE");
-    const release = await claimExclusiveWriter(locks, storageKey(session.instance_id));
+    const release = await claimExclusiveWriter(locks, storageKey(session.instance_id, session.authority_epoch));
     if (!release) throw new ApiFailure("WRITER_IN_ANOTHER_TAB");
     const releaseOnAbort = () => { void release(); };
     signal.addEventListener("abort", releaseOnAbort, { once: true });
     try {
       signal.throwIfAborted();
-      let metadata = readMetadata(storage, session.instance_id);
+      let metadata = readMetadata(storage, session.instance_id, session.authority_epoch);
       if (metadata && metadata.producer_id !== gateway.producer_id) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
       const selected = typeof choice === "object" && "slot" in choice ? choice : undefined;
       if (metadata?.registration_blocked) {
@@ -213,7 +218,7 @@ export class GatewayWriter {
           }
           if (error instanceof ApiFailure && error.code === "CLIENT_LIMIT" && error.serverStatus === 503) {
             try {
-              storage.removeItem(storageKey(metadata.instance_id));
+              storage.removeItem(storageKey(metadata.instance_id, metadata.authority_epoch));
             } catch {
               throw new ApiFailure("WRITER_STORAGE_UNAVAILABLE");
             }
@@ -264,7 +269,8 @@ export class GatewayWriter {
         this.#verified = false;
         throw new ApiFailure("RESTORE_RECONCILIATION_REQUIRED");
       }
-      if (session.instance_id !== this.#metadata.instance_id || session.delivery_gateway?.producer_id !== this.#metadata.producer_id) {
+      if (session.instance_id !== this.#metadata.instance_id || session.authority_epoch !== this.#metadata.authority_epoch ||
+          session.delivery_gateway?.producer_id !== this.#metadata.producer_id) {
         this.#verified = false;
         throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
       }
@@ -285,7 +291,7 @@ export class GatewayWriter {
     });
   }
 
-  submit(mutations: Mutation[], expectedCommit: string | null) {
+  submit(mutations: Mutation[], expectedCommit: string | null, review?: ReviewedReapplication) {
     const rows = structuredClone(mutations);
     return this.#run(async (signal) => {
       const cut = await this.#observe(signal);
@@ -297,11 +303,16 @@ export class GatewayWriter {
       const preview = await this.#client.fingerprint({ producer_id: this.#metadata.producer_id, sequence,
         expected_commit: expectedCommit, mutations: rows }, cut, signal);
       if (expectedCommit !== null && preview.published_commit !== expectedCommit) throw new ApiFailure("STALE_PREVIEW");
+      if (review && (review.submitted || preview.request_sha256 !== review.new_request_sha256)) {
+        throw new ApiFailure("REAPPLICATION_MISMATCH");
+      }
       const pending = { ...client, sequence, submission_id: crypto.randomUUID(), sha256: preview.request_sha256 };
       signal.throwIfAborted();
       this.#save({ ...this.#metadata, pending, published_commit: preview.published_commit });
       this.#delivery = undefined;
-      const result = await this.#client.submitGateway(pending, expectedCommit, rows, preview, signal);
+      const result = review
+        ? await this.#client.reapplyGateway(review.review, pending, expectedCommit, rows, preview, signal)
+        : await this.#client.submitGateway(pending, expectedCommit, rows, preview, signal);
       signal.throwIfAborted();
       this.#apply(result);
     });
@@ -333,6 +344,7 @@ export class GatewayWriter {
     const status = await this.#client.status(signal);
     if (status.lifecycle === "reconciliation_required") throw new ApiFailure("RESTORE_RECONCILIATION_REQUIRED");
     if (status.instance_id !== this.#session.instance_id || status.run_id !== this.#session.run_id ||
+        status.authority_epoch !== this.#metadata.authority_epoch ||
         status.delivery_gateway?.producer_id !== this.#metadata.producer_id ||
         BigInt(status.published_commit) < BigInt(this.#metadata.published_commit)) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
     const current = await this.#client.gatewayClient(client.slot, status, signal);
@@ -384,7 +396,7 @@ export class GatewayWriter {
   }
 
   #requireSaved() {
-    if (JSON.stringify(readMetadata(this.#storage, this.#metadata.instance_id)) !== JSON.stringify(this.#metadata)) {
+    if (JSON.stringify(readMetadata(this.#storage, this.#metadata.instance_id, this.#metadata.authority_epoch)) !== JSON.stringify(this.#metadata)) {
       this.#verified = false;
       throw new ApiFailure("WRITER_METADATA_INVALID");
     }

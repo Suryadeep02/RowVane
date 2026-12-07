@@ -482,6 +482,21 @@ impl App {
             return Err(not_found());
         };
         let route = Route::parse(request.method(), path).ok_or_else(not_found)?;
+        if route.unanswered().is_some() {
+            let epoch = self.engine_access.write_epoch().ok_or_else(unavailable)?;
+            let mut supplied = request.headers().get_all("x-rowvane-write-epoch").iter();
+            if supplied.next().map(|value| value.as_bytes())
+                != epoch.as_ref().map(|epoch| epoch.as_str().as_bytes())
+                || supplied.next().is_some()
+            {
+                return Err(Reply::error(
+                    StatusCode::CONFLICT,
+                    "WRITE_EPOCH_REQUIRED",
+                    "reconnect to the current write authority before submitting a new request",
+                    false,
+                ));
+            }
+        }
         let reply_budget = if route.large_reply() {
             Some(
                 Arc::clone(&self.large_replies)

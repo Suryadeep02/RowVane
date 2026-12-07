@@ -72,6 +72,22 @@ test("guarded status validates independent engine and gateway progress", async (
   }
 });
 
+test("a released workspace sends the verified write epoch on new mutations", async () => {
+  const epoch = "462cc7a1-60e7-403e-a641-77acf61ea615";
+  const released = { ...status, authority_epoch: epoch };
+  const checks = [];
+  const client = new LocalClient(token, async (path, init) => {
+    checks.push([path, init.headers["X-RowVane-Write-Epoch"]]);
+    if (path.endsWith("/status")) return reply(released);
+    return reply({ error: { code: "CLIENT_LIMIT" } }, { status: 503 });
+  });
+  assert.deepEqual(await client.status(), released);
+  await assert.rejects(client.registerGatewayClient(view, "After restore", released), { code: "CLIENT_LIMIT" });
+  assert.deepEqual(checks, [["/api/v1/status", undefined], ["/api/v1/clients", epoch]]);
+  const malformed = new LocalClient(token, async () => reply({ ...released, authority_epoch: "old" }));
+  await assert.rejects(malformed.status(), { code: "PROTOCOL_ERROR" });
+});
+
 test("connection requires typed transport and whole snapshot capabilities", async () => {
   for (const capabilities of [[], ["typed_json"], ["bounded_snapshot"]]) {
     const old = new LocalClient(token, async () => reply({ ...status, capabilities }));
