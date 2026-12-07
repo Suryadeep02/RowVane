@@ -1,5 +1,6 @@
 use crate::events::{Cursor, Events};
-use crate::snapshot_leases::{MAX_PAGE_ROWS, SnapshotLeases};
+use crate::snapshot_export::MAX_EXPORT_BYTES;
+use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
 use hyper::{Method, StatusCode, body::Bytes};
 use rowvane_core::{
     Column, Error, Identifier, Row,
@@ -421,6 +422,20 @@ impl EngineAccess {
         }
     }
 
+    pub(crate) fn start_export(&self, handle: &Id) -> rowvane_core::Result<(LeaseExport, Vec<u8>)> {
+        self.snapshots
+            .lock()
+            .expect("snapshot leases")
+            .start_export(handle, Instant::now())
+    }
+
+    pub(crate) fn export_chunk(&self, export: &mut LeaseExport) -> rowvane_core::Result<Vec<u8>> {
+        self.snapshots
+            .lock()
+            .expect("snapshot leases")
+            .export_chunk(export, Instant::now())
+    }
+
     fn leased_snapshot(&self, command: &Envelope) -> Result<Reply, Error> {
         // Serialize lease operations before pinning a published root. Only one
         // opening request can temporarily own an old engine root at a time.
@@ -803,7 +818,7 @@ impl PublishedRead {
                     "view_build":progress,
                     "view_build_deadline_ms":VIEW_BUILD_TIME.as_millis().to_string(),
                     "lifecycle":lifecycle(self.lifecycle),
-                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint","live_commit_trace","view_lifecycle","snapshot_paging"],
+                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint","live_commit_trace","view_lifecycle","snapshot_paging","snapshot_export"],
                     "event_cursor":events.cursor(self.state.commit()),
                     "limits":{
                         "request_bytes":1_048_576,
@@ -814,6 +829,7 @@ impl PublishedRead {
                         "producer_slots": MAX_PRODUCERS,
                         "snapshot_page_rows": MAX_PAGE_ROWS.to_string(),
                         "snapshot_retained_bytes": SNAPSHOT_LEASE_BYTES.to_string(),
+                        "snapshot_export_bytes": MAX_EXPORT_BYTES.to_string(),
                     },
                     "usage":{"registered_producers":self.producer_count},
                     "checkpoint":{"cut": self.checkpoint_cut, "generation":self.wal_generation},
@@ -1049,7 +1065,7 @@ pub(crate) fn view_building() -> Reply {
     )
 }
 
-fn engine_error(e: Error) -> Reply {
+pub(crate) fn engine_error(e: Error) -> Reply {
     let (status, message, retryable) = match e.code.as_str() {
         "UNKNOWN_VIEW" | "UNKNOWN_PRODUCER" | "UNKNOWN_TABLE" => (
             StatusCode::NOT_FOUND,
@@ -1069,6 +1085,11 @@ fn engine_error(e: Error) -> Reply {
         "RESPONSE_LIMIT" => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "the complete page schema or a single row exceeds the byte limit",
+            false,
+        ),
+        "EXPORT_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "snapshot export exceeds the output byte limit",
             false,
         ),
         "SEQUENCE_GAP"

@@ -96,6 +96,9 @@ impl<F: StorageFs> ColdSource<F> {
     pub fn snapshot(&self, id: &str) -> Result<crate::database::Snapshot> {
         self.state.database().snapshot(id)
     }
+    pub fn snapshot_ref<'a>(&'a self, id: &'a str) -> Result<crate::database::SnapshotRef<'a>> {
+        self.state.database().snapshot_ref(id)
+    }
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         self.state.producer_status(id)
     }

@@ -150,7 +150,7 @@ impl Events {
         self: &Arc<Self>,
         query: &str,
         slot: OwnedSemaphorePermit,
-    ) -> Option<EventBody> {
+    ) -> Option<ChunkBody> {
         let (run, mut after) = parse_query(query)?;
         if run != self.run_id || matches!(self.next(after), Next::Gap) {
             return None;
@@ -183,10 +183,7 @@ impl Events {
             };
             let _ = tokio::time::timeout(STREAM_LIFETIME, work).await;
         });
-        Some(EventBody {
-            receive,
-            _slot: slot,
-        })
+        Some(ChunkBody::new(receive, Arc::new(slot)))
     }
 }
 
@@ -229,12 +226,21 @@ fn parse_query(query: &str) -> Option<(&str, u64)> {
     Some((run?, after?))
 }
 
-pub(crate) struct EventBody {
+pub(crate) struct ChunkBody {
     receive: mpsc::Receiver<Bytes>,
-    _slot: OwnedSemaphorePermit,
+    _slot: Arc<OwnedSemaphorePermit>,
 }
 
-impl Body for EventBody {
+impl ChunkBody {
+    pub(crate) fn new(receive: mpsc::Receiver<Bytes>, slot: Arc<OwnedSemaphorePermit>) -> Self {
+        Self {
+            receive,
+            _slot: slot,
+        }
+    }
+}
+
+impl Body for ChunkBody {
     type Data = Bytes;
     type Error = Infallible;
     fn poll_frame(

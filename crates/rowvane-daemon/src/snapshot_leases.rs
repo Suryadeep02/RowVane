@@ -1,3 +1,4 @@
+use crate::snapshot_export::{Completion, ExportCut, ExportEncoder, MAX_EXPORT_BYTES};
 use rowvane_core::{
     Column, Error, Result, Row,
     database::SnapshotRef,
@@ -23,6 +24,17 @@ pub(crate) struct SnapshotLeases {
     max_page_bytes: usize,
 }
 
+pub(crate) struct LeaseExport {
+    handle: Id,
+    encoder: ExportEncoder,
+}
+
+impl LeaseExport {
+    pub(crate) fn finish(self) -> Result<Completion> {
+        self.encoder.finish()
+    }
+}
+
 struct Lease {
     instance_id: Id,
     run_id: String,
@@ -31,7 +43,7 @@ struct Lease {
     generation: u64,
     columns: Vec<Column>,
     rows: Vec<SnapshotRow>,
-    total_multiplicity: String,
+    total_multiplicity: u128,
     page_size: usize,
     retained_bytes: u64,
     opened: Instant,
@@ -64,6 +76,13 @@ fn decimal_weight<S: Serializer>(
     serializer.serialize_str(&weight.to_string())
 }
 
+fn decimal_total<S: Serializer>(
+    total: &u128,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(&total.to_string())
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct SnapshotPage<'a> {
     pub(crate) handle: Id,
@@ -75,7 +94,9 @@ pub(crate) struct SnapshotPage<'a> {
     columns: &'a [Column],
     offset: DecimalU64,
     total_rows: DecimalU64,
-    total_multiplicity: &'a str,
+    retained_bytes: DecimalU64,
+    #[serde(serialize_with = "decimal_total")]
+    total_multiplicity: u128,
     rows: &'a [SnapshotRow],
     pub(crate) next_cursor: Option<Id>,
 }
@@ -195,7 +216,7 @@ impl SnapshotLeases {
             generation: snapshot.generation,
             columns: snapshot.columns.to_vec(),
             rows,
-            total_multiplicity: total.to_string(),
+            total_multiplicity: total,
             page_size,
             retained_bytes,
             opened: now,
@@ -265,6 +286,60 @@ impl SnapshotLeases {
         Ok(())
     }
 
+    pub(crate) fn start_export(
+        &mut self,
+        handle: &Id,
+        now: Instant,
+    ) -> Result<(LeaseExport, Vec<u8>)> {
+        self.purge(now);
+        let lease = self.leases.get_mut(handle).ok_or_else(expired)?;
+        let cut = ExportCut {
+            instance_id: lease.instance_id.clone(),
+            run_id: Some(lease.run_id.clone()),
+            view_id: lease.view_id.clone(),
+            published_commit: DecimalU64::new(lease.commit),
+            generation: DecimalU64::new(lease.generation),
+        };
+        let (encoder, header) = ExportEncoder::start(
+            cut,
+            &lease.columns,
+            lease.rows.len(),
+            lease.total_multiplicity,
+            MAX_EXPORT_BYTES,
+        )?;
+        lease.touched = now;
+        Ok((
+            LeaseExport {
+                handle: handle.clone(),
+                encoder,
+            },
+            header,
+        ))
+    }
+
+    pub(crate) fn export_chunk(
+        &mut self,
+        export: &mut LeaseExport,
+        now: Instant,
+    ) -> Result<Vec<u8>> {
+        self.purge(now);
+        let lease = self.leases.get_mut(&export.handle).ok_or_else(expired)?;
+        let mut chunk = Vec::new();
+        for row in lease.rows[export.encoder.written_rows()..]
+            .iter()
+            .take(MAX_PAGE_ROWS)
+        {
+            export
+                .encoder
+                .write_row(&mut chunk, &row.values, row.multiplicity)?;
+            if chunk.len() >= 256 * 1024 {
+                break;
+            }
+        }
+        lease.touched = now;
+        Ok(chunk)
+    }
+
     pub(crate) fn purge(&mut self, now: Instant) {
         self.leases.retain(|_, lease| {
             let live = now.saturating_duration_since(lease.touched) < IDLE
@@ -325,7 +400,8 @@ impl Lease {
             columns: &self.columns,
             offset: DecimalU64::new(offset as u64),
             total_rows: DecimalU64::new(self.rows.len() as u64),
-            total_multiplicity: &self.total_multiplicity,
+            retained_bytes: DecimalU64::new(self.retained_bytes),
+            total_multiplicity: self.total_multiplicity,
             rows: &self.rows[offset..end],
             next_cursor: self.next.as_ref().map(|next| next.cursor.clone()),
         }
@@ -522,6 +598,38 @@ mod tests {
             "RESPONSE_LIMIT"
         );
         assert_eq!(leases.retained_bytes, charged);
+    }
+
+    #[test]
+    fn a_lease_expiring_between_export_chunks_cannot_complete() {
+        let now = Instant::now();
+        let columns = schema();
+        let rows = (0..1_001).map(|key| (Some(key), 1)).collect::<Vec<_>>();
+        let relation = fixture(&rows);
+        let instance = Id::new(INSTANCE).unwrap();
+        let mut leases = SnapshotLeases::new(64 * 1024 * 1024, 8 * 1024 * 1024);
+        let handle = leases
+            .open(&instance, RUN, pin(&relation, &columns, 4, 1), 2, now)
+            .unwrap()
+            .handle;
+        let (mut export, _) = leases.start_export(&handle, now).unwrap();
+        assert_eq!(
+            leases
+                .export_chunk(&mut export, now)
+                .unwrap()
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count(),
+            1_000
+        );
+        assert_eq!(
+            leases
+                .export_chunk(&mut export, now + IDLE)
+                .unwrap_err()
+                .code,
+            "SNAPSHOT_EXPIRED"
+        );
+        assert_eq!(export.finish().unwrap_err().code, "EXPORT_INCOMPLETE");
     }
 
     #[test]

@@ -42,12 +42,23 @@ export type Transaction = {
   mutations: Mutation[];
 };
 
-export type Snapshot = Cut & {
+export type MaterializedResult = Cut & {
   view_id: string;
   generation: string;
   columns: { name: string; data_type: DataType; nullable: boolean }[];
   rows: { values: Cell[]; multiplicity: string }[];
+};
+
+export type Snapshot = MaterializedResult & {
   event_cursor: { run_id: string; sequence: string };
+};
+
+export type SnapshotPage = MaterializedResult & {
+  handle: string;
+  offset: string;
+  total_rows: string;
+  total_multiplicity: string;
+  next_cursor: string | null;
 };
 
 export type Catalog = Cut & {
@@ -117,6 +128,43 @@ function cut(value: unknown, expected?: Cut): Record<string, unknown> {
   return document;
 }
 
+function materializedResult(value: Record<string, unknown>, maxRows: number): MaterializedResult {
+  if (!integer(value.generation, 1n, MAX_U64) || !Array.isArray(value.columns) ||
+      !Array.isArray(value.rows) || value.rows.length > maxRows) throw new ApiFailure("PROTOCOL_ERROR");
+  const kinds = [...INPUT_TYPES, "int128"];
+  const columns = value.columns.map((raw) => {
+    const column = object(raw);
+    if (typeof column.name !== "string" || typeof column.nullable !== "boolean" ||
+        typeof column.data_type !== "string" || !kinds.includes(column.data_type)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { kind: column.data_type as DataType, nullable: column.nullable };
+  });
+  for (const raw of value.rows) {
+    const row = object(raw);
+    const cells = row.values;
+    if (!integer(row.multiplicity, 1n, MAX_MULTIPLICITY) || !Array.isArray(cells) || cells.length !== columns.length ||
+        !columns.every((column, index) => cellMatches(cells[index], column.kind, column.nullable))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+  }
+  return value as MaterializedResult;
+}
+
+function checkedPage(value: Record<string, unknown>, maxRows: number): SnapshotPage {
+  const result = materializedResult(value, maxRows);
+  if (!id(value.handle) || !integer(value.offset, 0n, MAX_U64) || !integer(value.total_rows, 0n, MAX_U64) ||
+      !integer(value.total_multiplicity, BigInt(value.total_rows), (1n << 128n) - 1n) ||
+      (value.next_cursor !== null && !id(value.next_cursor))) throw new ApiFailure("PROTOCOL_ERROR");
+  const total = BigInt(value.total_rows);
+  const end = BigInt(value.offset) + BigInt(result.rows.length);
+  if (end > total || (end === total) !== (value.next_cursor === null) ||
+      (result.rows.length === 0 && total !== 0n) || (total === 0n && value.total_multiplicity !== "0")) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return result as SnapshotPage;
+}
+
 function cellMatches(value: unknown, kind: DataType, nullable: boolean): boolean {
   const cell = object(value);
   if (cell.type !== kind) return false;
@@ -173,10 +221,10 @@ export class LocalClient {
     this.#fetcher = fetcher;
   }
 
-  async #fetch(path: string, signal?: AbortSignal, body?: string): Promise<Response> {
+  async #fetch(path: string, signal?: AbortSignal, body?: string, method = body === undefined ? "GET" : "POST"): Promise<Response> {
     try {
       return await this.#fetcher("/api/v1" + path, {
-        method: body === undefined ? "GET" : "POST",
+        method,
         headers: {
           Authorization: "Bearer " + this.#token, "X-RowVane-API-Major": "1",
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -316,40 +364,56 @@ export class LocalClient {
     if (
       value.view_id !== viewId ||
       cursor.run_id !== value.run_id ||
-      !integer(cursor.sequence, 0n, MAX_U64) ||
-      !integer(value.generation, 1n, MAX_U64) ||
-      !Array.isArray(value.columns) ||
-      !Array.isArray(value.rows) ||
-      value.rows.length > 10_000
+      !integer(cursor.sequence, 0n, MAX_U64)
     ) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
-    const kinds = [...INPUT_TYPES, "int128"];
-    const columns = value.columns.map((raw) => {
-      const column = object(raw);
-      if (
-        typeof column.name !== "string" ||
-        typeof column.nullable !== "boolean" ||
-        typeof column.data_type !== "string" ||
-        !kinds.includes(column.data_type)
-      ) {
-        throw new ApiFailure("PROTOCOL_ERROR");
-      }
-      return { kind: column.data_type as DataType, nullable: column.nullable };
-    });
-    for (const raw of value.rows) {
-      const row = object(raw);
-      const cells = row.values;
-      if (
-        !integer(row.multiplicity, 1n, MAX_MULTIPLICITY) ||
-        !Array.isArray(cells) ||
-        cells.length !== columns.length ||
-        !columns.every((column, index) => cellMatches(cells[index], column.kind, column.nullable))
-      ) {
-        throw new ApiFailure("PROTOCOL_ERROR");
-      }
-    }
+    materializedResult(value, 10_000);
     return value as unknown as Snapshot;
+  }
+
+  async openSnapshot(viewId: string, expected: Cut, pageSize: number, signal?: AbortSignal): Promise<SnapshotPage> {
+    if (!id(viewId) || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 1_000) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const result = cut(await this.#request(`/views/${viewId}/snapshot-handles`, signal,
+      JSON.stringify({ page_size: String(pageSize) })), expected);
+    const page = checkedPage(result, pageSize);
+    if (page.view_id !== viewId || page.offset !== "0") throw new ApiFailure("PROTOCOL_ERROR");
+    return page;
+  }
+
+  async snapshotPage(previous: SnapshotPage, signal?: AbortSignal): Promise<SnapshotPage> {
+    if (!id(previous.handle) || !id(previous.next_cursor)) throw new ApiFailure("PROTOCOL_ERROR");
+    const result = cut(await this.#request(`/snapshot-handles/${previous.handle}/pages/${previous.next_cursor}`, signal), previous);
+    const page = checkedPage(result, 1_000);
+    const offset = BigInt(previous.offset) + BigInt(previous.rows.length);
+    if (page.handle !== previous.handle || page.view_id !== previous.view_id ||
+        page.published_commit !== previous.published_commit || page.generation !== previous.generation ||
+        page.total_rows !== previous.total_rows || page.total_multiplicity !== previous.total_multiplicity ||
+        page.offset !== String(offset) || page.next_cursor === previous.next_cursor ||
+        page.columns.length !== previous.columns.length || page.columns.some((column, index) => {
+          const prior = previous.columns[index];
+          return !prior || column.name !== prior.name || column.data_type !== prior.data_type || column.nullable !== prior.nullable;
+        })) throw new ApiFailure("PROTOCOL_ERROR");
+    return page;
+  }
+
+  async releaseSnapshot(page: SnapshotPage, signal?: AbortSignal): Promise<void> {
+    if (!id(page.handle)) throw new ApiFailure("PROTOCOL_ERROR");
+    const response = await this.#fetch(`/snapshot-handles/${page.handle}`, signal, undefined, "DELETE");
+    const result = cut(await this.#readJson(response, signal), page);
+    if (result.handle !== page.handle || result.released !== true) throw new ApiFailure("PROTOCOL_ERROR");
+  }
+
+  async snapshotExportStream(page: SnapshotPage, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+    if (!id(page.handle)) throw new ApiFailure("PROTOCOL_ERROR");
+    const response = await this.#fetch(`/snapshot-handles/${page.handle}/export`, signal);
+    if (!response.ok) await this.#readJson(response, signal);
+    if (!response.body || response.headers.get("Content-Type") !== "application/x-ndjson") {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return response.body;
   }
 
   async validateSql(sql: string, expected: Cut, signal?: AbortSignal) {

@@ -68,3 +68,40 @@ test("a whole snapshot retains decimal strings and rejects mixed identities or i
   }
   await assert.rejects(good.snapshot("../status", cut),(error)=>error instanceof ApiFailure && error.code==="PROTOCOL_ERROR");
 });
+
+test("pages stay at the opened cut, generation and schema and require consecutive offsets", async () => {
+  const handle = "30be0679-429d-4008-871f-a04271274c29";
+  const cursor = "30be0679-429d-4008-871f-a04271274c2a";
+  const { event_cursor, ...pinned } = snapshot;
+  const first = { ...pinned, handle, offset: "0", next_cursor: cursor, total_rows: "2", total_multiplicity: "3" };
+  const second = { ...first, offset: "1", next_cursor: null,
+    rows: [{ values: [{ type: "int128", value: null }], multiplicity: "2" }] };
+  const good = new LocalClient(token, async (path, init) => {
+    switch (init.method) {
+      case "POST":
+        assert.equal(path, `/api/v1/views/${view}/snapshot-handles`);
+        assert.deepEqual(JSON.parse(init.body), { page_size: "1" });
+        return reply(first);
+      case "GET":
+        assert.equal(path, `/api/v1/snapshot-handles/${handle}/pages/${cursor}`);
+        return reply(second);
+      case "DELETE":
+        assert.equal(path, `/api/v1/snapshot-handles/${handle}`);
+        return reply({ ...cut, published_commit: "27", handle, released: true });
+      default: assert.fail(init.method);
+    }
+  });
+  assert.deepEqual(await good.openSnapshot(view, cut, 1), first);
+  assert.deepEqual(await good.snapshotPage(first), second);
+  await good.releaseSnapshot(second);
+  for (const changed of [
+    { published_commit: "26" }, { generation: "2" }, { offset: "0" }, { total_rows: "3" },
+    { total_multiplicity: "4" }, { columns: [{ ...first.columns[0], name: "renamed" }] },
+    { next_cursor: cursor }, { handle: view }, { rows: [] },
+  ]) {
+    const bad = new LocalClient(token, async () => reply({ ...second, ...changed }));
+    await assert.rejects(bad.snapshotPage(first), (error) => error instanceof ApiFailure && error.code === "PROTOCOL_ERROR");
+  }
+  const expired = new LocalClient(token, async () => reply({ error: { code: "SNAPSHOT_EXPIRED" } }, { status: 410 }));
+  await assert.rejects(expired.snapshotPage(first), (error) => error instanceof ApiFailure && error.code === "SNAPSHOT_EXPIRED");
+});

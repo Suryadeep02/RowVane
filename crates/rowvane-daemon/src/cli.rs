@@ -1,4 +1,4 @@
-use crate::{Server, api::CHECKPOINT_UNKNOWN, demo, session};
+use crate::{Server, api::CHECKPOINT_UNKNOWN, demo, session, snapshot_export};
 use rowvane_core::{
     canonical,
     durable::{DecimalU64, Id},
@@ -27,6 +27,7 @@ rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--consol
 rowvane-daemon serve --config PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
+rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -63,6 +64,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "backup" | "restore" => &["--data-dir", "--package", "--config"],
         "verify-backup" => &["--package", "--config"],
+        "export-results" => &["--data-dir", "--config", "--view", "--commit", "--output"],
         "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
             &["--data-dir", "--config"]
         }
@@ -139,6 +141,21 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             options,
         )?)?,
         "demo-trace" => output(demo::record_trace(get("--sample")?)?)?,
+        "export-results" => {
+            if get("--commit")? != "current" {
+                return Err("use --commit current for the stopped engine's published cut".into());
+            }
+            let directory = data_dir()?;
+            let view = Id::new(get("--view")?.to_str().ok_or("view ID must be UTF-8")?)?;
+            let source = ColdSource::open(directory, options.limits)?;
+            let manifest = snapshot_export::export_files(
+                &source,
+                directory,
+                view,
+                Path::new(get("--output")?),
+            )?;
+            output(serde_json::to_value(manifest)?)?;
+        }
         "status" | "inspect-log" | "export-diagnostics" => {
             let source = ColdSource::open(data_dir()?, options.limits)?;
             let info = source.report();

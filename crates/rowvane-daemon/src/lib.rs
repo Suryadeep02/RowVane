@@ -6,6 +6,7 @@ mod console;
 mod demo;
 mod events;
 mod session;
+mod snapshot_export;
 mod snapshot_leases;
 mod transport;
 

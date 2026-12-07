@@ -2,6 +2,7 @@ use crate::{
     api::{self, AdmissionError, EngineAccess, EngineTask, Envelope, Reply, Route, Startup},
     boundary::{self, Policy},
     console::{CONTENT_POLICY, ConsoleAssets},
+    events::ChunkBody,
     session::{self, Session},
 };
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
@@ -13,7 +14,10 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rowvane_core::storage::{EngineStore, StoreOptions};
+use rowvane_core::{
+    durable::Id,
+    storage::{EngineStore, StoreOptions},
+};
 use std::{
     convert::Infallible,
     future::Future,
@@ -56,6 +60,7 @@ struct App {
     large_replies: Arc<Semaphore>,
     startup: watch::Receiver<Startup>,
     streams: Arc<Semaphore>,
+    exports: Arc<Semaphore>,
 }
 
 impl Server {
@@ -109,6 +114,7 @@ impl Server {
             large_replies: Arc::new(Semaphore::new(4)),
             startup,
             streams: Arc::new(Semaphore::new(16)),
+            exports: Arc::new(Semaphore::new(2)),
         });
         Ok(Self {
             listener,
@@ -262,6 +268,19 @@ impl App {
                     Err(error) => Err(error),
                 }
             }
+            (Ok(()), None)
+                if request.method() == Method::GET
+                    && request
+                        .uri()
+                        .path()
+                        .starts_with("/api/v1/snapshot-handles/")
+                    && request.uri().path().ends_with("/export") =>
+            {
+                match self.export_snapshot(request, id).await {
+                    Ok(response) => return response,
+                    Err(error) => Err(error),
+                }
+            }
             (Ok(()), None) => self.dispatch(request, id).await,
         };
         let (reply, budget) = dispatched.unwrap_or_else(|error| (error, None));
@@ -279,6 +298,87 @@ impl App {
             "application/json",
             Full::new(bytes).boxed_unsync(),
         )
+    }
+
+    async fn export_snapshot(
+        &self,
+        request: Request<Incoming>,
+        id: u64,
+    ) -> Result<Response<UnsyncBoxBody<Bytes, Infallible>>, Reply> {
+        if request.uri().query().is_some() {
+            return Err(not_found());
+        }
+        if !request.body().is_end_stream() {
+            return Err(Reply::error(
+                StatusCode::BAD_REQUEST,
+                "UNEXPECTED_BODY",
+                "this route does not accept a body",
+                false,
+            ));
+        }
+        let path = request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/snapshot-handles/")
+            .and_then(|path| path.strip_suffix("/export"))
+            .ok_or_else(not_found)?;
+        let handle = Id::new(path).map_err(|_| not_found())?;
+        let slot = Arc::new(
+            Arc::clone(&self.exports)
+                .try_acquire_owned()
+                .map_err(|_| overloaded())?,
+        );
+        let job_slot = Arc::clone(&slot);
+        let access = Arc::clone(&self.engine_access);
+        let (send, receive) = mpsc::channel(1);
+        let (started, ready) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _slot = job_slot;
+            let (mut export, header) = match access.start_export(&handle) {
+                Ok(export) => export,
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                    return;
+                }
+            };
+            if started.send(Ok(())).is_err() || send.blocking_send(Bytes::from(header)).is_err() {
+                return;
+            }
+            let terminal = loop {
+                if send.is_closed() {
+                    return;
+                }
+                match access.export_chunk(&mut export) {
+                    Ok(chunk) if chunk.is_empty() => {
+                        break export.finish().map(|footer| {
+                            serde_json::to_vec(&footer).expect("serializable completion")
+                        });
+                    }
+                    Ok(chunk) => {
+                        if send.blocking_send(Bytes::from(chunk)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
+            let mut terminal = terminal.unwrap_or_else(|error| {
+                serde_json::to_vec(&serde_json::json!({"kind":"incomplete","code":error.code}))
+                    .expect("serializable export error")
+            });
+            terminal.push(b'\n');
+            let _ = send.blocking_send(Bytes::from(terminal));
+        });
+        ready
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(api::engine_error)?;
+        Ok(response(
+            id,
+            StatusCode::OK,
+            "application/x-ndjson",
+            ChunkBody::new(receive, slot).boxed_unsync(),
+        ))
     }
 
     fn subscribe(

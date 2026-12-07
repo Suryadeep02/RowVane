@@ -2,13 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogViews, LocalClient } from "./client.ts";
-import type { Catalog, Cell, Cut, Snapshot, Status } from "./client.ts";
+import type { Catalog, Cell, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { TraceTimeline } from "./trace-timeline.tsx";
 import type { TraceCursor } from "./trace-stream.ts";
 import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
+import { collectSnapshotExport } from "./snapshot-export.ts";
 import "./style.css";
 
 const pages = ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"] as const;
@@ -24,6 +25,10 @@ function errorText(error: unknown): string {
     case "INCOMPATIBLE_API": return "This console needs API v1 with typed values and whole snapshots.";
     case "SNAPSHOT_LIMIT":
     case "RESPONSE_LIMIT": return "This result exceeds the whole snapshot limit.";
+    case "SNAPSHOT_LEASE_LIMIT": return "The snapshot lease limit is full. Release a paged result or wait for it to expire.";
+    case "SNAPSHOT_EXPIRED": return "This snapshot expired. Open a fresh result to continue.";
+    case "EXPORT_LIMIT": return "Export incomplete. The data exceeds the export byte limit.";
+    case "EXPORT_INCOMPLETE": return "Export incomplete. The data and checksum could not be verified.";
     case "PROTOCOL_ERROR": return "The engine response did not match this console’s expected format.";
     default: return error.code.replaceAll("_", " ").toLowerCase();
   }
@@ -118,6 +123,7 @@ type Inspection = {
   status: Status;
   catalog?: Catalog;
   snapshot?: Snapshot;
+  wholeLimit?: boolean;
   selected: string;
 };
 
@@ -168,6 +174,7 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
         ...old,
         selected: viewId,
         snapshot: old.snapshot?.view_id === viewId ? old.snapshot : undefined,
+        wholeLimit: old.selected === viewId && old.wholeLimit,
       }));
     }
     try {
@@ -199,9 +206,11 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
           preferredView.current = target.view_id;
           setInspection((old) => ({
             status: freshStatus, catalog, selected: target.view_id,
+            wholeLimit: true,
             snapshot: old.snapshot?.view_id === target.view_id && old.snapshot.generation === target.generation
               ? old.snapshot : undefined,
           }));
+          return freshStatus.event_cursor ? { ...freshStatus, sequence: freshStatus.event_cursor.sequence } : null;
         }
         throw error;
       }
@@ -332,7 +341,10 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
                   <pre><code>{selected.sql}</code></pre>
                 </section>
               )}
-              {snapshot && <ResultTable snapshot={snapshot} />}
+              {selected && <WorkspaceResults key={`${status.run_id}:${selected.view_id}`} client={client}
+                viewId={selected.view_id} cut={cut} snapshot={snapshot} wholeLimit={inspection.wholeLimit}
+                paging={inspection.status.capabilities.includes("snapshot_paging")}
+                exporting={inspection.status.capabilities.includes("snapshot_export")} />}
             </>
           )}
 
@@ -361,7 +373,135 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
   );
 }
 
-function ResultTable({ snapshot }: { snapshot: Snapshot }) {
+function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, exporting }: {
+  client: LocalClient; viewId: string; cut: Cut; snapshot?: Snapshot; wholeLimit?: boolean; paging: boolean; exporting: boolean;
+}) {
+  const [display, setDisplay] = useState<SnapshotPage>();
+  const [pending, setPending] = useState(false);
+  const [expired, setExpired] = useState(false);
+  const [message, setMessage] = useState<string>();
+  const [download, setDownload] = useState<VerifiedDownload>();
+  const mounted = useRef(true);
+  const busy = useRef(false);
+  const held = useRef<SnapshotPage | undefined>(undefined);
+  const exportRequest = useRef<AbortController | undefined>(undefined);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      exportRequest.current?.abort();
+      if (held.current) void client.releaseSnapshot(held.current).catch(() => {});
+    };
+  }, [client]);
+
+  async function interact(action: "open" | "next" | "release" | "export") {
+    if (busy.current || (action === "next" && !held.current?.next_cursor) || (action === "export" && !held.current)) return;
+    busy.current = true;
+    setPending(true);
+    setMessage(undefined);
+    if (action !== "next") setDownload(undefined);
+    try {
+      if (action === "export") {
+        const page = held.current!;
+        const controller = new AbortController();
+        exportRequest.current = controller;
+        const stream = await client.snapshotExportStream(page, controller.signal);
+        const result = await collectSnapshotExport(stream, page);
+        if (mounted.current) setDownload({ ...result, name: `rowvane-results-${page.published_commit}-g${page.generation}.ndjson` });
+        return;
+      }
+      if (action !== "next" && held.current) {
+        try {
+          await client.releaseSnapshot(held.current);
+        } catch (error) {
+          if (!(error instanceof ApiFailure && error.code === "SNAPSHOT_EXPIRED")) throw error;
+        }
+        held.current = undefined;
+      }
+      if (!mounted.current) return;
+      if (action === "release") {
+        setDisplay(undefined);
+        setExpired(false);
+        return;
+      }
+      const page = action === "next" && held.current
+        ? await client.snapshotPage(held.current) : await client.openSnapshot(viewId, cut, 100);
+      if (!mounted.current) {
+        void client.releaseSnapshot(page).catch(() => {});
+        return;
+      }
+      held.current = page;
+      setDisplay(page);
+      setExpired(false);
+    } catch (error) {
+      if (!mounted.current) return;
+      if (error instanceof ApiFailure && error.code === "SNAPSHOT_EXPIRED") {
+        held.current = undefined;
+        setExpired(true);
+      } else if (!held.current && display) {
+        setExpired(true);
+      }
+      if (action === "export" && !(error instanceof ApiFailure && error.code.startsWith("EXPORT_"))) {
+        setMessage(`Export incomplete. ${errorText(error)}`);
+      } else {
+        setMessage(error instanceof ApiFailure && error.code === "RESPONSE_LIMIT"
+          ? "A result row or its schema exceeds the page byte limit." : errorText(error));
+      }
+    } finally {
+      exportRequest.current = undefined;
+      busy.current = false;
+      if (mounted.current) setPending(false);
+    }
+  }
+
+  const caption = display && (display.rows.length === 0 ? "0 distinct result rows" :
+    `Rows ${BigInt(display.offset) + 1n}–${BigInt(display.offset) + BigInt(display.rows.length)} of ${display.total_rows} distinct rows · Total multiplicity ${display.total_multiplicity}`);
+  return <>
+    {(paging || wholeLimit) && <section className="panel" aria-label="Snapshot paging">
+      {wholeLimit && <p>This result exceeds the whole snapshot limit.</p>}
+      {paging && <div className="editor-actions">
+        <button type="button" aria-disabled={pending} onClick={() => { void interact("open"); }}>
+          {display ? "Open fresh snapshot" : "Open paged snapshot"}
+        </button>
+        {display && <>
+          <button type="button" aria-disabled={pending || expired || !display.next_cursor}
+            onClick={() => { void interact("next"); }}>Next page</button>
+          {exporting && <button type="button" aria-disabled={pending || expired}
+            onClick={() => { void interact("export"); }}>Prepare export</button>}
+          <button type="button" aria-disabled={pending} onClick={() => { void interact("release"); }}>Close snapshot</button>
+        </>}
+      </div>}
+      {display && <p role="status">{expired ? "Last complete page" : "Pinned snapshot"} at commit {display.published_commit}, generation {display.generation}.</p>}
+      {message && <p role="alert">{message}</p>}
+      {download && <ExportDownloads key={download.name} download={download} />}
+    </section>}
+    {display ? <ResultTable snapshot={display} caption={caption} /> : snapshot && <ResultTable snapshot={snapshot} />}
+  </>;
+}
+
+type VerifiedDownload = Awaited<ReturnType<typeof collectSnapshotExport>> & { name: string };
+
+function ExportDownloads({ download }: { download: VerifiedDownload }) {
+  const [links, setLinks] = useState<{ data: string; manifest: string }>();
+  useEffect(() => {
+    const data = URL.createObjectURL(download.data);
+    const manifest = URL.createObjectURL(new Blob(
+      [JSON.stringify(download.manifest, null, 2) + "\n"], { type: "application/json" },
+    ));
+    setLinks({ data, manifest });
+    return () => {
+      URL.revokeObjectURL(data);
+      URL.revokeObjectURL(manifest);
+    };
+  }, [download]);
+  return links && <div className="editor-actions">
+    <a href={links.data} download={download.name}>Download result rows</a>
+    <a href={links.manifest} download={`${download.name}.manifest.json`}>Download completion manifest</a>
+  </div>;
+}
+
+function ResultTable({ snapshot, caption }: { snapshot: MaterializedResult; caption?: string }) {
   return (
     <section className="panel result">
       <h2>Materialized result</h2>
@@ -373,7 +513,7 @@ function ResultTable({ snapshot }: { snapshot: Snapshot }) {
       </p>
       <div className="table-scroll" tabIndex={0} role="region" aria-label="Materialized result table">
         <table>
-          <caption>{snapshot.rows.length} distinct result {snapshot.rows.length === 1 ? "row" : "rows"}</caption>
+          <caption>{caption ?? `${snapshot.rows.length} distinct result ${snapshot.rows.length === 1 ? "row" : "rows"}`}</caption>
           <thead><tr>
             {snapshot.columns.map((column, index) => <th key={index} scope="col">{column.name}<span>{column.data_type}</span></th>)}
             <th scope="col">Multiplicity</th>

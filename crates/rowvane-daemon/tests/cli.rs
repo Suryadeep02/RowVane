@@ -138,6 +138,76 @@ fn recorded_revenue_trace_contains_exact_six_steps_and_no_user_workspace_paths()
 }
 
 #[test]
+fn export_results_spools_the_exact_stopped_cut_without_overwriting_files() {
+    use rowvane_core::{
+        Identifier,
+        durable::Id,
+        storage::{CommitOutcome, EngineStore, StoreOptions},
+    };
+    use sha2::{Digest, Sha256};
+
+    let root = Root::new();
+    success(run(
+        &root.0,
+        &["demo-init", "--sample", "revenue", "--data-dir", "sample"],
+    ));
+    let view = "2d933afa-55d6-4ed0-a1ee-d5d3364dd4f7";
+    let mut store = EngineStore::open(root.0.join("sample"), StoreOptions::default()).unwrap();
+    assert!(matches!(
+        store.register_view(
+            Id::new(view).unwrap(),
+            Identifier::new("order_count", false).unwrap(),
+            "SELECT COUNT(*) AS n FROM orders".into()
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    drop(store);
+    let args = [
+        "export-results",
+        "--data-dir",
+        "sample",
+        "--view",
+        view,
+        "--commit",
+        "current",
+        "--output",
+        "result.ndjson",
+    ];
+    let reported = success(run(&root.0, &args));
+    let data_path = root.0.join("result.ndjson");
+    let bytes = fs::read(&data_path).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let lines = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["published_commit"], "3");
+    assert_eq!(lines[0]["view_id"], view);
+    assert_eq!(lines[1]["values"][0]["value"], "0");
+    let manifest_path = root.0.join("result.ndjson.manifest.json");
+    let manifest_bytes = fs::read(&manifest_path).unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert_eq!(reported, manifest);
+    assert_eq!(manifest["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+    assert_eq!(manifest["bytes"], bytes.len().to_string());
+    assert!(!run(&root.0, &args).status.success());
+    assert_eq!(fs::read(&data_path).unwrap(), bytes);
+    assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
+    let mut unsafe_args = args;
+    unsafe_args[8] = "sample/result.ndjson";
+    assert!(!run(&root.0, &unsafe_args).status.success());
+    assert!(!root.0.join("sample/result.ndjson").exists());
+    assert!(fs::read_dir(&root.0).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".partial")
+    }));
+}
+
+#[test]
 fn cli_can_initialize_verify_backup_and_open_a_guarded_replacement() {
     let root = Root::new();
     let initialized = success(run(&root.0, &["init", "--data-dir", "source"]));

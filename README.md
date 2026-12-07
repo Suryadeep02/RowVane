@@ -20,6 +20,8 @@ target/debug/rowvane-daemon serve --data-dir .tools/demo/data \
 
 Open the address printed by the daemon. Use the capability in `.tools/demo/runtime/session.json` to connect. In Workspace, enable writes, register the revenue query, then load sample batch S0. Use a fresh data directory to start over.
 
+Open a paged snapshot in Workspace to inspect a larger result or export all rows at that commit.
+
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
 ## Tests

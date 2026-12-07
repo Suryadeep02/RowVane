@@ -1,0 +1,59 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { LocalClient } from "../src/client.ts";
+import { collectSnapshotExport } from "../src/snapshot-export.ts";
+
+const handle = "30be0679-429d-4008-871f-a04271274c29";
+const cut = {
+  instance_id: "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+  run_id: "30be0679-429d-4008-871f-a04271274c28",
+  view_id: "2d6f549d-f544-43bb-85a3-0cafbf928bb8",
+  published_commit: "25", generation: "2", total_rows: "2", total_multiplicity: "4",
+};
+const columns = [{ name: "city", data_type: "text", nullable: true }];
+const page = { ...cut, columns, handle };
+const format = "rowvane-results-v1";
+const encode = (document) => JSON.stringify(document) + "\n";
+const header = { ...cut, format, kind: "header", columns };
+const rows = [
+  { kind: "row", values: [{ type: "text", value: null }], multiplicity: "3" },
+  { kind: "row", values: [{ type: "text", value: "Zürich\n東京" }], multiplicity: "1" },
+];
+const data = encode(header) + rows.map(encode).join("");
+const completion = (text) => ({ ...cut, kind: "complete", format,
+  bytes: String(Buffer.byteLength(text)), sha256: createHash("sha256").update(text).digest("hex") });
+
+function stream(value) {
+  const bytes = new TextEncoder().encode(value);
+  return new ReadableStream({ start(controller) {
+    for (let offset = 0; offset < bytes.length; offset += 13) controller.enqueue(bytes.slice(offset, offset + 13));
+    controller.close();
+  } });
+}
+
+test("exports original UTF-8 bytes after checking the pinned identity, length, count and digest", async () => {
+  const manifest = completion(data);
+  const client = new LocalClient("a".repeat(64), async (path, init) => {
+    assert.equal(path, `/api/v1/snapshot-handles/${handle}/export`);
+    assert.equal(init.method, "GET");
+    return new Response(stream(data + encode(manifest)), { headers: { "Content-Type": "application/x-ndjson" } });
+  });
+  const result = await collectSnapshotExport(await client.snapshotExportStream(page), page);
+  assert.equal(await result.data.text(), data);
+  assert.deepEqual(result.manifest, manifest);
+});
+
+test("truncated, re-ordered, mixed-cut, incomplete and over-limit exports produce no download", async () => {
+  const manifest = completion(data);
+  const onlyOne = encode(header) + encode(rows[0]);
+  for (const bytes of [data, data + encode(manifest).slice(0, -1),
+    encode(header) + rows.toReversed().map(encode).join("") + encode(manifest),
+    data + encode({ ...manifest, generation: "3" }),
+    onlyOne + encode(completion(onlyOne))]) {
+    await assert.rejects(collectSnapshotExport(stream(bytes), page), { code: "EXPORT_INCOMPLETE" });
+  }
+  await assert.rejects(collectSnapshotExport(stream(data + encode({ kind: "incomplete", code: "SNAPSHOT_EXPIRED" })), page),
+    { code: "SNAPSHOT_EXPIRED" });
+  await assert.rejects(collectSnapshotExport(stream(data + encode(manifest)), page, 10), { code: "EXPORT_LIMIT" });
+});

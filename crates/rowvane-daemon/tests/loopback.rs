@@ -47,6 +47,11 @@ impl Drop for Roots {
 }
 
 async fn exchange(address: SocketAddr, request: &str) -> (u16, Value) {
+    let (status, body) = exchange_text(address, request).await;
+    (status, serde_json::from_str(&body).unwrap())
+}
+
+async fn exchange_text(address: SocketAddr, request: &str) -> (u16, String) {
     let mut response = Vec::new();
     timeout(std::time::Duration::from_secs(5), async {
         let mut stream = TcpStream::connect(address).await.unwrap();
@@ -58,7 +63,7 @@ async fn exchange(address: SocketAddr, request: &str) -> (u16, Value) {
     let response = std::str::from_utf8(&response).unwrap();
     let (header, body) = response.split_once("\r\n\r\n").unwrap();
     let status = header.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap())
+    (status, body.to_owned())
 }
 
 async fn wait_open(address: SocketAddr, auth: &str) {
@@ -202,13 +207,49 @@ async fn a_paged_lease_keeps_its_cut_and_generation_across_durable_replacement()
         ])
     );
     let (_, repeated) = request("GET", &next, None, true).await;
-    assert_eq!(repeated["rows"], page["rows"]);
-    assert_eq!(repeated["offset"], page["offset"]);
+    assert_eq!(repeated, page);
+    assert_eq!(
+        request("GET", &format!("{lease}/export"), None, false)
+            .await
+            .0,
+        401
+    );
+    let export_request =
+        format!("GET /api/v1/{lease}/export HTTP/1.0\r\nHost: {address}\r\n{auth}\r\n");
+    let (status, export) = exchange_text(address, &export_request).await;
+    assert_eq!(status, 200, "{export}");
+    let records = export
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 6);
+    assert_eq!(records[0]["kind"], "header");
+    assert_eq!(records[0]["published_commit"], "4");
+    assert_eq!(records[0]["generation"], "1");
+    assert_eq!(records[0]["columns"], first["columns"]);
+    assert_eq!(records[1]["values"][0]["value"], Value::Null);
+    assert_eq!(records[2]["multiplicity"], "2");
+    assert_eq!(records[4]["values"][0]["value"], "10");
+    assert_eq!(records[5]["kind"], "complete");
+    let data = export.split_inclusive('\n').take(5).collect::<String>();
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        records[5]["sha256"],
+        format!("{:x}", Sha256::digest(data.as_bytes()))
+    );
+    assert_eq!(records[5]["bytes"], data.len().to_string());
+    assert_eq!(
+        request("GET", &format!("{lease}/export?path=result"), None, true)
+            .await
+            .0,
+        404
+    );
     assert_eq!(request("DELETE", &lease, None, false).await.0, 401);
     assert_eq!(request("DELETE", &lease, None, true).await.0, 200);
     let (status, expired) = request("GET", &next, None, true).await;
     assert_eq!(status, 410);
     assert_eq!(expired["error"]["code"], "SNAPSHOT_EXPIRED");
+    assert_eq!(exchange(address, &export_request).await.0, 410);
     let (_, current) = request("POST", &path, Some(open), true).await;
     assert_eq!(current["published_commit"], "5");
     assert_eq!(current["generation"], "2");
