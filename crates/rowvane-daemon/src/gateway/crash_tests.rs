@@ -1,7 +1,5 @@
-#[path = "../../../../testkit/native_crash_supervisor.rs"]
-mod supervisor;
-
 use super::*;
+use crate::supervisor::Supervisor;
 use rowvane_core::{
     Identifier, Value as Cell,
     durable::{StableReceipt, request_sha256},
@@ -13,7 +11,6 @@ use std::{
     os::unix::{fs::DirBuilderExt, process::ExitStatusExt},
     path::PathBuf,
 };
-use supervisor::Supervisor;
 
 const CUT: u64 = 3;
 const MARKER: &str = "owned RowVane gateway process fixture";

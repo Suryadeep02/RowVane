@@ -134,6 +134,19 @@ impl DurableState {
                 "producer sequence must advance by exactly one",
             ));
         }
+        if request.operations.iter().any(|operation| {
+            let table = match operation {
+                crate::database::Mutation::Insert { table_id, .. }
+                | crate::database::Mutation::Upsert { table_id, .. }
+                | crate::database::Mutation::Delete { table_id, .. } => table_id,
+            };
+            self.owns_source_table(table)
+        }) {
+            return Err(Error::new(
+                "SOURCE_OWNS_TABLE",
+                "source-owned tables use source ingestion",
+            ));
+        }
         let length = measure(
             &request,
             if recovery {

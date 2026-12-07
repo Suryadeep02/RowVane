@@ -6,7 +6,7 @@ use crate::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
-fn memory() -> Error {
+pub(super) fn memory() -> Error {
     Error::new(
         "MEMORY_LIMIT",
         "checkpoint encoding exceeds configured staging estimate",
@@ -54,7 +54,9 @@ fn write_source<W: Write>(
 ) -> Result<CheckpointSummary> {
     let slots = state.checkpoint_slots();
     let slot_count = slots.len() as u64;
-    let version = if slot_count > 0 {
+    let version = if state.checkpoint_sources().len() > 0 {
+        Version::V4
+    } else if slot_count > 0 {
         Version::V3
     } else if state.has_lifecycle() {
         Version::V2
@@ -111,6 +113,17 @@ fn write_source<W: Write>(
     for slot in slots {
         records.append(5, slot)?;
     }
+    let before_sources = records.records;
+    for source in state.checkpoint_sources() {
+        records.append(6, source.registration)?;
+        for position in source.positions() {
+            records.append(7, position)?;
+        }
+        for revision in source.revisions() {
+            records.append(8, &revision)?;
+        }
+    }
+    let source_records = records.records - before_sources;
     let mut rows = 0u64;
     let mut table_rows = Vec::with_capacity(tables);
     for (table, values) in state.checkpoint_tables() {
@@ -145,6 +158,7 @@ fn write_source<W: Write>(
             catalog_records: DecimalU64::new(catalog_records),
             producer_records: DecimalU64::new(producer_records),
             slot_records: (slot_count > 0).then_some(DecimalU64::new(slot_count)),
+            source_records: (source_records > 0).then_some(DecimalU64::new(source_records)),
             row_records: DecimalU64::new(rows),
             records: DecimalU64::new(total),
             table_rows,

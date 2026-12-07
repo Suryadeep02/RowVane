@@ -6,10 +6,15 @@ mod console;
 mod demo;
 mod events;
 mod gateway;
+mod ingest;
 mod session;
 mod snapshot_export;
 mod snapshot_leases;
 mod transport;
+
+#[cfg(test)]
+#[path = "../../../testkit/native_crash_supervisor.rs"]
+mod supervisor;
 
 pub use transport::Server;
 

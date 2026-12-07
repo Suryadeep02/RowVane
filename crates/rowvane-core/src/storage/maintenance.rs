@@ -26,9 +26,9 @@ impl<F: StorageFs> EngineStore<F> {
                 .saturating_sub(retained)
                 .saturating_sub(8192),
         };
-        let future = self
-            .checkpoint_size
-            .candidate(candidate, budget.max_staged_bytes)?;
+        let future =
+            self.checkpoint_size
+                .candidate(&self.state, candidate, budget.max_staged_bytes)?;
         let future_bytes = future.bytes(budget.max_staged_bytes)?;
         if candidate
             .state_bytes_estimate()

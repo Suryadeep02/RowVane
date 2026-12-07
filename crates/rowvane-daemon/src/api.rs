@@ -10,8 +10,8 @@ use rowvane_core::{
     database::Mutation,
     durable::{
         DecimalU64, DurableReceipt, DurableState, Id, MAX_PRODUCERS, ProducerSlotKey,
-        ProducerSlotRequest, RegistrationDefinition, Request, TableDefinition, Transition,
-        ViewLifecycleReceipt, ViewLifecycleRequest,
+        ProducerSlotRequest, RegistrationDefinition, Request, SourceBatch, SourceDefinition,
+        TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
     },
     sql,
     storage::{
@@ -45,6 +45,9 @@ pub(crate) enum Route {
     BuildView,
     ReplaceView,
     RegisterProducer,
+    RegisterSource,
+    SubmitSource,
+    SourceStatus { source_id: Id, partition: u32 },
     ProducerSlots,
     ProducerSlotLifecycle,
     ProducerSlotSubmit,
@@ -91,6 +94,8 @@ impl Route {
             (&Method::POST, "/api/v1/catalog/view-builds") => Self::BuildView,
             (&Method::POST, "/api/v1/catalog/view-replacements") => Self::ReplaceView,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
+            (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
+            (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
             (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
             (&Method::POST, "/api/v1/producer-slots") => Self::ProducerSlotLifecycle,
             (&Method::POST, "/api/v1/producer-slots/transactions") => Self::ProducerSlotSubmit,
@@ -138,6 +143,18 @@ impl Route {
                     .and_then(|s| s.strip_suffix("/status"))
                 {
                     Self::ProducerStatus(Id::new(id).ok()?)
+                } else if let Some((id, raw_partition)) = path
+                    .strip_prefix("/api/v1/sources/")
+                    .and_then(|s| s.split_once("/partitions/"))
+                {
+                    let partition: u32 = raw_partition.parse().ok()?;
+                    if partition.to_string() != raw_partition {
+                        return None;
+                    }
+                    Self::SourceStatus {
+                        source_id: Id::new(id).ok()?,
+                        partition,
+                    }
                 } else {
                     let (id, action) = path.strip_prefix("/api/v1/views/")?.split_once('/')?;
                     let id = Id::new(id).ok()?;
@@ -157,6 +174,8 @@ impl Route {
             Self::CreateTable
             | Self::RegisterView
             | Self::RegisterProducer
+            | Self::RegisterSource
+            | Self::SubmitSource
             | Self::Submit
             | Self::ProducerSlotLifecycle
             | Self::ProducerSlotSubmit => Some(outcome_unknown),
@@ -685,6 +704,12 @@ struct ProducerInput {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SourceInput {
+    source_id: Id,
+    definition: SourceDefinition,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransactionInput {
     producer_id: Id,
     sequence: DecimalU64,
@@ -798,6 +823,26 @@ fn execute_inner(
                 result,
                 json!({"producer_id":input.producer_id}),
             )
+        }
+        Route::RegisterSource => {
+            let input: SourceInput = decode(body)?;
+            let before = store.published_commit();
+            let result = store.register_source(input.source_id.clone(), input.definition);
+            committed(
+                store,
+                run,
+                id,
+                before,
+                result,
+                json!({"source_id":input.source_id}),
+            )
+        }
+        Route::SubmitSource => {
+            let input: SourceBatch = decode(body)?;
+            let before = store.published_commit();
+            let fields = json!({"source_id":input.source_id,"partition":input.partition});
+            let result = store.submit_source(input);
+            committed(store, run, id, before, result, fields)
         }
         Route::ProducerSlotLifecycle => {
             let request: ProducerSlotRequest = decode(body)?;
@@ -993,6 +1038,7 @@ impl PublishedRead {
                     "snapshot_paging",
                     "snapshot_export",
                     "producer_slots",
+                    "ordered_sources",
                 ];
                 if self.gateway.is_some() {
                     capabilities.push("delivery_gateway");
@@ -1168,6 +1214,13 @@ impl PublishedRead {
                 self.reply(run, id, json!({"key": key, "high_water_sequence": info.high_water_sequence.to_string(),
                     "latest_request_sha256": info.latest_request_sha256, "latest_receipt": info.latest_receipt}))
             }
+            Route::SourceStatus {
+                source_id,
+                partition,
+            } => {
+                let info = self.state.source_status(&source_id, partition)?;
+                self.reply(run, id, info)
+            }
             Route::RequestFingerprint => {
                 let (producer_id, sequence, request) = transaction_request(body)?;
                 self.reply(
@@ -1229,6 +1282,7 @@ fn committed(
             match receipt {
                 DurableReceipt::Data(data) => fields["receipt"] = json!(data),
                 DurableReceipt::ProducerSlot(slot) => fields["receipt"] = json!(slot),
+                DurableReceipt::Source(source) => fields["receipt"] = json!(source),
                 _ => {}
             }
             published(store, run, id, fields)
@@ -1242,7 +1296,7 @@ fn outcome_unknown() -> Reply {
     Reply::error(
         StatusCode::SERVICE_UNAVAILABLE,
         "OUTCOME_UNKNOWN",
-        "consult the producer status or retry the exact same request",
+        "consult the write status or retry the exact same request",
         true,
     )
 }
@@ -1288,6 +1342,8 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "UNKNOWN_VIEW"
         | "UNKNOWN_PRODUCER"
         | "UNKNOWN_TABLE"
+        | "UNKNOWN_SOURCE"
+        | "SOURCE_PARTITION"
         | "CLIENT_NOT_FOUND"
         | "SUBMISSION_NOT_FOUND" => (
             StatusCode::NOT_FOUND,
@@ -1354,6 +1410,14 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "PRODUCER_SLOT_OPERATION_CONFLICT"
         | "PRODUCER_RECEIPT_CHANGED"
         | "PRODUCER_RESERVED"
+        | "SOURCE_REGISTRATION_CONFLICT"
+        | "SOURCE_OWNERSHIP_CONFLICT"
+        | "SOURCE_OWNS_TABLE"
+        | "SOURCE_EPOCH_STALE"
+        | "SOURCE_OFFSET_CONFLICT"
+        | "SOURCE_OFFSET_EXPIRED"
+        | "SOURCE_OFFSET_GAP"
+        | "SOURCE_REVISION_CONFLICT"
         | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
         | "PRODUCER_CONFLICT"
@@ -1390,6 +1454,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "PRODUCER_LIMIT" => (
             StatusCode::CONFLICT,
             "all producer slots are allocated",
+            false,
+        ),
+        "SOURCE_LIMIT" | "SOURCE_KEY_LIMIT" => (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "the source capacity is full",
             false,
         ),
         "OUTCOME_UNKNOWN" => return outcome_unknown(),

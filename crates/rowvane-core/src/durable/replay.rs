@@ -74,6 +74,12 @@ impl DurableState {
                 Transition::ViewLifecycle(p) => {
                     self.prepare_view_lifecycle_mode(p.request.clone(), true, || Ok(()))?
                 }
+                Transition::SourceRegistration(p) => self.prepare_source_registration(
+                    p.source_id.clone(),
+                    p.definition.clone(),
+                    true,
+                )?,
+                Transition::SourceBatch(p) => self.prepare_source_batch(p.request.clone(), true)?,
             };
             let DurablePreparation::Pending(candidate) = preparation else {
                 return Err(Error::new(

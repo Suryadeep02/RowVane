@@ -9,6 +9,7 @@ pub(crate) struct CheckpointSource<'a> {
     pub(super) replacements: &'a BTreeMap<Id, Arc<Transition>>,
     pub(super) producers: &'a BTreeMap<Id, Arc<super::producer::Producer>>,
     pub(super) slots: &'a super::producer_slot::ProducerSlots,
+    pub(super) sources: &'a super::source::SourceRegistry,
     pub(super) max_staged_bytes: u64,
 }
 fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -24,6 +25,8 @@ pub struct StateSnapshot {
     pub producers: Vec<ProducerSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub producer_slots: Vec<ProducerSlotPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<SourceSnapshot>,
     pub tables: Vec<SnapshotTable>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -147,6 +150,11 @@ impl<'a> CheckpointSource<'a> {
     pub(crate) fn checkpoint_slots(self) -> impl ExactSizeIterator<Item = &'a ProducerSlotPayload> {
         self.slots.values().map(Arc::as_ref)
     }
+    pub(crate) fn checkpoint_sources(
+        self,
+    ) -> impl ExactSizeIterator<Item = super::source::SourceSnapshotRef<'a>> {
+        self.sources.values().map(|source| source.snapshot())
+    }
     pub(crate) fn checkpoint_tables(
         self,
     ) -> impl Iterator<Item = (&'a str, &'a std::collections::BTreeMap<crate::Value, Row>)> + 'a
@@ -162,6 +170,7 @@ impl DurableState {
             replacements: &self.replacements,
             producers: &self.producers,
             slots: &self.slots,
+            sources: &self.sources,
             max_staged_bytes: self.limits.max_staged_bytes,
         }
     }
@@ -196,6 +205,7 @@ impl DurableState {
         for slot in self.producer_slots() {
             bytes = bytes.saturating_add(memory::slot_record_bytes(slot));
         }
+        bytes = bytes.saturating_add(super::source::registry_bytes(&self.sources));
         for (_, rows) in self.checkpoint_tables() {
             bytes = bytes.saturating_add((std::mem::size_of::<SnapshotTable>() + 64) as u64);
             for row in rows.values() {
@@ -228,6 +238,11 @@ impl DurableState {
             catalog,
             producers,
             producer_slots: self.producer_slots().cloned().collect(),
+            sources: self
+                .checkpoint_source()
+                .checkpoint_sources()
+                .map(|source| source.owned())
+                .collect(),
             tables,
         })
     }
@@ -244,6 +259,16 @@ impl DurableState {
             }
             for slot in snapshot.producer_slots {
                 builder.producer_slot(slot)?;
+            }
+            for source in snapshot.sources {
+                let id = source.registration.source_id.clone();
+                builder.source_registration(source.registration)?;
+                for position in source.positions {
+                    builder.source_position(position)?;
+                }
+                for revision in source.revisions {
+                    builder.source_revision(id.clone(), revision)?;
+                }
             }
             let mut last_table = None;
             for table in snapshot.tables {
@@ -294,6 +319,15 @@ fn snapshot_input_bytes(snapshot: &StateSnapshot) -> u64 {
     }
     for slot in &snapshot.producer_slots {
         bytes = bytes.saturating_add(memory::slot_record_bytes(slot));
+    }
+    for source in &snapshot.sources {
+        bytes = bytes.saturating_add(640);
+        for position in &source.positions {
+            bytes = bytes.saturating_add(super::source::batch_payload_bytes(position));
+        }
+        for revision in &source.revisions {
+            bytes = bytes.saturating_add(super::source::revision_bytes(revision));
+        }
     }
     for table in &snapshot.tables {
         bytes =

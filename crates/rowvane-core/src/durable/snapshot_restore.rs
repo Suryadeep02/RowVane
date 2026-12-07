@@ -2,6 +2,10 @@ use super::{
     producer::{Latest, Producer},
     producer_slot::{self, ProducerSlots},
     snapshot::{checkpoint_error, incompatible},
+    source::{
+        MAX_KEYS, MAX_SOURCES, RegisteredSource, SourceRegistry, batch_payload_bytes,
+        registry_bytes, revision_bytes,
+    },
     *,
 };
 use crate::{Error, Result, Row, Value, canonical, database::RestoreDatabase, limits::Limits};
@@ -17,6 +21,7 @@ pub(crate) struct SnapshotBuilder {
     replacements: BTreeMap<Id, Arc<Transition>>,
     producers: BTreeMap<Id, Arc<Producer>>,
     slots: ProducerSlots,
+    sources: SourceRegistry,
     commits: BTreeSet<u64>,
     table_sections: BTreeSet<Id>,
     last_producer: Option<Id>,
@@ -108,6 +113,7 @@ impl SnapshotBuilder {
             replacements: BTreeMap::new(),
             producers: BTreeMap::new(),
             slots: BTreeMap::new(),
+            sources: BTreeMap::new(),
             commits: BTreeSet::new(),
             table_sections: BTreeSet::new(),
             last_producer: None,
@@ -131,6 +137,7 @@ impl SnapshotBuilder {
             &self.producers,
             &self.slots,
         )
+        .saturating_add(registry_bytes(&self.sources))
     }
     fn workspace_bytes(&self) -> u64 {
         ((self.commits.len() + self.table_sections.len()) * 160 + std::mem::size_of::<Self>() + 256)
@@ -177,6 +184,152 @@ impl SnapshotBuilder {
             return Err(Self::corrupt());
         }
         Ok(())
+    }
+
+    pub(crate) fn source_registration(
+        &mut self,
+        registration: SourceRegistrationPayload,
+    ) -> Result<()> {
+        if self.phase > 2
+            || self.sources.len() >= MAX_SOURCES
+            || self
+                .sources
+                .last_key_value()
+                .is_some_and(|(last, _)| last >= &registration.source_id)
+            || self.sources.values().any(|source| {
+                source.registration.definition.table_id == registration.definition.table_id
+            })
+        {
+            return Err(Self::corrupt());
+        }
+        self.phase = 2;
+        registration.validate().map_err(checkpoint_error)?;
+        let (table_commit, _) = self.source_table(&registration.definition.table_id)?;
+        if table_commit >= registration.receipt.commit.get() {
+            return Err(Self::corrupt());
+        }
+        self.working(1024)?;
+        self.receipt(registration.receipt.commit.get())?;
+        self.sources.insert(
+            registration.source_id.clone(),
+            Arc::new(RegisteredSource::new(Arc::new(registration))),
+        );
+        self.check_memory()
+    }
+
+    pub(crate) fn source_position(&mut self, payload: SourceBatchPayload) -> Result<()> {
+        let Some((id, source)) = self.sources.last_key_value() else {
+            return Err(Self::corrupt());
+        };
+        if self.phase != 2
+            || id != &payload.request.source_id
+            || payload.request.epoch != source.registration.epoch
+            || payload.receipt.commit <= source.registration.receipt.commit
+            || !source.revisions.is_empty()
+            || payload.request.partition >= source.registration.definition.partitions
+            || source.positions[payload.request.partition as usize..]
+                .iter()
+                .any(Option::is_some)
+            || payload
+                .changes
+                .iter()
+                .any(|change| change.table_id != source.registration.definition.table_id)
+        {
+            return Err(Self::corrupt());
+        }
+        let bytes = batch_payload_bytes(&payload);
+        self.working(
+            bytes
+                .saturating_add(160)
+                .saturating_add(payload.request.events.len() as u64 * 96),
+        )?;
+        payload.validate().map_err(checkpoint_error)?;
+        let (_, schema) = self.source_table(&source.registration.definition.table_id)?;
+        let mut applied = BTreeMap::new();
+        for (event, outcome) in payload.request.events.iter().zip(&payload.receipt.outcomes) {
+            if event.revision.is_some()
+                != (source.registration.definition.mode == SourceMode::Versioned)
+                || (event.revision.is_none() && *outcome != super::SourceOutcome::Applied)
+            {
+                return Err(Self::corrupt());
+            }
+            let key = event.change.key(&schema).map_err(checkpoint_error)?;
+            if *outcome == SourceOutcome::Applied {
+                applied.insert(key, &event.change);
+            }
+        }
+        for change in &payload.changes {
+            for image in [&change.before, &change.after].into_iter().flatten() {
+                schema.validate(image).map_err(checkpoint_error)?;
+                if image[schema.primary_key()] != change.key {
+                    return Err(Self::corrupt());
+                }
+            }
+            match (applied.get(&change.key), &change.after) {
+                (Some(SourceChange::Upsert { row }), Some(after)) if row == after => {}
+                (Some(SourceChange::Delete { .. }), None) => {}
+                _ => return Err(Self::corrupt()),
+            }
+        }
+        let slot = payload.request.partition as usize;
+        let id = payload.request.source_id.clone();
+        self.receipt(payload.receipt.commit.get())?;
+        let source = Arc::get_mut(self.sources.get_mut(&id).expect("validated source"))
+            .expect("private source builder");
+        source.estimated_bytes += bytes;
+        source.positions[slot] = Some(Arc::new(payload));
+        self.check_memory()
+    }
+
+    pub(crate) fn source_revision(&mut self, id: Id, record: SourceRevision) -> Result<()> {
+        let Some((last, source)) = self.sources.last_key_value() else {
+            return Err(Self::corrupt());
+        };
+        if self.phase != 2
+            || *last != id
+            || source.registration.definition.mode != SourceMode::Versioned
+            || source.revisions.len() >= MAX_KEYS
+            || source
+                .revisions
+                .last_key_value()
+                .is_some_and(|(key, _)| key >= &record.key)
+            || !source.positions.iter().any(Option::is_some)
+            || record.sha256.len() != 64
+            || !record
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(Self::corrupt());
+        }
+        let (_, schema) = self.source_table(&source.registration.definition.table_id)?;
+        record.key.validate().map_err(checkpoint_error)?;
+        if record.key.is_null()
+            || record.key.data_type() != schema.columns()[schema.primary_key()].data_type
+        {
+            return Err(Self::corrupt());
+        }
+        let bytes = revision_bytes(&record);
+        self.working(bytes)?;
+        let source = Arc::get_mut(self.sources.get_mut(&id).expect("validated source"))
+            .expect("private source builder");
+        source.revision_bytes += bytes;
+        source.estimated_bytes += bytes;
+        source.revisions.insert(record.key.clone(), record);
+        self.check_memory()
+    }
+
+    fn source_table(&self, id: &Id) -> Result<(u64, crate::Schema)> {
+        let Some(Transition::Catalog(payload)) = self.catalog.get(id).map(Arc::as_ref) else {
+            return Err(Self::corrupt());
+        };
+        let CatalogDefinition::Table(table) = &payload.definition else {
+            return Err(Self::corrupt());
+        };
+        Ok((
+            payload.receipt.commit.get(),
+            table.schema().map_err(checkpoint_error)?,
+        ))
     }
     pub(crate) fn catalog(&mut self, record: Transition, wire_preflighted: bool) -> Result<()> {
         if self.phase != 0 {
@@ -391,6 +544,10 @@ impl SnapshotBuilder {
                 .slots
                 .values()
                 .all(|slot| slot.retired_batches.get() == 0)
+            && self
+                .sources
+                .values()
+                .all(|source| source.positions.iter().all(Option::is_none))
         {
             return Err(Self::corrupt());
         }
@@ -433,7 +590,14 @@ impl SnapshotBuilder {
         // writes strictly between its creation and latest receipt. They compete
         // for free positions. Assign those intervals by earliest deadline.
         self.working(
-            ((self.producers.len() + self.replacements.len() + self.slots.len()) as u64)
+            ((self.producers.len()
+                + self.replacements.len()
+                + self.slots.len()
+                + self
+                    .sources
+                    .values()
+                    .map(|source| source.positions.len())
+                    .sum::<usize>()) as u64)
                 .saturating_mul(96),
         )?;
         let mut active = BTreeMap::<u64, u64>::new();
@@ -478,6 +642,22 @@ impl SnapshotBuilder {
                     if active
                         .insert(latest.receipt.commit.get(), producer.high_water - 1)
                         .is_some()
+                    {
+                        return Err(Self::corrupt());
+                    }
+                }
+            }
+            for source in self
+                .sources
+                .values()
+                .filter(|source| source.registration.receipt.commit.get() == position)
+            {
+                for latest in source.positions.iter().flatten() {
+                    let omitted = latest.receipt.offset.get() - 1;
+                    if omitted > 0
+                        && active
+                            .insert(latest.receipt.commit.get(), omitted)
+                            .is_some()
                     {
                         return Err(Self::corrupt());
                     }
@@ -540,6 +720,15 @@ impl SnapshotBuilder {
                 .checked_add(producer.high_water.saturating_sub(1))
                 .ok_or_else(Self::corrupt)?;
         }
+        for latest in self
+            .sources
+            .values()
+            .flat_map(|source| source.positions.iter().flatten())
+        {
+            count = count
+                .checked_add(latest.receipt.offset.get() - 1)
+                .ok_or_else(Self::corrupt)?;
+        }
         for record in self.replacements.values() {
             let Transition::ViewLifecycle(payload) = record.as_ref() else {
                 return Err(Self::corrupt());
@@ -558,12 +747,101 @@ impl SnapshotBuilder {
         }
         self.validate_sparse_history()?;
         self.check_memory()?;
+        for latest in self
+            .producers
+            .values()
+            .filter_map(|producer| producer.latest.as_ref())
+        {
+            let older_sources = || {
+                self.sources
+                    .values()
+                    .filter(|source| source.registration.receipt.commit < latest.receipt.commit)
+            };
+            if older_sources().next().is_none() {
+                continue;
+            }
+            let bytes = &latest.bytes;
+            let limits = self.working(bytes.len() as u64 * 3 + 2048)?;
+            canonical::metrics::input(bytes, limits.max_staged_bytes).map_err(checkpoint_error)?;
+            let text = std::str::from_utf8(bytes).map_err(|_| Self::corrupt())?;
+            let request: Request =
+                serde_json::from_value(canonical::parse_journal(text).map_err(checkpoint_error)?)
+                    .map_err(|_| Self::corrupt())?;
+            for op in &request.operations {
+                use crate::database::Mutation;
+                let table = match op {
+                    Mutation::Insert { table_id, .. }
+                    | Mutation::Upsert { table_id, .. }
+                    | Mutation::Delete { table_id, .. } => table_id,
+                };
+                if older_sources()
+                    .any(|source| source.registration.definition.table_id.as_str() == table)
+                {
+                    return Err(Self::corrupt());
+                }
+            }
+        }
         let mut limits = self.working(0)?;
         limits.max_state_bytes = limits.max_state_bytes.saturating_sub(self.metadata_bytes());
         let (database, work) = self
             .database
             .finish(self.cut, &limits)
             .map_err(checkpoint_error)?;
+        for source in self.sources.values() {
+            let rows = database
+                .table_rows(source.registration.definition.table_id.as_str())
+                .map_err(checkpoint_error)?;
+            if !rows.is_empty() && source.positions.iter().all(Option::is_none) {
+                return Err(Self::corrupt());
+            }
+            if source.registration.definition.mode != SourceMode::Versioned {
+                continue;
+            }
+            let table = database
+                .catalog()
+                .tables
+                .values()
+                .find(|table| table.id == source.registration.definition.table_id.as_str())
+                .ok_or_else(Self::corrupt)?;
+            for payload in source.positions.iter().flatten() {
+                for (event, outcome) in payload.request.events.iter().zip(&payload.receipt.outcomes)
+                {
+                    let key = event.change.key(&table.schema).map_err(checkpoint_error)?;
+                    let marker = source.revisions.get(key).ok_or_else(Self::corrupt)?;
+                    let revision = event.revision.ok_or_else(Self::corrupt)?;
+                    if marker.revision < revision
+                        || (marker.revision == revision
+                            && (*outcome == SourceOutcome::Stale
+                                || super::codec::canonical_request_sha256(&event.change)
+                                    .map_err(checkpoint_error)?
+                                    != marker.sha256))
+                    {
+                        return Err(Self::corrupt());
+                    }
+                }
+            }
+            if rows.len()
+                != source
+                    .revisions
+                    .values()
+                    .filter(|record| !record.deleted)
+                    .count()
+            {
+                return Err(Self::corrupt());
+            }
+            for (key, revision) in &source.revisions {
+                let change = match (revision.deleted, rows.get(key)) {
+                    (true, None) => SourceChange::Delete { key: key.clone() },
+                    (false, Some(row)) => SourceChange::Upsert { row: row.clone() },
+                    _ => return Err(Self::corrupt()),
+                };
+                if super::codec::canonical_request_sha256(&change).map_err(checkpoint_error)?
+                    != revision.sha256
+                {
+                    return Err(Self::corrupt());
+                }
+            }
+        }
         Ok((
             DurableState::reconstructed(
                 database,
@@ -572,6 +850,7 @@ impl SnapshotBuilder {
                 self.replacements,
                 self.producers,
                 self.slots,
+                self.sources,
             ),
             work,
         ))

@@ -4,11 +4,11 @@ use super::*;
 use crate::{
     Error, Result, canonical,
     durable::{
-        CatalogDefinition, CheckpointSource, DurableState, PreparedTransition, Transition,
-        ViewLifecycleRequest,
+        CatalogDefinition, Change, CheckpointSource, DurableState, PreparedTransition,
+        SourceBatchPayload, SourceOutcome, SourceSnapshotRef, Transition, ViewLifecycleRequest,
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
 pub(crate) struct CheckpointSize {
     cut: u64,
@@ -17,6 +17,7 @@ pub(crate) struct CheckpointSize {
     replacements: BTreeMap<Id, u64>,
     producers: BTreeMap<Id, u64>,
     slots: BTreeMap<u8, u64>,
+    sources: BTreeMap<Id, (u64, u64)>,
     tables: BTreeMap<Id, u64>,
 }
 fn drift() -> Error {
@@ -31,7 +32,11 @@ fn length<T: Serialize + ?Sized>(value: &T, budget: u64) -> Result<u64> {
 impl CheckpointSize {
     pub fn estimated_bytes(&self) -> u64 {
         512u64.saturating_add(
-            ((self.producers.len() + self.tables.len() + self.replacements.len() + self.slots.len()) as u64)
+            ((self.producers.len()
+                + self.tables.len()
+                + self.replacements.len()
+                + self.slots.len()
+                + self.sources.len()) as u64)
                 .saturating_mul(256),
         )
     }
@@ -50,6 +55,7 @@ impl CheckpointSize {
             source.checkpoint_producers().count()
                 + source.checkpoint_tables().count()
                 + source.checkpoint_slots().len()
+                + source.checkpoint_sources().len()
                 + source.replacement_count(),
             budget,
         )?;
@@ -60,6 +66,7 @@ impl CheckpointSize {
             replacements: BTreeMap::new(),
             producers: BTreeMap::new(),
             slots: BTreeMap::new(),
+            sources: BTreeMap::new(),
             tables: BTreeMap::new(),
         };
         for record in source.checkpoint_catalog(budget)? {
@@ -74,6 +81,9 @@ impl CheckpointSize {
             let n = length(slot, budget)?;
             result.add(n)?;
             result.slots.insert(slot.receipt.key.slot, n);
+        }
+        for entry in source.checkpoint_sources() {
+            result.replace_source(entry, budget)?;
         }
         for (table, rows) in source.checkpoint_tables() {
             let id = Id::new(table)?;
@@ -133,7 +143,12 @@ impl CheckpointSize {
         }
         self.add(n)
     }
-    pub fn candidate(&self, candidate: &PreparedTransition, budget: u64) -> Result<Self> {
+    pub fn candidate(
+        &self,
+        previous: &DurableState,
+        candidate: &PreparedTransition,
+        budget: u64,
+    ) -> Result<Self> {
         // This copy contains only per-table counts and retained record lengths.
         let adds_replacement = matches!(candidate.transition(), Transition::ViewLifecycle(payload)
             if matches!(payload.request, ViewLifecycleRequest::Replace(_)) && !self.replacements.contains_key(&payload.receipt.view_id));
@@ -142,6 +157,7 @@ impl CheckpointSize {
                 + self.tables.len()
                 + self.replacements.len()
                 + self.slots.len()
+                + self.sources.len()
                 + 2
                 + usize::from(adds_replacement),
             budget,
@@ -179,54 +195,174 @@ impl CheckpointSize {
                 }
             }
             Transition::DataBatch(payload) => {
-                for change in &payload.changes {
-                    if let Some(row) = &change.before {
-                        next.subtract(length(
-                            &RowRef {
-                                table_id: &change.table_id,
-                                key: &change.key,
-                                values: row,
-                            },
-                            budget,
-                        )?)?;
-                    }
-                    if let Some(row) = &change.after {
-                        next.add(length(
-                            &RowRef {
-                                table_id: &change.table_id,
-                                key: &change.key,
-                                values: row,
-                            },
-                            budget,
-                        )?)?;
-                    }
-                    let count = next.tables.get_mut(&change.table_id).ok_or_else(drift)?;
-                    *count = count
-                        .checked_sub(u64::from(change.before.is_some()))
-                        .and_then(|n| n.checked_add(u64::from(change.after.is_some())))
-                        .ok_or_else(drift)?;
-                }
+                next.apply_changes(&payload.changes, budget)?;
                 next.replace_producer(candidate.checkpoint_source(), &payload.producer_id, budget)?;
+            }
+            Transition::SourceRegistration(payload) => {
+                next.replace_source_from(
+                    candidate.checkpoint_source(),
+                    &payload.source_id,
+                    budget,
+                )?;
+            }
+            Transition::SourceBatch(payload) => {
+                next.apply_changes(&payload.changes, budget)?;
+                next.apply_source_batch(previous, candidate.checkpoint_source(), payload, budget)?;
             }
             Transition::ViewLifecycle(_) => next.add_catalog(candidate.transition(), budget)?,
         }
         next.bytes(budget)?;
         Ok(next)
     }
+
+    fn apply_changes(&mut self, changes: &[Change], budget: u64) -> Result<()> {
+        for change in changes {
+            if let Some(row) = &change.before {
+                self.subtract(length(
+                    &RowRef {
+                        table_id: &change.table_id,
+                        key: &change.key,
+                        values: row,
+                    },
+                    budget,
+                )?)?;
+            }
+            if let Some(row) = &change.after {
+                self.add(length(
+                    &RowRef {
+                        table_id: &change.table_id,
+                        key: &change.key,
+                        values: row,
+                    },
+                    budget,
+                )?)?;
+            }
+            let count = self.tables.get_mut(&change.table_id).ok_or_else(drift)?;
+            *count = count
+                .checked_sub(u64::from(change.before.is_some()))
+                .and_then(|n| n.checked_add(u64::from(change.after.is_some())))
+                .ok_or_else(drift)?;
+        }
+        Ok(())
+    }
+
+    fn replace_source_from(
+        &mut self,
+        source: CheckpointSource<'_>,
+        id: &Id,
+        budget: u64,
+    ) -> Result<()> {
+        let entry = source
+            .checkpoint_sources()
+            .find(|entry| &entry.registration.source_id == id)
+            .ok_or_else(drift)?;
+        self.replace_source(entry, budget)
+    }
+
+    fn apply_source_batch(
+        &mut self,
+        previous: &DurableState,
+        source: CheckpointSource<'_>,
+        payload: &SourceBatchPayload,
+        budget: u64,
+    ) -> Result<()> {
+        let id = &payload.request.source_id;
+        let old = find_source(previous.checkpoint_source(), id)?;
+        let new = find_source(source, id)?;
+        let (mut records, mut bytes) = *self.sources.get(id).ok_or_else(drift)?;
+        let mut replace = |old: Option<u64>, new: u64| -> Result<()> {
+            if let Some(prior) = old {
+                self.subtract(prior)?;
+                bytes = bytes.checked_sub(prior).ok_or_else(drift)?;
+            } else {
+                records = records.checked_add(1).ok_or_else(drift)?;
+            }
+            self.add(new)?;
+            bytes = bytes.checked_add(new).ok_or_else(drift)?;
+            Ok(())
+        };
+        let old_position = old.position(payload.request.partition);
+        replace(
+            old_position
+                .map(|prior| length(prior, budget))
+                .transpose()?,
+            length(payload, budget)?,
+        )?;
+        let budget = budget
+            .checked_sub(payload.request.events.len() as u64 * 96)
+            .ok_or_else(super::encode::memory)?;
+        let schema = &previous
+            .database()
+            .catalog()
+            .tables
+            .values()
+            .find(|table| table.id == new.registration.definition.table_id.as_str())
+            .ok_or_else(drift)?
+            .schema;
+        let mut changed = BTreeSet::new();
+        for (event, outcome) in payload.request.events.iter().zip(&payload.receipt.outcomes) {
+            if event.revision.is_some() && *outcome == SourceOutcome::Applied {
+                changed.insert(event.change.key(schema)?);
+            }
+        }
+        for key in changed {
+            replace(
+                old.revision(key)
+                    .map(|prior| length(&prior, budget))
+                    .transpose()?,
+                length(&new.revision(key).ok_or_else(drift)?, budget)?,
+            )?;
+        }
+        self.sources.insert(id.clone(), (records, bytes));
+        Ok(())
+    }
+
+    fn replace_source(&mut self, source: SourceSnapshotRef<'_>, budget: u64) -> Result<()> {
+        let mut records = 1u64;
+        let mut bytes = length(source.registration, budget)?;
+        for position in source.positions() {
+            records = records.checked_add(1).ok_or_else(drift)?;
+            bytes = bytes
+                .checked_add(length(position, budget)?)
+                .ok_or_else(drift)?;
+        }
+        for revision in source.revisions() {
+            records = records.checked_add(1).ok_or_else(drift)?;
+            bytes = bytes
+                .checked_add(length(&revision, budget)?)
+                .ok_or_else(drift)?;
+        }
+        if let Some((_, old)) = self
+            .sources
+            .insert(source.registration.source_id.clone(), (records, bytes))
+        {
+            self.subtract(old)?;
+        }
+        self.add(bytes)
+    }
+
     pub fn bytes(&self, budget: u64) -> Result<u64> {
         Self::preflight(
-            self.producers.len() + self.tables.len() + self.replacements.len() + self.slots.len(),
+            self.producers.len()
+                + self.tables.len()
+                + self.replacements.len()
+                + self.slots.len()
+                + self.sources.len(),
             budget,
         )?;
         let rows = self
             .tables
             .values()
             .try_fold(0u64, |n, count| n.checked_add(*count).ok_or_else(drift))?;
+        let source_records = self.sources.values().try_fold(0u64, |n, (count, _)| {
+            n.checked_add(*count).ok_or_else(drift)
+        })?;
         let records = self
             .catalogs
             .checked_add(self.producers.len() as u64)
             .and_then(|n| n.checked_add(self.slots.len() as u64))
             .and_then(|n| n.checked_add(rows))
+            .and_then(|n| n.checked_add(source_records))
             .and_then(|n| n.checked_add(1))
             .ok_or_else(drift)?;
         let end = End {
@@ -235,6 +371,7 @@ impl CheckpointSize {
             producer_records: DecimalU64::new(self.producers.len() as u64),
             slot_records: (!self.slots.is_empty())
                 .then_some(DecimalU64::new(self.slots.len() as u64)),
+            source_records: (source_records > 0).then_some(DecimalU64::new(source_records)),
             row_records: DecimalU64::new(rows),
             records: DecimalU64::new(records),
             table_rows: self
@@ -258,4 +395,11 @@ impl CheckpointSize {
             .and_then(|n| n.checked_add(64))
             .ok_or_else(drift)
     }
+}
+
+fn find_source<'a>(source: CheckpointSource<'a>, id: &Id) -> Result<SourceSnapshotRef<'a>> {
+    source
+        .checkpoint_sources()
+        .find(|entry| &entry.registration.source_id == id)
+        .ok_or_else(drift)
 }

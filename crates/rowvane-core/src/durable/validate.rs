@@ -1,6 +1,6 @@
 use super::{
-    ViewLifecyclePayload, ViewLifecycleRequest, codec::request_sha256, payload::*, producer,
-    producer_slot, view_lifecycle, wire::Id,
+    SourceBatchPayload, SourceRegistrationPayload, ViewLifecyclePayload, ViewLifecycleRequest,
+    codec::request_sha256, payload::*, producer, producer_slot, view_lifecycle, wire::Id,
 };
 use crate::{Column, DataType, Error, Identifier, Result, Row, Schema, Value, database::Mutation};
 use std::collections::BTreeSet;
@@ -65,6 +65,74 @@ fn key(value: &Value) -> Result<()> {
         return Err(invalid());
     }
     Ok(())
+}
+
+fn changes(changes: &[Change]) -> Result<()> {
+    let mut previous = None;
+    for change in changes {
+        key(&change.key)?;
+        if change.before == change.after {
+            return Err(invalid());
+        }
+        for image in [&change.before, &change.after].into_iter().flatten() {
+            row(image)?;
+        }
+        if let (Some(before), Some(after)) = (&change.before, &change.after)
+            && before.len() != after.len()
+        {
+            return Err(invalid());
+        }
+        let identity = (&change.table_id, &change.key);
+        if previous.is_some_and(|previous| previous >= identity) {
+            return Err(invalid());
+        }
+        previous = Some(identity);
+    }
+    Ok(())
+}
+
+impl SourceRegistrationPayload {
+    pub(super) fn validate(&self) -> Result<()> {
+        versions(
+            &self.payload_version,
+            &self.semantic_version,
+            super::source::VERSION,
+        )?;
+        if self.epoch.get() != 1 {
+            return Err(invalid());
+        }
+        self.definition.validate()
+    }
+}
+
+impl SourceBatchPayload {
+    pub(super) fn validate(&self) -> Result<()> {
+        versions(
+            &self.payload_version,
+            &self.semantic_version,
+            super::source::VERSION,
+        )?;
+        if self.request.epoch.get() == 0
+            || self.request.offset.get() == 0
+            || self.receipt.offset != self.request.offset
+            || self.receipt.outcomes.len() != self.request.events.len()
+            || self.receipt.changed_key_count.get() != self.changes.len() as u64
+            || self.changes.len() > self.request.events.len()
+            || self.request.events.is_empty()
+        {
+            return Err(invalid());
+        }
+        for event in &self.request.events {
+            match &event.change {
+                super::SourceChange::Upsert { row: values } => row(values)?,
+                super::SourceChange::Delete { key: value } => key(value)?,
+            }
+        }
+        changes(&self.changes)?;
+        request_digest(&self.request_sha256, || {
+            super::codec::canonical_request_sha256(&self.request)
+        })
+    }
 }
 impl TableDefinition {
     pub fn schema(&self) -> Result<Schema> {
@@ -195,6 +263,8 @@ impl Transition {
                 )?;
                 payload.validate()?;
             }
+            Self::SourceRegistration(payload) => payload.validate()?,
+            Self::SourceBatch(payload) => payload.validate()?,
             Self::DataBatch(payload) => {
                 let version = if let Some(slot) = payload.slot {
                     slot.validate()?;
@@ -242,26 +312,7 @@ impl Transition {
                     };
                     Id::new(table_id)?;
                 }
-                let mut previous = None;
-                for change in &payload.changes {
-                    key(&change.key)?;
-                    if change.before == change.after {
-                        return Err(invalid());
-                    }
-                    for image in [&change.before, &change.after].into_iter().flatten() {
-                        row(image)?;
-                    }
-                    if let (Some(before), Some(after)) = (&change.before, &change.after)
-                        && before.len() != after.len()
-                    {
-                        return Err(invalid());
-                    }
-                    let identity = (&change.table_id, &change.key);
-                    if previous.is_some_and(|previous| previous >= identity) {
-                        return Err(invalid());
-                    }
-                    previous = Some(identity);
-                }
+                changes(&payload.changes)?;
                 request_digest(&payload.request_sha256, || request_sha256(&payload.request))?;
             }
             Self::ViewLifecycle(payload) => payload.validate()?,

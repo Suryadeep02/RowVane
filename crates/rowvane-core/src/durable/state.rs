@@ -1,4 +1,7 @@
-use super::{memory::metadata_bytes, producer::Producer, producer_slot::ProducerSlots, *};
+use super::{
+    memory::metadata_bytes, producer::Producer, producer_slot::ProducerSlots,
+    source::SourceRegistry, *,
+};
 use crate::{
     Error, Result,
     database::{Database, PreparedBatch, PreparedCatalog},
@@ -13,6 +16,8 @@ pub enum DurableReceipt {
     ProducerSlot(ProducerSlotReceipt),
     Data(StableReceipt),
     ViewLifecycle(ViewLifecycleReceipt),
+    SourceRegistration(CommitReceipt),
+    Source(SourceReceipt),
 }
 impl DurableReceipt {
     pub fn commit(&self) -> u64 {
@@ -22,6 +27,8 @@ impl DurableReceipt {
             Self::ProducerSlot(r) => r.commit.get(),
             Self::Data(r) => r.commit.get(),
             Self::ViewLifecycle(r) => r.commit.get(),
+            Self::SourceRegistration(r) => r.commit.get(),
+            Self::Source(r) => r.commit.get(),
         }
     }
     pub(super) fn from_transition(t: &Transition) -> Self {
@@ -31,6 +38,8 @@ impl DurableReceipt {
             Transition::ProducerSlot(p) => Self::ProducerSlot(p.receipt.clone()),
             Transition::DataBatch(p) => Self::Data(p.receipt.clone()),
             Transition::ViewLifecycle(p) => Self::ViewLifecycle(p.receipt.clone()),
+            Transition::SourceRegistration(p) => Self::SourceRegistration(p.receipt.clone()),
+            Transition::SourceBatch(p) => Self::Source(p.receipt.clone()),
         }
     }
 }
@@ -62,6 +71,7 @@ pub struct PreparedTransition {
     replacements: BTreeMap<Id, Arc<Transition>>,
     producers: BTreeMap<Id, Arc<Producer>>,
     slots: Arc<ProducerSlots>,
+    sources: Arc<SourceRegistry>,
     transition: Arc<Transition>,
     receipt: DurableReceipt,
     staged_bytes: u64,
@@ -76,6 +86,7 @@ impl PreparedTransition {
             replacements: &self.replacements,
             producers: &self.producers,
             slots: &self.slots,
+            sources: &self.sources,
             max_staged_bytes: u64::MAX,
         }
     }
@@ -103,6 +114,7 @@ pub struct DurableState {
     pub(super) replacements: BTreeMap<Id, Arc<Transition>>,
     pub(super) producers: BTreeMap<Id, Arc<Producer>>,
     pub(super) slots: Arc<ProducerSlots>,
+    pub(super) sources: Arc<SourceRegistry>,
     root: Arc<()>,
 }
 impl DurableState {
@@ -113,6 +125,7 @@ impl DurableState {
         replacements: BTreeMap<Id, Arc<Transition>>,
         producers: BTreeMap<Id, Arc<Producer>>,
         slots: ProducerSlots,
+        sources: SourceRegistry,
     ) -> Self {
         Self {
             database,
@@ -121,6 +134,7 @@ impl DurableState {
             replacements,
             producers,
             slots: Arc::new(slots),
+            sources: Arc::new(sources),
             root: Arc::new(()),
         }
     }
@@ -132,6 +146,7 @@ impl DurableState {
             replacements: BTreeMap::new(),
             producers: BTreeMap::new(),
             slots: Arc::default(),
+            sources: Arc::default(),
             root: Arc::new(()),
         }
     }
@@ -164,6 +179,7 @@ impl DurableState {
                 &self.producers,
                 &self.slots,
             ))
+            .saturating_add(source::registry_bytes(&self.sources))
     }
     pub fn publish(&mut self, candidate: PreparedTransition) -> Result<DurableReceipt> {
         let (next, receipt) = self.complete(candidate)?;
@@ -189,6 +205,7 @@ impl DurableState {
             replacements: candidate.replacements,
             producers: candidate.producers,
             slots: candidate.slots,
+            sources: candidate.sources,
             root: candidate.next_root,
         };
         Ok((next, candidate.receipt))
@@ -245,6 +262,25 @@ impl DurableState {
         slots: Arc<ProducerSlots>,
         budget: WorkBudget,
     ) -> Result<DurablePreparation> {
+        self.finish_with_metadata(
+            engine,
+            transition,
+            catalog,
+            producers,
+            (slots, self.sources.clone()),
+            budget,
+        )
+    }
+
+    pub(super) fn finish_with_metadata(
+        &self,
+        engine: EngineCandidate,
+        transition: Arc<Transition>,
+        catalog: BTreeMap<Id, Arc<Transition>>,
+        producers: BTreeMap<Id, Arc<Producer>>,
+        (slots, sources): (Arc<ProducerSlots>, Arc<SourceRegistry>),
+        budget: WorkBudget,
+    ) -> Result<DurablePreparation> {
         transition.validate()?;
         let mut replacements = self.replacements.clone();
         if let Transition::ViewLifecycle(payload) = transition.as_ref()
@@ -255,7 +291,8 @@ impl DurableState {
         let size = engine
             .database()
             .estimated_bytes()
-            .saturating_add(metadata_bytes(&catalog, &replacements, &producers, &slots));
+            .saturating_add(metadata_bytes(&catalog, &replacements, &producers, &slots))
+            .saturating_add(source::registry_bytes(&sources));
         if size > self.limits.max_state_bytes {
             return Err(Error::new(
                 "MEMORY_LIMIT",
@@ -272,6 +309,7 @@ impl DurableState {
             replacements,
             producers,
             slots,
+            sources,
             transition,
             receipt,
             staged_bytes: budget.staged_bytes(),

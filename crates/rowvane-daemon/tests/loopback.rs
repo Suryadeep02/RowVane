@@ -82,6 +82,110 @@ async fn wait_open(address: SocketAddr, auth: &str) {
 }
 
 #[tokio::test]
+async fn source_endpoints_authenticate_and_recover_lost_replies() {
+    use rowvane_core::{DataType, Identifier, Value as Scalar, durable::StoredColumn};
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let data = roots.0.join("data");
+    let runtime = roots.0.join("runtime");
+    let table = Id::new("24f4224c-f7c0-40a0-9ee1-d3a2727eb9c8").unwrap();
+    let key = Id::new("232fc3ef-38f1-4d0f-a8f7-b28b6e9d903c").unwrap();
+    let source = Id::new("a1311e6d-b700-4a35-9cf3-343931a28953").unwrap();
+    let status_route = format!("sources/{}/partitions/0", source.as_str());
+    let mut store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+    let created = store.create_table(
+        table.clone(),
+        rowvane_core::durable::TableDefinition {
+            name: Identifier::new("facts", false).unwrap(),
+            primary_key_column_id: key.clone(),
+            columns: vec![StoredColumn {
+                column_id: key,
+                name: Identifier::new("id", false).unwrap(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+        },
+    );
+    assert!(matches!(
+        created,
+        rowvane_core::storage::CommitOutcome::Committed(_)
+    ));
+    drop(store);
+    let mut first_receipt = Value::Null;
+    for restart in [false, true] {
+        let server = Server::bind("127.0.0.1:0".parse().unwrap(), &data, &runtime)
+            .await
+            .unwrap();
+        let address = server.local_addr();
+        let session: Value =
+            serde_json::from_slice(&fs::read(runtime.join("session.json")).unwrap()).unwrap();
+        let auth = format!(
+            "Authorization: Bearer {}\r\n",
+            session["bearer_token"].as_str().unwrap()
+        );
+        let (stop, shutdown) = oneshot::channel();
+        let task = tokio::spawn(server.run(async move {
+            let _ = shutdown.await;
+        }));
+        wait_open(address, &auth).await;
+        let request = |method: &str, route: &str, authenticated: bool, body: Option<Value>| {
+            let headers = if authenticated { auth.as_str() } else { "" };
+            let mut raw =
+                format!("{method} /api/v1/{route} HTTP/1.1\r\nHost: {address}\r\n{headers}");
+            if let Some(body) = body {
+                let body = body.to_string();
+                raw.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ));
+            } else {
+                raw.push_str("\r\n");
+            }
+            async move { exchange(address, &raw).await }
+        };
+        let register = json!({"source_id":source,"definition":{"table_id":table,"partitions":1,"mode":"versioned"}});
+        let batch = json!({"source_id":source,"epoch":"1","partition":0,"offset":"1","events":[{"revision":"3","change":{"op":"upsert","row":[Scalar::Int64(Some(1))]}}]});
+        assert_eq!(
+            request("POST", "sources", false, Some(register.clone()))
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            request("POST", "source-batches", false, Some(batch.clone()))
+                .await
+                .0,
+            401
+        );
+        assert_eq!(request("GET", &status_route, false, None).await.0, 401);
+        let (code, registration) = request("POST", "sources", true, Some(register)).await;
+        assert_eq!(code, 200, "{registration}");
+        assert_eq!(registration["replayed_receipt"], restart);
+        let (code, reply) = request("POST", "source-batches", true, Some(batch.clone())).await;
+        assert_eq!(code, 200, "{reply}");
+        assert_eq!(reply["replayed_receipt"], restart);
+        if restart {
+            assert_eq!(reply["receipt"], first_receipt);
+        } else {
+            assert_eq!(reply["receipt"]["outcomes"], json!(["applied"]));
+            first_receipt = reply["receipt"].clone();
+        }
+        let (code, status) = request("GET", &status_route, true, None).await;
+        assert_eq!(code, 200, "{status}");
+        assert_eq!(status["high_water"], "1");
+        assert_eq!(status["latest_receipt"], first_receipt);
+        let mut changed = batch;
+        changed["events"][0]["revision"] = json!("4");
+        let (code, conflict) = request("POST", "source-batches", true, Some(changed)).await;
+        assert_eq!(code, 409, "{conflict}");
+        assert_eq!(conflict["error"]["code"], "SOURCE_OFFSET_CONFLICT");
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn authenticated_slot_lifecycle_reuses_engine_and_gateway_capacity() {
     use serde_json::json;
     let roots = Roots::new();

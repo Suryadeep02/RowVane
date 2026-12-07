@@ -7,6 +7,7 @@ mod producer_slot;
 mod replay;
 mod snapshot;
 mod snapshot_restore;
+mod source;
 pub(crate) use snapshot::CheckpointSource;
 pub(crate) use snapshot_restore::SnapshotBuilder;
 mod state;
@@ -23,6 +24,12 @@ pub use producer_slot::{
     ProducerSlotPayload, ProducerSlotReceipt, ProducerSlotRequest, delivery_producer_label_matches,
 };
 pub use snapshot::{ProducerSnapshot, SnapshotTable, StateSnapshot};
+pub use source::{
+    SourceBatch, SourceBatchPayload, SourceChange, SourceDefinition, SourceEvent, SourceMode,
+    SourceOutcome, SourceReceipt, SourceRegistrationPayload, SourceRevision, SourceSnapshot,
+    SourceStatus,
+};
+pub(crate) use source::{SourceRevisionRecord, SourceSnapshotRef};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use view_lifecycle::{
     BuildViewRequest, ReplaceViewRequest, ViewLifecyclePayload, ViewLifecycleReceipt,

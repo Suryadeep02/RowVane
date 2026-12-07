@@ -7,7 +7,7 @@ use crate::{
         record_reconciliation_decisions, release_workspace, restore_workspace,
         verify_workspace_backup,
     },
-    session, snapshot_export,
+    ingest, session, snapshot_export,
 };
 use rowvane_core::{
     canonical,
@@ -45,6 +45,7 @@ rowvane-daemon record-workspace-decisions --workspace-dir PATH --decisions FILE 
 rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH
+rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -94,6 +95,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "release-workspace" => &["--workspace-dir", "--receipt-sha256", "--config"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "export-results" => &["--data-dir", "--config", "--view", "--commit", "--output"],
+        "ingest-file" => &[
+            "--data-dir",
+            "--config",
+            "--manifest",
+            "--input",
+            "--progress-dir",
+        ],
         "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
             &["--data-dir", "--config"]
         }
@@ -216,6 +224,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 }
             };
         }
+        "ingest-file" => output(ingest::run(
+            data_dir()?,
+            Path::new(get("--manifest")?),
+            Path::new(get("--input")?),
+            Path::new(get("--progress-dir")?),
+            options,
+        )?)?,
         "backup" => {
             let source = ColdSource::open(data_dir()?, options.limits)?;
             output(backup_json(

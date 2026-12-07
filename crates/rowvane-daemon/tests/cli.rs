@@ -42,6 +42,144 @@ fn success(output: Output) -> serde_json::Value {
 }
 
 #[test]
+fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
+    use rowvane_core::{
+        DataType, Identifier, Value as Scalar,
+        durable::{Id, StoredColumn, TableDefinition},
+        storage::{CommitOutcome, EngineStore, StoreOptions},
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let root = Root::new();
+    let data = root.0.join("data");
+    let instance = Id::new("4ef7bec2-5a29-4fb8-b106-d13326067b14").unwrap();
+    let table = Id::new("2fcd3883-9998-4377-a3e3-eaa3b79b0baf").unwrap();
+    let key = Id::new("10ff79e3-f3e8-440f-89a3-df9e44d3fbd4").unwrap();
+    let text = Id::new("536cff18-0876-44bd-bf60-b97170964f30").unwrap();
+    let source = Id::new("dc96d8fe-99ca-4c32-9a56-a9d1fa26953b").unwrap();
+    let mut store = EngineStore::initialize(&data, instance, StoreOptions::default()).unwrap();
+    let columns = vec![
+        StoredColumn {
+            column_id: key.clone(),
+            name: Identifier::new("id", false).unwrap(),
+            data_type: DataType::Int64,
+            nullable: false,
+        },
+        StoredColumn {
+            column_id: text.clone(),
+            name: Identifier::new("note", false).unwrap(),
+            data_type: DataType::Text,
+            nullable: true,
+        },
+    ];
+    assert!(matches!(
+        store.create_table(
+            table.clone(),
+            TableDefinition {
+                name: Identifier::new("facts", false).unwrap(),
+                primary_key_column_id: key.clone(),
+                columns: columns.clone(),
+            }
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    drop(store);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.0.join("progress"))
+        .unwrap();
+    let temp_sentinel = root.0.join("progress/progress.tmp");
+    fs::write(&temp_sentinel, b"existing local file").unwrap();
+    fs::set_permissions(&temp_sentinel, fs::Permissions::from_mode(0o600)).unwrap();
+    let args = [
+        "ingest-file",
+        "--data-dir",
+        "data",
+        "--manifest",
+        "manifest.json",
+        "--input",
+        "input.csv",
+        "--progress-dir",
+        "progress",
+    ];
+    let set_input = |bytes: &[u8], primary: &Id, sizes: [usize; 2]| {
+        fs::write(root.0.join("input.csv"), bytes).unwrap();
+        fs::write(
+            root.0.join("manifest.json"),
+            json!({
+                "format_version":"1", "source_id":source, "table_id":table, "epoch":"1",
+                "partitions":1, "partition":0, "mode":"versioned", "format":"csv",
+                "file_sha256":format!("{:x}", Sha256::digest(bytes)),
+                "primary_key_column_id":primary, "columns":columns, "transaction_rows":sizes,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let input = b"op,revision,id,note\r\nupsert,1,1,\"first, note\"\r\nupsert,1,2,null\r\nupsert,2,1,unsent\r\nupsert,2,secret,should stay private\r\n";
+    set_input(input, &text, [2, 2]);
+    let wrong_key = run(&root.0, &args);
+    assert!(
+        String::from_utf8(wrong_key.stderr)
+            .unwrap()
+            .contains("IMPORT_NEEDS_RECONCILIATION")
+    );
+    assert!(!root.0.join("progress/progress.json").exists());
+    set_input(input, &key, [6_000, 2]);
+    fs::write(root.0.join("config.json"), json!({
+        "data_dir":"data", "runtime_dir":"unused", "bind":"127.0.0.1:0", "limits":{"max_batch_ops":7000},
+    }).to_string()).unwrap();
+    let mut configured = args.to_vec();
+    configured.extend(["--config", "config.json"]);
+    assert!(
+        String::from_utf8(run(&root.0, &configured).stderr)
+            .unwrap()
+            .contains("IMPORT_MANIFEST")
+    );
+    assert!(!root.0.join("progress/progress.json").exists());
+    set_input(input, &key, [2, 2]);
+    let output = run(&root.0, &args);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("IMPORT_RECORD") && error.contains("line 5"),
+        "{error}"
+    );
+    assert!(!error.contains("secret") && !error.contains("should stay private"));
+    assert_eq!(fs::read(&temp_sentinel).unwrap(), b"existing local file");
+    let store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+    assert_eq!(store.source_status(&source, 0).unwrap().high_water.get(), 1);
+    let rows = store.database().table_rows(table.as_str()).unwrap();
+    assert_eq!(
+        rows[&Scalar::Int64(Some(1))][1],
+        Scalar::Text(Some("first, note".into()))
+    );
+    assert_eq!(rows[&Scalar::Int64(Some(2))][1], Scalar::Text(None));
+    let cut = store.published_commit();
+    drop(store);
+
+    let retry = run(&root.0, &args);
+    assert_eq!(String::from_utf8(retry.stderr).unwrap(), error);
+    let changed =
+        b"op,revision,id,note\nupsert,1,1,changed\nupsert,1,2,null\nupsert,2,1,new\ndelete,2,2,\n";
+    set_input(changed, &key, [2, 2]);
+    let refused = run(&root.0, &args);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8(refused.stderr)
+            .unwrap()
+            .contains("IMPORT_NEEDS_RECONCILIATION")
+    );
+    assert_eq!(
+        EngineStore::open(&data, StoreOptions::default())
+            .unwrap()
+            .published_commit(),
+        cut
+    );
+}
+
+#[test]
 fn demo_setup_installs_only_empty_schemas_in_a_fresh_directory() {
     use rowvane_core::storage::{EngineStore, StoreOptions};
 

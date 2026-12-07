@@ -1,7 +1,10 @@
 use super::{digest::*, format::*, *};
 use crate::{
     Error, Result, canonical,
-    durable::{CatalogDefinition, DurableState, ProducerSnapshot, SnapshotBuilder, Transition},
+    durable::{
+        CatalogDefinition, DurableState, ProducerSnapshot, SnapshotBuilder, SourceRevisionRecord,
+        Transition,
+    },
     limits::Limits,
 };
 use sha2::{Digest, Sha256};
@@ -76,6 +79,7 @@ fn read_inner<R: Read>(
     let mut catalogs = 0u64;
     let mut producers = 0u64;
     let mut slots = 0u64;
+    let mut sources = 0u64;
     let mut rows = 0u64;
     let mut phase = 0;
     let end = loop {
@@ -168,7 +172,7 @@ fn read_inner<R: Read>(
                 producers = producers.checked_add(1).ok_or_else(corrupt)?;
             }
             5 => {
-                if phase > 2 || version != Version::V3 {
+                if phase > 2 || !matches!(version, Version::V3 | Version::V4) {
                     return Err(corrupt());
                 }
                 phase = 2;
@@ -176,10 +180,37 @@ fn read_inner<R: Read>(
                 builder.producer_slot(serde_json::from_value(value).map_err(|_| corrupt())?)?;
                 slots = slots.checked_add(1).ok_or_else(corrupt)?;
             }
+            6..=8 => {
+                if phase > 3 || version != Version::V4 {
+                    return Err(corrupt());
+                }
+                phase = 3;
+                match kind {
+                    6 => {
+                        versions(&value, "3")?;
+                        builder.source_registration(
+                            serde_json::from_value(value).map_err(|_| corrupt())?,
+                        )?;
+                    }
+                    7 => {
+                        versions(&value, "3")?;
+                        builder.source_position(
+                            serde_json::from_value(value).map_err(|_| corrupt())?,
+                        )?;
+                    }
+                    8 => {
+                        let record: SourceRevisionRecord =
+                            serde_json::from_value(value).map_err(|_| corrupt())?;
+                        builder.source_revision(record.source_id, record.revision)?;
+                    }
+                    _ => unreachable!("bound source record kind"),
+                }
+                sources = sources.checked_add(1).ok_or_else(corrupt)?;
+            }
             3 => {
-                if phase < 3 {
+                if phase < 4 {
                     begin_rows(&mut builder, &tables)?;
-                    phase = 3;
+                    phase = 4;
                 }
                 let row: StoredRow = serde_json::from_value(value).map_err(|_| corrupt())?;
                 let count = tables.get_mut(&row.table_id).ok_or_else(corrupt)?;
@@ -188,7 +219,7 @@ fn read_inner<R: Read>(
                 rows = rows.checked_add(1).ok_or_else(corrupt)?;
             }
             4 => {
-                if phase < 3 {
+                if phase < 4 {
                     begin_rows(&mut builder, &tables)?;
                 }
                 let end: End = serde_json::from_value(value).map_err(|_| corrupt())?;
@@ -203,6 +234,8 @@ fn read_inner<R: Read>(
         || end.producer_records.get() != producers
         || (version == Version::V3 && slots == 0)
         || end.slot_records != (slots > 0).then_some(DecimalU64::new(slots))
+        || (version == Version::V4 && sources == 0)
+        || end.source_records != (sources > 0).then_some(DecimalU64::new(sources))
         || end.row_records.get() != rows
         || end.records.get() != ordinal
         || end.logical_sha256 != logical_sha256

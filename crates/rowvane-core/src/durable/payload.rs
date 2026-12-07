@@ -1,4 +1,7 @@
-use super::{DecimalU64, Id, ProducerSlotKey, ProducerSlotPayload, ViewLifecyclePayload};
+use super::{
+    DecimalU64, Id, ProducerSlotKey, ProducerSlotPayload, SourceBatchPayload,
+    SourceRegistrationPayload, ViewLifecyclePayload,
+};
 use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::RecordKind};
 use serde::{Deserialize, Deserializer, Serialize};
 pub(super) fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -131,6 +134,8 @@ pub enum Transition {
     ProducerRegistration(ProducerPayload),
     ProducerSlot(Box<ProducerSlotPayload>),
     ViewLifecycle(Box<ViewLifecyclePayload>),
+    SourceRegistration(Box<SourceRegistrationPayload>),
+    SourceBatch(Box<SourceBatchPayload>),
 }
 impl Transition {
     pub(crate) fn view_definition(&self) -> Option<&ViewDefinition> {
@@ -146,8 +151,10 @@ impl Transition {
 
     pub fn kind(&self) -> RecordKind {
         match self {
-            Self::Catalog(_) | Self::ViewLifecycle(_) => RecordKind::Catalog,
-            Self::DataBatch(_) => RecordKind::DataBatch,
+            Self::Catalog(_) | Self::ViewLifecycle(_) | Self::SourceRegistration(_) => {
+                RecordKind::Catalog
+            }
+            Self::DataBatch(_) | Self::SourceBatch(_) => RecordKind::DataBatch,
             Self::ProducerRegistration(_) | Self::ProducerSlot(_) => {
                 RecordKind::ProducerRegistration
             }
@@ -160,6 +167,8 @@ impl Transition {
             Self::ProducerRegistration(p) => p.receipt.registration_commit.get(),
             Self::ProducerSlot(p) => p.receipt.commit.get(),
             Self::ViewLifecycle(p) => p.receipt.commit.get(),
+            Self::SourceRegistration(p) => p.receipt.commit.get(),
+            Self::SourceBatch(p) => p.receipt.commit.get(),
         }
     }
 }

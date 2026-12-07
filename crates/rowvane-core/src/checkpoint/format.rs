@@ -8,6 +8,7 @@ pub(super) enum Version {
     V1 = 1,
     V2 = 2,
     V3 = 3,
+    V4 = 4,
 }
 
 impl Version {
@@ -16,6 +17,7 @@ impl Version {
             Self::V1 => b"rowvane-logical-state-v1\0",
             Self::V2 => b"rowvane-logical-state-v2\0",
             Self::V3 => b"rowvane-logical-state-v3\0",
+            Self::V4 => b"rowvane-logical-state-v4\0",
         }
     }
 
@@ -24,6 +26,7 @@ impl Version {
             Self::V1 => b"rowvane-derived-state-v1\0",
             Self::V2 => b"rowvane-derived-state-v2\0",
             Self::V3 => b"rowvane-derived-state-v3\0",
+            Self::V4 => b"rowvane-derived-state-v4\0",
         }
     }
 }
@@ -85,6 +88,7 @@ pub(super) fn validate_header(bytes: &[u8; 64], instance: &Id, cut: u64) -> Resu
         (1, 1) => Version::V1,
         (2, 2) => Version::V2,
         (3, 3) => Version::V3,
+        (4, 4) => Version::V4,
         (1, _) => {
             return Err(Error::new(
                 "UNSUPPORTED_SEMANTICS",
@@ -111,7 +115,7 @@ pub(super) fn validate_header(bytes: &[u8; 64], instance: &Id, cut: u64) -> Resu
     Ok(version)
 }
 pub(super) fn record_header(kind: u16, ordinal: u64, length: usize) -> Result<[u8; 32]> {
-    if !(1..=5).contains(&kind) || ordinal == 0 || length > CAP {
+    if !(1..=8).contains(&kind) || ordinal == 0 || length > CAP {
         return Err(corrupt());
     }
     let mut bytes = [0; 32];
@@ -140,7 +144,7 @@ pub(super) fn record_length(bytes: &[u8; 32], ordinal: u64) -> Result<(u16, usiz
     if bytes[12..16] != 32u32.to_le_bytes()
         || bytes[16..24] != ordinal.to_le_bytes()
         || bytes[28..32] != crc32c::crc32c(&bytes[..28]).to_le_bytes()
-        || !(1..=5).contains(&kind)
+        || !(1..=8).contains(&kind)
         || length > CAP
     {
         return Err(corrupt());

@@ -44,6 +44,23 @@ A later backup captures the active engine and delivery ledger. Keep the earlier 
 
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
+## Import a file
+
+Stop the daemon and create a private progress directory with `mkdir -m 700 import-progress`.
+
+```sh
+target/debug/rowvane-daemon ingest-file --data-dir DATA --manifest source.json \
+  --input facts.csv --progress-dir import-progress
+```
+
+Set `format_version` and `epoch` to `"1"`. Give the source a new UUID in `source_id` and use the target table's `table_id`, `primary_key_column_id` and `columns` from the catalog. For one file, use `partitions: 1` and `partition: 0`. Set `format` to `"csv"` or `"ndjson"`, `mode` to `"versioned"` or `"arrival_order"`, and `file_sha256` to the hex SHA-256 of the input.
+
+CSV starts with `op,revision` followed by the table's columns in order. Use `upsert` for a whole row and `delete` with only the key filled in. Unquoted `null` means SQL NULL. Quoted fields can contain commas and doubled quotes. Each record stays on one line. An NDJSON event looks like `{"revision":"3","change":{"op":"delete","key":{"type":"int64","value":"1"}}}`. For arrival order, leave the CSV revision empty or set the NDJSON revision to `null`.
+
+Use `transaction_rows` to group records into transactions, for example `[2, 3]`. Without it, each record is a transaction. The importer accepts files up to 16 MiB and transactions up to 1 MiB and 1,000 records. Rerun with the same input, manifest and progress directory after an interruption.
+
+A source claims an empty table for source writes. In versioned mode, older revisions leave the row unchanged, including after a delete. Each versioned source retains up to 100,000 keys and tombstones.
+
 ## Tests
 
 The Rust tests use Python 3.12 with DuckDB as an independent reference.

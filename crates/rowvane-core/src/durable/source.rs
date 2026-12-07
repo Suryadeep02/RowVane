@@ -1,0 +1,661 @@
+use super::{
+    CatalogDefinition, Change, CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt,
+    DurableState, Id, Transition, codec::canonical_request_sha256, memory, state::EngineCandidate,
+};
+use crate::{
+    Error, Result, Row, Schema, Value,
+    database::{Batch, Mutation},
+    operators::WorkBudget,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
+
+pub(super) const VERSION: &str = "3";
+const MAX_PARTITIONS: u32 = 32;
+pub(super) const MAX_KEYS: usize = 100_000;
+pub(super) const MAX_SOURCES: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceMode {
+    ArrivalOrder,
+    Versioned,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceDefinition {
+    pub table_id: Id,
+    pub partitions: u32,
+    pub mode: SourceMode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SourceChange {
+    Upsert { row: Row },
+    Delete { key: Value },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEvent {
+    #[serde(deserialize_with = "super::payload::required_option")]
+    pub revision: Option<DecimalU64>,
+    pub change: SourceChange,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceBatch {
+    pub source_id: Id,
+    pub epoch: DecimalU64,
+    pub partition: u32,
+    pub offset: DecimalU64,
+    pub events: Vec<SourceEvent>,
+}
+
+impl SourceBatch {
+    pub fn fingerprint(&self) -> Result<String> {
+        canonical_request_sha256(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceOutcome {
+    Applied,
+    Duplicate,
+    Stale,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceReceipt {
+    pub commit: DecimalU64,
+    pub offset: DecimalU64,
+    pub outcomes: Vec<SourceOutcome>,
+    pub changed_key_count: DecimalU64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SourceStatus {
+    pub epoch: DecimalU64,
+    pub partition: u32,
+    pub high_water: DecimalU64,
+    pub latest_request_sha256: Option<String>,
+    pub latest_receipt: Option<SourceReceipt>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRegistrationPayload {
+    pub payload_version: String,
+    pub semantic_version: String,
+    pub source_id: Id,
+    pub epoch: DecimalU64,
+    pub definition: SourceDefinition,
+    pub receipt: CommitReceipt,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceBatchPayload {
+    pub payload_version: String,
+    pub semantic_version: String,
+    pub request: SourceBatch,
+    pub request_sha256: String,
+    pub changes: Vec<Change>,
+    pub receipt: SourceReceipt,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRevision {
+    pub(crate) key: Value,
+    pub(crate) revision: DecimalU64,
+    pub(crate) sha256: String,
+    pub(crate) deleted: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSnapshot {
+    pub registration: SourceRegistrationPayload,
+    pub positions: Vec<SourceBatchPayload>,
+    pub revisions: Vec<SourceRevision>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SourceRevisionRef<'a> {
+    pub(crate) source_id: &'a Id,
+    pub(crate) revision: &'a SourceRevision,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceRevisionRecord {
+    pub(crate) source_id: Id,
+    pub(crate) revision: SourceRevision,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SourceSnapshotRef<'a> {
+    pub(crate) registration: &'a SourceRegistrationPayload,
+    positions: &'a [Option<Arc<SourceBatchPayload>>],
+    revisions: &'a BTreeMap<Value, SourceRevision>,
+}
+
+impl<'a> SourceSnapshotRef<'a> {
+    pub(crate) fn position(self, partition: u32) -> Option<&'a SourceBatchPayload> {
+        self.positions.get(partition as usize)?.as_deref()
+    }
+    pub(crate) fn revision(self, key: &Value) -> Option<SourceRevisionRef<'a>> {
+        Some(SourceRevisionRef {
+            source_id: &self.registration.source_id,
+            revision: self.revisions.get(key)?,
+        })
+    }
+    pub(crate) fn positions(self) -> impl Iterator<Item = &'a SourceBatchPayload> {
+        self.positions.iter().flatten().map(Arc::as_ref)
+    }
+    pub(crate) fn revisions(self) -> impl Iterator<Item = SourceRevisionRef<'a>> {
+        self.revisions
+            .values()
+            .map(move |revision| SourceRevisionRef {
+                source_id: &self.registration.source_id,
+                revision,
+            })
+    }
+    pub(super) fn owned(self) -> SourceSnapshot {
+        SourceSnapshot {
+            registration: self.registration.clone(),
+            positions: self.positions().cloned().collect(),
+            revisions: self
+                .revisions()
+                .map(|entry| entry.revision.clone())
+                .collect(),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub(super) struct RegisteredSource {
+    pub(super) registration: Arc<SourceRegistrationPayload>,
+    pub(super) positions: Vec<Option<Arc<SourceBatchPayload>>>,
+    pub(super) revisions: BTreeMap<Value, SourceRevision>,
+    pub(super) revision_bytes: u64,
+    pub(super) estimated_bytes: u64,
+}
+
+struct StagedEvents {
+    revisions: BTreeMap<Value, SourceRevision>,
+    revision_bytes: u64,
+    operations: Vec<Mutation>,
+    outcomes: Vec<SourceOutcome>,
+}
+
+pub(super) type SourceRegistry = BTreeMap<Id, Arc<RegisteredSource>>;
+
+pub(super) fn registry_bytes(sources: &SourceRegistry) -> u64 {
+    sources.values().map(|record| record.estimated_bytes).sum()
+}
+
+pub(super) fn batch_payload_bytes(payload: &SourceBatchPayload) -> u64 {
+    let request = payload
+        .request
+        .events
+        .iter()
+        .map(|event| event.change.estimated_bytes())
+        .sum::<u64>();
+    let changes = payload
+        .changes
+        .iter()
+        .map(|change| {
+            128 + crate::memory::value(&change.key)
+                + change
+                    .before
+                    .iter()
+                    .chain(&change.after)
+                    .map(crate::memory::row)
+                    .sum::<u64>()
+        })
+        .sum::<u64>();
+    320 + request + changes + payload.receipt.outcomes.len() as u64 * 8
+}
+
+impl DurableState {
+    pub fn source_status(&self, id: &Id, partition: u32) -> Result<SourceStatus> {
+        let source = self.get_source(id)?;
+        let last = source.position(partition)?;
+        Ok(SourceStatus {
+            epoch: source.registration.epoch,
+            partition,
+            high_water: last.map_or(DecimalU64::new(0), |last| last.receipt.offset),
+            latest_request_sha256: last.map(|last| last.request_sha256.clone()),
+            latest_receipt: last.map(|last| last.receipt.clone()),
+        })
+    }
+
+    fn get_source(&self, id: &Id) -> Result<&RegisteredSource> {
+        self.sources
+            .get(id)
+            .map(Arc::as_ref)
+            .ok_or_else(|| Error::new("UNKNOWN_SOURCE", "source is not registered"))
+    }
+
+    pub(super) fn owns_source_table(&self, table: &str) -> bool {
+        self.sources
+            .values()
+            .any(|source| source.registration.definition.table_id.as_str() == table)
+    }
+
+    fn source_schema(&self, table: &Id) -> Result<Schema> {
+        match self.catalog.get(table).map(Arc::as_ref) {
+            Some(Transition::Catalog(payload)) => match &payload.definition {
+                CatalogDefinition::Table(definition) => definition.schema(),
+                _ => Err(unknown_table()),
+            },
+            _ => Err(unknown_table()),
+        }
+    }
+
+    pub(crate) fn prepare_source_registration(
+        &self,
+        source_id: Id,
+        definition: SourceDefinition,
+        recovery: bool,
+    ) -> Result<DurablePreparation> {
+        definition.validate()?;
+        if let Some(source) = self.sources.get(&source_id) {
+            if source.registration.definition == definition {
+                return Ok(DurablePreparation::Existing(
+                    DurableReceipt::SourceRegistration(source.registration.receipt.clone()),
+                ));
+            }
+            return Err(Error::new(
+                "SOURCE_REGISTRATION_CONFLICT",
+                "source has a different registration",
+            ));
+        }
+        if self.sources.len() >= MAX_SOURCES {
+            return Err(Error::new("SOURCE_LIMIT", "source capacity is full"));
+        }
+        if self.owns_source_table(definition.table_id.as_str())
+            || !self
+                .database
+                .table_rows(definition.table_id.as_str())?
+                .is_empty()
+        {
+            return Err(Error::new(
+                "SOURCE_OWNERSHIP_CONFLICT",
+                "source needs an unclaimed empty table",
+            ));
+        }
+        self.source_schema(&definition.table_id)?;
+        let commit = self
+            .commit()
+            .checked_add(1)
+            .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "commit counter exhausted"))?;
+        let registration = Arc::new(SourceRegistrationPayload {
+            payload_version: VERSION.into(),
+            semantic_version: VERSION.into(),
+            source_id: source_id.clone(),
+            epoch: DecimalU64::new(1),
+            definition,
+            receipt: CommitReceipt {
+                commit: DecimalU64::new(commit),
+            },
+        });
+        let mut budget = self.budget(recovery)?;
+        let transition = Arc::new(Transition::SourceRegistration(Box::new(
+            registration.as_ref().clone(),
+        )));
+        budget.reserve_bytes(
+            memory::transition(&transition) + 640 + self.sources.len() as u64 * 128,
+        )?;
+        let candidate = self.database.prepare_policy(
+            &Batch::default(),
+            &self.core_limits(&budget, recovery),
+            recovery,
+        )?;
+        budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
+        budget.charge(candidate.receipt().work_units)?;
+        let mut sources = self.sources.as_ref().clone();
+        sources.insert(source_id, Arc::new(RegisteredSource::new(registration)));
+        self.finish_with_metadata(
+            EngineCandidate::Data(candidate),
+            transition,
+            self.catalog.clone(),
+            self.producers.clone(),
+            (self.slots.clone(), Arc::new(sources)),
+            budget,
+        )
+    }
+
+    pub(crate) fn prepare_source_batch(
+        &self,
+        request: SourceBatch,
+        recovery: bool,
+    ) -> Result<DurablePreparation> {
+        let source = self.get_source(&request.source_id)?;
+        if request.epoch != source.registration.epoch {
+            return Err(Error::new(
+                "SOURCE_EPOCH_STALE",
+                "source request uses a different epoch",
+            ));
+        }
+        if request.offset.get() == 0 {
+            return Err(Error::new("SOURCE_OFFSET", "source offset starts at one"));
+        }
+        let latest = source.position(request.partition)?;
+        let high_water = latest.map_or(0, |latest| latest.receipt.offset.get());
+        if request.offset.get() == high_water {
+            let latest = latest.expect("nonzero offset has a receipt");
+            return if latest.request == request {
+                Ok(DurablePreparation::Existing(DurableReceipt::Source(
+                    latest.receipt.clone(),
+                )))
+            } else {
+                Err(Error::new(
+                    "SOURCE_OFFSET_CONFLICT",
+                    "source offset already has a different request",
+                ))
+            };
+        }
+        if request.offset.get() < high_water {
+            return Err(Error::new(
+                "SOURCE_OFFSET_EXPIRED",
+                "only the latest partition receipt is retained",
+            ));
+        }
+        if high_water.checked_add(1) != Some(request.offset.get()) {
+            return Err(Error::new(
+                "SOURCE_OFFSET_GAP",
+                "partition offset must advance by exactly one",
+            ));
+        }
+        let limits = if recovery {
+            self.limits.recovery()
+        } else {
+            self.limits.clone()
+        };
+        if request.events.is_empty() || request.events.len() > limits.max_batch_ops {
+            return Err(Error::new(
+                "SOURCE_BATCH_LIMIT",
+                "source batch exceeds its event bound",
+            ));
+        }
+        let mut budget = self.budget(recovery)?;
+        let stats = crate::canonical::metrics::serialized(
+            &request,
+            crate::journal::MAX_FRAME_BYTES - 96,
+            limits.max_staged_bytes,
+        )?;
+        budget.reserve_bytes(
+            stats
+                .working_bytes()
+                .saturating_add(
+                    request
+                        .events
+                        .iter()
+                        .map(|event| event.change.estimated_bytes())
+                        .sum::<u64>()
+                        .saturating_mul(2),
+                )
+                .saturating_add(self.sources.len() as u64 * 128),
+        )?;
+        let schema = self.source_schema(&source.registration.definition.table_id)?;
+        let digest = request.fingerprint()?;
+        let StagedEvents {
+            revisions,
+            revision_bytes,
+            operations,
+            outcomes,
+        } = source.stage_events(&request, &schema, &mut budget)?;
+        let candidate = self.database.prepare_policy(
+            &Batch {
+                expected_commit: None,
+                operations,
+            },
+            &self.core_limits(&budget, recovery),
+            recovery,
+        )?;
+        budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
+        budget.charge(candidate.receipt().work_units)?;
+        budget.reserve_bytes(memory::changes(candidate.changes()))?;
+        let mut changes = Vec::with_capacity(candidate.changes().len());
+        for change in candidate.changes() {
+            changes.push(Change {
+                table_id: Id::new(&change.table_id)?,
+                key: change.key.clone(),
+                before: change.before.clone(),
+                after: change.after.clone(),
+            });
+        }
+        let id = request.source_id.clone();
+        let position = request.partition as usize;
+        let payload = SourceBatchPayload {
+            payload_version: VERSION.into(),
+            semantic_version: VERSION.into(),
+            receipt: SourceReceipt {
+                commit: DecimalU64::new(candidate.receipt().commit),
+                offset: request.offset,
+                outcomes,
+                changed_key_count: DecimalU64::new(changes.len() as u64),
+            },
+            request,
+            request_sha256: digest,
+            changes,
+        };
+        let payload_bytes = batch_payload_bytes(&payload);
+        budget.reserve_bytes(payload_bytes)?;
+        let transition = Arc::new(Transition::SourceBatch(Box::new(payload.clone())));
+        let mut positions = source.positions.clone();
+        positions[position] = Some(Arc::new(payload));
+        let estimated_bytes = source.estimated_bytes - latest.map_or(0, batch_payload_bytes)
+            + payload_bytes
+            + (revision_bytes - source.revision_bytes);
+        let mut sources = self.sources.as_ref().clone();
+        sources.insert(
+            id,
+            Arc::new(RegisteredSource {
+                registration: source.registration.clone(),
+                positions,
+                revisions,
+                revision_bytes,
+                estimated_bytes,
+            }),
+        );
+        self.finish_with_metadata(
+            EngineCandidate::Data(candidate),
+            transition,
+            self.catalog.clone(),
+            self.producers.clone(),
+            (self.slots.clone(), Arc::new(sources)),
+            budget,
+        )
+    }
+}
+
+fn unknown_table() -> Error {
+    Error::new("UNKNOWN_TABLE", "source table is not registered")
+}
+
+impl SourceDefinition {
+    pub(super) fn validate(&self) -> Result<()> {
+        if !(1..=MAX_PARTITIONS).contains(&self.partitions) {
+            return Err(Error::new(
+                "SOURCE_PARTITION_LIMIT",
+                "source partitions must be between 1 and 32",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl RegisteredSource {
+    pub(super) fn new(registration: Arc<SourceRegistrationPayload>) -> Self {
+        Self {
+            positions: vec![None; registration.definition.partitions as usize],
+            registration,
+            revisions: BTreeMap::new(),
+            revision_bytes: 0,
+            estimated_bytes: 640,
+        }
+    }
+
+    pub(super) fn position(&self, partition: u32) -> Result<Option<&SourceBatchPayload>> {
+        self.positions
+            .get(partition as usize)
+            .map(Option::as_deref)
+            .ok_or_else(|| Error::new("SOURCE_PARTITION", "unknown source partition"))
+    }
+
+    pub(super) fn snapshot(&self) -> SourceSnapshotRef<'_> {
+        SourceSnapshotRef {
+            registration: &self.registration,
+            positions: &self.positions,
+            revisions: &self.revisions,
+        }
+    }
+
+    fn stage_events(
+        &self,
+        request: &SourceBatch,
+        schema: &Schema,
+        budget: &mut WorkBudget,
+    ) -> Result<StagedEvents> {
+        budget.charge(request.events.len() as u64 + self.revisions.len() as u64)?;
+        budget.reserve_bytes(self.revision_bytes)?;
+        let mut revisions = self.revisions.clone();
+        let mut mutations = BTreeMap::new();
+        let mut outcomes = Vec::with_capacity(request.events.len());
+        for event in &request.events {
+            let key = event.change.key(schema)?;
+            let outcome = match (self.registration.definition.mode, event.revision) {
+                (SourceMode::ArrivalOrder, None) => SourceOutcome::Applied,
+                (SourceMode::Versioned, Some(revision)) => {
+                    let digest = super::codec::canonical_request_sha256(&event.change)?;
+                    apply_revision(&mut revisions, key, revision, digest, &event.change, budget)?
+                }
+                _ => {
+                    return Err(Error::new(
+                        "SOURCE_REVISION_MODE",
+                        "source event revision does not match the registered mode",
+                    ));
+                }
+            };
+            if outcome == SourceOutcome::Applied {
+                mutations.insert(
+                    key.clone(),
+                    event
+                        .change
+                        .mutation(&self.registration.definition.table_id),
+                );
+            }
+            outcomes.push(outcome);
+        }
+        let revision_bytes = self.revision_bytes
+            + mutations
+                .keys()
+                .filter(|key| !self.revisions.contains_key(*key))
+                .filter_map(|key| revisions.get(key))
+                .map(revision_bytes)
+                .sum::<u64>();
+        Ok(StagedEvents {
+            revisions,
+            revision_bytes,
+            operations: mutations.into_values().collect(),
+            outcomes,
+        })
+    }
+}
+
+impl SourceChange {
+    fn estimated_bytes(&self) -> u64 {
+        128 + match self {
+            Self::Upsert { row } => crate::memory::row(row),
+            Self::Delete { key } => crate::memory::value(key),
+        }
+    }
+    pub(crate) fn key<'a>(&'a self, schema: &Schema) -> Result<&'a Value> {
+        match self {
+            Self::Upsert { row } => {
+                schema.validate(row)?;
+                Ok(&row[schema.primary_key()])
+            }
+            Self::Delete { key } => {
+                key.validate()?;
+                if key.is_null()
+                    || key.data_type() != schema.columns()[schema.primary_key()].data_type
+                {
+                    return Err(Error::new(
+                        "SOURCE_KEY_TYPE",
+                        "source delete key differs from the registered table key",
+                    ));
+                }
+                Ok(key)
+            }
+        }
+    }
+
+    fn mutation(&self, table: &Id) -> Mutation {
+        match self {
+            Self::Upsert { row } => Mutation::Upsert {
+                table_id: table.as_str().into(),
+                row: row.clone(),
+            },
+            Self::Delete { key } => Mutation::Delete {
+                table_id: table.as_str().into(),
+                key: key.clone(),
+            },
+        }
+    }
+}
+
+pub(super) fn revision_bytes(record: &SourceRevision) -> u64 {
+    let text = match &record.key {
+        Value::Text(Some(key)) => key.len() as u64,
+        _ => 0,
+    };
+    192 + text.saturating_mul(2)
+}
+
+fn apply_revision(
+    revisions: &mut BTreeMap<Value, SourceRevision>,
+    key: &Value,
+    revision: DecimalU64,
+    sha256: String,
+    change: &SourceChange,
+    budget: &mut WorkBudget,
+) -> Result<SourceOutcome> {
+    if let Some(previous) = revisions.get(key) {
+        if revision < previous.revision {
+            return Ok(SourceOutcome::Stale);
+        }
+        if revision == previous.revision {
+            return if sha256 == previous.sha256 {
+                Ok(SourceOutcome::Duplicate)
+            } else {
+                Err(Error::new(
+                    "SOURCE_REVISION_CONFLICT",
+                    "source key already has different content at this revision",
+                ))
+            };
+        }
+    } else if revisions.len() == MAX_KEYS {
+        return Err(Error::new(
+            "SOURCE_KEY_LIMIT",
+            "source revision and tombstone capacity is full",
+        ));
+    }
+    let record = SourceRevision {
+        key: key.clone(),
+        revision,
+        sha256,
+        deleted: matches!(change, SourceChange::Delete { .. }),
+    };
+    budget.reserve_bytes(revision_bytes(&record))?;
+    revisions.insert(key.clone(), record);
+    Ok(SourceOutcome::Applied)
+}
