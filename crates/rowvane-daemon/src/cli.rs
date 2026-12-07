@@ -1,4 +1,10 @@
-use crate::{Server, api::CHECKPOINT_UNKNOWN, demo, session, snapshot_export};
+use crate::{
+    Server,
+    api::CHECKPOINT_UNKNOWN,
+    demo,
+    gateway::{backup_workspace, verify_workspace_backup},
+    session, snapshot_export,
+};
 use rowvane_core::{
     canonical,
     durable::{DecimalU64, Id},
@@ -27,6 +33,8 @@ rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--consol
 rowvane-daemon serve --config PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
+rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PATH
+rowvane-daemon verify-workspace-backup --package PATH
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
@@ -64,7 +72,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--gateway-dir",
         ],
         "backup" | "restore" => &["--data-dir", "--package", "--config"],
-        "verify-backup" => &["--package", "--config"],
+        "backup-workspace" => &["--data-dir", "--gateway-dir", "--package", "--config"],
+        "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "export-results" => &["--data-dir", "--config", "--view", "--commit", "--output"],
         "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
             &["--data-dir", "--config"]
@@ -199,6 +208,18 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             options.limits,
             backup_limits,
         )?))?,
+        "backup-workspace" => output(serde_json::to_value(backup_workspace(
+            data_dir()?,
+            Path::new(get("--gateway-dir")?),
+            Path::new(get("--package")?),
+            &options.limits,
+            &backup_limits,
+        )?)?)?,
+        "verify-workspace-backup" => output(serde_json::to_value(verify_workspace_backup(
+            Path::new(get("--package")?),
+            &options.limits,
+            &backup_limits,
+        )?)?)?,
         "restore" => {
             let report = restore_backup(
                 get("--package")?,

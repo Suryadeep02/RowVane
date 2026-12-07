@@ -3,7 +3,7 @@ use crate::{
     boundary::{self, Policy},
     console::{CONTENT_POLICY, ConsoleAssets},
     events::ChunkBody,
-    gateway::GatewayDirectory,
+    gateway::{GatewayDirectory, contains_directory},
     session::{self, Session},
 };
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
@@ -24,7 +24,6 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{
         Arc,
@@ -242,17 +241,6 @@ fn gateway_directory(
     }
     gateway.verify()?;
     Ok(gateway)
-}
-
-fn contains_directory(root: &Path, candidate: &Path) -> io::Result<bool> {
-    let root = root.metadata()?;
-    for parent in candidate.ancestors() {
-        let metadata = parent.metadata()?;
-        if (metadata.dev(), metadata.ino()) == (root.dev(), root.ino()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 impl AsRef<[u8]> for ReservedReply {

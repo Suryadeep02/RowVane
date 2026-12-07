@@ -11,8 +11,8 @@ use rowvane_core::{
     Error, Result,
     database::Mutation,
     durable::{
-        DELIVERY_PRODUCER_LABEL_PREFIX, DecimalU64, DurableReceipt, Id, RegistrationDefinition,
-        Request, delivery_producer_label_matches,
+        DELIVERY_PRODUCER_LABEL_PREFIX, DecimalU64, DurableReceipt, Id, ProducerStatus,
+        RegistrationDefinition, Request, delivery_producer_label_matches,
     },
     storage::{CommitOutcome, EngineStore, StoreLifecycle},
 };
@@ -109,14 +109,9 @@ impl Gateway {
             }
             first
         };
-        let mut ledger = Ledger::open_for(directory, store.instance_id(), known.as_ref())?;
-        let EnginePosition {
-            producer,
-            registration_commit,
-            high_water,
-            last_sha256,
-            last_receipt,
-        } = ledger.producer_position()?;
+        let mut ledger = Ledger::open_for(directory, store.instance_id(), known.as_ref(), None)?;
+        let position = ledger.producer_position()?;
+        let producer = position.producer.clone();
         if store.lifecycle() == StoreLifecycle::Ready {
             if store
                 .producer_label(&producer)
@@ -128,8 +123,8 @@ impl Gateway {
                 Ok(engine) => engine,
                 Err(error)
                     if error.code == "UNKNOWN_PRODUCER"
-                        && high_water == 0
-                        && registration_commit.is_none() =>
+                        && position.high_water == 0
+                        && position.registration_commit.is_none() =>
                 {
                     match store.register_producer(
                         producer.clone(),
@@ -148,26 +143,7 @@ impl Gateway {
                 Err(error) if error.code == "UNKNOWN_PRODUCER" => return Err(engine_mismatch()),
                 Err(error) => return Err(error),
             };
-            if registration_commit.is_some_and(|commit| commit != engine.registration_commit) {
-                return Err(engine_mismatch());
-            }
-            if engine.high_water_sequence == high_water {
-                if engine.latest_request_sha256 != last_sha256
-                    || engine.latest_receipt != last_receipt
-                {
-                    return Err(engine_mismatch());
-                }
-            } else {
-                let entry = ledger.pending()?.ok_or_else(engine_mismatch)?;
-                if entry.state != DeliveryState::Assigned
-                    || entry.engine_sequence != Some(engine.high_water_sequence)
-                    || high_water.checked_add(1) != Some(engine.high_water_sequence)
-                    || engine.latest_request_sha256.as_deref()
-                        != Some(entry.submission.sha256.as_str())
-                {
-                    return Err(engine_mismatch());
-                }
-            }
+            verify_engine_position(&ledger, &position, &engine)?;
             ledger.migrate_after_binding(directory)?;
             ledger.record_registration(engine.registration_commit)?;
         }
@@ -379,7 +355,42 @@ fn deliver_assigned(store: &mut EngineStore, assigned: &Assignment) -> Result<Re
     }
 }
 
-fn engine_mismatch() -> Error {
+pub(super) fn verify_engine_position(
+    ledger: &Ledger,
+    position: &EnginePosition,
+    engine: &ProducerStatus,
+) -> Result<()> {
+    if position
+        .registration_commit
+        .is_some_and(|commit| commit != engine.registration_commit)
+    {
+        return Err(engine_mismatch());
+    }
+    if engine.high_water_sequence == position.high_water {
+        if engine.latest_request_sha256 != position.last_sha256
+            || engine.latest_receipt != position.last_receipt
+        {
+            return Err(engine_mismatch());
+        }
+    } else {
+        let entry = ledger.pending()?.ok_or_else(engine_mismatch)?;
+        let receipt = engine.latest_receipt.as_ref().ok_or_else(engine_mismatch)?;
+        if entry.state != DeliveryState::Assigned
+            || entry.engine_sequence != Some(engine.high_water_sequence)
+            || position.high_water.checked_add(1) != Some(engine.high_water_sequence)
+            || engine.latest_request_sha256.as_deref() != Some(entry.submission.sha256.as_str())
+            || position
+                .last_receipt
+                .as_ref()
+                .is_some_and(|prior| prior.commit >= receipt.commit)
+        {
+            return Err(engine_mismatch());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn engine_mismatch() -> Error {
     Error::new(
         "GATEWAY_ENGINE_MISMATCH",
         "gateway assignment does not match the engine producer history",

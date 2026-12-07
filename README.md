@@ -26,6 +26,8 @@ For durable browser delivery, create a separate directory with `mkdir -m 700 .to
 
 Use **Manage client slots** in Workspace to retire a client after acknowledging its last result. You can then activate the slot’s next generation.
 
+Stop RowVane before backing up the engine and gateway together. Run `rowvane-daemon backup-workspace --data-dir DATA --gateway-dir GATEWAY --package NEW_PATH`, then check it with `rowvane-daemon verify-workspace-backup --package NEW_PATH`.
+
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
 ## Tests

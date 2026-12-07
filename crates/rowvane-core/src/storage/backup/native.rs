@@ -44,6 +44,10 @@ pub(super) struct NativeCopyIo {
     data_packaged: bool,
 }
 impl NativeCopyIo {
+    pub(super) fn inspected_source(&self) -> Result<&ColdSource<NativeFs>> {
+        self.guard.as_ref().ok_or_else(io_error)
+    }
+
     pub fn new(source: &Path, target: &Path) -> Result<Self> {
         let source = source.canonicalize().map_err(|_| io_error())?;
         let target = NativeFs::new(target)?.root_path().to_path_buf();

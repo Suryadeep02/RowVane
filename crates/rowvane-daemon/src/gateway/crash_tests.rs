@@ -229,6 +229,235 @@ fn owned_process_kills_preserve_the_gateway_receipt_barrier_and_one_engine_effec
 }
 
 #[test]
+fn cold_capture_preserves_a_retained_sqlite_wal_without_delivering_queued_work() {
+    use super::super::cold::ColdGateway;
+    use rowvane_core::{
+        limits::Limits,
+        storage::{BackupLimits, ColdSource},
+    };
+    let executable = std::env::current_exe().unwrap();
+    let child = "gateway::runtime::crash_tests::owned_gateway_child";
+    for (phase, engine_commit, disposition) in [
+        ("accepted", CUT, "accepted"),
+        ("engine_synchronized", CUT + 1, "assigned"),
+    ] {
+        let root = Root::new();
+        let mut process = Supervisor::launch_controlled(
+            &executable,
+            &root.0,
+            child,
+            phase,
+            CUT,
+            &root.0.join("child.stderr"),
+        );
+        assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+        let path = root.0.join("gateway");
+        let main_before = fs::read(path.join("delivery.sqlite3")).unwrap();
+        let wal_before = fs::read(path.join("delivery.sqlite3-wal")).unwrap();
+        assert!(!wal_before.is_empty());
+        let engine = ColdSource::open(root.0.join("data"), Limits::default()).unwrap();
+        assert_eq!(engine.report().commit, engine_commit);
+        let gateway = ColdGateway::lock(&path).unwrap();
+        let captured = root.0.join("captured");
+        let report = gateway
+            .capture(&engine, &captured, &BackupLimits::default())
+            .unwrap();
+        assert_eq!(report.ledger_high_water.get(), 0);
+        assert_eq!(
+            report.engine_high_water.get(),
+            u64::from(engine_commit == CUT + 1)
+        );
+        assert_eq!(report.clients[0].disposition.as_deref(), Some(disposition));
+        assert_eq!(
+            fs::read(captured.join("delivery.sqlite3")).unwrap(),
+            main_before
+        );
+        assert_eq!(
+            fs::read(captured.join("delivery.sqlite3-wal")).unwrap(),
+            wal_before
+        );
+        assert!(!captured.join("delivery.sqlite3-shm").exists());
+        assert_eq!(
+            fs::read(path.join("delivery.sqlite3")).unwrap(),
+            main_before
+        );
+        assert_eq!(
+            fs::read(path.join("delivery.sqlite3-wal")).unwrap(),
+            wal_before
+        );
+    }
+}
+
+#[test]
+fn a_paired_backup_binds_both_stopped_sources_and_refuses_an_omitted_gateway_wal() {
+    use super::super::{backup_workspace, verify_workspace_backup};
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    let root = Root::new();
+    let executable = std::env::current_exe().unwrap();
+    let mut process = Supervisor::launch_controlled(
+        &executable,
+        &root.0,
+        "gateway::runtime::crash_tests::owned_gateway_child",
+        "accepted",
+        CUT,
+        &root.0.join("child.stderr"),
+    );
+    assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+    let data = root.0.join("data");
+    let gateway = root.0.join("gateway");
+    let destination = root.0.join("workspace-backup");
+    let limits = BackupLimits::default();
+    let before = fs::read(gateway.join("delivery.sqlite3-wal")).unwrap();
+    let saved =
+        backup_workspace(&data, &gateway, &destination, &Limits::default(), &limits).unwrap();
+    assert_eq!(saved.engine.commit.get(), CUT);
+    assert_eq!(
+        saved.gateway.clients[0].disposition.as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        verify_workspace_backup(&destination, &Limits::default(), &limits).unwrap(),
+        saved
+    );
+    assert_eq!(
+        fs::read(gateway.join("delivery.sqlite3-wal")).unwrap(),
+        before
+    );
+    fs::rename(
+        destination.join("gateway/delivery.sqlite3-wal"),
+        root.0.join("preserved-wal"),
+    )
+    .unwrap();
+    assert!(verify_workspace_backup(&destination, &Limits::default(), &limits).is_err());
+    assert_eq!(
+        fs::read(gateway.join("delivery.sqlite3-wal")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn paired_backup_refuses_a_damaged_or_missing_source_wal_with_committed_gateway_work() {
+    use super::super::backup_workspace;
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    for damage in ["missing", "header", "page"] {
+        let root = Root::new();
+        let mut process = Supervisor::launch_controlled(
+            &std::env::current_exe().unwrap(),
+            &root.0,
+            "gateway::runtime::crash_tests::owned_gateway_child",
+            "accepted",
+            CUT,
+            &root.0.join("child.stderr"),
+        );
+        assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+        let gateway = root.0.join("gateway");
+        let wal = gateway.join("delivery.sqlite3-wal");
+        let mut bytes = fs::read(&wal).unwrap();
+        if damage == "missing" {
+            fs::rename(&wal, root.0.join("original-wal")).unwrap();
+        } else {
+            let offset = if damage == "header" { 0 } else { 32 + 24 };
+            bytes[offset] ^= 1;
+            fs::write(&wal, &bytes).unwrap();
+        }
+        let package = root.0.join("backup");
+        let result = backup_workspace(
+            &root.0.join("data"),
+            &gateway,
+            &package,
+            &Limits::default(),
+            &BackupLimits::default(),
+        );
+        assert_eq!(
+            result.unwrap_err().code,
+            "CORRUPT_GATEWAY_WAL",
+            "fixture: {damage}"
+        );
+        assert!(!package.join("COMPLETE").exists());
+        if damage == "missing" {
+            assert!(!wal.exists());
+        } else {
+            assert_eq!(fs::read(wal).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn paired_backup_completion_requires_both_verified_components() {
+    use super::super::workspace_backup::{
+        WorkspaceBackupPoint, backup_workspace_observed, verify_workspace_backup,
+    };
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let root = Root::new();
+    let data = root.0.join("data");
+    let gateway = root.0.join("gateway");
+    let limits = BackupLimits::default();
+    for (index, phase) in [
+        WorkspaceBackupPoint::GatewayVerified,
+        WorkspaceBackupPoint::EngineVerified,
+        WorkspaceBackupPoint::CompletionVerified,
+        WorkspaceBackupPoint::Published,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let package = root.0.join(format!("interrupted-{index}"));
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| backup_workspace_observed(
+                &data,
+                &gateway,
+                &package,
+                &Limits::default(),
+                &limits,
+                |point| assert_ne!(point, phase, "owned workspace backup interruption")
+            )))
+            .is_err()
+        );
+        let result = verify_workspace_backup(&package, &Limits::default(), &limits);
+        if phase == WorkspaceBackupPoint::Published {
+            assert_eq!(result.unwrap().engine.commit.get(), CUT);
+        } else {
+            assert!(!package.join("COMPLETE").exists());
+            assert!(result.is_err());
+        }
+    }
+
+    let second = Root::new();
+    let package = root.0.join("foreign-gateway");
+    let result = backup_workspace_observed(
+        &data,
+        &second.0.join("gateway"),
+        &package,
+        &Limits::default(),
+        &limits,
+        |_| {},
+    );
+    assert_eq!(result.unwrap_err().code, "GATEWAY_ENGINE_MISMATCH");
+    assert!(!package.join("COMPLETE").exists());
+
+    for child in ["engine", "gateway"] {
+        let package = root.0.join(format!("moved-{child}"));
+        let moved = root.0.join(format!("kept-{child}"));
+        let result = backup_workspace_observed(
+            &data,
+            &gateway,
+            &package,
+            &Limits::default(),
+            &limits,
+            |point| {
+                if point == WorkspaceBackupPoint::CompletionVerified {
+                    fs::rename(package.join(child), &moved).unwrap();
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert!(!package.join("COMPLETE").exists());
+        assert!(moved.is_dir());
+    }
+}
+
+#[test]
 fn opening_with_a_divergent_engine_digest_refuses_to_deliver() {
     let root = Root::new();
     let mut store = EngineStore::open(root.0.join("data"), StoreOptions::default()).unwrap();
@@ -254,6 +483,43 @@ fn opening_with_a_divergent_engine_digest_refuses_to_deliver() {
         "GATEWAY_ENGINE_MISMATCH"
     );
     assert_eq!(store.published_commit(), CUT + 1);
+}
+
+#[test]
+fn a_one_ahead_assignment_cannot_hide_a_retained_receipt_past_the_engine_cut() {
+    let root = Root::new();
+    let mut store = EngineStore::open(root.0.join("data"), StoreOptions::default()).unwrap();
+    let mut gateway = Gateway::open(&root.0.join("gateway"), &mut store).unwrap();
+    let (first, typed) = request(1, 42);
+    gateway.ledger.admit(&first, &typed).unwrap();
+    let assigned = gateway.ledger.assign(&first).unwrap();
+    let CommitOutcome::Committed(DurableReceipt::Data(mut receipt)) =
+        store.submit(gateway.producer(), assigned.sequence, typed)
+    else {
+        panic!("commit")
+    };
+    receipt.commit = DecimalU64::new(CUT + 10);
+    gateway
+        .ledger
+        .record_terminal(&assigned, Receipt::Committed(receipt))
+        .unwrap();
+    gateway.ledger.acknowledge(&first).unwrap();
+    let (second, typed) = request(2, 43);
+    gateway.ledger.admit(&second, &typed).unwrap();
+    let assigned = gateway.ledger.assign(&second).unwrap();
+    assert!(matches!(
+        store.submit(gateway.producer(), assigned.sequence, typed),
+        CommitOutcome::Committed(_)
+    ));
+    drop(gateway);
+    assert_eq!(
+        Gateway::open(&root.0.join("gateway"), &mut store)
+            .err()
+            .unwrap()
+            .code,
+        "GATEWAY_ENGINE_MISMATCH"
+    );
+    assert_eq!(store.published_commit(), CUT + 2);
 }
 
 fn legacy_schema(root: &Root) -> rusqlite::Connection {

@@ -544,6 +544,18 @@ pub fn verify_backup(
     recovery: Limits,
     limits: BackupLimits,
 ) -> Result<BackupReport> {
+    inspect_backup(path, recovery, limits, |_, report| Ok(report))
+}
+
+#[cfg(unix)]
+/// Inspects the recovered state of a verified package while its source guard is held.
+pub fn inspect_backup<T>(
+    path: impl AsRef<std::path::Path>,
+    recovery: Limits,
+    limits: BackupLimits,
+    inspect: impl FnOnce(&ColdSource<NativeFs>, BackupReport) -> Result<T>,
+) -> Result<T> {
     let mut io = NativeCopyIo::for_package(path.as_ref())?;
-    verify_package(&mut io, &recovery, &limits)
+    let report = verify_package(&mut io, &recovery, &limits)?;
+    inspect(io.inspected_source()?, report)
 }

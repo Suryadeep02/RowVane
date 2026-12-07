@@ -65,7 +65,7 @@ impl ColdSource<NativeFs> {
     }
 }
 #[cfg(unix)]
-pub use copy::verify_backup;
+pub use copy::{inspect_backup, verify_backup};
 
 pub(super) mod format;
 mod path;

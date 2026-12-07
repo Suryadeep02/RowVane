@@ -307,6 +307,35 @@ fn opening_rejects_a_reused_registration_that_aliases_another_legacy_operation()
 }
 
 #[test]
+fn opening_refuses_more_than_one_assigned_gateway_request() {
+    let root = Root::new();
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    let first = ledger.register(&id(1), "A").unwrap();
+    let second = ledger.register(&id(2), "B").unwrap();
+    let a = submission(first.key, 1, 3, &body(4));
+    let b = submission(second.key, 1, 4, &body(4));
+    ledger.admit(&a, &body(4)).unwrap();
+    ledger.admit(&b, &body(4)).unwrap();
+    ledger.assign(&a).unwrap();
+    ledger
+        .connection
+        .execute("DROP INDEX one_engine_assignment", [])
+        .unwrap();
+    ledger
+        .connection
+        .execute(
+            "UPDATE submissions SET state = 'assigned', engine_sequence = ?1 WHERE slot = ?2",
+            params![1u64.to_be_bytes(), b.client.slot],
+        )
+        .unwrap();
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(&root.0, &engine()).err().unwrap().code,
+        "GATEWAY_FORMAT"
+    );
+}
+
+#[test]
 fn durable_admission_and_fence_resolve_in_both_orders() {
     let root = Root::new();
     let mut ledger = Ledger::open(&root.0, &engine()).unwrap();

@@ -40,6 +40,10 @@ impl ColdSource<NativeFs> {
     pub fn open(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
         Self::open_with_fs(NativeFs::new(path)?, limits)
     }
+    #[cfg(unix)]
+    pub fn source_path(&self) -> &Path {
+        self.directory.fs.root_path()
+    }
 }
 impl<F: StorageFs> ColdSource<F> {
     #[cfg(unix)]
@@ -106,6 +110,11 @@ impl<F: StorageFs> ColdSource<F> {
         &self,
     ) -> impl ExactSizeIterator<Item = &crate::durable::ProducerSlotPayload> {
         self.state.producer_slots()
+    }
+    pub fn producer_inventory(
+        &self,
+    ) -> impl Iterator<Item = crate::durable::ProducerInventoryEntry<'_>> {
+        self.state.producer_inventory()
     }
     pub fn restore_status(&self) -> Option<&RestoreStatus> {
         self.directory.restore_status.as_ref()

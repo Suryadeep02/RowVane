@@ -1,7 +1,10 @@
+mod cold;
 mod ledger;
 mod runtime;
+mod workspace_backup;
 
 pub(crate) use runtime::{Gateway, GatewayRoute, GatewayStatus};
+pub(crate) use workspace_backup::{backup_workspace, verify_workspace_backup};
 
 use std::{
     fs::{File, OpenOptions},
@@ -39,4 +42,15 @@ impl GatewayDirectory {
         }
         Ok(())
     }
+}
+
+pub(crate) fn contains_directory(root: &Path, candidate: &Path) -> io::Result<bool> {
+    let root = root.metadata()?;
+    for parent in candidate.ancestors() {
+        let metadata = parent.metadata()?;
+        if (metadata.dev(), metadata.ino()) == (root.dev(), root.ino()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

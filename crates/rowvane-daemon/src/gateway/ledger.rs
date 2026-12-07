@@ -26,6 +26,7 @@ const MIN_SQLITE_VERSION: i32 = 3_051_003;
 const MAX_CLIENTS: u32 = 16;
 const MAX_SUBMISSION_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_BYTES: i64 = 8 * 1024 * 1024;
+const MAX_RECEIPT_BYTES: i64 = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ClientKey {
@@ -111,7 +112,7 @@ impl Ledger {
     #[cfg(test)]
     pub(super) fn open(directory: &Path, instance: &Id) -> Result<Self> {
         let directory = GatewayDirectory::open(directory).map_err(storage)?;
-        let mut ledger = Self::open_for(&directory, instance, None)?;
+        let mut ledger = Self::open_for(&directory, instance, None, None)?;
         ledger.migrate_after_binding(&directory)?;
         Ok(ledger)
     }
@@ -120,6 +121,7 @@ impl Ledger {
         directory: &GatewayDirectory,
         instance: &Id,
         producer: Option<&Id>,
+        inspection_budget: Option<u64>,
     ) -> Result<Self> {
         if rusqlite::version_number() < MIN_SQLITE_VERSION {
             return Err(Error::new(
@@ -174,6 +176,22 @@ impl Ledger {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(sql)?;
+        if let Some(bytes) = inspection_budget {
+            let row_limit = (bytes / 8).min((MAX_SUBMISSION_BYTES + 4096) as u64) as i32;
+            connection
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, row_limit)
+                .map_err(sql)?;
+            let cache_kib = (bytes / 4096).min(2048) as i32;
+            connection
+                .pragma_update(None, "cache_size", -cache_kib)
+                .map_err(sql)?;
+            connection
+                .pragma_update(None, "mmap_size", 0)
+                .map_err(sql)?;
+            connection
+                .pragma_update(None, "temp_store", "MEMORY")
+                .map_err(sql)?;
+        }
         directory.verify().map_err(storage)?;
         connection
             .busy_timeout(Duration::from_millis(500))
@@ -206,11 +224,11 @@ impl Ledger {
         } else if app == APPLICATION_ID && matches!(format, 1 | FORMAT) {
             let stored = connection
                 .query_row(
-                    "SELECT engine_instance FROM ledger WHERE id = 1",
+                    "SELECT engine_instance FROM ledger WHERE id = 1 AND length(CAST(engine_instance AS BLOB)) = 36",
                     [],
                     |row| row.get::<_, String>(0),
                 )
-                .map_err(sql)?;
+                .optional().map_err(sql)?.ok_or_else(format_error)?;
             if stored != instance.as_str() {
                 return Err(Error::new(
                     "GATEWAY_INSTANCE_MISMATCH",
@@ -695,8 +713,10 @@ impl Ledger {
 fn engine_position(connection: &Connection) -> Result<EnginePosition> {
     let (producer, registration_commit, high_water, last_sha256, receipt) = connection
         .query_row(
-            "SELECT engine_producer,producer_registration_commit,producer_high_water,producer_sha256,producer_receipt FROM ledger WHERE id = 1",
-            [],
+            "SELECT engine_producer,producer_registration_commit,producer_high_water,producer_sha256,producer_receipt
+             FROM ledger WHERE id = 1 AND length(CAST(engine_producer AS BLOB)) = 36
+             AND (producer_receipt IS NULL OR length(CAST(producer_receipt AS BLOB)) <= ?1)",
+            [MAX_RECEIPT_BYTES],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -707,7 +727,7 @@ fn engine_position(connection: &Connection) -> Result<EnginePosition> {
                 ))
             },
         )
-        .map_err(sql)?;
+        .optional().map_err(sql)?.ok_or_else(format_error)?;
     let last_receipt = receipt
         .map(|json| match serde_json::from_str::<Receipt>(&json) {
             Ok(Receipt::Committed(receipt))
@@ -761,7 +781,14 @@ fn verify_contents(connection: &Connection, format: u32) -> Result<()> {
             |row| row.get::<_, i64>(0),
         )
         .map_err(sql)?;
-    if check != "ok" || foreign.is_some() || bodies > MAX_PENDING_BYTES {
+    let assignments = connection
+        .query_row(
+            "SELECT count(*) FROM submissions WHERE state = 'assigned'",
+            [],
+            |row| row.get::<_, u32>(0),
+        )
+        .map_err(sql)?;
+    if check != "ok" || foreign.is_some() || bodies > MAX_PENDING_BYTES || assignments > 1 {
         return Err(format_error());
     }
     let engine = engine_position(connection)?;
@@ -889,8 +916,10 @@ fn latest_for(connection: &Connection, client: &Client) -> Result<Option<Deliver
     }
     let (sequence, id, sha256, state, engine_sequence, receipt) = connection
         .query_row(
-            "SELECT sequence,submission_id,sha256,state,engine_sequence,receipt FROM submissions WHERE slot = ?1",
-            [client.key.slot],
+            "SELECT sequence,submission_id,sha256,state,engine_sequence,receipt FROM submissions
+             WHERE slot = ?1 AND length(CAST(submission_id AS BLOB)) = 36
+             AND (receipt IS NULL OR length(CAST(receipt AS BLOB)) <= ?2)",
+            params![client.key.slot, MAX_RECEIPT_BYTES],
             |row| {
                 Ok((
                     u64::from_be_bytes(row.get(0)?),
@@ -902,7 +931,9 @@ fn latest_for(connection: &Connection, client: &Client) -> Result<Option<Deliver
                 ))
             },
         )
-        .map_err(sql)?;
+        .optional()
+        .map_err(sql)?
+        .ok_or_else(format_error)?;
     if sequence != client.high_water {
         return Err(format_error());
     }

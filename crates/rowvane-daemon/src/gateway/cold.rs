@@ -1,0 +1,450 @@
+use super::{
+    GatewayDirectory, contains_directory,
+    ledger::{DeliveryState, Ledger, Receipt},
+    runtime::{engine_mismatch, verify_engine_position},
+};
+use crate::session;
+use rowvane_core::{
+    Error, Result,
+    durable::{DecimalU64, Id, StableReceipt},
+    storage::{BackupLimits, ColdSource},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::{CStr, CString},
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::Path,
+};
+
+const DATABASE: &CStr = c"delivery.sqlite3";
+const WAL: &CStr = c"delivery.sqlite3-wal";
+const LOCK: &CStr = c"gateway.lock";
+const BUFFER_BYTES: usize = 64 * 1024;
+
+mod wal;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GatewayFile {
+    pub(super) name: String,
+    pub(super) bytes: DecimalU64,
+    pub(super) sha256: String,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GatewayClientCut {
+    pub(super) slot: u32,
+    pub(super) generation: DecimalU64,
+    pub(super) active: bool,
+    pub(super) high_water: DecimalU64,
+    pub(super) submission_id: Option<Id>,
+    pub(super) request_sha256: Option<String>,
+    pub(super) disposition: Option<String>,
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GatewayCapture {
+    pub(super) producer_id: Id,
+    pub(super) registration_commit: DecimalU64,
+    pub(super) ledger_high_water: DecimalU64,
+    pub(super) engine_high_water: DecimalU64,
+    pub(super) ledger_receipt: Option<StableReceipt>,
+    pub(super) engine_receipt: Option<StableReceipt>,
+    pub(super) clients: Vec<GatewayClientCut>,
+    pub(super) files: Vec<GatewayFile>,
+}
+
+pub(super) struct ColdGateway {
+    directory: GatewayDirectory,
+    _lock: File,
+}
+
+impl ColdGateway {
+    pub(super) fn source_path(&self) -> &Path {
+        &self.directory.path
+    }
+
+    pub(super) fn lock(path: &Path) -> Result<Self> {
+        let directory = GatewayDirectory::open(path).map_err(io_error)?;
+        owner_directory(&directory)?;
+        let lock = existing_file(&directory, LOCK, libc::O_RDWR).map_err(io_error)?;
+        lock.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => Error::new(
+                "GATEWAY_IN_USE",
+                "stop the delivery gateway before backing it up",
+            ),
+            fs::TryLockError::Error(error) => io_error(error),
+        })?;
+        directory.verify().map_err(io_error)?;
+        Ok(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    pub(super) fn capture(
+        &self,
+        engine: &ColdSource,
+        destination: &Path,
+        limits: &BackupLimits,
+    ) -> Result<GatewayCapture> {
+        if overlaps(engine.source_path(), &self.directory.path)? {
+            return Err(Error::new(
+                "BACKUP_PATH_OVERLAP",
+                "engine and gateway require separate source directories",
+            ));
+        }
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = GatewayDirectory::open(parent).map_err(io_error)?;
+        if contains_directory(engine.source_path(), &parent.path).map_err(io_error)?
+            || contains_directory(&self.directory.path, &parent.path).map_err(io_error)?
+        {
+            return Err(Error::new(
+                "BACKUP_PATH_OVERLAP",
+                "gateway capture destination lies inside an input directory",
+            ));
+        }
+        let name = CString::new(destination.file_name().ok_or_else(path_error)?.as_bytes())
+            .map_err(|_| path_error())?;
+        let destination = create_child(&parent, &name)?;
+        let files = copy_files(&self.directory, &destination, limits)?;
+        inspect_capture(engine, &destination, files, limits, &[&self.directory.path])
+    }
+}
+
+pub(super) fn inspect_capture(
+    engine: &ColdSource,
+    captured: &GatewayDirectory,
+    files: Vec<GatewayFile>,
+    limits: &BackupLimits,
+    protected: &[&Path],
+) -> Result<GatewayCapture> {
+    owner_directory(captured)?;
+    let mut count = 0;
+    for entry in fs::read_dir(&captured.path).map_err(io_error)? {
+        count += 1;
+        let entry = entry.map_err(io_error)?;
+        if count > files.len()
+            || !matches!(
+                entry.file_name().to_str(),
+                Some("delivery.sqlite3" | "delivery.sqlite3-wal")
+            )
+        {
+            return Err(Error::new(
+                "CORRUPT_GATEWAY_BACKUP",
+                "captured gateway has an unexpected member",
+            ));
+        }
+    }
+    if count != files.len() {
+        return Err(Error::new(
+            "CORRUPT_GATEWAY_BACKUP",
+            "captured gateway is missing a member",
+        ));
+    }
+    let mut expected_bytes = 0u64;
+    for (index, file) in files.iter().enumerate() {
+        let name = [DATABASE, WAL].get(index).copied().ok_or_else(path_error)?;
+        if file.name.as_bytes() != name.to_bytes()
+            || existing_file(captured, name, libc::O_RDONLY)
+                .map_err(io_error)?
+                .metadata()
+                .map_err(io_error)?
+                .len()
+                != file.bytes.get()
+        {
+            return Err(Error::new(
+                "CORRUPT_GATEWAY_BACKUP",
+                "captured gateway member length does not match its manifest",
+            ));
+        }
+        expected_bytes = expected_bytes
+            .checked_add(file.bytes.get())
+            .ok_or_else(resource)?;
+    }
+    if expected_bytes > limits.max_total_bytes {
+        return Err(resource());
+    }
+    let mut copy_limits = limits.clone();
+    copy_limits.max_total_bytes = expected_bytes;
+    let mut protected = protected.to_vec();
+    protected.extend([
+        engine.source_path(),
+        captured.path.parent().ok_or_else(path_error)?,
+    ]);
+    let scratch = Scratch::new(&protected)?;
+    let recovered = &scratch.0;
+    if copy_files(captured, recovered, &copy_limits)? != files {
+        return Err(Error::new(
+            "CORRUPT_GATEWAY_BACKUP",
+            "captured gateway failed exact file readback",
+        ));
+    }
+    let mut registered = engine
+        .producer_inventory()
+        .filter(|entry| entry.gateway_managed);
+    let producer = registered.next().ok_or_else(engine_mismatch)?.producer_id;
+    if registered.next().is_some() {
+        return Err(engine_mismatch());
+    }
+    let engine_status = engine.producer_status(producer)?;
+    let ledger = Ledger::open_for(
+        recovered,
+        engine.instance_id(),
+        Some(producer),
+        Some(limits.max_staged_bytes),
+    )?;
+    let position = ledger.producer_position()?;
+    let registration = position.registration_commit.ok_or_else(engine_mismatch)?;
+    verify_engine_position(&ledger, &position, &engine_status)?;
+    let clients = ledger
+        .client_slots()?
+        .into_iter()
+        .map(|(entry, latest)| GatewayClientCut {
+            slot: entry.client.key.slot,
+            generation: DecimalU64::new(entry.client.key.generation),
+            active: entry.retirement_id.is_none(),
+            high_water: DecimalU64::new(entry.client.high_water),
+            submission_id: latest
+                .as_ref()
+                .map(|delivery| delivery.submission.id.clone()),
+            request_sha256: latest
+                .as_ref()
+                .map(|delivery| delivery.submission.sha256.clone()),
+            disposition: latest.as_ref().map(|delivery| {
+                match (&delivery.state, &delivery.receipt) {
+                    (DeliveryState::Accepted, _) => "accepted",
+                    (DeliveryState::Assigned, _) => "assigned",
+                    (DeliveryState::Fenced, _) => "fenced",
+                    (DeliveryState::Acknowledged, _) => "acknowledged",
+                    (DeliveryState::Terminal, Some(Receipt::Committed(_))) => "committed",
+                    (DeliveryState::Terminal, _) => "rejected",
+                }
+                .into()
+            }),
+        })
+        .collect();
+    Ok(GatewayCapture {
+        producer_id: position.producer,
+        registration_commit: DecimalU64::new(registration),
+        ledger_high_water: DecimalU64::new(position.high_water),
+        engine_high_water: DecimalU64::new(engine_status.high_water_sequence),
+        ledger_receipt: position.last_receipt,
+        engine_receipt: engine_status.latest_receipt,
+        clients,
+        files,
+    })
+}
+
+pub(super) fn overlaps(left: &Path, right: &Path) -> Result<bool> {
+    Ok(contains_directory(left, right).map_err(io_error)?
+        || contains_directory(right, left).map_err(io_error)?)
+}
+
+pub(super) fn copy_files(
+    source: &GatewayDirectory,
+    target: &GatewayDirectory,
+    limits: &BackupLimits,
+) -> Result<Vec<GatewayFile>> {
+    source.verify().map_err(io_error)?;
+    target.verify().map_err(io_error)?;
+    if limits.max_staged_bytes < BUFFER_BYTES as u64 {
+        return Err(resource());
+    }
+    wal::verify_source(source, limits.max_total_bytes)?;
+    match existing_file(source, c"delivery.sqlite3-journal", libc::O_RDONLY) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(error)),
+        Ok(_) => {
+            return Err(Error::new(
+                "GATEWAY_FORMAT",
+                "unexpected rollback journal in a WAL-mode gateway",
+            ));
+        }
+    }
+    let mut remaining = limits.max_total_bytes;
+    let mut members = Vec::new();
+    for name in [DATABASE, WAL] {
+        let source_file = match existing_file(source, name, libc::O_RDONLY) {
+            Ok(file) => file,
+            Err(error) if name == WAL && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(error)),
+        };
+        let length = source_file.metadata().map_err(io_error)?.len();
+        remaining = remaining.checked_sub(length).ok_or_else(resource)?;
+        if members.len() == limits.max_entries {
+            return Err(resource());
+        }
+        let mut output = open_at(target, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
+            .map_err(io_error)?;
+        owner_file(&output).map_err(io_error)?;
+        let copied = transfer(source_file, &mut output, length)?;
+        output.sync_all().map_err(io_error)?;
+        let verified = transfer(
+            existing_file(target, name, libc::O_RDONLY).map_err(io_error)?,
+            &mut io::sink(),
+            length,
+        )?;
+        if copied != verified {
+            return Err(Error::new(
+                "CORRUPT_GATEWAY_BACKUP",
+                "gateway member failed checksum readback",
+            ));
+        }
+        members.push(GatewayFile {
+            name: name.to_str().expect("fixed gateway file name").into(),
+            bytes: DecimalU64::new(length),
+            sha256: copied,
+        });
+    }
+    source.verify().map_err(io_error)?;
+    target.verify().map_err(io_error)?;
+    target.folder.sync_all().map_err(io_error)?;
+    Ok(members)
+}
+
+fn transfer(mut input: File, output: &mut impl Write, length: u64) -> Result<String> {
+    let mut buffer = [0; BUFFER_BYTES];
+    let mut sha = Sha256::new();
+    let mut remaining = length;
+    while remaining > 0 {
+        let amount = remaining.min(BUFFER_BYTES as u64) as usize;
+        input.read_exact(&mut buffer[..amount]).map_err(io_error)?;
+        output.write_all(&buffer[..amount]).map_err(io_error)?;
+        sha.update(&buffer[..amount]);
+        remaining -= amount as u64;
+    }
+    if input.read(&mut buffer[..1]).map_err(io_error)? != 0 {
+        return Err(path_error());
+    }
+    Ok(format!("{:x}", sha.finalize()))
+}
+
+pub(super) fn owner_directory(directory: &GatewayDirectory) -> Result<()> {
+    if !session::private(&directory.folder.metadata().map_err(io_error)?, 0o700) {
+        return Err(path_error());
+    }
+    session::require_no_extended_acl(&directory.folder).map_err(io_error)
+}
+
+pub(super) fn owner_file(file: &File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || !session::private(&meta, 0o600) {
+        return Err(io::Error::other(
+            "gateway backup member is not a private regular file",
+        ));
+    }
+    session::require_no_extended_acl(file)
+}
+
+pub(super) fn existing_file(
+    directory: &GatewayDirectory,
+    name: &CStr,
+    flags: libc::c_int,
+) -> io::Result<File> {
+    let file = open_at(directory, name, flags)?;
+    owner_file(&file)?;
+    Ok(file)
+}
+
+pub(super) fn open_at(
+    directory: &GatewayDirectory,
+    name: &CStr,
+    flags: libc::c_int,
+) -> io::Result<File> {
+    // SAFETY: the descriptor is owned by directory and the name is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            directory.folder.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub(super) fn create_child(parent: &GatewayDirectory, name: &CStr) -> Result<GatewayDirectory> {
+    parent.verify().map_err(io_error)?;
+    // SAFETY: the descriptor is live and name is a NUL-terminated child name.
+    if unsafe { libc::mkdirat(parent.folder.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return Err(io_error(io::Error::last_os_error()));
+    }
+    let path = parent
+        .path
+        .join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+    let child = GatewayDirectory::open(&path).map_err(io_error)?;
+    parent.verify().map_err(io_error)?;
+    owner_directory(&child)?;
+    Ok(child)
+}
+
+struct Scratch(GatewayDirectory);
+
+impl Scratch {
+    fn new(protected: &[&Path]) -> Result<Self> {
+        let requested = std::env::temp_dir();
+        let mut parent = None;
+        for candidate in [requested.as_path(), Path::new("/tmp")] {
+            let Ok(candidate) = candidate.canonicalize() else {
+                continue;
+            };
+            if protected.iter().try_fold(false, |inside, source| {
+                Ok::<_, Error>(inside || contains_directory(source, &candidate).map_err(io_error)?)
+            })? {
+                continue;
+            }
+            parent = Some(GatewayDirectory::open(&candidate).map_err(io_error)?);
+            break;
+        }
+        let parent = parent.ok_or_else(path_error)?;
+        let random = session::random_id().map_err(io_error)?;
+        let name = CString::new(format!("rowvane-gateway-{random}")).expect("generated name");
+        let child = create_child(&parent, &name)?;
+        Ok(Self(child))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.0.verify().is_ok() {
+            let _ = fs::remove_dir_all(&self.0.path);
+        }
+    }
+}
+
+fn path_error() -> Error {
+    Error::new(
+        "GATEWAY_BACKUP_PATH",
+        "gateway backup requires distinct owner-only paths and files",
+    )
+}
+
+fn io_error(_error: io::Error) -> Error {
+    Error::new(
+        "GATEWAY_BACKUP_IO",
+        "gateway backup could not read or synchronize its files",
+    )
+}
+
+fn resource() -> Error {
+    Error::new(
+        "BACKUP_RESOURCE_LIMIT",
+        "gateway backup files exceed the configured budget",
+    )
+}
