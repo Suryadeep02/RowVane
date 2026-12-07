@@ -80,6 +80,25 @@ test("a lost response reconnects the same client and reads the durable receipt w
   await resumed.close();
 });
 
+test("guarded reconnect and inspection keep the original browser evidence", async () => {
+  const { client, storage, locks, entries } = fixture(true);
+  const original = await GatewayWriter.open(client, status, storage, locks, "new");
+  await assert.rejects(original.submit([change], "7"), { code: "OUTCOME_UNKNOWN" });
+  const captured = [...entries];
+  const restored = { ...status, published_commit: "5", lifecycle: "reconciliation_required",
+    delivery_gateway: { ...gateway, health: "reconciliation_required" } };
+  const fail = () => assert.fail("guarded inspection entered the writer");
+  const noWriter = new Proxy({}, { get: () => fail });
+  await assert.rejects(original.reconnect(noWriter, restored), { code: "RESTORE_RECONCILIATION_REQUIRED" });
+  assert.equal(original.ready, false);
+  await original.close();
+  await assert.rejects(
+    GatewayWriter.open(noWriter, restored, storage, locks, { slot: "1", generation: "1" }),
+    { code: "RESTORE_RECONCILIATION_REQUIRED" },
+  );
+  assert.deepEqual([...entries], captured);
+});
+
 test("absence keeps an unresolved identity until a durable fence and inventory reconnects a lost local record", async () => {
   const { client, storage, locks, entries, created } = fixture(true);
   const first = await GatewayWriter.open(client, status, storage, locks, "new");

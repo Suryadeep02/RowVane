@@ -1,5 +1,5 @@
 use super::{
-    GatewayDirectory,
+    GatewayDirectory, WorkspaceRestore,
     ledger::{
         Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger, Receipt,
         Submission,
@@ -79,12 +79,23 @@ impl GatewayRoute {
 pub(crate) struct GatewayStatus {
     pub(crate) producer_id: Id,
     health: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_position: Option<RestorePosition>,
+}
+
+#[derive(Clone, Serialize)]
+struct RestorePosition {
+    registration_commit: DecimalU64,
+    engine_high_water: DecimalU64,
+    ledger_high_water: DecimalU64,
+    ledger_receipt_commit: Option<DecimalU64>,
 }
 
 pub(crate) struct Gateway {
     ledger: Ledger,
     producer: Id,
     faulted: bool,
+    restore_position: Option<RestorePosition>,
 }
 
 impl Gateway {
@@ -92,12 +103,13 @@ impl Gateway {
     fn open(path: &std::path::Path, store: &mut EngineStore) -> Result<Self> {
         let directory = GatewayDirectory::open(path)
             .map_err(|_| Error::new("GATEWAY_STORAGE", "cannot open gateway directory"))?;
-        Self::open_bound(&directory, store)
+        Self::open_bound(&directory, store, None)
     }
 
     pub(crate) fn open_bound(
         directory: &GatewayDirectory,
         store: &mut EngineStore,
+        restored: Option<&WorkspaceRestore>,
     ) -> Result<Self> {
         let known = {
             let mut managed = store
@@ -109,6 +121,44 @@ impl Gateway {
             }
             first
         };
+        if let Some(restored) = restored {
+            let captured = &restored.backup.gateway;
+            if !store
+                .restore_status()
+                .is_some_and(|guard| restored.backup.engine.matches_restore(guard))
+                || known.as_ref() != Some(&captured.producer_id)
+            {
+                return Err(engine_mismatch());
+            }
+            let ledger = Ledger::open_guarded(
+                directory,
+                store.instance_id(),
+                &captured.producer_id,
+                &captured.files,
+            )?;
+            let position = ledger.producer_position()?;
+            let engine = store.producer_status(&captured.producer_id)?;
+            verify_engine_position(&ledger, &position, &engine)?;
+            if position.registration_commit != Some(captured.registration_commit.get())
+                || position.high_water != captured.ledger_high_water.get()
+                || engine.high_water_sequence != captured.engine_high_water.get()
+                || position.last_receipt != captured.ledger_receipt
+                || engine.latest_receipt != captured.engine_receipt
+            {
+                return Err(engine_mismatch());
+            }
+            return Ok(Self {
+                ledger,
+                producer: captured.producer_id.clone(),
+                faulted: false,
+                restore_position: Some(RestorePosition {
+                    registration_commit: captured.registration_commit,
+                    engine_high_water: captured.engine_high_water,
+                    ledger_high_water: captured.ledger_high_water,
+                    ledger_receipt_commit: captured.ledger_receipt.as_ref().map(|r| r.commit),
+                }),
+            });
+        }
         let mut ledger = Ledger::open_for(directory, store.instance_id(), known.as_ref(), None)?;
         let position = ledger.producer_position()?;
         let producer = position.producer.clone();
@@ -151,6 +201,7 @@ impl Gateway {
             ledger,
             producer,
             faulted: false,
+            restore_position: None,
         })
     }
 
@@ -171,6 +222,7 @@ impl Gateway {
         GatewayStatus {
             producer_id: self.producer.clone(),
             health,
+            restore_position: self.restore_position.clone(),
         }
     }
 

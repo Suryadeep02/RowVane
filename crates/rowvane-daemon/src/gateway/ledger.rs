@@ -1,4 +1,8 @@
-use super::GatewayDirectory;
+use super::{
+    GatewayDirectory,
+    cold::{GatewayFile, RESTORED_DATABASE, existing_file, verify_guarded_files},
+    workspace_restore::GATEWAY_GUARD,
+};
 use crate::session;
 use rowvane_core::{
     Error, Result,
@@ -104,8 +108,18 @@ pub(super) enum Receipt {
 
 pub(super) struct Ledger {
     connection: Connection,
-    _lock: File,
+    _lock: LedgerLock,
     format: u32,
+}
+
+struct LedgerLock(File);
+
+impl Drop for LedgerLock {
+    fn drop(&mut self) {
+        // Release after the connection closes, even if a forking child still
+        // holds an inherited descriptor while it is entering exec.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Ledger {
@@ -123,6 +137,31 @@ impl Ledger {
         producer: Option<&Id>,
         inspection_budget: Option<u64>,
     ) -> Result<Self> {
+        Self::open_mode(directory, instance, producer, inspection_budget, None)
+    }
+
+    pub(super) fn open_guarded(
+        directory: &GatewayDirectory,
+        instance: &Id,
+        producer: &Id,
+        files: &[GatewayFile],
+    ) -> Result<Self> {
+        Self::open_mode(
+            directory,
+            instance,
+            Some(producer),
+            Some(rowvane_core::storage::BackupLimits::default().max_staged_bytes),
+            Some(files),
+        )
+    }
+
+    fn open_mode(
+        directory: &GatewayDirectory,
+        instance: &Id,
+        producer: Option<&Id>,
+        inspection_budget: Option<u64>,
+        protected: Option<&[GatewayFile]>,
+    ) -> Result<Self> {
         if rusqlite::version_number() < MIN_SQLITE_VERSION {
             return Err(Error::new(
                 "GATEWAY_FORMAT",
@@ -138,9 +177,14 @@ impl Ledger {
             ));
         }
         session::require_no_extended_acl(folder).map_err(storage)?;
-        let path = directory.path.join(LEDGER_FILE);
+        let file = if protected.is_some() {
+            RESTORED_DATABASE.to_str().expect("fixed gateway file name")
+        } else {
+            LEDGER_FILE
+        };
+        let path = directory.path.join(file);
         let sidecars = ["-wal", "-shm", "-journal"]
-            .map(|suffix| directory.path.join(format!("{LEDGER_FILE}{suffix}")));
+            .map(|suffix| directory.path.join(format!("{file}{suffix}")));
         if path
             .symlink_metadata()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
@@ -160,7 +204,18 @@ impl Ledger {
             }
             fs::TryLockError::Error(error) => storage(error),
         })?;
+        let lock = LedgerLock(lock);
         directory.verify().map_err(storage)?;
+        match existing_file(directory, GATEWAY_GUARD, libc::O_RDONLY) {
+            Ok(guard) if protected.is_some() && guard.metadata().map_err(storage)?.len() == 0 => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound && protected.is_none() => {}
+            _ => {
+                return Err(Error::new(
+                    "GATEWAY_RESTORE_GUARD",
+                    "restored delivery ledger requires its paired engine and restore guard",
+                ));
+            }
+        }
         private_file(&path, producer.is_none()).map_err(storage)?;
         for sidecar in sidecars {
             match private_file(&sidecar, false) {
@@ -171,9 +226,16 @@ impl Ledger {
         }
 
         directory.verify().map_err(storage)?;
+        if let Some(files) = protected {
+            verify_guarded_files(directory, files)?;
+        }
         let mut connection = Connection::open_with_flags(
             path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            if protected.is_some() {
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            } else {
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            },
         )
         .map_err(sql)?;
         if let Some(bytes) = inspection_budget {
@@ -249,26 +311,32 @@ impl Ledger {
             return Err(format_error());
         };
 
-        let mode = connection
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
-            .map_err(sql)?;
+        let mode = if protected.is_some() {
+            connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+        } else {
+            connection
+                .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
+        }
+        .map_err(sql)?;
         if mode != "wal" {
             return Err(Error::new(
                 "GATEWAY_STORAGE",
                 "delivery ledger requires SQLite WAL mode",
             ));
         }
-        connection
-            .pragma_update(None, "synchronous", "FULL")
-            .map_err(sql)?;
-        #[cfg(target_os = "macos")]
-        {
+        if protected.is_none() {
             connection
-                .pragma_update(None, "fullfsync", "ON")
+                .pragma_update(None, "synchronous", "FULL")
                 .map_err(sql)?;
-            connection
-                .pragma_update(None, "checkpoint_fullfsync", "ON")
-                .map_err(sql)?;
+            #[cfg(target_os = "macos")]
+            {
+                connection
+                    .pragma_update(None, "fullfsync", "ON")
+                    .map_err(sql)?;
+                connection
+                    .pragma_update(None, "checkpoint_fullfsync", "ON")
+                    .map_err(sql)?;
+            }
         }
         if fresh {
             let producer = Id::new(&session::random_id().map_err(storage)?)?;

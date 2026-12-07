@@ -27,6 +27,31 @@ function description(delivery: GatewayDelivery | undefined, pending: string | un
   }
 }
 
+export function GuardedGatewayWorkspace({ client, status }: { client: LocalClient; status: Status }) {
+  const [slots, setSlots] = useState<GatewayClientSlot[]>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const pending = new AbortController();
+    void client.gatewaySlots(status, pending.signal).then((observed) => {
+      if (!pending.signal.aborted) setSlots(observed);
+    }).catch((problem: unknown) => {
+      if (!pending.signal.aborted) setError(writerMessage(problem));
+    });
+    return () => pending.abort();
+  }, [client, status]);
+
+  return <section className="panel">
+    <h2>Gateway clients</h2>
+    <p>Delivery is paused for reconciliation.</p>
+    {error && <p role="alert" className="error">{error}</p>}
+    {slots?.length === 0 && <p>No client slots have been registered.</p>}
+    {!!slots?.length && <ul>{slots.map((slot) => <li key={slot.slot}>
+      <p>{slot.label} · Slot {slot.slot} · Generation {slot.generation} · {slot.active ? "Active" : "Retired"}</p>
+      {slot.latest && <p>{description(slot.latest, undefined)}</p>}
+    </li>)}</ul>}
+  </section>;
+}
+
 export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted }:
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
@@ -225,6 +250,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
           const writable = !busy && status.delivery_gateway?.health === "ready" && !viewPending;
           return <li key={slot.slot}>
             <p>{slot.label} · Slot {slot.slot} · Generation {slot.generation} · {slot.active ? "Active" : "Retired"}</p>
+            {slot.latest && <p>Submission {slot.latest.sequence} · {slot.latest.state.replaceAll("_", " ")}</p>}
             <div className="editor-actions">
               {slot.active && !attached && <button type="button" disabled={!!busy || !canAttach} onClick={() =>
                 void run("Inspecting client generation", () => open({ slot: slot.slot, generation: slot.generation }), true)}>

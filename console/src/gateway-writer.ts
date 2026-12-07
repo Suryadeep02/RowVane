@@ -120,6 +120,9 @@ export class GatewayWriter {
     choice?: GatewayChoice, signal = new AbortController().signal): Promise<GatewayWriter | null> {
     const gateway = session.delivery_gateway;
     if (!gateway) throw new ApiFailure("GATEWAY_NOT_CONFIGURED");
+    if (session.lifecycle === "reconciliation_required") {
+      throw new ApiFailure("RESTORE_RECONCILIATION_REQUIRED");
+    }
     if (!readMetadata(storage, session.instance_id) && !choice) return null;
     if (!locks) throw new ApiFailure("WRITER_LOCK_UNAVAILABLE");
     const release = await claimExclusiveWriter(locks, storageKey(session.instance_id));
@@ -257,6 +260,10 @@ export class GatewayWriter {
 
   reconnect(client: GatewayApi, session: Status) {
     return this.#run((signal) => {
+      if (session.lifecycle === "reconciliation_required") {
+        this.#verified = false;
+        throw new ApiFailure("RESTORE_RECONCILIATION_REQUIRED");
+      }
       if (session.instance_id !== this.#metadata.instance_id || session.delivery_gateway?.producer_id !== this.#metadata.producer_id) {
         this.#verified = false;
         throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
@@ -324,6 +331,7 @@ export class GatewayWriter {
     const client = this.#metadata.client;
     if (!client) throw new ApiFailure("WRITER_NOT_READY");
     const status = await this.#client.status(signal);
+    if (status.lifecycle === "reconciliation_required") throw new ApiFailure("RESTORE_RECONCILIATION_REQUIRED");
     if (status.instance_id !== this.#session.instance_id || status.run_id !== this.#session.run_id ||
         status.delivery_gateway?.producer_id !== this.#metadata.producer_id ||
         BigInt(status.published_commit) < BigInt(this.#metadata.published_commit)) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");

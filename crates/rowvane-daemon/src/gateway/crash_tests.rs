@@ -403,16 +403,19 @@ fn paired_backup_completion_requires_both_verified_components() {
     .enumerate()
     {
         let package = root.0.join(format!("interrupted-{index}"));
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| backup_workspace_observed(
+        let interrupted = catch_unwind(AssertUnwindSafe(|| {
+            backup_workspace_observed(
                 &data,
                 &gateway,
                 &package,
                 &Limits::default(),
                 &limits,
-                |point| assert_ne!(point, phase, "owned workspace backup interruption")
-            )))
-            .is_err()
+                |point| assert_ne!(point, phase, "owned workspace backup interruption"),
+            )
+        }));
+        assert!(
+            interrupted.is_err(),
+            "backup returned before the {phase:?} interruption: {interrupted:?}"
         );
         let result = verify_workspace_backup(&package, &Limits::default(), &limits);
         if phase == WorkspaceBackupPoint::Published {
@@ -680,4 +683,337 @@ fn missing_or_different_ledger_does_not_allocate_another_managed_producer() {
     );
     assert_eq!(store.published_commit(), CUT);
     assert!(!original.join("delivery.sqlite3").exists());
+}
+
+#[test]
+fn paired_restore_preserves_pending_gateway_work_under_the_engine_write_guard() {
+    use super::super::{backup_workspace, restore_workspace, workspace_restore_marker};
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    let root = Root::new();
+    let executable = std::env::current_exe().unwrap();
+    let mut process = Supervisor::launch_controlled(
+        &executable,
+        &root.0,
+        "gateway::runtime::crash_tests::owned_gateway_child",
+        "accepted",
+        CUT,
+        &root.0.join("child.stderr"),
+    );
+    assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+    let data = root.0.join("data");
+    let gateway = root.0.join("gateway");
+    let package = root.0.join("package");
+    let restored = root.0.join("restored-workspace");
+    let limits = BackupLimits::default();
+    let backup = backup_workspace(&data, &gateway, &package, &Limits::default(), &limits).unwrap();
+    let report = restore_workspace(&package, &restored, &StoreOptions::default(), &limits).unwrap();
+    assert!(report.reconciliation_required);
+    assert_eq!(report.backup, backup);
+    assert!(restored.join("WORKSPACE_RESTORE").is_file());
+    assert!(!restored.join("WORKSPACE_RESTORE_PENDING").exists());
+    let matching = GatewayDirectory::open(&restored.join("gateway")).unwrap();
+    let original = GatewayDirectory::open(&gateway).unwrap();
+    let marker = workspace_restore_marker(&restored.join("engine"), Some(&matching))
+        .unwrap()
+        .unwrap();
+    assert!(workspace_restore_marker(&restored.join("engine"), None).is_err());
+    assert!(workspace_restore_marker(&restored.join("engine"), Some(&original)).is_err());
+    assert!(workspace_restore_marker(&data, Some(&matching)).is_err());
+    let marker_path = restored.join("WORKSPACE_RESTORE");
+    let exact_marker = fs::read(&marker_path).unwrap();
+    let mut noncanonical_marker = exact_marker.clone();
+    noncanonical_marker.push(b'\n');
+    fs::write(&marker_path, noncanonical_marker).unwrap();
+    assert!(workspace_restore_marker(&restored.join("engine"), Some(&matching)).is_err());
+    fs::write(&marker_path, exact_marker).unwrap();
+    let mut store = EngineStore::open(restored.join("engine"), StoreOptions::default()).unwrap();
+    assert_eq!(store.lifecycle(), StoreLifecycle::ReconciliationRequired);
+    assert_eq!(store.published_commit(), CUT);
+    let mut gateway = Gateway::open_bound(&matching, &mut store, Some(&marker)).unwrap();
+    assert_eq!(
+        serde_json::to_value(gateway.status(store.lifecycle())).unwrap()["restore_position"],
+        json!({"registration_commit":"3","engine_high_water":"0","ledger_high_water":"0","ledger_receipt_commit":null})
+    );
+    let key = request(1, 42).0;
+    assert_eq!(
+        gateway.ledger.lookup(&key).unwrap().unwrap().state,
+        DeliveryState::Accepted
+    );
+    assert!(!gateway.drive_one(&mut store));
+    assert_eq!(store.published_commit(), CUT);
+    assert!(restore_workspace(&package, &restored, &StoreOptions::default(), &limits).is_err());
+    drop(gateway);
+    drop(store);
+    for file in &backup.gateway.files {
+        assert_eq!(
+            fs::read(
+                restored
+                    .join("gateway")
+                    .join(file.name.replacen("delivery", "restored", 1))
+            )
+            .unwrap(),
+            fs::read(package.join("gateway").join(&file.name)).unwrap(),
+            "guarded inspection must preserve the original {}",
+            file.name,
+        );
+    }
+    // SQLite can leave its rebuildable WAL-index cache empty if startup stops early.
+    let shm = restored.join("gateway/restored.sqlite3-shm");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&shm)
+            .unwrap();
+    }
+    let mut store = EngineStore::open(restored.join("engine"), StoreOptions::default()).unwrap();
+    let gateway = Gateway::open_bound(&matching, &mut store, Some(&marker)).unwrap();
+    assert_eq!(
+        gateway.ledger.lookup(&key).unwrap().unwrap().state,
+        DeliveryState::Accepted
+    );
+    drop(gateway);
+    drop(store);
+
+    let restored_wal = restored.join("gateway/restored.sqlite3-wal");
+    let retained_wal = restored.join("gateway/original-wal");
+    fs::rename(&restored_wal, &retained_wal).unwrap();
+    let mut store = EngineStore::open(restored.join("engine"), StoreOptions::default()).unwrap();
+    assert!(Gateway::open_bound(&matching, &mut store, Some(&marker)).is_err());
+    assert!(!restored_wal.exists());
+    drop(store);
+    fs::rename(retained_wal, restored_wal).unwrap();
+    fs::rename(
+        restored.join("WORKSPACE_RESTORE"),
+        restored.join("WORKSPACE_RESTORE_PENDING"),
+    )
+    .unwrap();
+    assert!(workspace_restore_marker(&restored.join("engine"), Some(&matching)).is_err());
+
+    let detached = root.0.join("detached-gateway");
+    fs::rename(restored.join("gateway"), &detached).unwrap();
+    let mut original = EngineStore::open(data, StoreOptions::default()).unwrap();
+    assert_eq!(
+        Gateway::open(&detached, &mut original).err().unwrap().code,
+        "GATEWAY_LEDGER_MISSING"
+    );
+    assert_eq!(original.published_commit(), CUT);
+}
+
+#[test]
+fn a_detached_guarded_engine_refuses_the_original_gateway() {
+    use super::super::{backup_workspace, restore_workspace, workspace_restore_marker};
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    let root = Root::new();
+    let package = root.0.join("package");
+    let restored = root.0.join("restored-workspace");
+    let gateway = root.0.join("gateway");
+    let limits = BackupLimits::default();
+    backup_workspace(
+        &root.0.join("data"),
+        &gateway,
+        &package,
+        &Limits::default(),
+        &limits,
+    )
+    .unwrap();
+    restore_workspace(&package, &restored, &StoreOptions::default(), &limits).unwrap();
+    let detached = root.0.join("detached-engine");
+    fs::rename(restored.join("engine"), &detached).unwrap();
+    let engine = EngineStore::open(&detached, StoreOptions::default()).unwrap();
+    assert_eq!(engine.lifecycle(), StoreLifecycle::ReconciliationRequired);
+    let gateway = GatewayDirectory::open(&gateway).unwrap();
+    assert!(workspace_restore_marker(&detached, Some(&gateway)).is_err());
+    assert!(workspace_restore_marker(&detached, None).is_err());
+}
+
+#[test]
+fn paired_restore_keeps_both_receipt_positions_after_restart() {
+    use super::super::{backup_workspace, restore_workspace, workspace_restore_marker};
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    let executable = std::env::current_exe().unwrap();
+    for (phase, ledger_water, delivery_state) in [
+        ("engine_published", "0", "assigned"),
+        ("receipt_stored", "1", "engine_committed"),
+    ] {
+        let root = Root::new();
+        let mut process = Supervisor::launch_controlled(
+            &executable,
+            &root.0,
+            "gateway::runtime::crash_tests::owned_gateway_child",
+            phase,
+            CUT + 1,
+            &root.0.join("child.stderr"),
+        );
+        assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+        let limits = BackupLimits::default();
+        let package = root.0.join("package");
+        let restored = root.0.join("restored");
+        backup_workspace(
+            &root.0.join("data"),
+            &root.0.join("gateway"),
+            &package,
+            &Limits::default(),
+            &limits,
+        )
+        .unwrap();
+        restore_workspace(&package, &restored, &StoreOptions::default(), &limits).unwrap();
+        let gateway_dir = GatewayDirectory::open(&restored.join("gateway")).unwrap();
+        let data = restored.join("engine");
+        let marker = workspace_restore_marker(&data, Some(&gateway_dir))
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            let mut store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+            let mut gateway = Gateway::open_bound(&gateway_dir, &mut store, Some(&marker)).unwrap();
+            let position = serde_json::to_value(gateway.status(store.lifecycle())).unwrap();
+            assert_eq!(position["restore_position"]["engine_high_water"], "1");
+            assert_eq!(
+                position["restore_position"]["ledger_high_water"],
+                ledger_water
+            );
+            assert_eq!(
+                position["restore_position"]["ledger_receipt_commit"],
+                if ledger_water == "1" {
+                    json!("4")
+                } else {
+                    Value::Null
+                },
+            );
+            let slots = gateway
+                .execute(GatewayRoute::SlotInventory, &[], store.lifecycle())
+                .unwrap();
+            assert_eq!(slots["slots"][0]["latest"]["state"], delivery_state);
+            assert_eq!(slots["slots"][0]["latest"]["engine_sequence"], "1");
+            if ledger_water == "1" {
+                assert_eq!(slots["slots"][0]["latest"]["receipt"]["commit"], "4");
+            }
+            assert!(!gateway.drive_one(&mut store));
+            assert_eq!(store.published_commit(), CUT + 1);
+        }
+    }
+}
+
+fn paired_restore_phases() -> [(
+    super::super::workspace_restore::WorkspaceRestorePoint,
+    &'static str,
+); 4] {
+    use super::super::workspace_restore::WorkspaceRestorePoint as Phase;
+    [
+        (Phase::GuardSynchronized, "restore_guard"),
+        (Phase::EngineRestored, "restore_engine"),
+        (Phase::GatewaySynchronized, "restore_gateway"),
+        (Phase::Published, "restore_published"),
+    ]
+}
+
+#[test]
+fn owned_paired_restore_child() {
+    use super::super::workspace_restore::restore_workspace_observed;
+    use rowvane_core::storage::BackupLimits;
+    let Some(root) = std::env::var_os("ROWVANE_CRASH_CHILD_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root).canonicalize().unwrap();
+    assert!(root.starts_with(owned_parent().canonicalize().unwrap()));
+    assert_eq!(
+        fs::read_to_string(root.join("OWNED_TEST_DIRECTORY")).unwrap(),
+        MARKER
+    );
+    let phase = std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap();
+    let (boundary, phase) = paired_restore_phases()
+        .into_iter()
+        .find(|&(_, name)| name == phase)
+        .unwrap();
+    restore_workspace_observed(
+        &root.join("package"),
+        &root.join(phase),
+        &StoreOptions::default(),
+        &BackupLimits::default(),
+        |point| {
+            if point == boundary {
+                pause(phase, CUT);
+            }
+        },
+    )
+    .unwrap();
+    panic!("owned restore fixture did not reach {phase}");
+}
+
+#[test]
+fn paired_restore_process_kills_leave_the_destination_guarded() {
+    use super::super::{backup_workspace, restore_workspace, workspace_restore_marker};
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    let root = Root::new();
+    let executable = std::env::current_exe().unwrap();
+    let package = root.0.join("package");
+    backup_workspace(
+        &root.0.join("data"),
+        &root.0.join("gateway"),
+        &package,
+        &Limits::default(),
+        &BackupLimits::default(),
+    )
+    .unwrap();
+    let phases = paired_restore_phases();
+    for (_, phase) in phases {
+        let mut process = Supervisor::launch_controlled(
+            &executable,
+            &root.0,
+            "gateway::runtime::crash_tests::owned_paired_restore_child",
+            phase,
+            CUT,
+            &root.0.join(format!("{phase}.stderr")),
+        );
+        assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+        let destination = root.0.join(phase);
+        let engine_path = destination.join("engine");
+        let gateway_path = destination.join("gateway");
+        let gateway = GatewayDirectory::open(&gateway_path).ok();
+        if phase == "restore_guard" {
+            assert!(!engine_path.exists());
+        } else {
+            let mut engine = EngineStore::open(&engine_path, StoreOptions::default()).unwrap();
+            assert_eq!(engine.lifecycle(), StoreLifecycle::ReconciliationRequired);
+            assert_eq!(engine.published_commit(), CUT);
+            let marker = workspace_restore_marker(&engine_path, gateway.as_ref());
+            if phase == "restore_published" {
+                let marker = marker.unwrap().unwrap();
+                let gateway = gateway.unwrap();
+                for _ in 0..2 {
+                    assert!(Gateway::open_bound(&gateway, &mut engine, Some(&marker)).is_ok());
+                }
+            } else {
+                assert!(marker.is_err());
+            }
+        }
+        assert_eq!(
+            destination.join("WORKSPACE_RESTORE_PENDING").exists(),
+            phase != "restore_published",
+        );
+        assert!(
+            restore_workspace(
+                &package,
+                &destination,
+                &StoreOptions::default(),
+                &BackupLimits::default(),
+            )
+            .is_err()
+        );
+    }
+    fs::remove_file(package.join("gateway/delivery.sqlite3")).unwrap();
+    let invalid = root.0.join("invalid-source");
+    assert!(
+        restore_workspace(
+            &package,
+            &invalid,
+            &StoreOptions::default(),
+            &BackupLimits::default(),
+        )
+        .is_err()
+    );
+    assert!(!invalid.exists());
 }

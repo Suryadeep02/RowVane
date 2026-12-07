@@ -12,11 +12,21 @@ export type Status = Cut & {
   lifecycle: "ready" | "faulted" | "reconciliation_required";
   capabilities: string[];
   replayed_frames?: string;
+  restore_base_commit?: string;
   limits?: { producer_slots: number; max_batch_ops: string };
   usage?: { registered_producers: number };
   event_cursor?: { run_id: string; sequence: string };
   view_build?: { operation_id: string; view_id: string; phase: "queued" | "building" | "committing" } | null;
-  delivery_gateway?: { producer_id: string; health: "ready" | "faulted" | "reconciliation_required" };
+  delivery_gateway?: {
+    producer_id: string;
+    health: "ready" | "faulted" | "reconciliation_required";
+    restore_position?: {
+      registration_commit: string;
+      engine_high_water: string;
+      ledger_high_water: string;
+      ledger_receipt_commit: string | null;
+    };
+  };
 };
 
 export type DataType = "bool" | "int64" | "int128" | "text";
@@ -375,6 +385,10 @@ export class LocalClient {
     if (!value.capabilities.includes("typed_json") || !value.capabilities.includes("bounded_snapshot")) {
       throw new ApiFailure("INCOMPATIBLE_API");
     }
+    if (value.restore_base_commit !== undefined &&
+        (value.lifecycle !== "reconciliation_required" || value.restore_base_commit !== value.published_commit)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
     if (value.limits !== undefined) {
       const limits = object(value.limits);
       if (!Number.isSafeInteger(limits.producer_slots) || !integer(limits.max_batch_ops, 0n, MAX_U64)) {
@@ -401,6 +415,21 @@ export class LocalClient {
       const gateway = object(value.delivery_gateway);
       if (!id(gateway.producer_id) || (gateway.health !== "ready" && gateway.health !== "faulted" &&
           gateway.health !== "reconciliation_required")) throw new ApiFailure("PROTOCOL_ERROR");
+      if (gateway.restore_position !== undefined) {
+        const position = object(gateway.restore_position);
+        if (!integer(value.restore_base_commit, 0n, MAX_U64) || gateway.health !== "reconciliation_required") {
+          throw new ApiFailure("PROTOCOL_ERROR");
+        }
+        const commit = BigInt(value.restore_base_commit);
+        if (!integer(position.registration_commit, 1n, commit) ||
+            !integer(position.ledger_high_water, 0n, MAX_U64) ||
+            !integer(position.engine_high_water, BigInt(position.ledger_high_water), MAX_U64) ||
+            BigInt(position.engine_high_water) > BigInt(position.ledger_high_water) + 1n ||
+            (position.ledger_high_water === "0" && position.ledger_receipt_commit !== null) ||
+            (position.ledger_high_water !== "0" && !integer(position.ledger_receipt_commit, BigInt(position.registration_commit) + 1n, commit))) {
+          throw new ApiFailure("PROTOCOL_ERROR");
+        }
+      }
     }
     return value as unknown as Status;
   }

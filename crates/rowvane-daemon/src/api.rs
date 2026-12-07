@@ -1,5 +1,5 @@
 use crate::events::{Cursor, Events};
-use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus};
+use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
 use crate::snapshot_export::MAX_EXPORT_BYTES;
 use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
 use hyper::{Method, StatusCode, body::Bytes};
@@ -536,6 +536,7 @@ pub(crate) fn start(
     open: impl FnOnce() -> rowvane_core::Result<EngineStore> + Send + 'static,
     run_id: String,
     gateway_dir: Option<GatewayDirectory>,
+    restored: Option<WorkspaceRestore>,
 ) -> io::Result<EngineTask> {
     let (startup, watcher) = watch::channel(Startup::Recovering);
     let (tx, mut rx) = mpsc::channel::<Envelope>(32);
@@ -553,7 +554,7 @@ pub(crate) fn start(
             };
             let mut gateway = match gateway_dir
                 .as_ref()
-                .map(|directory| Gateway::open_bound(directory, &mut store))
+                .map(|directory| Gateway::open_bound(directory, &mut store, restored.as_ref()))
                 .transpose()
             {
                 Ok(gateway) => gateway,
@@ -923,6 +924,7 @@ struct PublishedRead {
     producer_count: usize,
     checkpoint_cut: DecimalU64,
     wal_generation: DecimalU64,
+    restore_base_commit: Option<DecimalU64>,
     gateway: Option<GatewayStatus>,
 }
 
@@ -938,6 +940,9 @@ impl PublishedRead {
             producer_count: store.producer_count(),
             checkpoint_cut: checkpoint.checkpoint.commit,
             wal_generation: checkpoint.wal.generation,
+            restore_base_commit: store
+                .restore_status()
+                .map(|status| DecimalU64::new(status.commit)),
             gateway: gateway.map(|gateway| gateway.status(store.lifecycle())),
         }
     }
@@ -1006,6 +1011,9 @@ impl PublishedRead {
                 });
                 if let Some(gateway) = &self.gateway {
                     document["delivery_gateway"] = json!(gateway);
+                }
+                if let Some(commit) = self.restore_base_commit {
+                    document["restore_base_commit"] = json!(commit);
                 }
                 self.reply(run, id, document)
             }
@@ -1514,7 +1522,7 @@ mod tests {
                 published.send(()).unwrap();
             }
         });
-        let mut task = start(move || Ok(store), "run".into(), None).unwrap();
+        let mut task = start(move || Ok(store), "run".into(), None, None).unwrap();
         let events = loop {
             if let Startup::Open(events) = &*task.startup.borrow() {
                 break events.clone();
@@ -1604,6 +1612,7 @@ mod tests {
         } = start(
             move || Ok(store),
             "0187e247-5ce6-4301-b08e-bfe6009d1804".into(),
+            None,
             None,
         )
         .unwrap();

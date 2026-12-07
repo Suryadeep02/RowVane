@@ -28,6 +28,8 @@ Use **Manage client slots** in Workspace to retire a client after acknowledging 
 
 Stop RowVane before backing up the engine and gateway together. Run `rowvane-daemon backup-workspace --data-dir DATA --gateway-dir GATEWAY --package NEW_PATH`, then check it with `rowvane-daemon verify-workspace-backup --package NEW_PATH`.
 
+To restore, run `rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_WORKSPACE`. Start it with `--data-dir NEW_WORKSPACE/engine --gateway-dir NEW_WORKSPACE/gateway` and a separate runtime directory. The restored workspace opens for inspection with writes and delivery paused.
+
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
 ## Tests

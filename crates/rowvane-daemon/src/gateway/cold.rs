@@ -24,6 +24,9 @@ use std::{
 
 const DATABASE: &CStr = c"delivery.sqlite3";
 const WAL: &CStr = c"delivery.sqlite3-wal";
+pub(super) const RESTORED_DATABASE: &CStr = c"restored.sqlite3";
+const RESTORED_WAL: &CStr = c"restored.sqlite3-wal";
+const RESTORED_SHM: &CStr = c"restored.sqlite3-shm";
 const LOCK: &CStr = c"gateway.lock";
 const BUFFER_BYTES: usize = 64 * 1024;
 
@@ -153,31 +156,6 @@ pub(super) fn inspect_capture(
             "captured gateway is missing a member",
         ));
     }
-    let mut expected_bytes = 0u64;
-    for (index, file) in files.iter().enumerate() {
-        let name = [DATABASE, WAL].get(index).copied().ok_or_else(path_error)?;
-        if file.name.as_bytes() != name.to_bytes()
-            || existing_file(captured, name, libc::O_RDONLY)
-                .map_err(io_error)?
-                .metadata()
-                .map_err(io_error)?
-                .len()
-                != file.bytes.get()
-        {
-            return Err(Error::new(
-                "CORRUPT_GATEWAY_BACKUP",
-                "captured gateway member length does not match its manifest",
-            ));
-        }
-        expected_bytes = expected_bytes
-            .checked_add(file.bytes.get())
-            .ok_or_else(resource)?;
-    }
-    if expected_bytes > limits.max_total_bytes {
-        return Err(resource());
-    }
-    let mut copy_limits = limits.clone();
-    copy_limits.max_total_bytes = expected_bytes;
     let mut protected = protected.to_vec();
     protected.extend([
         engine.source_path(),
@@ -185,12 +163,7 @@ pub(super) fn inspect_capture(
     ]);
     let scratch = Scratch::new(&protected)?;
     let recovered = &scratch.0;
-    if copy_files(captured, recovered, &copy_limits)? != files {
-        return Err(Error::new(
-            "CORRUPT_GATEWAY_BACKUP",
-            "captured gateway failed exact file readback",
-        ));
-    }
+    copy_expected(captured, recovered, &files, limits)?;
     let mut registered = engine
         .producer_inventory()
         .filter(|entry| entry.gateway_managed);
@@ -252,10 +225,140 @@ pub(super) fn overlaps(left: &Path, right: &Path) -> Result<bool> {
         || contains_directory(right, left).map_err(io_error)?)
 }
 
+pub(super) fn copy_expected(
+    source: &GatewayDirectory,
+    target: &GatewayDirectory,
+    expected: &[GatewayFile],
+    limits: &BackupLimits,
+) -> Result<Vec<GatewayFile>> {
+    copy_expected_named(source, target, expected, limits, [DATABASE, WAL])
+}
+
+pub(super) fn copy_restored_files(
+    source: &GatewayDirectory,
+    target: &GatewayDirectory,
+    expected: &[GatewayFile],
+    limits: &BackupLimits,
+) -> Result<()> {
+    copy_expected_named(
+        source,
+        target,
+        expected,
+        limits,
+        [RESTORED_DATABASE, RESTORED_WAL],
+    )?;
+    Ok(())
+}
+
+fn copy_expected_named(
+    source: &GatewayDirectory,
+    target: &GatewayDirectory,
+    expected: &[GatewayFile],
+    limits: &BackupLimits,
+    target_names: [&CStr; 2],
+) -> Result<Vec<GatewayFile>> {
+    let mut bytes = 0u64;
+    if expected.is_empty() || expected.len() > limits.max_entries {
+        return Err(path_error());
+    }
+    for (index, file) in expected.iter().enumerate() {
+        expected_member(source, index, file, [DATABASE, WAL])?;
+        bytes = bytes.checked_add(file.bytes.get()).ok_or_else(resource)?;
+    }
+    if bytes > limits.max_total_bytes {
+        return Err(resource());
+    }
+    let mut limits = limits.clone();
+    limits.max_total_bytes = bytes;
+    let copied = copy_files_named(source, target, &limits, target_names)?;
+    if copied != expected {
+        return Err(corrupt_member());
+    }
+    Ok(copied)
+}
+
+pub(super) fn verify_guarded_files(
+    directory: &GatewayDirectory,
+    expected: &[GatewayFile],
+) -> Result<()> {
+    if !(1..=2).contains(&expected.len()) {
+        return Err(corrupt_member());
+    }
+    let limit = BackupLimits::default().max_total_bytes;
+    let mut remaining = limit;
+    for (index, file) in expected.iter().enumerate() {
+        let input = expected_member(directory, index, file, [RESTORED_DATABASE, RESTORED_WAL])?;
+        remaining = remaining
+            .checked_sub(file.bytes.get())
+            .ok_or_else(resource)?;
+        if transfer(input, &mut io::sink(), file.bytes.get())? != file.sha256 {
+            return Err(corrupt_member());
+        }
+    }
+    if expected.len() == 1 {
+        match existing_file(directory, RESTORED_WAL, libc::O_RDONLY) {
+            Ok(file) if file.metadata().map_err(io_error)?.len() == 0 => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(corrupt_member()),
+        }
+    }
+    match existing_file(directory, c"restored.sqlite3-journal", libc::O_RDONLY) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(corrupt_member()),
+    }
+    // The manifest verifies the authoritative WAL bytes. SQLite can rebuild
+    // its local index, including after a crash while first creating the index.
+    match existing_file(directory, RESTORED_SHM, libc::O_RDONLY) {
+        Ok(_index) => {
+            // SAFETY: the fixed name is inside the pinned, locked gateway directory.
+            if unsafe { libc::unlinkat(directory.folder.as_raw_fd(), RESTORED_SHM.as_ptr(), 0) }
+                != 0
+            {
+                return Err(io_error(io::Error::last_os_error()));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(error)),
+    }
+    directory.verify().map_err(io_error)
+}
+
+fn expected_member(
+    directory: &GatewayDirectory,
+    index: usize,
+    file: &GatewayFile,
+    names: [&CStr; 2],
+) -> Result<File> {
+    let name = [DATABASE, WAL].get(index).ok_or_else(path_error)?;
+    let input = existing_file(directory, names[index], libc::O_RDONLY).map_err(io_error)?;
+    if file.name.as_bytes() != name.to_bytes()
+        || input.metadata().map_err(io_error)?.len() != file.bytes.get()
+    {
+        return Err(corrupt_member());
+    }
+    Ok(input)
+}
+
+fn corrupt_member() -> Error {
+    Error::new(
+        "CORRUPT_GATEWAY_BACKUP",
+        "captured gateway member does not match its manifest",
+    )
+}
+
 pub(super) fn copy_files(
     source: &GatewayDirectory,
     target: &GatewayDirectory,
     limits: &BackupLimits,
+) -> Result<Vec<GatewayFile>> {
+    copy_files_named(source, target, limits, [DATABASE, WAL])
+}
+
+fn copy_files_named(
+    source: &GatewayDirectory,
+    target: &GatewayDirectory,
+    limits: &BackupLimits,
+    target_names: [&CStr; 2],
 ) -> Result<Vec<GatewayFile>> {
     source.verify().map_err(io_error)?;
     target.verify().map_err(io_error)?;
@@ -275,7 +378,7 @@ pub(super) fn copy_files(
     }
     let mut remaining = limits.max_total_bytes;
     let mut members = Vec::new();
-    for name in [DATABASE, WAL] {
+    for (name, target_name) in [DATABASE, WAL].into_iter().zip(target_names) {
         let source_file = match existing_file(source, name, libc::O_RDONLY) {
             Ok(file) => file,
             Err(error) if name == WAL && error.kind() == io::ErrorKind::NotFound => continue,
@@ -286,13 +389,17 @@ pub(super) fn copy_files(
         if members.len() == limits.max_entries {
             return Err(resource());
         }
-        let mut output = open_at(target, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
-            .map_err(io_error)?;
+        let mut output = open_at(
+            target,
+            target_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        )
+        .map_err(io_error)?;
         owner_file(&output).map_err(io_error)?;
         let copied = transfer(source_file, &mut output, length)?;
         output.sync_all().map_err(io_error)?;
         let verified = transfer(
-            existing_file(target, name, libc::O_RDONLY).map_err(io_error)?,
+            existing_file(target, target_name, libc::O_RDONLY).map_err(io_error)?,
             &mut io::sink(),
             length,
         )?;

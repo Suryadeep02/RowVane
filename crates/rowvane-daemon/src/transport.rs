@@ -3,7 +3,7 @@ use crate::{
     boundary::{self, Policy},
     console::{CONTENT_POLICY, ConsoleAssets},
     events::ChunkBody,
-    gateway::{GatewayDirectory, contains_directory},
+    gateway::{GatewayDirectory, contains_directory, workspace_restore_marker},
     session::{self, Session},
 };
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
@@ -118,6 +118,7 @@ impl Server {
         let gateway_dir = gateway_dir
             .map(|gateway| gateway_directory(gateway, data, runtime, console_dir))
             .transpose()?;
+        let restored = workspace_restore_marker(data, gateway_dir.as_ref())?;
         let console = console_dir
             .map(|dir| ConsoleAssets::load(dir, data, runtime))
             .transpose()?;
@@ -130,7 +131,7 @@ impl Server {
             access: engine_access,
             startup,
             thread: owner,
-        } = api::start(open, session.run_id.clone(), gateway_dir)?;
+        } = api::start(open, session.run_id.clone(), gateway_dir, restored)?;
         let app = Arc::new(App {
             _session: session,
             policy,

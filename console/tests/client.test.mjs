@@ -46,6 +46,32 @@ test("status rejects a lifecycle that is not a protocol string", async () => {
   await assert.rejects(bad.status(), (error) => error instanceof ApiFailure && error.code === "PROTOCOL_ERROR");
 });
 
+test("guarded status validates independent engine and gateway progress", async () => {
+  const position = {
+    registration_commit: "3", engine_high_water: "2", ledger_high_water: "1", ledger_receipt_commit: "23",
+  };
+  const restored = {
+    ...status,
+    lifecycle: "reconciliation_required",
+    capabilities: [...status.capabilities, "delivery_gateway"],
+    restore_base_commit: "25",
+    delivery_gateway: { producer_id: view, health: "reconciliation_required", restore_position: position },
+  };
+  assert.deepEqual(await new LocalClient(token, async () => reply(restored)).status(), restored);
+  for (const invalid of [
+    { ...restored, restore_base_commit: "24" },
+    { ...restored, lifecycle: "ready" },
+    { ...restored, delivery_gateway: { ...restored.delivery_gateway, health: "ready" } },
+    { ...restored, delivery_gateway: { ...restored.delivery_gateway, restore_position: { ...position, ledger_high_water: 1 } } },
+    { ...restored, delivery_gateway: { ...restored.delivery_gateway, restore_position: { ...position, ledger_receipt_commit: "26" } } },
+  ]) {
+    await assert.rejects(
+      new LocalClient(token, async () => reply(invalid)).status(),
+      (error) => error instanceof ApiFailure && error.code === "PROTOCOL_ERROR",
+    );
+  }
+});
+
 test("connection requires typed transport and whole snapshot capabilities", async () => {
   for (const capabilities of [[], ["typed_json"], ["bounded_snapshot"]]) {
     const old = new LocalClient(token, async () => reply({ ...status, capabilities }));

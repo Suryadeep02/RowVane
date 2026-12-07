@@ -2,7 +2,7 @@ use crate::{
     Server,
     api::CHECKPOINT_UNKNOWN,
     demo,
-    gateway::{backup_workspace, verify_workspace_backup},
+    gateway::{backup_workspace, restore_workspace, verify_workspace_backup},
     session, snapshot_export,
 };
 use rowvane_core::{
@@ -35,6 +35,7 @@ rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
 rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PATH
 rowvane-daemon verify-workspace-backup --package PATH
+rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_PATH
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
@@ -73,6 +74,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "backup" | "restore" => &["--data-dir", "--package", "--config"],
         "backup-workspace" => &["--data-dir", "--gateway-dir", "--package", "--config"],
+        "restore-workspace" => &["--workspace-dir", "--package", "--config"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "export-results" => &["--data-dir", "--config", "--view", "--commit", "--output"],
         "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
@@ -218,6 +220,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "verify-workspace-backup" => output(serde_json::to_value(verify_workspace_backup(
             Path::new(get("--package")?),
             &options.limits,
+            &backup_limits,
+        )?)?)?,
+        "restore-workspace" => output(serde_json::to_value(restore_workspace(
+            Path::new(get("--package")?),
+            Path::new(get("--workspace-dir")?),
+            &options,
             &backup_limits,
         )?)?)?,
         "restore" => {

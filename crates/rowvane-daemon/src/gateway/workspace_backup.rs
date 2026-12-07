@@ -10,7 +10,7 @@ use rowvane_core::{
     Error, Result, canonical,
     durable::{DecimalU64, Id},
     limits::Limits,
-    storage::{BackupLimits, BackupReport, ColdSource, inspect_backup},
+    storage::{BackupLimits, BackupReport, ColdSource, RestoreStatus, inspect_backup},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -66,6 +66,16 @@ impl From<BackupReport> for EngineBackup {
             derived_sha256: report.derived_sha256,
             index_sha256: report.index_sha256,
         }
+    }
+}
+
+impl EngineBackup {
+    pub(super) fn matches_restore(&self, status: &RestoreStatus) -> bool {
+        self.instance_id == status.instance_id
+            && self.commit.get() == status.commit
+            && self.index_sha256 == status.backup_index_sha256
+            && self.logical_sha256 == status.logical_sha256
+            && self.derived_sha256 == status.derived_sha256
     }
 }
 
@@ -193,7 +203,10 @@ fn verify_components(
     Ok([engine, gateway])
 }
 
-fn remaining_limits(limits: &BackupLimits, gateway: &GatewayCapture) -> Result<BackupLimits> {
+pub(super) fn remaining_limits(
+    limits: &BackupLimits,
+    gateway: &GatewayCapture,
+) -> Result<BackupLimits> {
     let bytes = gateway
         .files
         .iter()
