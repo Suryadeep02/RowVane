@@ -2,8 +2,8 @@ import { ApiFailure, gatewayIdentity } from "./client.ts";
 import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, Status } from "./client.ts";
 import { claimExclusiveWriter } from "./writer-storage.ts";
 
-type GatewayApi = Pick<LocalClient, "status" | "registerGatewayClient" | "gatewayClient" | "fingerprint" | "submitGateway" | "gatewaySubmission">;
-type Store = Pick<Storage, "getItem" | "setItem">;
+type GatewayApi = Pick<LocalClient, "status" | "registerGatewayClient" | "gatewayClient" | "gatewayClients" | "fingerprint" | "submitGateway" | "gatewaySubmission">;
+type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 type Choice = "new" | { slot: string };
 
 type Metadata = {
@@ -15,6 +15,7 @@ type Metadata = {
   client: { slot: string; generation: string } | null;
   high_water: string;
   pending: GatewayIdentity | null;
+  recovery_only: boolean;
 };
 
 const MAX_U64 = (1n << 64n) - 1n;
@@ -22,6 +23,14 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{1
 
 function storageKey(instance: string) {
   return `rowvane.delivery.v1:${instance}`;
+}
+
+export function hasGatewayHistory(instance: string): boolean {
+  try {
+    return window.localStorage.getItem(storageKey(instance)) !== null;
+  } catch {
+    return false;
+  }
 }
 
 function counter(value: unknown, minimum = 0n): value is string {
@@ -50,8 +59,10 @@ function readMetadata(storage: Store, instance: string): Metadata | null {
          BigInt(pending.sequence) !== BigInt(high_water) + 1n)) || (client === null && high_water !== "0")) {
       throw new Error("invalid metadata");
     }
+    if (typeof value.recovery_only !== "boolean") throw new Error("invalid metadata");
     return { version: 1, instance_id: instance, producer_id, published_commit, registration_id,
-      client: client === null ? null : { slot: client.slot, generation: client.generation }, high_water, pending };
+      client: client === null ? null : { slot: client.slot, generation: client.generation }, high_water, pending,
+      recovery_only: value.recovery_only };
   } catch {
     throw new ApiFailure("WRITER_METADATA_INVALID");
   }
@@ -91,54 +102,78 @@ export class GatewayWriter {
   }
 
   static async open(client: GatewayApi, session: Status, storage: Store, locks: Pick<LockManager, "request"> | undefined,
-    choice?: Choice): Promise<GatewayWriter | null> {
+    choice?: Choice, signal = new AbortController().signal): Promise<GatewayWriter | null> {
     const gateway = session.delivery_gateway;
     if (!gateway) throw new ApiFailure("GATEWAY_NOT_CONFIGURED");
     if (!readMetadata(storage, session.instance_id) && !choice) return null;
     if (!locks) throw new ApiFailure("WRITER_LOCK_UNAVAILABLE");
     const release = await claimExclusiveWriter(locks, storageKey(session.instance_id));
     if (!release) throw new ApiFailure("WRITER_IN_ANOTHER_TAB");
+    const releaseOnAbort = () => { void release(); };
+    signal.addEventListener("abort", releaseOnAbort, { once: true });
     try {
+      signal.throwIfAborted();
       let metadata = readMetadata(storage, session.instance_id);
       if (!metadata) {
         metadata = {
           version: 1, instance_id: session.instance_id, producer_id: gateway.producer_id,
           published_commit: session.published_commit, registration_id: null, client: null, high_water: "0", pending: null,
+          recovery_only: false,
         };
         if (choice && choice !== "new") {
-          const known = await client.gatewayClient(choice.slot, session);
+          const known = await client.gatewayClient(choice.slot, session, signal);
           metadata.client = { slot: known.slot, generation: known.generation };
+          metadata.recovery_only = true;
           metadata.pending = pendingDelivery(known.latest);
           metadata.high_water = metadata.pending ? (BigInt(metadata.pending.sequence) - 1n).toString() : known.high_water;
           metadata.published_commit = known.published_commit;
         } else if (choice === "new") {
+          if ((await client.gatewayClients(session, signal)).length > 0) throw new ApiFailure("GATEWAY_RECOVERY_REQUIRED");
           metadata.registration_id = crypto.randomUUID();
         } else {
           await release();
           return null;
         }
+        signal.throwIfAborted();
         saveMetadata(storage, metadata);
       }
       if (metadata.producer_id !== gateway.producer_id) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
       if (metadata.registration_id) {
         const cut = { ...session, published_commit: metadata.published_commit };
-        const registered = await client.registerGatewayClient(metadata.registration_id, "Browser", cut);
+        let registered: GatewayClientStatus;
+        try {
+          registered = await client.registerGatewayClient(metadata.registration_id, "Browser", cut, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof ApiFailure && error.code === "CLIENT_LIMIT" && error.serverStatus === 503) {
+            try {
+              storage.removeItem(storageKey(metadata.instance_id));
+            } catch {
+              throw new ApiFailure("WRITER_STORAGE_UNAVAILABLE");
+            }
+          }
+          throw error;
+        }
+        signal.throwIfAborted();
         if (registered.high_water !== "0") throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
         metadata = { ...metadata, registration_id: null, client: { slot: registered.slot, generation: registered.generation } };
         saveMetadata(storage, metadata);
       }
       const writer = new GatewayWriter(client, session, storage, metadata, release);
-      await writer.inspect();
+      await writer.#observe(signal);
       return writer;
     } catch (error) {
       await release();
       throw error;
+    } finally {
+      signal.removeEventListener("abort", releaseOnAbort);
     }
   }
 
   get pending() { return this.#metadata.pending; }
   get delivery() { return this.#delivery; }
   get client() { return this.#clientStatus; }
+  get recoveryOnly() { return this.#metadata.recovery_only; }
   get confirmedSequence() { return this.#metadata.high_water; }
   get nextSequence() {
     const sequence = BigInt(this.confirmedSequence) + 1n;
@@ -146,7 +181,7 @@ export class GatewayWriter {
   }
   get ready() {
     return !this.#closed && this.#verified && this.#session.lifecycle === "ready" &&
-      this.#session.delivery_gateway?.health === "ready" && !this.pending;
+      this.#session.delivery_gateway?.health === "ready" && !this.pending && !this.recoveryOnly;
   }
 
   async close() {
@@ -175,6 +210,7 @@ export class GatewayWriter {
     return this.#run(async (signal) => {
       const cut = await this.#observe(signal);
       if (!this.ready) throw new ApiFailure("WRITER_NOT_READY");
+      this.#save(this.#metadata);
       return cut;
     });
   }
@@ -208,6 +244,7 @@ export class GatewayWriter {
   #resolve(action: "resolve-or-fence" | "acknowledgements") {
     return this.#run(async (signal) => {
       if (!this.pending) throw new ApiFailure("WRITER_NOT_READY");
+      this.#requireSaved();
       const result = await this.#client.gatewaySubmission(action, this.pending, this.#cut(), signal);
       signal.throwIfAborted();
       this.#apply(result);
@@ -220,6 +257,7 @@ export class GatewayWriter {
 
   async #observe(signal: AbortSignal): Promise<Cut> {
     this.#verified = false;
+    this.#requireSaved();
     const client = this.#metadata.client;
     if (!client) throw new ApiFailure("WRITER_NOT_READY");
     const status = await this.#client.status(signal);
@@ -228,10 +266,12 @@ export class GatewayWriter {
         BigInt(status.published_commit) < BigInt(this.#metadata.published_commit)) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
     const current = await this.#client.gatewayClient(client.slot, status, signal);
     if (current.generation !== client.generation ||
-        (current.high_water !== this.confirmedSequence && current.high_water !== this.pending?.sequence)) {
+        (current.high_water !== this.confirmedSequence && current.high_water !== this.pending?.sequence) ||
+        (!this.pending && pendingDelivery(current.latest))) {
       throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
     }
     signal.throwIfAborted();
+    this.#requireSaved();
     this.#session = status;
     this.#clientStatus = current;
     if (current.published_commit !== this.#metadata.published_commit) {
@@ -240,6 +280,7 @@ export class GatewayWriter {
     if (this.pending) {
       const result = await this.#client.gatewaySubmission("lookup", this.pending, current, signal);
       signal.throwIfAborted();
+      this.#requireSaved();
       this.#apply(result);
     } else {
       this.#delivery = current.latest ?? undefined;
@@ -261,8 +302,21 @@ export class GatewayWriter {
   }
 
   #save(metadata: Metadata) {
-    saveMetadata(this.#storage, metadata);
-    this.#metadata = metadata;
+    try {
+      this.#requireSaved();
+      saveMetadata(this.#storage, metadata);
+      this.#metadata = metadata;
+    } catch (error) {
+      this.#verified = false;
+      throw error;
+    }
+  }
+
+  #requireSaved() {
+    if (JSON.stringify(readMetadata(this.#storage, this.#metadata.instance_id)) !== JSON.stringify(this.#metadata)) {
+      this.#verified = false;
+      throw new ApiFailure("WRITER_METADATA_INVALID");
+    }
   }
 
   async #run<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> {

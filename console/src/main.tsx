@@ -5,6 +5,7 @@ import { ApiFailure, catalogViews, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { GatewayWorkspace } from "./gateway-workspace.tsx";
+import { hasGatewayHistory } from "./gateway-writer.ts";
 import { TraceTimeline } from "./trace-timeline.tsx";
 import type { TraceCursor } from "./trace-stream.ts";
 import { RecoveryLab } from "./recovery-lab.tsx";
@@ -239,6 +240,7 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
   }, [client]);
 
   const { snapshot, catalog } = inspection;
+  const writerStatus = inspection.status.run_id === status.run_id ? inspection.status : status;
   const cut = [inspection.status, catalog, snapshot].reduce<Cut>((latest, candidate) =>
     candidate?.instance_id === status.instance_id && candidate.run_id === status.run_id &&
     BigInt(candidate.published_commit) > BigInt(latest.published_commit)
@@ -351,10 +353,15 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
           )}
 
           <div hidden={page !== "Workspace"}>
-            {inspection.status.capabilities.includes("delivery_gateway")
-              ? <GatewayWorkspace client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
-                  onChanged={(id) => { void refresh(id); }} />
-              : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
+            {writerStatus.capabilities.includes("delivery_gateway")
+              ? <GatewayWorkspace client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
+                  onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
+              : hasGatewayHistory(status.instance_id)
+                ? <section className="panel" aria-label="Browser writer">
+                    <h2>Browser writer</h2>
+                    <p role="status">Reconnect with the original delivery gateway to resume writes for this client.</p>
+                  </section>
+                : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
                   onChanged={(id) => { void refresh(id); }} />}
           </div>
 

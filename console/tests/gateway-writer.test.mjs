@@ -12,7 +12,7 @@ const change = { op: "delete", table_id: "2d933afa-55d6-4ed0-a1ee-d5d3364dd4f7",
 function fixture(dropBeforeAdmission) {
   const entries = new Map();
   const active = new Set();
-  const storage = { getItem: (key) => entries.get(key) ?? null, setItem: (key, value) => entries.set(key, value) };
+  const storage = { getItem: (key) => entries.get(key) ?? null, setItem: (key, value) => entries.set(key, value), removeItem: (key) => entries.delete(key) };
   const locks = { async request(name, _options, run) {
     if (active.has(name)) return run(null);
     active.add(name);
@@ -28,6 +28,7 @@ function fixture(dropBeforeAdmission) {
   } });
   const client = {
     async status() { return status; },
+    async gatewayClients() { return created ? [clientState()] : []; },
     async registerGatewayClient(id) {
       assert.ok([...entries.values()].some((value) => value.includes(id)), "registration must be saved before sending");
       created++;
@@ -94,6 +95,86 @@ test("absence keeps an unresolved identity until a durable fence and inventory r
   assert.equal(await GatewayWriter.open(client, status, storage, locks), null);
   const recovered = await GatewayWriter.open(client, status, storage, locks, { slot: "1" });
   assert.equal(recovered.nextSequence, "2");
+  assert.equal(recovered.ready, false);
   assert.equal(created(), 1);
   await recovered.close();
+});
+
+test("a definitive registration limit leaves existing inventory available for reconnection", async () => {
+  const { client, storage, locks, entries } = fixture(false);
+  let calls = 0;
+  client.registerGatewayClient = async () => { calls++; throw new ApiFailure("CLIENT_LIMIT", undefined, 503); };
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, "new"), { code: "CLIENT_LIMIT" });
+  assert.equal(entries.size, 0);
+  const existing = await GatewayWriter.open(client, status, storage, locks, { slot: "1" });
+  assert.equal(existing.client.slot, "1");
+  assert.equal(calls, 1);
+  await existing.close();
+});
+
+test("a lost registration response retries the same saved operation", async () => {
+  const { client, storage, locks, created } = fixture(false);
+  const register = client.registerGatewayClient.bind(client);
+  let registration;
+  client.registerGatewayClient = async (operation, ...rest) => {
+    if (!registration) {
+      registration = operation;
+      await register(operation, ...rest);
+      throw new ApiFailure("UNAVAILABLE");
+    }
+    assert.equal(operation, registration);
+    return client.gatewayClient("1");
+  };
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, "new"), { code: "UNAVAILABLE" });
+  const resumed = await GatewayWriter.open(client, status, storage, locks);
+  assert.equal(created(), 1);
+  assert.equal(resumed.client.slot, "1");
+  await resumed.close();
+});
+
+test("aborting a stale open releases the writer lock without overwriting a newer session", async () => {
+  const { client, storage, locks, created } = fixture(false);
+  const register = client.registerGatewayClient.bind(client);
+  let registration;
+  let reached;
+  const started = new Promise((resolve) => { reached = resolve; });
+  let releaseResponse;
+  const delayed = new Promise((resolve) => { releaseResponse = resolve; });
+  client.registerGatewayClient = async (operation, ...rest) => {
+    if (!registration) {
+      registration = operation;
+      await register(operation, ...rest);
+      reached();
+      await delayed;
+    }
+    assert.equal(operation, registration);
+    return client.gatewayClient("1");
+  };
+  const controller = new AbortController();
+  const rejected = assert.rejects(GatewayWriter.open(client, status, storage, locks, "new", controller.signal), { name: "AbortError" });
+  await started;
+  controller.abort();
+  await new Promise((done) => setImmediate(done));
+  const resumed = await GatewayWriter.open(client, status, storage, locks);
+  releaseResponse();
+  await rejected;
+  assert.equal(resumed.ready, true);
+  assert.equal(created(), 1);
+  await resumed.close();
+});
+
+test("catalog writes require the same writable metadata even at an unchanged cut", async () => {
+  const { client, storage, locks, entries } = fixture(false);
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const save = storage.setItem;
+  storage.setItem = () => { throw new Error("quota"); };
+  await assert.rejects(writer.authorizeCatalogWrite(), { code: "WRITER_STORAGE_UNAVAILABLE" });
+  assert.equal(writer.ready, false);
+  storage.setItem = save;
+  await writer.inspect();
+  assert.equal(writer.ready, true);
+  entries.clear();
+  await assert.rejects(writer.authorizeCatalogWrite(), { code: "WRITER_METADATA_INVALID" });
+  assert.equal(entries.size, 0);
+  await writer.close();
 });

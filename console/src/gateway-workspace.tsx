@@ -26,8 +26,8 @@ function description(delivery: GatewayDelivery | undefined, pending: string | un
   }
 }
 
-export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged }:
-  WorkspaceWriteProps & { session: Status }) {
+export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted }:
+  WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
   const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
   const [selectedSlot, setSelectedSlot] = useState<string>();
@@ -37,6 +37,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   const active = useRef(false);
   const alive = useRef(false);
   const writerRef = useRef<GatewayWriter | null>(null);
+  const opening = useRef<AbortController | null>(null);
   const attached = useRef<LocalClient | null>(null);
 
   async function run(label: string, work: () => Promise<void>, observeOnly = false) {
@@ -49,13 +50,13 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       await work();
       const receipt = writerRef.current?.delivery?.receipt;
       if (alive.current && receipt?.outcome === "committed" &&
-          (previous?.outcome !== "committed" || previous.commit !== receipt.commit)) onChanged();
+          (previous?.outcome !== "committed" || previous.commit !== receipt.commit)) onCommitted(receipt.commit);
     } catch (problem) {
       if (problem instanceof Error && problem.name === "AbortError") {
-        setPaused(true);
+        if (alive.current) setPaused(true);
       } else {
         error = writerMessage(problem);
-        setPaused(true);
+        if (alive.current) setPaused(true);
       }
     } finally {
       active.current = false;
@@ -69,15 +70,21 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       await writer.reconnect(client, session);
       return;
     }
-    const candidate = await GatewayWriter.open(client, session, window.localStorage, navigator.locks, choice);
-    if (!alive.current) {
-      await candidate?.close();
-      return;
-    }
-    writerRef.current = candidate;
-    if (!candidate) {
-      const known = await client.gatewayClients(session);
-      if (alive.current) setInventory(known);
+    const attempt = new AbortController();
+    opening.current = attempt;
+    try {
+      const candidate = await GatewayWriter.open(client, session, window.localStorage, navigator.locks, choice, attempt.signal);
+      if (!alive.current || attempt.signal.aborted) {
+        await candidate?.close();
+        return;
+      }
+      writerRef.current = candidate;
+      if (!candidate) {
+        const known = await client.gatewayClients(session, attempt.signal);
+        if (alive.current && !attempt.signal.aborted) setInventory(known);
+      }
+    } finally {
+      if (opening.current === attempt) opening.current = null;
     }
   }
 
@@ -85,6 +92,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
     alive.current = true;
     return () => {
       alive.current = false;
+      opening.current?.abort();
       void writerRef.current?.close();
     };
   }, []);
@@ -92,6 +100,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   useEffect(() => {
     if (attached.current === client) return;
     if (active.current || registering) {
+      opening.current?.abort();
       writerRef.current?.stopWaiting();
       return;
     }
@@ -133,12 +142,13 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
             if (clientSlot) void run("Connecting gateway client", () => open({ slot: clientSlot }));
           }}>Connect gateway client</button>
         </>}
-        <button type="button" disabled={!!busy || status.delivery_gateway?.health !== "ready"}
-          onClick={() => void run("Registering gateway client", () => open("new"))}>
-          {inventory.length ? "Create gateway client" : "Enable writes in this tab"}
-        </button>
+        {!inventory.length && <button type="button" disabled={!!busy || status.delivery_gateway?.health !== "ready"}
+          onClick={() => void run("Registering gateway client", () => open("new"))}>Enable writes in this tab</button>}
       </div>}
       {status.delivery_gateway?.health !== "ready" && <p>The gateway is available for inspection only.</p>}
+      {writer?.recoveryOnly && <p>This browser lost its submission history. The client is available for inspection until its history can be reconciled.</p>}
+      {writer && !pending && <button type="button" disabled={!!busy} onClick={() =>
+        void run("Checking writer", async () => { await writer.inspect(); }, true)}>Check writer</button>}
       {busy && <p role="status">{busy}…</p>}
       {statusText && <p role="status">{statusText}</p>}
       {writer && pending && <div className="editor-actions">
@@ -165,7 +175,8 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
         return writer.authorizeCatalogWrite();
       }} onRegistered={onChanged} />
     <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
-      sequence={ready ? writer?.nextSequence : undefined} confirmedSequence={writer?.confirmedSequence}
+      sequence={ready ? writer?.nextSequence : undefined}
+      confirmedSequence={delivery?.state === "acknowledged" && delivery.receipt?.outcome === "committed" ? delivery.sequence : undefined}
       canSubmit={ready && !viewPending} busy={!!busy || registering || !!pending || viewPending}
       submit={(batch: Mutation[], expected: string | null) => {
         setPaused(false);

@@ -17,6 +17,7 @@ const writerMessages: Record<string, string> = {
   CONFLICT: "The engine refused this batch because the published state changed.",
   VIEW_BUILDING: "A view operation has paused writes. Try again when it finishes.",
   GATEWAY_HISTORY_CHANGED: "This client no longer matches the gateway’s retained history. Reconcile before writing.",
+  GATEWAY_RECOVERY_REQUIRED: "Open the saved gateway client to inspect its pending work.",
   GATEWAY_FAULTED: "The gateway needs recovery before it can deliver more submissions.",
   OUTCOME_UNKNOWN: "The submission outcome is unknown. Check the gateway before sending another batch.",
 };

@@ -79,6 +79,45 @@ async (page) => {
   const late = await page.request.post(origin + "/api/v1/clients/1/submissions", { headers: { authorization }, data: delayedBody });
   if (!late.ok() || (await late.json()).state !== "not_accepted_fenced") throw new Error("Delayed submission escaped its fence.");
   await page.locator(".result").getByText("Commit 5 · Generation 1", { exact: true }).waitFor();
+  await page.getByRole("heading", { name: "Batch preview", exact: true }).waitFor();
+
+  const countView = "2d933afa-55d6-4ed0-a1ee-d5d3364dd4d1";
+  const build = await page.request.post(origin + "/api/v1/catalog/view-builds", { headers: { authorization }, data: {
+    view_id: countView, operation_id: "2d933afa-55d6-4ed0-a1ee-d5d3364dd4d2", name: "Current order count",
+    sql: "SELECT COUNT(*) AS n FROM orders", expected_commit: "5",
+  } });
+  if (!build.ok()) throw new Error("Second result could not be registered.");
+  await page.getByLabel("Materialized view").selectOption(countView);
+  const result = page.locator(".result");
+  await result.getByText("Commit 6 · Generation 1", { exact: true }).waitFor();
+  await button("Use current commit 6").click();
+  await page.route(origin + "/api/v1/status", (route) => route.abort(), { times: 1 });
+  await button("Submit batch").click();
+  await writer.getByRole("alert").getByText("The local engine is unavailable.", { exact: true }).waitFor();
+  await button("Check writer").click();
+  await button("Submit batch").waitFor();
+  let caughtSnapshot;
+  const firstRead = new Promise((resolve) => { caughtSnapshot = resolve; });
+  let releaseSnapshot;
+  const pinned = new Promise((resolve) => { releaseSnapshot = resolve; });
+  await page.route((url) => url.pathname === `/api/v1/views/${countView}/snapshot`, async (route) => {
+    const response = await route.fetch();
+    caughtSnapshot(await response.json());
+    await pinned;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await button("Refresh").click();
+  try {
+    if ((await firstRead).published_commit !== "6") throw new Error("Expected an older captured snapshot.");
+    await button("Submit batch").click();
+    await writer.getByText("Submission 3 committed at 7.", { exact: true }).waitFor();
+  } finally {
+    releaseSnapshot();
+  }
+  await result.getByText("Commit 7 · Generation 1", { exact: true }).waitFor();
+  if (await page.getByLabel("Materialized view").inputValue() !== countView) throw new Error("Receipt refresh lost the selected view.");
+  await button("Acknowledge result").click();
+  await clientSummary(3).waitFor();
 
   await page.evaluate(() => {
     for (const key of Object.keys(localStorage)) if (key.startsWith("rowvane.delivery.v1:")) localStorage.removeItem(key);
@@ -87,7 +126,9 @@ async (page) => {
   await reconnect();
   await page.getByLabel("Saved gateway client").waitFor();
   await button("Connect gateway client").click();
-  await clientSummary(2).waitFor();
+  await clientSummary(3).waitFor();
+  await writer.getByText(/This browser lost its submission history/).waitFor();
+  if (await button("Enable writes in this tab").count()) throw new Error("Missing metadata allowed a new client to bypass recovery.");
 
   let registrations = 0;
   const observed = (request) => {
@@ -98,7 +139,7 @@ async (page) => {
     for (let reload = 0; reload < 100; reload++) {
       await page.reload({ waitUntil: "domcontentloaded" });
       await reconnect();
-      await clientSummary(2).waitFor();
+      await clientSummary(3).waitFor();
     }
   } finally {
     page.off("request", observed);
