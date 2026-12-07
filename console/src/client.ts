@@ -67,6 +67,8 @@ export type GatewayClientStatus = {
   latest: GatewayDelivery | null;
 };
 
+export type GatewayClientSlot = GatewayClientStatus & { active: boolean; retirement_operation_id: string | null };
+
 export type MaterializedResult = Cut & {
   view_id: string;
   generation: string;
@@ -457,6 +459,43 @@ export class LocalClient {
     const clients = value.clients.map((raw) => checkedGatewayClient(raw, String(value.published_commit)));
     if (new Set(clients.map((client) => client.slot)).size !== clients.length) throw new ApiFailure("PROTOCOL_ERROR");
     return clients;
+  }
+
+  async gatewaySlots(expected: Cut, signal?: AbortSignal): Promise<GatewayClientSlot[]> {
+    const value = cut(await this.#request("/client-slots", signal), expected);
+    if (!Array.isArray(value.slots) || value.slots.length > 16) throw new ApiFailure("PROTOCOL_ERROR");
+    const slots = value.slots.map((raw) => {
+      const record = object(raw);
+      const client = checkedGatewayClient(record, String(value.published_commit));
+      const { active, retirement_operation_id } = record;
+      if (typeof active !== "boolean" || (active ? retirement_operation_id !== null : !id(retirement_operation_id)) ||
+          (!active && client.latest && client.latest.state !== "acknowledged" && client.latest.state !== "not_accepted_fenced")) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      return { ...client, active, retirement_operation_id: retirement_operation_id as string | null };
+    });
+    if (new Set(slots.map((slot) => slot.slot)).size !== slots.length) throw new ApiFailure("PROTOCOL_ERROR");
+    return slots;
+  }
+
+  async retireGatewayClient(client: GatewayClientStatus, operationId: string, expected: Cut, signal?: AbortSignal): Promise<void> {
+    const { slot, generation, high_water: last_sequence } = client;
+    if (!gatewaySlot(slot) || !integer(generation, 1n, MAX_U64) || !id(operationId)) throw new ApiFailure("PROTOCOL_ERROR");
+    const last_request_sha256 = client.latest?.sha256 ?? null;
+    const value = cut(await this.#request(`/clients/${slot}/retire`, signal,
+      JSON.stringify({ generation, operation_id: operationId, last_sequence, last_request_sha256 })), expected);
+    if (value.state !== "retired" || value.slot !== slot || value.generation !== generation || value.operation_id !== operationId ||
+        value.last_sequence !== last_sequence || value.last_request_sha256 !== last_request_sha256) throw new ApiFailure("PROTOCOL_ERROR");
+  }
+
+  async activateGatewayClient(slot: string, generation: string, operationId: string, label: string, expected: Cut,
+    signal?: AbortSignal): Promise<GatewayClientStatus> {
+    if (!gatewaySlot(slot) || !integer(generation, 2n, MAX_U64) || !id(operationId)) throw new ApiFailure("PROTOCOL_ERROR");
+    const value = cut(await this.#request(`/clients/${slot}/activate`, signal,
+      JSON.stringify({ generation, operation_id: operationId, label })), expected);
+    const client = checkedGatewayClient(value, String(value.published_commit));
+    if (client.slot !== slot || client.generation !== generation || client.label !== label) throw new ApiFailure("PROTOCOL_ERROR");
+    return client;
   }
 
   async registerGatewayClient(operationId: string, label: string, expected: Cut, signal?: AbortSignal): Promise<GatewayClientStatus> {

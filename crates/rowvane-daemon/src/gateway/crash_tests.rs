@@ -256,6 +256,117 @@ fn opening_with_a_divergent_engine_digest_refuses_to_deliver() {
     assert_eq!(store.published_commit(), CUT + 1);
 }
 
+fn legacy_schema(root: &Root) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(root.0.join("gateway/delivery.sqlite3")).unwrap();
+    db.execute_batch(
+        "DROP INDEX one_legacy_registration;
+        ALTER TABLE clients DROP COLUMN retirement_id;
+        ALTER TABLE clients DROP COLUMN legacy_registration_id;
+        PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn a_divergent_legacy_engine_position_refuses_startup_before_migrating_the_schema() {
+    let root = Root::new();
+    let db = legacy_schema(&root);
+    db.execute(
+        "UPDATE ledger SET producer_registration_commit = ?1",
+        [CUT.saturating_add(1).to_be_bytes()],
+    )
+    .unwrap();
+    drop(db);
+    let mut store = EngineStore::open(root.0.join("data"), StoreOptions::default()).unwrap();
+    assert_eq!(
+        Gateway::open(&root.0.join("gateway"), &mut store)
+            .err()
+            .unwrap()
+            .code,
+        "GATEWAY_ENGINE_MISMATCH"
+    );
+    let db = rusqlite::Connection::open(root.0.join("gateway/delivery.sqlite3")).unwrap();
+    let format = db
+        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+        .unwrap();
+    assert_eq!(format, 1);
+    assert_eq!(store.published_commit(), CUT);
+}
+
+#[test]
+fn a_legacy_assignment_one_engine_receipt_ahead_migrates_and_keeps_one_effect() {
+    let root = Root::new();
+    let mut store = EngineStore::open(root.0.join("data"), StoreOptions::default()).unwrap();
+    let mut gateway = Gateway::open(&root.0.join("gateway"), &mut store).unwrap();
+    let (key, typed) = request(1, 42);
+    gateway.ledger.admit(&key, &typed).unwrap();
+    let assigned = gateway.ledger.assign(&key).unwrap();
+    let CommitOutcome::Committed(DurableReceipt::Data(receipt)) =
+        store.submit(gateway.producer(), assigned.sequence, typed)
+    else {
+        panic!("assigned request must commit");
+    };
+    drop(gateway);
+    drop(legacy_schema(&root));
+    let mut gateway = Gateway::open(&root.0.join("gateway"), &mut store).unwrap();
+    assert!(gateway.drive_one(&mut store));
+    assert!(!gateway.drive_one(&mut store));
+    assert_eq!(
+        gateway.ledger.lookup(&key).unwrap().unwrap().receipt,
+        Some(Receipt::Committed(receipt))
+    );
+    assert_eq!(store.published_commit(), CUT + 1);
+}
+
+#[test]
+fn a_guarded_restore_inspects_legacy_pending_work_without_migrating_or_delivering() {
+    use rowvane_core::{
+        limits::Limits,
+        storage::{BackupLimits, ColdSource, restore_backup},
+    };
+    let root = Root::new();
+    let data = root.0.join("data");
+    let gateway_path = root.0.join("gateway");
+    let mut store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+    let mut gateway = Gateway::open(&gateway_path, &mut store).unwrap();
+    let (key, typed) = request(1, 42);
+    let queued = gateway.ledger.admit(&key, &typed).unwrap();
+    drop(gateway);
+    drop(store);
+    drop(legacy_schema(&root));
+
+    let package = root.0.join("package");
+    ColdSource::open(&data, Limits::default())
+        .unwrap()
+        .backup_to(&package, BackupLimits::default())
+        .unwrap();
+    let restored = root.0.join("restored");
+    restore_backup(
+        &package,
+        &restored,
+        StoreOptions::default(),
+        BackupLimits::default(),
+    )
+    .unwrap();
+    let mut store = EngineStore::open(&restored, StoreOptions::default()).unwrap();
+    assert_eq!(store.lifecycle(), StoreLifecycle::ReconciliationRequired);
+    let mut gateway = Gateway::open(&gateway_path, &mut store).unwrap();
+    assert_eq!(gateway.ledger.lookup(&key).unwrap(), Some(queued));
+    let slots = gateway
+        .execute(GatewayRoute::SlotInventory, &[], store.lifecycle())
+        .unwrap();
+    assert_eq!(slots["slots"][0]["latest"]["state"], "accepted");
+    assert!(!gateway.drive_one(&mut store));
+    assert_eq!(store.published_commit(), CUT);
+    drop(gateway);
+    let db = rusqlite::Connection::open(gateway_path.join("delivery.sqlite3")).unwrap();
+    let format = db
+        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+        .unwrap();
+    assert_eq!(format, 1);
+}
+
 #[test]
 fn opening_after_a_rollback_past_producer_registration_does_not_register_or_replay_again() {
     let root = Root::new();

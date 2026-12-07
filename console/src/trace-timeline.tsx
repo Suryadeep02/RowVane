@@ -12,6 +12,7 @@ const kindLabel: Record<TraceEvent["kind"], string> = {
   view_built: "View built",
   generation_changed: "View generation changed",
   producer_registered: "Producer registered",
+  producer_slot_changed: "Producer slot changed",
 };
 const phaseLabel = {
   connecting: "Connecting to the live trace",

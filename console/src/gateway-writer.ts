@@ -2,9 +2,11 @@ import { ApiFailure, gatewayIdentity } from "./client.ts";
 import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, Status } from "./client.ts";
 import { claimExclusiveWriter } from "./writer-storage.ts";
 
-type GatewayApi = Pick<LocalClient, "status" | "registerGatewayClient" | "gatewayClient" | "gatewayClients" | "fingerprint" | "submitGateway" | "gatewaySubmission">;
+type GatewayApi = Pick<LocalClient, "status" | "registerGatewayClient" | "gatewayClient" | "gatewayClients" | "gatewaySlots" |
+  "activateGatewayClient" | "fingerprint" | "submitGateway" | "gatewaySubmission">;
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
-type Choice = "new" | { slot: string };
+type SlotIdentity = { slot: string; generation: string };
+export type GatewayChoice = "new" | { slot: string; generation?: string } | { reuse: SlotIdentity };
 
 type Metadata = {
   version: 1;
@@ -12,10 +14,12 @@ type Metadata = {
   producer_id: string;
   published_commit: string;
   registration_id: string | null;
-  client: { slot: string; generation: string } | null;
+  client: SlotIdentity | null;
   high_water: string;
   pending: GatewayIdentity | null;
   recovery_only: boolean;
+  activation?: SlotIdentity;
+  registration_blocked?: true;
 };
 
 const MAX_U64 = (1n << 64n) - 1n;
@@ -47,7 +51,7 @@ function readMetadata(storage: Store, instance: string): Metadata | null {
   if (raw === null) return null;
   try {
     const value = JSON.parse(raw);
-    const { client, registration_id, producer_id, published_commit, high_water } = value;
+    const { client, registration_id, producer_id, published_commit, high_water, activation, registration_blocked } = value;
     if (value.version !== 1 || value.instance_id !== instance || typeof producer_id !== "string" || !UUID.test(producer_id) ||
         !counter(published_commit) || !counter(high_water) || (client === null) === (registration_id === null) ||
         (registration_id !== null && (typeof registration_id !== "string" || !UUID.test(registration_id))) ||
@@ -60,9 +64,15 @@ function readMetadata(storage: Store, instance: string): Metadata | null {
       throw new Error("invalid metadata");
     }
     if (typeof value.recovery_only !== "boolean") throw new Error("invalid metadata");
+    if (activation !== undefined && (client !== null || !counter(activation?.slot, 1n) ||
+        !counter(activation.generation, 2n) || value.recovery_only)) throw new Error("invalid activation");
+    if (registration_blocked !== undefined && (registration_blocked !== true || registration_id === null || activation)) {
+      throw new Error("invalid blocked registration");
+    }
     return { version: 1, instance_id: instance, producer_id, published_commit, registration_id,
       client: client === null ? null : { slot: client.slot, generation: client.generation }, high_water, pending,
-      recovery_only: value.recovery_only };
+      recovery_only: value.recovery_only, ...(activation ? { activation: { slot: activation.slot, generation: activation.generation } } : {}),
+      ...(registration_blocked ? { registration_blocked: true } : {}) };
   } catch {
     throw new ApiFailure("WRITER_METADATA_INVALID");
   }
@@ -79,6 +89,11 @@ function saveMetadata(storage: Store, metadata: Metadata) {
 function pendingDelivery(delivery: GatewayDelivery | null): GatewayIdentity | null {
   if (!delivery || delivery.state === "acknowledged" || delivery.state === "not_accepted_fenced") return null;
   return gatewayIdentity(delivery);
+}
+
+function initialMetadata(session: Status, producer_id: string): Metadata {
+  return { version: 1, instance_id: session.instance_id, producer_id, published_commit: session.published_commit,
+    registration_id: null, client: null, high_water: "0", pending: null, recovery_only: false };
 }
 
 export class GatewayWriter {
@@ -102,7 +117,7 @@ export class GatewayWriter {
   }
 
   static async open(client: GatewayApi, session: Status, storage: Store, locks: Pick<LockManager, "request"> | undefined,
-    choice?: Choice, signal = new AbortController().signal): Promise<GatewayWriter | null> {
+    choice?: GatewayChoice, signal = new AbortController().signal): Promise<GatewayWriter | null> {
     const gateway = session.delivery_gateway;
     if (!gateway) throw new ApiFailure("GATEWAY_NOT_CONFIGURED");
     if (!readMetadata(storage, session.instance_id) && !choice) return null;
@@ -114,21 +129,54 @@ export class GatewayWriter {
     try {
       signal.throwIfAborted();
       let metadata = readMetadata(storage, session.instance_id);
+      if (metadata && metadata.producer_id !== gateway.producer_id) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
+      const selected = typeof choice === "object" && "slot" in choice ? choice : undefined;
+      if (metadata?.registration_blocked) {
+        if (!choice || choice === "new") throw new ApiFailure("GATEWAY_RECOVERY_REQUIRED");
+        metadata = null;
+      }
+      if (metadata?.registration_id && choice) {
+        const target = metadata.activation;
+        const matching = target ? typeof choice === "object" && "reuse" in choice && choice.reuse.slot === target.slot &&
+          BigInt(choice.reuse.generation) + 1n === BigInt(target.generation) : choice === "new";
+        if (!matching) throw new ApiFailure("GATEWAY_RECOVERY_REQUIRED");
+      }
+      if (typeof choice === "object" && "reuse" in choice && !metadata?.activation) {
+        const target = choice.reuse;
+        if (metadata?.registration_id || (metadata?.client && (metadata.client.slot !== target.slot ||
+            BigInt(metadata.client.generation) > BigInt(target.generation)))) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
+        const slots = await client.gatewaySlots(session, signal);
+        const vacant = slots.find((slot) => slot.slot === target.slot && slot.generation === target.generation && !slot.active);
+        if (!vacant) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
+        const next = BigInt(vacant.generation) + 1n;
+        if (next > MAX_U64) throw new ApiFailure("COUNTER_OVERFLOW");
+        signal.throwIfAborted();
+        metadata = { ...initialMetadata(session, gateway.producer_id), registration_id: crypto.randomUUID(),
+          activation: { slot: vacant.slot, generation: next.toString() } };
+        saveMetadata(storage, metadata);
+      }
+      if (metadata?.client && selected?.generation && (metadata.client.slot !== selected.slot ||
+          metadata.client.generation !== selected.generation)) {
+        if (metadata.client.slot !== selected.slot || BigInt(selected.generation) <= BigInt(metadata.client.generation)) {
+          throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
+        }
+        metadata = null;
+      }
+      if (metadata?.recovery_only && selected && metadata.client?.slot === selected.slot) metadata = null;
       if (!metadata) {
-        metadata = {
-          version: 1, instance_id: session.instance_id, producer_id: gateway.producer_id,
-          published_commit: session.published_commit, registration_id: null, client: null, high_water: "0", pending: null,
-          recovery_only: false,
-        };
-        if (choice && choice !== "new") {
-          const known = await client.gatewayClient(choice.slot, session, signal);
+        metadata = initialMetadata(session, gateway.producer_id);
+        if (selected) {
+          const known = await client.gatewayClient(selected.slot, session, signal);
+          if (selected.generation && known.generation !== selected.generation) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
           metadata.client = { slot: known.slot, generation: known.generation };
           metadata.recovery_only = true;
           metadata.pending = pendingDelivery(known.latest);
           metadata.high_water = metadata.pending ? (BigInt(metadata.pending.sequence) - 1n).toString() : known.high_water;
           metadata.published_commit = known.published_commit;
         } else if (choice === "new") {
-          if ((await client.gatewayClients(session, signal)).length > 0) throw new ApiFailure("GATEWAY_RECOVERY_REQUIRED");
+          const clients = session.capabilities?.includes("client_slots")
+            ? await client.gatewaySlots(session, signal) : await client.gatewayClients(session, signal);
+          if (clients.length > 0) throw new ApiFailure("GATEWAY_RECOVERY_REQUIRED");
           metadata.registration_id = crypto.randomUUID();
         } else {
           await release();
@@ -137,14 +185,29 @@ export class GatewayWriter {
         signal.throwIfAborted();
         saveMetadata(storage, metadata);
       }
-      if (metadata.producer_id !== gateway.producer_id) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
       if (metadata.registration_id) {
         const cut = { ...session, published_commit: metadata.published_commit };
+        const { activation } = metadata;
         let registered: GatewayClientStatus;
         try {
-          registered = await client.registerGatewayClient(metadata.registration_id, "Browser", cut, signal);
+          registered = activation
+            ? await client.activateGatewayClient(activation.slot, activation.generation, metadata.registration_id, "Browser", cut, signal)
+            : await client.registerGatewayClient(metadata.registration_id, "Browser", cut, signal);
         } catch (error) {
           signal.throwIfAborted();
+          if (!activation && error instanceof ApiFailure && error.serverStatus === 409 &&
+              (error.code === "CLIENT_GENERATION_STALE" || error.code === "CLIENT_SLOT_VACANT")) {
+            saveMetadata(storage, { ...metadata, registration_blocked: true });
+          }
+          if (activation && error instanceof ApiFailure && error.serverStatus === 409 &&
+              ["CLIENT_GENERATION_STALE", "CLIENT_SLOT_VACANT", "CLIENT_SLOT_OCCUPIED", "GATEWAY_IDEMPOTENCY_CONFLICT"].includes(error.code)) {
+            const slots = await client.gatewaySlots(session, signal);
+            const current = slots.find((slot) => slot.slot === activation.slot);
+            signal.throwIfAborted();
+            if (current && BigInt(current.generation) >= BigInt(activation.generation)) {
+              saveMetadata(storage, { ...metadata, activation: undefined, registration_id: null, client: activation, recovery_only: true });
+            }
+          }
           if (error instanceof ApiFailure && error.code === "CLIENT_LIMIT" && error.serverStatus === 503) {
             try {
               storage.removeItem(storageKey(metadata.instance_id));
@@ -156,7 +219,7 @@ export class GatewayWriter {
         }
         signal.throwIfAborted();
         if (registered.high_water !== "0") throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
-        metadata = { ...metadata, registration_id: null, client: { slot: registered.slot, generation: registered.generation } };
+        metadata = { ...metadata, activation: undefined, registration_id: null, client: { slot: registered.slot, generation: registered.generation } };
         saveMetadata(storage, metadata);
       }
       const writer = new GatewayWriter(client, session, storage, metadata, release);
@@ -265,8 +328,8 @@ export class GatewayWriter {
         status.delivery_gateway?.producer_id !== this.#metadata.producer_id ||
         BigInt(status.published_commit) < BigInt(this.#metadata.published_commit)) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
     const current = await this.#client.gatewayClient(client.slot, status, signal);
-    if (current.generation !== client.generation ||
-        (current.high_water !== this.confirmedSequence && current.high_water !== this.pending?.sequence) ||
+    if (current.generation !== client.generation) throw new ApiFailure("CLIENT_GENERATION_STALE");
+    if ((current.high_water !== this.confirmedSequence && current.high_water !== this.pending?.sequence) ||
         (!this.pending && pendingDelivery(current.latest))) {
       throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
     }

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure, catalogViews } from "./client.ts";
-import type { GatewayClientStatus, GatewayDelivery, LocalClient, Mutation, Status } from "./client.ts";
-import { GatewayWriter } from "./gateway-writer.ts";
+import type { GatewayClientSlot, GatewayClientStatus, GatewayDelivery, LocalClient, Mutation, Status } from "./client.ts";
+import { GatewayWriter, hasGatewayHistory } from "./gateway-writer.ts";
+import type { GatewayChoice } from "./gateway-writer.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
@@ -30,6 +31,8 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
   const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
+  const [slots, setSlots] = useState<GatewayClientSlot[]>([]);
+  const [slotsLoaded, setSlotsLoaded] = useState(false);
   const [selectedSlot, setSelectedSlot] = useState<string>();
   const [registering, setRegistering] = useState(false);
   const [viewPending, setViewPending] = useState(false);
@@ -39,6 +42,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   const writerRef = useRef<GatewayWriter | null>(null);
   const opening = useRef<AbortController | null>(null);
   const attached = useRef<LocalClient | null>(null);
+  const retirement = useRef<{ identity: string; operation: string } | null>(null);
 
   async function run(label: string, work: () => Promise<void>, observeOnly = false) {
     if (active.current || registering || (viewPending && !observeOnly)) return;
@@ -64,11 +68,17 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
     }
   }
 
-  async function open(choice?: "new" | { slot: string }) {
+  async function open(choice?: GatewayChoice) {
     const writer = writerRef.current;
-    if (writer) {
+    if (writer && !choice) {
       await writer.reconnect(client, session);
       return;
+    }
+    if (writer) {
+      const chosenSlot = typeof choice === "object" ? ("reuse" in choice ? choice.reuse.slot : choice.slot) : undefined;
+      if (chosenSlot && writer.client?.slot !== chosenSlot) throw new ApiFailure("GATEWAY_HISTORY_CHANGED");
+      await writer.close();
+      writerRef.current = null;
     }
     const attempt = new AbortController();
     opening.current = attempt;
@@ -83,6 +93,34 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
         const known = await client.gatewayClients(session, attempt.signal);
         if (alive.current && !attempt.signal.aborted) setInventory(known);
       }
+    } finally {
+      if (opening.current === attempt) opening.current = null;
+    }
+  }
+
+  async function refreshSlots(signal?: AbortSignal) {
+    const inventory = await client.gatewaySlots(session, signal);
+    if (alive.current && !signal?.aborted) {
+      setSlots(inventory);
+      setSlotsLoaded(true);
+    }
+  }
+
+  async function retire(slot: GatewayClientSlot) {
+    const identity = `${slot.slot}:${slot.generation}:${slot.high_water}:${slot.latest?.sha256 ?? ""}`;
+    if (retirement.current?.identity !== identity) retirement.current = { identity, operation: crypto.randomUUID() };
+    const attempt = new AbortController();
+    opening.current = attempt;
+    try {
+      await client.retireGatewayClient(slot, retirement.current.operation, session, attempt.signal);
+      attempt.signal.throwIfAborted();
+      const writer = writerRef.current;
+      if (writer?.client?.slot === slot.slot && writer.client.generation === slot.generation) {
+        await writer.close();
+        writerRef.current = null;
+      }
+      setInventory((prior) => prior.filter((client) => client.slot !== slot.slot));
+      await refreshSlots(attempt.signal);
     } finally {
       if (opening.current === attempt) opening.current = null;
     }
@@ -106,6 +144,8 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
     }
     attached.current = client;
     setPaused(false);
+    setSlotsLoaded(false);
+    setSlots([]);
     void run("Checking delivery gateway", () => open(), true);
   }, [client, view.busy, registering]);
 
@@ -142,13 +182,16 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
             if (clientSlot) void run("Connecting gateway client", () => open({ slot: clientSlot }));
           }}>Connect gateway client</button>
         </>}
-        {!inventory.length && <button type="button" disabled={!!busy || status.delivery_gateway?.health !== "ready"}
+        {!inventory.length && !slots.length && <button type="button" disabled={!!busy || status.delivery_gateway?.health !== "ready"}
           onClick={() => void run("Registering gateway client", () => open("new"))}>Enable writes in this tab</button>}
       </div>}
       {status.delivery_gateway?.health !== "ready" && <p>The gateway is available for inspection only.</p>}
       {writer?.recoveryOnly && <p>This browser lost its submission history. The client is available for inspection until its history can be reconciled.</p>}
-      {writer && !pending && <button type="button" disabled={!!busy} onClick={() =>
-        void run("Checking writer", async () => { await writer.inspect(); }, true)}>Check writer</button>}
+      {!pending && (writer || hasGatewayHistory(session.instance_id)) && <button type="button" disabled={!!busy} onClick={() =>
+        void run("Checking writer", async () => {
+          if (writer) await writer.inspect();
+          else await open();
+        }, true)}>Check writer</button>}
       {busy && <p role="status">{busy}…</p>}
       {statusText && <p role="status">{statusText}</p>}
       {writer && pending && <div className="editor-actions">
@@ -166,6 +209,38 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
           onClick={() => void run("Acknowledging result", () => writer.acknowledge())}>Acknowledge result</button>}
       </div>}
       {error && <p role="alert" className="error">{error}</p>}
+      {status.capabilities.includes("client_slots") && <details onToggle={(event) => {
+        if (event.currentTarget.open && !slotsLoaded && !busy) void run("Checking client slots", () => refreshSlots(), true);
+      }}>
+        <summary>Manage client slots</summary>
+        <button type="button" disabled={!!busy} onClick={() => void run("Checking client slots", () => refreshSlots(), true)}>
+          Refresh client slots
+        </button>
+        {slotsLoaded && !slots.length && <p>No client slots have been registered.</p>}
+        <ul>{slots.map((slot) => {
+          const own = writer?.client;
+          const attached = own?.slot === slot.slot && own.generation === slot.generation;
+          const canAttach = !own || own.slot === slot.slot;
+          const safeToRetire = !slot.latest || slot.latest.state === "acknowledged" || slot.latest.state === "not_accepted_fenced";
+          const writable = !busy && status.delivery_gateway?.health === "ready" && !viewPending;
+          return <li key={slot.slot}>
+            <p>{slot.label} · Slot {slot.slot} · Generation {slot.generation} · {slot.active ? "Active" : "Retired"}</p>
+            <div className="editor-actions">
+              {slot.active && !attached && <button type="button" disabled={!!busy || !canAttach} onClick={() =>
+                void run("Inspecting client generation", () => open({ slot: slot.slot, generation: slot.generation }), true)}>
+                Inspect generation
+              </button>}
+              {slot.active && <button type="button" disabled={!writable || !safeToRetire}
+                onClick={() => void run("Retiring client", () => retire(slot))}>Retire client</button>}
+              {!slot.active && <button type="button" disabled={!writable || !canAttach || slot.generation === "18446744073709551615"}
+                onClick={() => void run("Activating next generation", async () => {
+                  await open({ reuse: { slot: slot.slot, generation: slot.generation } });
+                  await refreshSlots();
+                })}>Activate next generation</button>}
+            </div>
+          </li>;
+        })}</ul>
+      </details>}
     </section>
     <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready}
       otherWrite={!!busy} registering={registering} onRegistering={setRegistering}

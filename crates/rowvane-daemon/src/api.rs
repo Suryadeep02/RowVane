@@ -9,8 +9,9 @@ use rowvane_core::{
     canonical,
     database::Mutation,
     durable::{
-        DecimalU64, DurableReceipt, DurableState, Id, MAX_PRODUCERS, RegistrationDefinition,
-        Request, TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
+        DecimalU64, DurableReceipt, DurableState, Id, MAX_PRODUCERS, ProducerSlotKey,
+        ProducerSlotRequest, RegistrationDefinition, Request, TableDefinition, Transition,
+        ViewLifecycleReceipt, ViewLifecycleRequest,
     },
     sql,
     storage::{
@@ -44,6 +45,10 @@ pub(crate) enum Route {
     BuildView,
     ReplaceView,
     RegisterProducer,
+    ProducerSlots,
+    ProducerSlotLifecycle,
+    ProducerSlotSubmit,
+    ProducerSlotStatus(ProducerSlotKey),
     Submit,
     RequestFingerprint,
     ProducerStatus(Id),
@@ -86,6 +91,9 @@ impl Route {
             (&Method::POST, "/api/v1/catalog/view-builds") => Self::BuildView,
             (&Method::POST, "/api/v1/catalog/view-replacements") => Self::ReplaceView,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
+            (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
+            (&Method::POST, "/api/v1/producer-slots") => Self::ProducerSlotLifecycle,
+            (&Method::POST, "/api/v1/producer-slots/transactions") => Self::ProducerSlotSubmit,
             (&Method::POST, "/api/v1/transactions") => Self::Submit,
             (&Method::POST, "/api/v1/transactions/fingerprint") => Self::RequestFingerprint,
             (&Method::POST, "/api/v1/admin/checkpoints") => Self::Checkpoint,
@@ -111,7 +119,21 @@ impl Route {
                 )
             }
             (&Method::GET, path) => {
-                if let Some(id) = path
+                if let Some(key) = path
+                    .strip_prefix("/api/v1/producer-slots/")
+                    .and_then(|s| s.strip_suffix("/status"))
+                {
+                    let (raw_slot, raw_generation) = key.split_once('/')?;
+                    let slot: u8 = raw_slot.parse().ok()?;
+                    let generation: u64 = raw_generation.parse().ok()?;
+                    if slot.to_string() != raw_slot || generation.to_string() != raw_generation {
+                        return None;
+                    }
+                    Self::ProducerSlotStatus(ProducerSlotKey {
+                        slot,
+                        generation: DecimalU64::new(generation),
+                    })
+                } else if let Some(id) = path
                     .strip_prefix("/api/v1/producers/")
                     .and_then(|s| s.strip_suffix("/status"))
                 {
@@ -132,9 +154,12 @@ impl Route {
 
     pub(crate) fn unanswered(&self) -> Option<fn() -> Reply> {
         match self {
-            Self::CreateTable | Self::RegisterView | Self::RegisterProducer | Self::Submit => {
-                Some(outcome_unknown)
-            }
+            Self::CreateTable
+            | Self::RegisterView
+            | Self::RegisterProducer
+            | Self::Submit
+            | Self::ProducerSlotLifecycle
+            | Self::ProducerSlotSubmit => Some(outcome_unknown),
             Self::BuildView | Self::ReplaceView => Some(view_outcome_unknown),
             Self::Checkpoint => Some(checkpoint_outcome_unknown),
             Self::Gateway(route) if route.writes() => Some(gateway_outcome_unknown),
@@ -149,6 +174,7 @@ impl Route {
             Self::BuildView => "view_built",
             Self::ReplaceView => "generation_changed",
             Self::RegisterProducer => "producer_registered",
+            Self::ProducerSlotLifecycle => "producer_slot_changed",
             _ => "data_committed",
         }
     }
@@ -659,6 +685,14 @@ struct TransactionInput {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SlotTransactionInput {
+    key: ProducerSlotKey,
+    sequence: DecimalU64,
+    expected_commit: Option<DecimalU64>,
+    mutations: Vec<Mutation>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SqlInput {
     sql: String,
 }
@@ -755,6 +789,32 @@ fn execute_inner(
                 before,
                 result,
                 json!({"producer_id":input.producer_id}),
+            )
+        }
+        Route::ProducerSlotLifecycle => {
+            let request: ProducerSlotRequest = decode(body)?;
+            let before = store.published_commit();
+            let result = store.apply_producer_slot(request);
+            committed(store, run, id, before, result, json!({}))
+        }
+        Route::ProducerSlotSubmit => {
+            let input: SlotTransactionInput = decode(body)?;
+            let before = store.published_commit();
+            let result = store.submit_in_slot(
+                input.key,
+                input.sequence.get(),
+                Request {
+                    expected_commit: input.expected_commit,
+                    operations: input.mutations,
+                },
+            );
+            committed(
+                store,
+                run,
+                id,
+                before,
+                result,
+                json!({"key": input.key, "sequence": input.sequence}),
             )
         }
         Route::Submit => {
@@ -916,9 +976,11 @@ impl PublishedRead {
                     "view_lifecycle",
                     "snapshot_paging",
                     "snapshot_export",
+                    "producer_slots",
                 ];
                 if self.gateway.is_some() {
                     capabilities.push("delivery_gateway");
+                    capabilities.push("client_slots");
                 }
                 let mut document = json!({
                     "api_major":1,
@@ -1071,6 +1133,16 @@ impl PublishedRead {
                 }),
             )
             }
+            Route::ProducerSlots => self.reply(
+                run,
+                id,
+                json!({"producers": self.state.producer_inventory().collect::<Vec<_>>()}),
+            ),
+            Route::ProducerSlotStatus(key) => {
+                let info = self.state.producer_status_in_slot(key)?;
+                self.reply(run, id, json!({"key": key, "high_water_sequence": info.high_water_sequence.to_string(),
+                    "latest_request_sha256": info.latest_request_sha256, "latest_receipt": info.latest_receipt}))
+            }
             Route::RequestFingerprint => {
                 let (producer_id, sequence, request) = transaction_request(body)?;
                 self.reply(
@@ -1129,8 +1201,10 @@ fn committed(
             fields["commit_id"] = json!(receipt.commit().to_string());
             fields["replayed_receipt"] = json!(before == store.published_commit());
             fields["outcome"] = json!("committed");
-            if let DurableReceipt::Data(data) = receipt {
-                fields["receipt"] = json!(data);
+            match receipt {
+                DurableReceipt::Data(data) => fields["receipt"] = json!(data),
+                DurableReceipt::ProducerSlot(slot) => fields["receipt"] = json!(slot),
+                _ => {}
             }
             published(store, run, id, fields)
         }
@@ -1243,6 +1317,16 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "CLIENT_SEQUENCE_GAP"
         | "CLIENT_SEQUENCE_STALE"
         | "CLIENT_SUBMISSION_PENDING"
+        | "CLIENT_SLOT_VACANT"
+        | "CLIENT_SLOT_OCCUPIED"
+        | "CLIENT_RECEIPT_CHANGED"
+        | "PRODUCER_GENERATION_STALE"
+        | "PRODUCER_GENERATION_REQUIRED"
+        | "PRODUCER_SLOT_VACANT"
+        | "PRODUCER_SLOT_OCCUPIED"
+        | "PRODUCER_SLOT_OPERATION_CONFLICT"
+        | "PRODUCER_RECEIPT_CHANGED"
+        | "PRODUCER_RESERVED"
         | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
         | "PRODUCER_CONFLICT"

@@ -15,10 +15,13 @@ use std::{
     time::Duration,
 };
 
+mod client_slots;
+use client_slots::{client_for, legacy_retry, slot_record};
+
 const LEDGER_FILE: &str = "delivery.sqlite3";
 const LOCK_FILE: &str = "gateway.lock";
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"RWVG");
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MIN_SQLITE_VERSION: i32 = 3_051_003;
 const MAX_CLIENTS: u32 = 16;
 const MAX_SUBMISSION_BYTES: usize = 1024 * 1024;
@@ -101,13 +104,16 @@ pub(super) enum Receipt {
 pub(super) struct Ledger {
     connection: Connection,
     _lock: File,
+    format: u32,
 }
 
 impl Ledger {
     #[cfg(test)]
     pub(super) fn open(directory: &Path, instance: &Id) -> Result<Self> {
         let directory = GatewayDirectory::open(directory).map_err(storage)?;
-        Self::open_for(&directory, instance, None)
+        let mut ledger = Self::open_for(&directory, instance, None)?;
+        ledger.migrate_after_binding(&directory)?;
+        Ok(ledger)
     }
 
     pub(super) fn open_for(
@@ -197,7 +203,7 @@ impl Ledger {
                 return Err(format_error());
             }
             true
-        } else if app == APPLICATION_ID && format == FORMAT {
+        } else if app == APPLICATION_ID && matches!(format, 1 | FORMAT) {
             let stored = connection
                 .query_row(
                     "SELECT engine_instance FROM ledger WHERE id = 1",
@@ -219,7 +225,7 @@ impl Ledger {
                     "delivery ledger belongs to a different engine producer",
                 ));
             }
-            verify_contents(&connection)?;
+            verify_contents(&connection, format)?;
             false
         } else {
             return Err(format_error());
@@ -269,7 +275,9 @@ impl Ledger {
                 generation BLOB NOT NULL CHECK (length(generation) = 8),
                 registration_id TEXT NOT NULL UNIQUE,
                 label TEXT NOT NULL,
-                high_water BLOB NOT NULL CHECK (length(high_water) = 8)
+                high_water BLOB NOT NULL CHECK (length(high_water) = 8),
+                legacy_registration_id TEXT,
+                retirement_id TEXT
             ) STRICT;
             CREATE TABLE submissions (
                 slot INTEGER PRIMARY KEY REFERENCES clients(slot),
@@ -299,6 +307,7 @@ impl Ledger {
             transaction
                 .pragma_update(None, "user_version", FORMAT)
                 .map_err(sql)?;
+            client_slots::create_index(&transaction)?;
             transaction.commit().map_err(sql)?;
         }
         directory.verify().map_err(storage)?;
@@ -306,7 +315,36 @@ impl Ledger {
         Ok(Self {
             connection,
             _lock: lock,
+            format: if fresh { FORMAT } else { format },
         })
+    }
+
+    pub(super) fn migrate_after_binding(&mut self, directory: &GatewayDirectory) -> Result<()> {
+        if self.format == FORMAT {
+            return Ok(());
+        }
+        directory.verify().map_err(storage)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        transaction
+            .execute_batch(
+                "ALTER TABLE clients ADD COLUMN legacy_registration_id TEXT;
+             ALTER TABLE clients ADD COLUMN retirement_id TEXT;
+             UPDATE clients SET legacy_registration_id = registration_id;",
+            )
+            .map_err(sql)?;
+        client_slots::create_index(&transaction)?;
+        transaction
+            .pragma_update(None, "user_version", FORMAT)
+            .map_err(sql)?;
+        verify_contents(&transaction, FORMAT)?;
+        directory.verify().map_err(storage)?;
+        transaction.commit().map_err(sql)?;
+        directory.folder.sync_all().map_err(storage)?;
+        self.format = FORMAT;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -340,28 +378,12 @@ impl Ledger {
     }
 
     pub(super) fn register(&mut self, operation: &Id, label: &str) -> Result<Client> {
-        if label.trim().is_empty() || label.len() > 128 {
-            return Err(Error::new(
-                "CLIENT_LABEL_INVALID",
-                "client label must use 1 to 128 UTF-8 bytes",
-            ));
-        }
+        client_slots::validate_label(label)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        let existing = tx
-            .query_row(
-                "SELECT slot,generation,label,high_water FROM clients WHERE registration_id = ?1",
-                [operation.as_str()],
-                decode_client,
-            )
-            .optional()
-            .map_err(sql)?;
-        if let Some(existing) = existing {
-            if existing.label != label {
-                return Err(conflict());
-            }
+        if let Some(existing) = legacy_retry(&tx, operation, label)? {
             return Ok(existing);
         }
         let previous = tx
@@ -382,7 +404,8 @@ impl Ledger {
             high_water: 0,
         };
         tx.execute(
-            "INSERT INTO clients VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO clients (slot,generation,registration_id,label,high_water,legacy_registration_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?3)",
             params![
                 slot,
                 client.key.generation.to_be_bytes(),
@@ -397,42 +420,35 @@ impl Ledger {
     }
 
     pub(super) fn lookup(&self, submission: &Submission) -> Result<Option<Delivery>> {
-        let client = client_for(&self.connection, submission.client)?;
+        let client = client_for(&self.connection, submission.client, self.format)?;
         let found = observe(&self.connection, &client, submission)?;
         Ok(found.filter(|delivery| delivery.submission.sequence == submission.sequence))
     }
 
     pub(super) fn inventory(&self) -> Result<Vec<(Client, Option<Delivery>)>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT slot,generation,label,high_water FROM clients ORDER BY slot")
-            .map_err(sql)?;
-        let clients = statement.query_map([], decode_client).map_err(sql)?;
-        clients
-            .map(|client| {
-                let client = client.map_err(sql)?;
-                let latest = latest_for(&self.connection, &client)?;
-                Ok((client, latest))
-            })
-            .collect()
+        Ok(self
+            .client_slots()?
+            .into_iter()
+            .filter(|(record, _)| record.retirement_id.is_none())
+            .map(|(record, latest)| (record.client, latest))
+            .collect())
     }
 
     pub(super) fn inspect_client(&self, slot: u32) -> Result<(Client, Option<Delivery>)> {
-        let client = client_slot(&self.connection, slot)?;
+        let record = slot_record(&self.connection, slot, self.format)?;
+        let client = record.active_client()?;
         let latest = latest_for(&self.connection, &client)?;
         Ok((client, latest))
     }
 
-    pub(super) fn pending(&self) -> Result<Option<Submission>> {
+    pub(super) fn pending(&self) -> Result<Option<Delivery>> {
         let client = self.connection.query_row(
             "SELECT clients.slot,generation,label,high_water FROM clients JOIN submissions USING (slot)
              WHERE state IN ('assigned','accepted') ORDER BY state = 'assigned' DESC, clients.slot LIMIT 1",
             [], decode_client,
         ).optional().map_err(sql)?;
         match client {
-            Some(client) => {
-                Ok(latest_for(&self.connection, &client)?.map(|entry| entry.submission))
-            }
+            Some(client) => latest_for(&self.connection, &client),
             None => Ok(None),
         }
     }
@@ -467,7 +483,7 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        let client = client_for(&tx, submission.client)?;
+        let client = client_for(&tx, submission.client, FORMAT)?;
         if let Some(found) = observe(&tx, &client, submission)? {
             if found.submission.sequence == submission.sequence {
                 return Ok(found);
@@ -730,7 +746,7 @@ fn canonical_body(connection: &Connection, submission: &Submission) -> Result<Re
     Ok(request)
 }
 
-fn verify_contents(connection: &Connection) -> Result<()> {
+fn verify_contents(connection: &Connection, format: u32) -> Result<()> {
     let check = connection
         .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
         .map_err(sql)?;
@@ -756,12 +772,12 @@ fn verify_contents(connection: &Connection) -> Result<()> {
     {
         return Err(format_error());
     }
-    let mut statement = connection
-        .prepare("SELECT slot,generation,label,high_water FROM clients ORDER BY slot")
-        .map_err(sql)?;
-    let clients = statement.query_map([], decode_client).map_err(sql)?;
-    for client in clients {
-        let client = client.map_err(sql)?;
+    client_slots::verify_storage_lengths(connection, format)?;
+    let records = client_slots::inventory_records(connection, format)?;
+    let mut operations = std::collections::BTreeSet::new();
+    for record in &records {
+        record.validate(format, &mut operations)?;
+        let client = &record.client;
         if client.key.slot > MAX_CLIENTS
             || client.key.generation == 0
             || client.label.trim().is_empty()
@@ -769,7 +785,7 @@ fn verify_contents(connection: &Connection) -> Result<()> {
         {
             return Err(format_error());
         }
-        let Some(delivery) = latest_for(connection, &client)? else {
+        let Some(delivery) = latest_for(connection, client)? else {
             let unexpected = connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM submissions WHERE slot = ?1)",
@@ -783,6 +799,7 @@ fn verify_contents(connection: &Connection) -> Result<()> {
             continue;
         };
         if !valid_digest(&delivery.submission.sha256)
+            || (record.retirement_id.is_some() && !client_slots::retirement_safe(delivery.state))
             || (delivery.state == DeliveryState::Assigned
                 && engine.high_water.checked_add(1) != delivery.engine_sequence)
         {
@@ -820,7 +837,7 @@ fn valid_digest(sha256: &str) -> bool {
 }
 
 fn retained(connection: &Connection, key: &Submission) -> Result<Delivery> {
-    let client = client_for(connection, key.client)?;
+    let client = client_for(connection, key.client, FORMAT)?;
     observe(connection, &client, key)?
         .filter(|delivery| delivery.submission.sequence == key.sequence)
         .ok_or_else(|| Error::new("SUBMISSION_NOT_FOUND", "gateway submission is not recorded"))
@@ -835,29 +852,6 @@ fn decode_client(row: &rusqlite::Row<'_>) -> rusqlite::Result<Client> {
         label: row.get(2)?,
         high_water: u64::from_be_bytes(row.get(3)?),
     })
-}
-
-fn client_for(connection: &Connection, key: ClientKey) -> Result<Client> {
-    let client = client_slot(connection, key.slot)?;
-    if client.key.generation != key.generation {
-        return Err(Error::new(
-            "CLIENT_GENERATION_STALE",
-            "gateway client generation differs",
-        ));
-    }
-    Ok(client)
-}
-
-fn client_slot(connection: &Connection, slot: u32) -> Result<Client> {
-    connection
-        .query_row(
-            "SELECT slot,generation,label,high_water FROM clients WHERE slot = ?1",
-            [slot],
-            decode_client,
-        )
-        .optional()
-        .map_err(sql)?
-        .ok_or_else(|| Error::new("CLIENT_NOT_FOUND", "gateway client slot is not registered"))
 }
 
 fn observe(connection: &Connection, client: &Client, key: &Submission) -> Result<Option<Delivery>> {

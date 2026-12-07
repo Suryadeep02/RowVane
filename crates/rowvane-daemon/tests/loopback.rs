@@ -82,6 +82,121 @@ async fn wait_open(address: SocketAddr, auth: &str) {
 }
 
 #[tokio::test]
+async fn authenticated_slot_lifecycle_reuses_engine_and_gateway_capacity() {
+    use serde_json::json;
+    let roots = Roots::new();
+    let gateway = roots.0.join("gateway");
+    fs::DirBuilder::new().mode(0o700).create(&gateway).unwrap();
+    let server = Server::bind_gateway(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+        &gateway,
+    )
+    .await
+    .unwrap();
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(roots.0.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    wait_open(address, &auth).await;
+    for path in ["producer-slots", "client-slots"] {
+        let raw = format!("GET /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        assert_eq!(exchange(address, &raw).await.0, 401);
+    }
+    let request = |method: &str, path: &str, body: Option<Value>| {
+        let mut raw = format!("{method} /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}");
+        if let Some(body) = body {
+            let text = body.to_string();
+            raw.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            ));
+        } else {
+            raw.push_str("\r\n");
+        }
+        async move { exchange(address, &raw).await }
+    };
+    let uuid = |value| format!("11111111-1111-4111-8111-{value:012x}");
+    let (code, view) = request("GET", "producer-slots", None).await;
+    assert_eq!(code, 200, "{view}");
+    assert_eq!(view["producers"][0]["gateway_managed"], true);
+    let producer_id = uuid(7);
+    let lifecycle = |generation, operation, expected_commit, action| {
+        Some(
+            json!({"key":{"slot":1,"generation":generation},"operation_id":uuid(operation),"expected_commit":expected_commit,"action":action}),
+        )
+    };
+    let (code, active) = request("POST", "producer-slots", lifecycle("1", 8, view["published_commit"].clone(), json!({"operation":"activate","producer_id":producer_id,"definition":{"label":"first writer"}}))).await;
+    assert_eq!(code, 200, "{active}");
+    assert_eq!(active["receipt"]["key"]["generation"], "1");
+    let (code, retired) = request(
+        "POST",
+        "producer-slots",
+        lifecycle(
+            "1",
+            9,
+            active["published_commit"].clone(),
+            json!({"operation":"retire","last_sequence":"0","last_request_sha256":null}),
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{retired}");
+    let (code, reused) = request("POST", "producer-slots", lifecycle("2", 10, retired["published_commit"].clone(), json!({"operation":"activate","producer_id":producer_id,"definition":{"label":"second writer"}}))).await;
+    assert_eq!(code, 200, "{reused}");
+    let managed_batch = |generation| {
+        Some(
+            json!({"key":{"slot":1,"generation":generation},"sequence":"1","expected_commit":reused["published_commit"],"mutations":[]}),
+        )
+    };
+    let (code, stale) = request("POST", "producer-slots/transactions", managed_batch("1")).await;
+    assert_eq!(code, 409);
+    assert_eq!(stale["error"]["code"], "PRODUCER_GENERATION_STALE");
+    let (code, written) = request("POST", "producer-slots/transactions", managed_batch("2")).await;
+    assert_eq!(code, 200, "{written}");
+    let (code, observed) = request("GET", "producer-slots/1/2/status", None).await;
+    assert_eq!(code, 200);
+    assert_eq!(observed["latest_receipt"], written["receipt"]);
+
+    let (code, client) = request(
+        "POST",
+        "clients",
+        Some(json!({"operation_id":uuid(11),"label":"browser"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{client}");
+    let retire = Some(
+        json!({"generation":"1","operation_id":uuid(12),"last_sequence":"0","last_request_sha256":null}),
+    );
+    let (code, result) = request("POST", "clients/1/retire", retire.clone()).await;
+    assert_eq!(code, 200, "{result}");
+    assert_eq!(result["state"], "retired");
+    let (_, replayed) = request("POST", "clients/1/retire", retire).await;
+    assert_eq!(replayed["operation_id"], result["operation_id"]);
+    let (code, slots) = request("GET", "client-slots", None).await;
+    assert_eq!(code, 200, "{slots}");
+    assert_eq!(slots["slots"][0]["active"], false);
+    let (code, current) = request(
+        "POST",
+        "clients/1/activate",
+        Some(json!({"generation":"2","operation_id":uuid(13),"label":"new browser"})),
+    )
+    .await;
+    assert_eq!(code, 200, "{current}");
+    assert_eq!(current["generation"], "2");
+    assert_eq!(current["published_commit"], written["published_commit"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn configured_gateway_delivers_once_and_refuses_direct_access_to_its_producer() {
     use rowvane_core::{
         Value as Cell,

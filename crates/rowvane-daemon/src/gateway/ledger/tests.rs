@@ -116,6 +116,197 @@ fn submission(client: ClientKey, sequence: u64, uuid: u64, request: &Request) ->
 }
 
 #[test]
+fn retirement_waits_for_acknowledgment_and_reuse_fences_delayed_client_messages() {
+    let root = Root::new();
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    let client = ledger.register(&id(1), "Browser").unwrap();
+    let pending = submission(client.key, 1, 3, &body(4));
+    let operation = id(2);
+    let retire =
+        |ledger: &mut Ledger| ledger.retire(client.key, &operation, 1, Some(&pending.sha256));
+    ledger.admit(&pending, &body(4)).unwrap();
+    assert_eq!(
+        retire(&mut ledger).unwrap_err().code,
+        "CLIENT_SUBMISSION_PENDING"
+    );
+    let assigned = ledger.assign(&pending).unwrap();
+    assert_eq!(
+        retire(&mut ledger).unwrap_err().code,
+        "CLIENT_SUBMISSION_PENDING"
+    );
+    ledger
+        .record_terminal(
+            &assigned,
+            Receipt::Rejected {
+                code: "CONFLICT".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        retire(&mut ledger).unwrap_err().code,
+        "CLIENT_SUBMISSION_PENDING"
+    );
+    ledger.acknowledge(&pending).unwrap();
+    let retired = retire(&mut ledger).unwrap();
+    assert_eq!(ledger.inventory().unwrap().len(), 0);
+    assert_eq!(
+        ledger.admit(&pending, &body(4)).unwrap_err().code,
+        "CLIENT_SLOT_VACANT"
+    );
+    drop(ledger);
+
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    assert_eq!(retire(&mut ledger).unwrap(), retired);
+    let key = ClientKey {
+        generation: 2,
+        ..client.key
+    };
+    let new = ledger.reuse(key, &id(4), "New browser").unwrap();
+    assert_eq!(new.key, key);
+    assert_eq!(new.high_water, 0);
+    assert_eq!(ledger.reuse(key, &id(4), "New browser").unwrap(), new);
+    assert_eq!(
+        ledger.register(&id(1), "Browser").unwrap_err().code,
+        "CLIENT_GENERATION_STALE"
+    );
+    for stale in [
+        ledger.lookup(&pending),
+        ledger.admit(&pending, &body(4)).map(Some),
+        ledger.resolve_or_fence(&pending).map(Some),
+    ] {
+        assert_eq!(stale.unwrap_err().code, "CLIENT_GENERATION_STALE");
+    }
+    assert_eq!(
+        retire(&mut ledger).unwrap_err().code,
+        "CLIENT_GENERATION_STALE"
+    );
+    assert_eq!(ledger.inventory().unwrap().len(), 1);
+    let fresh = submission(key, 1, 5, &body(4));
+    assert_eq!(
+        ledger.admit(&fresh, &body(4)).unwrap().state,
+        DeliveryState::Accepted
+    );
+}
+
+#[test]
+fn version_one_migration_preserves_an_accepted_submission_and_its_original_registration() {
+    let root = Root::new();
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    let original = ledger.producer().unwrap();
+    let client = ledger.register(&id(1), "Browser").unwrap();
+    let pending = submission(client.key, 1, 2, &body(4));
+    let accepted = ledger.admit(&pending, &body(4)).unwrap();
+    ledger
+        .connection
+        .execute_batch(
+            "DROP INDEX one_legacy_registration;
+         ALTER TABLE clients DROP COLUMN retirement_id;
+         ALTER TABLE clients DROP COLUMN legacy_registration_id;
+         PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(&root.0, &id(3)).err().unwrap().code,
+        "GATEWAY_INSTANCE_MISMATCH"
+    );
+    let unopened = Connection::open(root.0.join(LEDGER_FILE)).unwrap();
+    assert_eq!(
+        unopened
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    drop(unopened);
+
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    assert_eq!(ledger.producer().unwrap(), original);
+    assert_eq!(
+        ledger
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap(),
+        FORMAT
+    );
+    assert_eq!(ledger.register(&id(1), "Browser").unwrap().key, client.key);
+    assert_eq!(ledger.lookup(&pending).unwrap(), Some(accepted));
+    assert_eq!(ledger.assign(&pending).unwrap().request, body(4));
+}
+
+#[test]
+fn a_retirement_wins_before_late_admission_and_generation_never_wraps() {
+    let root = Root::new();
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    let first = ledger.register(&id(1), "Browser").unwrap();
+    let pending = submission(first.key, 1, 2, &body(4));
+    ledger.retire(first.key, &id(3), 0, None).unwrap();
+    assert_eq!(
+        ledger.admit(&pending, &body(4)).unwrap_err().code,
+        "CLIENT_SLOT_VACANT"
+    );
+    let second = ClientKey {
+        generation: 2,
+        ..first.key
+    };
+    ledger.reuse(second, &id(4), "New browser").unwrap();
+    ledger.retire(second, &id(5), 0, None).unwrap();
+    ledger
+        .connection
+        .execute(
+            "UPDATE clients SET generation = ?1 WHERE slot = ?2",
+            params![u64::MAX.to_be_bytes(), second.slot],
+        )
+        .unwrap();
+    drop(ledger);
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    let exhausted = ClientKey {
+        generation: u64::MAX,
+        ..second
+    };
+    assert_eq!(
+        ledger
+            .reuse(exhausted, &id(6), "Other browser")
+            .unwrap_err()
+            .code,
+        "COUNTER_OVERFLOW"
+    );
+    assert_eq!(ledger.inventory().unwrap().len(), 0);
+}
+
+#[test]
+fn opening_rejects_a_reused_registration_that_aliases_another_legacy_operation() {
+    let root = Root::new();
+    let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
+    let a = ledger.register(&id(1), "A").unwrap();
+    let b = ledger.register(&id(2), "B").unwrap();
+    for (original, retired, reopened) in [(a, id(3), id(4)), (b, id(5), id(6))] {
+        ledger.retire(original.key, &retired, 0, None).unwrap();
+        ledger
+            .reuse(
+                ClientKey {
+                    generation: 2,
+                    ..original.key
+                },
+                &reopened,
+                &original.label,
+            )
+            .unwrap();
+    }
+    ledger
+        .connection
+        .execute(
+            "UPDATE clients SET registration_id = ?1 WHERE slot = 1",
+            [id(2).as_str()],
+        )
+        .unwrap();
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(&root.0, &engine()).err().unwrap().code,
+        "GATEWAY_FORMAT"
+    );
+}
+
+#[test]
 fn durable_admission_and_fence_resolve_in_both_orders() {
     let root = Root::new();
     let mut ledger = Ledger::open(&root.0, &engine()).unwrap();

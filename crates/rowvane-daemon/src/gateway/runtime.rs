@@ -22,7 +22,10 @@ use serde_json::{Value, json};
 pub(crate) enum GatewayRoute {
     Register,
     Inventory,
+    SlotInventory,
     Client(u32),
+    RetireClient(u32),
+    ActivateClient(u32),
     Submit(u32),
     Lookup(u32),
     Fence(u32),
@@ -31,6 +34,9 @@ pub(crate) enum GatewayRoute {
 
 impl GatewayRoute {
     pub(crate) fn parse(method: &Method, path: &str) -> Option<Self> {
+        if method == Method::GET && path == "/api/v1/client-slots" {
+            return Some(Self::SlotInventory);
+        }
         if path == "/api/v1/clients" {
             return match *method {
                 Method::GET => Some(Self::Inventory),
@@ -46,6 +52,8 @@ impl GatewayRoute {
         }
         match (method, action) {
             (&Method::GET, "") => Some(Self::Client(slot)),
+            (&Method::POST, "retire") => Some(Self::RetireClient(slot)),
+            (&Method::POST, "activate") => Some(Self::ActivateClient(slot)),
             (&Method::POST, "submissions") => Some(Self::Submit(slot)),
             (&Method::POST, "lookup") => Some(Self::Lookup(slot)),
             (&Method::POST, "resolve-or-fence") => Some(Self::Fence(slot)),
@@ -57,7 +65,12 @@ impl GatewayRoute {
     pub(crate) fn writes(&self) -> bool {
         matches!(
             self,
-            Self::Register | Self::Submit(_) | Self::Fence(_) | Self::Acknowledge(_)
+            Self::Register
+                | Self::RetireClient(_)
+                | Self::ActivateClient(_)
+                | Self::Submit(_)
+                | Self::Fence(_)
+                | Self::Acknowledge(_)
         )
     }
 }
@@ -145,16 +158,17 @@ impl Gateway {
                     return Err(engine_mismatch());
                 }
             } else {
-                let pending = ledger.pending()?.ok_or_else(engine_mismatch)?;
-                let entry = ledger.lookup(&pending)?.ok_or_else(engine_mismatch)?;
+                let entry = ledger.pending()?.ok_or_else(engine_mismatch)?;
                 if entry.state != DeliveryState::Assigned
                     || entry.engine_sequence != Some(engine.high_water_sequence)
                     || high_water.checked_add(1) != Some(engine.high_water_sequence)
-                    || engine.latest_request_sha256.as_deref() != Some(pending.sha256.as_str())
+                    || engine.latest_request_sha256.as_deref()
+                        != Some(entry.submission.sha256.as_str())
                 {
                     return Err(engine_mismatch());
                 }
             }
+            ledger.migrate_after_binding(directory)?;
             ledger.record_registration(engine.registration_commit)?;
         }
         Ok(Self {
@@ -224,8 +238,46 @@ impl Gateway {
             }
             GatewayRoute::Inventory => Ok(json!({"clients": self.ledger.inventory()?.into_iter()
                 .map(|(client, latest)| client_document(client, latest)).collect::<Vec<_>>()})),
+            GatewayRoute::SlotInventory => {
+                Ok(json!({"slots": self.ledger.client_slots()?.into_iter()
+                .map(|(slot, latest)| {
+                    let mut document = client_document(slot.client, latest);
+                    document["active"] = json!(slot.retirement_id.is_none());
+                    document["retirement_operation_id"] = json!(slot.retirement_id);
+                    document
+                }).collect::<Vec<_>>()}))
+            }
             GatewayRoute::Client(slot) => {
                 let (client, latest) = self.ledger.inspect_client(slot)?;
+                Ok(client_document(client, latest))
+            }
+            GatewayRoute::RetireClient(slot) => {
+                let input: RetireClientInput = decode(body)?;
+                let receipt = self.ledger.retire(
+                    ClientKey {
+                        slot,
+                        generation: input.generation.get(),
+                    },
+                    &input.operation_id,
+                    input.last_sequence.get(),
+                    input.last_request_sha256.as_deref(),
+                )?;
+                Ok(
+                    json!({"state": "retired", "slot": receipt.key.slot.to_string(), "generation": receipt.key.generation.to_string(),
+                    "operation_id": receipt.operation_id, "last_sequence": receipt.last_sequence.to_string(), "last_request_sha256": receipt.last_request_sha256}),
+                )
+            }
+            GatewayRoute::ActivateClient(slot) => {
+                let input: ActivateClientInput = decode(body)?;
+                let client = self.ledger.reuse(
+                    ClientKey {
+                        slot,
+                        generation: input.generation.get(),
+                    },
+                    &input.operation_id,
+                    &input.label,
+                )?;
+                let (_, latest) = self.ledger.inspect_client(slot)?;
                 Ok(client_document(client, latest))
             }
             GatewayRoute::Submit(slot) => {
@@ -277,7 +329,7 @@ impl Gateway {
         let Some(next) = self.ledger.pending()? else {
             return Ok(false);
         };
-        let assignment = self.ledger.assign(&next)?;
+        let assignment = self.ledger.assign(&next.submission)?;
         let receipt = deliver_assigned(store, &assignment)?;
         self.ledger.record_terminal(&assignment, receipt)?;
         Ok(true)
@@ -337,6 +389,23 @@ fn engine_mismatch() -> Error {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegisterInput {
+    operation_id: Id,
+    label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetireClientInput {
+    generation: DecimalU64,
+    operation_id: Id,
+    last_sequence: DecimalU64,
+    last_request_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActivateClientInput {
+    generation: DecimalU64,
     operation_id: Id,
     label: String,
 }

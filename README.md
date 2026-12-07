@@ -24,6 +24,8 @@ Open a paged snapshot in Workspace to inspect a larger result or export all rows
 
 For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
 
+Use **Manage client slots** in Workspace to retire a client after acknowledging its last result. You can then activate the slot’s next generation.
+
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
 ## Tests

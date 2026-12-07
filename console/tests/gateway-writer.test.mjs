@@ -132,6 +132,133 @@ test("a lost registration response retries the same saved operation", async () =
   await resumed.close();
 });
 
+test("a retired client explicitly reuses its slot and retries an ambiguous activation with the saved identity", async () => {
+  const { client, storage, locks, entries } = fixture(true);
+  const old = await GatewayWriter.open(client, status, storage, locks, "new");
+  await assert.rejects(old.submit([change], "7"), { code: "OUTCOME_UNKNOWN" });
+  const pending = old.pending;
+  await old.close();
+  let retired = false;
+  let activation;
+  const next = { ...status, slot: "1", generation: "2", label: "Browser", high_water: "0", latest: null };
+  const original = client.gatewayClient;
+  client.gatewayClient = async (slot) => activation ? next : original(slot);
+  client.gatewaySlots = async () => [{ ...await original("1"), active: !retired, retirement_operation_id: retired ? crypto.randomUUID() : null }];
+  client.activateGatewayClient = async (slot, generation, operation) => {
+    assert.equal(slot, "1");
+    assert.equal(generation, "2");
+    assert.ok([...entries.values()].some((value) => value.includes(operation) && !value.includes(pending.submission_id)));
+    if (!activation) {
+      activation = operation;
+      throw new ApiFailure("OUTCOME_UNKNOWN");
+    }
+    assert.equal(operation, activation);
+    return next;
+  };
+  const reuse = { reuse: { slot: "1", generation: "1" } };
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, reuse), { code: "GATEWAY_HISTORY_CHANGED" });
+  assert.ok([...entries.values()].some((value) => value.includes(pending.submission_id)));
+  retired = true;
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, reuse), { code: "OUTCOME_UNKNOWN" });
+  const resumed = await GatewayWriter.open(client, status, storage, locks);
+  assert.equal(resumed.ready, true);
+  assert.equal(resumed.client.generation, "2");
+  assert.equal(resumed.nextSequence, "1");
+  await resumed.close();
+});
+
+test("a completed activation retired elsewhere permits deliberate reuse again", async () => {
+  const { client, storage, locks } = fixture(false);
+  let generation = "1";
+  const vacant = () => ({ ...status, slot: "1", generation, label: "Browser", high_water: "0", latest: null,
+    active: false, retirement_operation_id: crypto.randomUUID() });
+  client.gatewaySlots = async () => [vacant()];
+  client.gatewayClient = async () => ({ ...vacant(), active: true, retirement_operation_id: null });
+  client.activateGatewayClient = async (_slot, target) => {
+    if (target === "2") {
+      generation = "2";
+      throw new ApiFailure("CLIENT_SLOT_VACANT", undefined, 409);
+    }
+    generation = target;
+    return client.gatewayClient();
+  };
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, { reuse: { slot: "1", generation: "1" } }),
+    { code: "CLIENT_SLOT_VACANT" });
+  const writer = await GatewayWriter.open(client, status, storage, locks, { reuse: { slot: "1", generation: "2" } });
+  assert.equal(writer.client.generation, "3");
+  assert.equal(writer.ready, true);
+  await writer.close();
+});
+
+test("an unresolved activation cannot run when a different slot is selected", async () => {
+  const { client, storage, locks } = fixture(false);
+  const state = (slot, generation) => ({ ...status, slot, generation, label: "Browser", high_water: "0", latest: null,
+    active: false, retirement_operation_id: crypto.randomUUID() });
+  client.gatewaySlots = async () => [state("1", "1"), state("2", "1")];
+  let sent = 0;
+  client.activateGatewayClient = async (slot, generation) => {
+    assert.equal(slot, "1");
+    if (++sent === 1) throw new ApiFailure("OUTCOME_UNKNOWN");
+    return state(slot, generation);
+  };
+  client.gatewayClient = async () => state("1", "2");
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, { reuse: { slot: "1", generation: "1" } }),
+    { code: "OUTCOME_UNKNOWN" });
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, { reuse: { slot: "2", generation: "1" } }),
+    { code: "GATEWAY_RECOVERY_REQUIRED" });
+  assert.equal(sent, 1);
+  const recovered = await GatewayWriter.open(client, status, storage, locks);
+  assert.equal(recovered.client.slot, "1");
+  assert.equal(recovered.ready, true);
+  await recovered.close();
+});
+
+test("deliberate inspection recovers a competing activation's unacknowledged receipt", async () => {
+  const { client, storage, locks } = fixture(false);
+  const pending = { slot: "1", generation: "2", sequence: "1", submission_id: crypto.randomUUID(), sha256: "c".repeat(64),
+    state: "engine_committed", engine_sequence: "1", receipt: { outcome: "committed", commit: "7", operation_count: "1", changed_key_count: "1" } };
+  const active = { ...status, slot: "1", generation: "2", label: "Browser", high_water: "1", latest: pending, active: true, retirement_operation_id: null };
+  let activated = false;
+  client.gatewaySlots = async () => [activated ? active : { ...active, generation: "1", high_water: "0", latest: null,
+    active: false, retirement_operation_id: crypto.randomUUID() }];
+  client.activateGatewayClient = async () => {
+    activated = true;
+    throw new ApiFailure("CLIENT_SLOT_OCCUPIED", undefined, 409);
+  };
+  client.gatewayClient = async () => active;
+  client.gatewaySubmission = async (action) => action === "acknowledgements" ? { ...pending, state: "acknowledged" } : pending;
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, { reuse: { slot: "1", generation: "1" } }),
+    { code: "CLIENT_SLOT_OCCUPIED" });
+  const inspected = await GatewayWriter.open(client, status, storage, locks, { slot: "1", generation: "2" });
+  assert.equal(inspected.recoveryOnly, true);
+  assert.equal(inspected.delivery.state, "engine_committed");
+  await inspected.acknowledge();
+  assert.equal(inspected.confirmedSequence, "1");
+  assert.equal(inspected.ready, false);
+  await inspected.close();
+});
+
+test("an ambiguous legacy registration that was retired permits deliberate reuse", async () => {
+  const { client, storage, locks } = fixture(false);
+  const retired = { ...status, slot: "1", generation: "1", label: "Browser", high_water: "0", latest: null,
+    active: false, retirement_operation_id: crypto.randomUUID() };
+  let oldOperation;
+  client.registerGatewayClient = async (operation) => {
+    if (!oldOperation) { oldOperation = operation; throw new ApiFailure("OUTCOME_UNKNOWN"); }
+    assert.equal(operation, oldOperation);
+    throw new ApiFailure("CLIENT_SLOT_VACANT", undefined, 409);
+  };
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks, "new"), { code: "OUTCOME_UNKNOWN" });
+  await assert.rejects(GatewayWriter.open(client, status, storage, locks), { code: "CLIENT_SLOT_VACANT" });
+  client.gatewaySlots = async () => [retired];
+  client.activateGatewayClient = async (_slot, generation) => ({ ...retired, generation, active: true, retirement_operation_id: null });
+  client.gatewayClient = async () => ({ ...retired, generation: "2", active: true, retirement_operation_id: null });
+  const resumed = await GatewayWriter.open(client, status, storage, locks, { reuse: { slot: "1", generation: "1" } });
+  assert.equal(resumed.ready, true);
+  assert.equal(resumed.client.generation, "2");
+  await resumed.close();
+});
+
 test("aborting a stale open releases the writer lock without overwriting a newer session", async () => {
   const { client, storage, locks, created } = fixture(false);
   const register = client.registerGatewayClient.bind(client);
