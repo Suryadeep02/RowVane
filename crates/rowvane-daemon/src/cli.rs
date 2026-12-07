@@ -3,7 +3,8 @@ use crate::{
     api::CHECKPOINT_UNKNOWN,
     demo,
     gateway::{
-        backup_workspace, inspect_reconciliation, restore_workspace, verify_workspace_backup,
+        backup_workspace, inspect_reconciliation, inspect_reconciliation_decisions,
+        record_reconciliation_decisions, restore_workspace, verify_workspace_backup,
     },
     session, snapshot_export,
 };
@@ -39,6 +40,8 @@ rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PAT
 rowvane-daemon verify-workspace-backup --package PATH
 rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_PATH
 rowvane-daemon inspect-workspace-recovery --workspace-dir PATH [--comparison-package PATH]
+rowvane-daemon record-workspace-decisions --workspace-dir PATH --decisions FILE [--comparison-package PATH]
+rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
@@ -79,6 +82,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "backup-workspace" => &["--data-dir", "--gateway-dir", "--package", "--config"],
         "restore-workspace" => &["--workspace-dir", "--package", "--config"],
         "inspect-workspace-recovery" => &["--workspace-dir", "--comparison-package", "--config"],
+        "record-workspace-decisions" => &[
+            "--workspace-dir",
+            "--decisions",
+            "--comparison-package",
+            "--config",
+        ],
+        "inspect-workspace-decisions" => &["--workspace-dir", "--config"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "export-results" => &["--data-dir", "--config", "--view", "--commit", "--output"],
         "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
@@ -238,6 +248,22 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             &options,
             &backup_limits,
         )?)?)?,
+        "record-workspace-decisions" => {
+            output(serde_json::to_value(record_reconciliation_decisions(
+                Path::new(get("--workspace-dir")?),
+                flags.get("--comparison-package").map(Path::new),
+                Path::new(get("--decisions")?),
+                &options,
+                &backup_limits,
+            )?)?)?
+        }
+        "inspect-workspace-decisions" => {
+            output(serde_json::to_value(inspect_reconciliation_decisions(
+                Path::new(get("--workspace-dir")?),
+                &options,
+                &backup_limits,
+            )?)?)?
+        }
         "restore" => {
             let report = restore_backup(
                 get("--package")?,

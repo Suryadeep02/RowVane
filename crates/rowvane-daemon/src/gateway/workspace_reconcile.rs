@@ -1,6 +1,7 @@
 use super::{
-    GatewayDirectory,
-    cold::GatewayClientCut,
+    GatewayDirectory, WorkspaceRestore,
+    cold::{ClientReceipts, GatewayClientCut},
+    ledger::{Ledger, Receipt},
     runtime::open_guarded_ledger,
     workspace_backup::{WorkspaceBackup, verify_workspace_backup_protected},
     workspace_restore_marker,
@@ -18,7 +19,24 @@ use std::{collections::BTreeMap, path::Path};
 pub(crate) struct ReconciliationReport {
     #[serde(flatten)]
     observation: Observation,
-    report_sha256: String,
+    pub(super) report_sha256: String,
+}
+
+pub(super) struct StoppedReconciliation {
+    pub(super) root: GatewayDirectory,
+    restored: WorkspaceRestore,
+    receipts: ClientReceipts,
+    _ledger: Ledger,
+    _engine: ColdSource,
+}
+
+impl ReconciliationReport {
+    pub(super) fn decisions_needed(&self) -> impl Iterator<Item = &SubmissionEvidence> {
+        self.observation
+            .submission_evidence
+            .iter()
+            .filter(|entry| entry.requires_decision)
+    }
 }
 
 #[derive(Serialize)]
@@ -43,10 +61,16 @@ struct ObservedCut {
     engine_receipt: Option<StableReceipt>,
     ledger_receipt: Option<StableReceipt>,
     clients: Vec<GatewayClientCut>,
+    #[serde(skip)]
+    client_receipts: ClientReceipts,
 }
 
 impl ObservedCut {
-    fn from_backup(backup: WorkspaceBackup, bound_package: bool) -> Result<Self> {
+    fn from_backup(
+        backup: &WorkspaceBackup,
+        client_receipts: ClientReceipts,
+        bound_package: bool,
+    ) -> Result<Self> {
         let cut = serde_json::json!({
             "instance_id": backup.engine.instance_id,
             "engine_commit": backup.engine.commit,
@@ -61,22 +85,32 @@ impl ObservedCut {
             engine_commit: backup.engine.commit,
             engine_high_water: backup.gateway.engine_high_water,
             ledger_high_water: backup.gateway.ledger_high_water,
-            engine_receipt: backup.gateway.engine_receipt,
-            ledger_receipt: backup.gateway.ledger_receipt,
-            clients: backup.gateway.clients,
+            engine_receipt: backup.gateway.engine_receipt.clone(),
+            ledger_receipt: backup.gateway.ledger_receipt.clone(),
+            clients: backup.gateway.clients.clone(),
+            client_receipts,
         })
     }
 }
 
 #[derive(Serialize)]
-struct SubmissionEvidence {
-    slot: u32,
-    generation: DecimalU64,
-    sequence: DecimalU64,
-    submission_id: Id,
-    request_sha256: String,
+pub(super) struct SubmissionEvidence {
+    pub(super) slot: u32,
+    pub(super) generation: DecimalU64,
+    pub(super) sequence: DecimalU64,
+    pub(super) submission_id: Id,
+    pub(super) request_sha256: String,
     restored_disposition: String,
     comparison_disposition: String,
+    restored_receipt: Option<Receipt>,
+    comparison_receipt: Option<Receipt>,
+    requires_decision: bool,
+}
+
+#[derive(Default)]
+struct RetainedOutcome {
+    disposition: Option<String>,
+    receipt: Option<Receipt>,
 }
 
 fn submission_evidence(
@@ -99,10 +133,18 @@ fn submission_evidence(
                     id.clone(),
                     hash.clone(),
                 );
-                let histories = seen
-                    .entry(key)
-                    .or_insert_with(|| ["unknown".into(), "unknown".into()]);
-                histories[side] = disposition.clone();
+                let histories: &mut [RetainedOutcome; 2] = seen.entry(key).or_default();
+                let receipt = cut.client_receipts.get(&client.slot).cloned().or_else(|| {
+                    if disposition == "assigned" && cut.engine_high_water > cut.ledger_high_water {
+                        cut.engine_receipt.clone().map(Receipt::Committed)
+                    } else {
+                        None
+                    }
+                });
+                histories[side] = RetainedOutcome {
+                    disposition: Some(disposition.clone()),
+                    receipt,
+                };
             }
         }
     }
@@ -112,14 +154,32 @@ fn submission_evidence(
                 (slot, generation, sequence, submission_id, request_sha256),
                 [restored, comparison],
             )| {
+                let later_rejected = matches!(comparison.receipt, Some(Receipt::Rejected { .. }))
+                    || comparison.disposition.as_deref() == Some("fenced");
+                let requires_decision = !later_rejected
+                    && match restored.disposition.as_deref() {
+                        Some("accepted" | "assigned") => restored.receipt.is_none(),
+                        None => {
+                            matches!(
+                                comparison.disposition.as_deref(),
+                                Some("accepted" | "assigned" | "committed")
+                            ) || matches!(comparison.receipt, Some(Receipt::Committed(_)))
+                        }
+                        _ => false,
+                    };
                 SubmissionEvidence {
                     slot,
                     generation: DecimalU64::new(generation),
                     sequence: DecimalU64::new(sequence),
                     submission_id,
                     request_sha256,
-                    restored_disposition: restored,
-                    comparison_disposition: comparison,
+                    restored_disposition: restored.disposition.unwrap_or_else(|| "unknown".into()),
+                    comparison_disposition: comparison
+                        .disposition
+                        .unwrap_or_else(|| "unknown".into()),
+                    restored_receipt: restored.receipt,
+                    comparison_receipt: comparison.receipt,
+                    requires_decision,
                 }
             },
         )
@@ -132,6 +192,13 @@ pub(crate) fn inspect_reconciliation(
     options: &StoreOptions,
     limits: &BackupLimits,
 ) -> Result<ReconciliationReport> {
+    open_reconciliation(workspace, options)?.report(comparison, options, limits)
+}
+
+pub(super) fn open_reconciliation(
+    workspace: &Path,
+    options: &StoreOptions,
+) -> Result<StoppedReconciliation> {
     let root = GatewayDirectory::open(workspace).map_err(|_| workspace_error())?;
     let gateway =
         GatewayDirectory::open(&root.path.join("gateway")).map_err(|_| workspace_error())?;
@@ -149,54 +216,81 @@ pub(crate) fn inspect_reconciliation(
         return Err(workspace_error());
     }
     let captured = &restored.backup.gateway;
-    let mut producers = engine
-        .producer_inventory()
-        .filter(|entry| entry.gateway_managed);
-    if producers.next().map(|entry| entry.producer_id) != Some(&captured.producer_id)
-        || producers.next().is_some()
     {
-        return Err(workspace_error());
+        let mut producers = engine
+            .producer_inventory()
+            .filter(|entry| entry.gateway_managed);
+        if producers.next().map(|entry| entry.producer_id) != Some(&captured.producer_id)
+            || producers.next().is_some()
+        {
+            return Err(workspace_error());
+        }
     }
-    let _ledger = open_guarded_ledger(
+    let (ledger, receipts) = open_guarded_ledger(
         &gateway,
         engine.instance_id(),
         captured,
         &engine.producer_status(&captured.producer_id)?,
     )?;
-    let comparison = comparison
-        .map(|package| {
-            let other =
-                verify_workspace_backup_protected(package, &options.limits, limits, &[&root.path])?;
-            validate_comparison(&restored.backup, &other)?;
-            ObservedCut::from_backup(other, true)
-        })
-        .transpose()?;
     root.verify().map_err(|_| workspace_error())?;
     gateway.verify().map_err(|_| workspace_error())?;
-    let producer_id = captured.producer_id.clone();
-    let registration_commit = captured.registration_commit;
-    let bound_package = restored.has_bound_package();
-    let restored = ObservedCut::from_backup(restored.backup, bound_package)?;
-    let submission_evidence = submission_evidence(&restored, comparison.as_ref());
-    let observation = Observation {
-        kind: "rowvane_workspace_reconciliation",
-        format_version: "1",
-        instance_id: engine.instance_id().clone(),
-        producer_id,
-        registration_commit,
+    Ok(StoppedReconciliation {
+        root,
         restored,
-        comparison,
-        submission_evidence,
-    };
-    let data = serde_json::to_value(&observation).map_err(|_| workspace_error())?;
-    let report_sha256 = digest(&data)?;
-    Ok(ReconciliationReport {
-        observation,
-        report_sha256,
+        receipts,
+        _ledger: ledger,
+        _engine: engine,
     })
 }
 
-fn digest(value: &serde_json::Value) -> Result<String> {
+impl StoppedReconciliation {
+    pub(super) fn report(
+        &self,
+        comparison: Option<&Path>,
+        options: &StoreOptions,
+        limits: &BackupLimits,
+    ) -> Result<ReconciliationReport> {
+        let restored = &self.restored;
+        let comparison = comparison
+            .map(|package| {
+                let (other, receipts) = verify_workspace_backup_protected(
+                    package,
+                    &options.limits,
+                    limits,
+                    &[&self.root.path],
+                )?;
+                validate_comparison(&restored.backup, &other)?;
+                ObservedCut::from_backup(&other, receipts, true)
+            })
+            .transpose()?;
+        self.root.verify().map_err(|_| workspace_error())?;
+        let captured = &restored.backup.gateway;
+        let restored = ObservedCut::from_backup(
+            &restored.backup,
+            self.receipts.clone(),
+            restored.has_bound_package(),
+        )?;
+        let submission_evidence = submission_evidence(&restored, comparison.as_ref());
+        let observation = Observation {
+            kind: "rowvane_workspace_reconciliation",
+            format_version: "1",
+            instance_id: self._engine.instance_id().clone(),
+            producer_id: captured.producer_id.clone(),
+            registration_commit: captured.registration_commit,
+            restored,
+            comparison,
+            submission_evidence,
+        };
+        let data = serde_json::to_value(&observation).map_err(|_| workspace_error())?;
+        let report_sha256 = digest(&data)?;
+        Ok(ReconciliationReport {
+            observation,
+            report_sha256,
+        })
+    }
+}
+
+pub(super) fn digest(value: &serde_json::Value) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(canonical::encode(value)?)))
 }
 

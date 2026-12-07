@@ -12,6 +12,7 @@ use rowvane_core::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     ffi::{CStr, CString},
     fs::{self, File},
     io::{self, Read, Write},
@@ -40,7 +41,7 @@ pub(super) struct GatewayFile {
     pub(super) sha256: String,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GatewayClientCut {
     pub(super) slot: u32,
@@ -133,6 +134,19 @@ pub(super) fn inspect_capture(
     limits: &BackupLimits,
     protected: &[&Path],
 ) -> Result<GatewayCapture> {
+    inspect_capture_with_receipts(engine, captured, files, limits, protected)
+        .map(|(capture, _)| capture)
+}
+
+pub(super) type ClientReceipts = BTreeMap<u32, Receipt>;
+
+pub(super) fn inspect_capture_with_receipts(
+    engine: &ColdSource,
+    captured: &GatewayDirectory,
+    files: Vec<GatewayFile>,
+    limits: &BackupLimits,
+    protected: &[&Path],
+) -> Result<(GatewayCapture, ClientReceipts)> {
     owner_directory(captured)?;
     let mut count = 0;
     for entry in fs::read_dir(&captured.path).map_err(io_error)? {
@@ -181,46 +195,62 @@ pub(super) fn inspect_capture(
     let position = ledger.producer_position()?;
     let registration = position.registration_commit.ok_or_else(engine_mismatch)?;
     verify_engine_position(&ledger, &position, &engine_status)?;
-    Ok(GatewayCapture {
-        producer_id: position.producer,
-        registration_commit: DecimalU64::new(registration),
-        ledger_high_water: DecimalU64::new(position.high_water),
-        engine_high_water: DecimalU64::new(engine_status.high_water_sequence),
-        ledger_receipt: position.last_receipt,
-        engine_receipt: engine_status.latest_receipt,
-        clients: client_cuts(&ledger)?,
-        files,
-    })
+    let (clients, receipts) = client_observations(&ledger)?;
+    Ok((
+        GatewayCapture {
+            producer_id: position.producer,
+            registration_commit: DecimalU64::new(registration),
+            ledger_high_water: DecimalU64::new(position.high_water),
+            engine_high_water: DecimalU64::new(engine_status.high_water_sequence),
+            ledger_receipt: position.last_receipt,
+            engine_receipt: engine_status.latest_receipt,
+            clients,
+            files,
+        },
+        receipts,
+    ))
 }
 
-pub(super) fn client_cuts(ledger: &Ledger) -> Result<Vec<GatewayClientCut>> {
-    Ok(ledger
+pub(super) fn client_observations(
+    ledger: &Ledger,
+) -> Result<(Vec<GatewayClientCut>, ClientReceipts)> {
+    let mut receipts = BTreeMap::new();
+    let clients = ledger
         .client_slots()?
         .into_iter()
-        .map(|(entry, latest)| GatewayClientCut {
-            slot: entry.client.key.slot,
-            generation: DecimalU64::new(entry.client.key.generation),
-            active: entry.retirement_id.is_none(),
-            high_water: DecimalU64::new(entry.client.high_water),
-            submission_id: latest
+        .map(|(entry, latest)| {
+            if let Some(receipt) = latest
                 .as_ref()
-                .map(|delivery| delivery.submission.id.clone()),
-            request_sha256: latest
-                .as_ref()
-                .map(|delivery| delivery.submission.sha256.clone()),
-            disposition: latest.as_ref().map(|delivery| {
-                match (&delivery.state, &delivery.receipt) {
-                    (DeliveryState::Accepted, _) => "accepted",
-                    (DeliveryState::Assigned, _) => "assigned",
-                    (DeliveryState::Fenced, _) => "fenced",
-                    (DeliveryState::Acknowledged, _) => "acknowledged",
-                    (DeliveryState::Terminal, Some(Receipt::Committed(_))) => "committed",
-                    (DeliveryState::Terminal, _) => "rejected",
-                }
-                .into()
-            }),
+                .and_then(|delivery| delivery.receipt.clone())
+            {
+                receipts.insert(entry.client.key.slot, receipt);
+            }
+            GatewayClientCut {
+                slot: entry.client.key.slot,
+                generation: DecimalU64::new(entry.client.key.generation),
+                active: entry.retirement_id.is_none(),
+                high_water: DecimalU64::new(entry.client.high_water),
+                submission_id: latest
+                    .as_ref()
+                    .map(|delivery| delivery.submission.id.clone()),
+                request_sha256: latest
+                    .as_ref()
+                    .map(|delivery| delivery.submission.sha256.clone()),
+                disposition: latest.as_ref().map(|delivery| {
+                    match (&delivery.state, &delivery.receipt) {
+                        (DeliveryState::Accepted, _) => "accepted",
+                        (DeliveryState::Assigned, _) => "assigned",
+                        (DeliveryState::Fenced, _) => "fenced",
+                        (DeliveryState::Acknowledged, _) => "acknowledged",
+                        (DeliveryState::Terminal, Some(Receipt::Committed(_))) => "committed",
+                        (DeliveryState::Terminal, _) => "rejected",
+                    }
+                    .into()
+                }),
+            }
         })
-        .collect())
+        .collect();
+    Ok((clients, receipts))
 }
 
 pub(super) fn overlaps(left: &Path, right: &Path) -> Result<bool> {

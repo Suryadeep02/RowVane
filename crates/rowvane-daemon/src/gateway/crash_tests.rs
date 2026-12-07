@@ -1052,6 +1052,239 @@ fn reconciliation_report_refuses_a_changed_paired_marker_and_a_gateway_regressio
     assert!(inspect_reconciliation(&workspace, None, &options, &limits).is_err());
 }
 
+fn decision_phases() -> [(
+    super::super::workspace_decisions::DecisionPoint,
+    &'static str,
+); 3] {
+    use super::super::workspace_decisions::DecisionPoint as Phase;
+    [
+        (Phase::Synchronized, "decision_synchronized"),
+        (Phase::Replaced, "decision_replaced"),
+        (Phase::Published, "decision_published"),
+    ]
+}
+
+#[test]
+fn owned_reconciliation_decision_child() {
+    use super::super::workspace_decisions::record_decisions_observed;
+    use rowvane_core::storage::BackupLimits;
+    let Some(root) = std::env::var_os("ROWVANE_CRASH_CHILD_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root).canonicalize().unwrap();
+    assert!(root.starts_with(owned_parent().canonicalize().unwrap()));
+    assert_eq!(
+        fs::read_to_string(root.join("OWNED_TEST_DIRECTORY")).unwrap(),
+        MARKER
+    );
+    let phase = std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap();
+    let (boundary, label) = decision_phases()
+        .into_iter()
+        .find(|&(_, label)| label == phase)
+        .unwrap();
+    let workspace = root.join(label);
+    record_decisions_observed(
+        &workspace,
+        None,
+        &workspace.join("confirmation.json"),
+        &StoreOptions::default(),
+        &BackupLimits::default(),
+        |point| {
+            if point == boundary {
+                pause(label, CUT);
+            }
+        },
+    )
+    .unwrap();
+    panic!("owned decision fixture did not reach {label}");
+}
+
+#[test]
+fn reconciliation_decisions_are_exact_and_idempotent_across_process_kills() {
+    use super::super::{
+        backup_workspace, inspect_reconciliation, inspect_reconciliation_decisions,
+        record_reconciliation_decisions, restore_workspace,
+    };
+    use rowvane_core::{canonical, limits::Limits, storage::BackupLimits};
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = Root::new();
+    let engine_path = root.0.join("data");
+    let gateway_path = root.0.join("gateway");
+    let package = root.0.join("package");
+    let options = StoreOptions::default();
+    let limits = BackupLimits::default();
+    let (key, request) = request(1, 42);
+    {
+        let mut engine = EngineStore::open(&engine_path, options.clone()).unwrap();
+        let mut gateway = Gateway::open(&gateway_path, &mut engine).unwrap();
+        gateway.ledger.admit(&key, &request).unwrap();
+    }
+    backup_workspace(
+        &engine_path,
+        &gateway_path,
+        &package,
+        &Limits::default(),
+        &limits,
+    )
+    .unwrap();
+    let executable = std::env::current_exe().unwrap();
+    for (_, phase) in decision_phases() {
+        let workspace = root.0.join(phase);
+        restore_workspace(&package, &workspace, &options, &limits).unwrap();
+        let report = serde_json::to_value(
+            inspect_reconciliation(&workspace, None, &options, &limits).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["submission_evidence"][0]["requires_decision"], true);
+        let action = json!({
+            "slot":1, "generation":"1", "sequence":"1", "submission_id":key.id,
+            "request_sha256":key.sha256, "action":"reapply", "new_request_sha256":"b".repeat(64),
+        });
+        let confirmation_path = workspace.join("confirmation.json");
+        let mut confirmation = json!({
+            "operation_id":id(907), "report_sha256":report["report_sha256"], "decisions":[],
+        });
+        let write_confirmation = |body: &Value| {
+            fs::write(&confirmation_path, serde_json::to_vec(body).unwrap()).unwrap();
+        };
+        let record = || {
+            record_reconciliation_decisions(&workspace, None, &confirmation_path, &options, &limits)
+        };
+        write_confirmation(&confirmation);
+        assert_eq!(record().unwrap_err().code, "RECONCILIATION_DECISIONS");
+        confirmation["decisions"] = json!([action.clone(), action.clone()]);
+        write_confirmation(&confirmation);
+        assert_eq!(record().unwrap_err().code, "RECONCILIATION_DECISIONS");
+        confirmation["decisions"] = json!([action]);
+        write_confirmation(&confirmation);
+        let reserved = workspace.join("WORKSPACE_RECONCILIATION.tmp");
+        let reserved_bytes = fs::read(&confirmation_path).unwrap();
+        let mut reserved_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&reserved)
+            .unwrap();
+        reserved_file.write_all(&reserved_bytes).unwrap();
+        drop(reserved_file);
+        assert_eq!(
+            record_reconciliation_decisions(&workspace, None, &reserved, &options, &limits)
+                .unwrap_err()
+                .code,
+            "RECONCILIATION_DECISIONS",
+        );
+        assert_eq!(fs::read(reserved).unwrap(), reserved_bytes);
+
+        let mut process = Supervisor::launch_controlled(
+            &executable,
+            &root.0,
+            "gateway::runtime::crash_tests::owned_reconciliation_decision_child",
+            phase,
+            CUT,
+            &root.0.join(format!("{phase}.stderr")),
+        );
+        assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+        let receipt_path = workspace.join("WORKSPACE_RECONCILIATION");
+        let existed = fs::read(&receipt_path).ok();
+        assert_eq!(existed.is_some(), phase != "decision_synchronized");
+        let receipt = record().unwrap();
+        assert_eq!(record().unwrap(), receipt);
+        assert_eq!(
+            inspect_reconciliation_decisions(&workspace, &options, &limits).unwrap(),
+            receipt,
+        );
+        if let Some(bytes) = existed {
+            assert_eq!(fs::read(&receipt_path).unwrap(), bytes);
+        }
+        let before = fs::read(&receipt_path).unwrap();
+        confirmation["decisions"][0]["new_request_sha256"] = json!("c".repeat(64));
+        write_confirmation(&confirmation);
+        assert_eq!(
+            record().unwrap_err().code,
+            "RECONCILIATION_DECISION_CONFLICT"
+        );
+        assert_eq!(fs::read(&receipt_path).unwrap(), before);
+        let mut damaged: Value = serde_json::from_slice(&before).unwrap();
+        damaged["authority_epoch"] = json!(id(999));
+        fs::write(&receipt_path, canonical::encode(&damaged).unwrap()).unwrap();
+        assert_eq!(
+            inspect_reconciliation_decisions(&workspace, &options, &limits)
+                .unwrap_err()
+                .code,
+            "CORRUPT_RECONCILIATION_RECEIPT",
+        );
+        let engine = EngineStore::open(workspace.join("engine"), options.clone()).unwrap();
+        assert_eq!(engine.lifecycle(), StoreLifecycle::ReconciliationRequired);
+        assert_eq!(engine.published_commit(), CUT);
+    }
+}
+
+#[test]
+fn reconciliation_does_not_require_a_decision_for_a_verified_rejection() {
+    use super::super::{backup_workspace, inspect_reconciliation, restore_workspace};
+    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    let root = Root::new();
+    let engine_path = root.0.join("data");
+    let gateway_path = root.0.join("gateway");
+    let clean = root.0.join("clean-package");
+    let pending = root.0.join("pending-package");
+    let later = root.0.join("rejected-package");
+    let options = StoreOptions::default();
+    let limits = BackupLimits::default();
+    let capture = |path| {
+        backup_workspace(
+            &engine_path,
+            &gateway_path,
+            path,
+            &Limits::default(),
+            &limits,
+        )
+        .unwrap();
+    };
+    let (first, first_body) = request(1, 42);
+    let (duplicate, duplicate_body) = request(2, 42);
+    {
+        let mut engine = EngineStore::open(&engine_path, options.clone()).unwrap();
+        let mut gateway = Gateway::open(&gateway_path, &mut engine).unwrap();
+        gateway.ledger.admit(&first, &first_body).unwrap();
+        assert!(gateway.drive_one(&mut engine));
+        gateway.ledger.acknowledge(&first).unwrap();
+    }
+    capture(&clean);
+    {
+        let mut engine = EngineStore::open(&engine_path, options.clone()).unwrap();
+        let mut gateway = Gateway::open(&gateway_path, &mut engine).unwrap();
+        gateway.ledger.admit(&duplicate, &duplicate_body).unwrap();
+    }
+    capture(&pending);
+    {
+        let mut engine = EngineStore::open(&engine_path, options.clone()).unwrap();
+        let mut gateway = Gateway::open(&gateway_path, &mut engine).unwrap();
+        assert!(gateway.drive_one(&mut engine));
+        assert!(matches!(
+            gateway.ledger.acknowledge(&duplicate).unwrap().receipt,
+            Some(Receipt::Rejected { .. })
+        ));
+        assert_eq!(engine.published_commit(), CUT + 1);
+    }
+    capture(&later);
+    for (base, name) in [(&clean, "clean"), (&pending, "pending")] {
+        let restored = root.0.join(name);
+        restore_workspace(base, &restored, &options, &limits).unwrap();
+        let report = serde_json::to_value(
+            inspect_reconciliation(&restored, Some(&later), &options, &limits).unwrap(),
+        )
+        .unwrap();
+        let evidence = report["submission_evidence"].as_array().unwrap();
+        let latest = evidence
+            .iter()
+            .find(|entry| entry["sequence"] == "2")
+            .unwrap();
+        assert_eq!(latest["comparison_receipt"]["outcome"], "rejected");
+        assert_eq!(latest["requires_decision"], false);
+    }
+}
+
 fn paired_restore_phases() -> [(
     super::super::workspace_restore::WorkspaceRestorePoint,
     &'static str,

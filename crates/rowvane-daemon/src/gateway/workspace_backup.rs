@@ -1,8 +1,8 @@
 use super::{
     GatewayDirectory,
     cold::{
-        ColdGateway, GatewayCapture, create_child, existing_file, inspect_capture, open_at,
-        overlaps, owner_directory, owner_file,
+        ClientReceipts, ColdGateway, GatewayCapture, create_child, existing_file,
+        inspect_capture_with_receipts, open_at, overlaps, owner_directory, owner_file,
     },
     contains_directory,
 };
@@ -153,7 +153,7 @@ pub(crate) fn verify_workspace_backup(
     recovery: &Limits,
     limits: &BackupLimits,
 ) -> Result<WorkspaceBackup> {
-    verify_workspace_backup_protected(package, recovery, limits, &[])
+    verify_workspace_backup_protected(package, recovery, limits, &[]).map(|(backup, _)| backup)
 }
 
 pub(super) fn verify_workspace_backup_protected(
@@ -161,7 +161,7 @@ pub(super) fn verify_workspace_backup_protected(
     recovery: &Limits,
     limits: &BackupLimits,
     protected: &[&Path],
-) -> Result<WorkspaceBackup> {
+) -> Result<(WorkspaceBackup, ClientReceipts)> {
     let package = GatewayDirectory::open(package).map_err(io)?;
     owner_directory(&package)?;
     let manifest = read_completion(&package, c"COMPLETE", limits)?;
@@ -180,9 +180,9 @@ pub(super) fn verify_workspace_backup_protected(
     if members != 3 {
         return Err(corrupt());
     }
-    verify_components(&package, &manifest, recovery, limits, protected)?;
+    let (_, receipts) = verify_components(&package, &manifest, recovery, limits, protected)?;
     package.verify().map_err(io)?;
-    Ok(manifest)
+    Ok((manifest, receipts))
 }
 
 fn verify_components(
@@ -191,32 +191,31 @@ fn verify_components(
     recovery: &Limits,
     limits: &BackupLimits,
     protected: &[&Path],
-) -> Result<[GatewayDirectory; 2]> {
+) -> Result<([GatewayDirectory; 2], ClientReceipts)> {
     let gateway = GatewayDirectory::open(&package.path.join("gateway")).map_err(io)?;
     let engine = GatewayDirectory::open(&package.path.join("engine")).map_err(io)?;
     let engine_limits = remaining_limits(limits, &manifest.gateway)?;
-    inspect_backup(
+    let receipts = inspect_backup(
         &engine.path,
         recovery.clone(),
         engine_limits,
         |source, report| {
-            if EngineBackup::from(report) != manifest.engine
-                || inspect_capture(
-                    source,
-                    &gateway,
-                    manifest.gateway.files.clone(),
-                    limits,
-                    protected,
-                )? != manifest.gateway
-            {
+            let (captured, receipts) = inspect_capture_with_receipts(
+                source,
+                &gateway,
+                manifest.gateway.files.clone(),
+                limits,
+                protected,
+            )?;
+            if EngineBackup::from(report) != manifest.engine || captured != manifest.gateway {
                 return Err(corrupt());
             }
-            Ok(())
+            Ok(receipts)
         },
     )?;
     engine.verify().map_err(io)?;
     gateway.verify().map_err(io)?;
-    Ok([engine, gateway])
+    Ok(([engine, gateway], receipts))
 }
 
 pub(super) fn remaining_limits(
@@ -268,7 +267,7 @@ fn publish(
         return Err(corrupt());
     }
     observe(WorkspaceBackupPoint::CompletionVerified);
-    let components = verify_components(package, manifest, recovery, limits, protected)?;
+    let (components, _) = verify_components(package, manifest, recovery, limits, protected)?;
     package.folder.sync_all().map_err(io)?;
     parent.verify().map_err(io)?;
     package.verify().map_err(io)?;

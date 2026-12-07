@@ -1,6 +1,6 @@
 use super::{
     GatewayDirectory, WorkspaceRestore,
-    cold::{GatewayCapture, client_cuts},
+    cold::{ClientReceipts, GatewayCapture, client_observations},
     ledger::{
         Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger, Receipt,
         Submission,
@@ -131,7 +131,7 @@ impl Gateway {
             {
                 return Err(engine_mismatch());
             }
-            let ledger = open_guarded_ledger(
+            let (ledger, _) = open_guarded_ledger(
                 directory,
                 store.instance_id(),
                 captured,
@@ -402,20 +402,21 @@ pub(super) fn open_guarded_ledger(
     instance: &Id,
     captured: &GatewayCapture,
     engine: &ProducerStatus,
-) -> Result<Ledger> {
+) -> Result<(Ledger, ClientReceipts)> {
     let ledger = Ledger::open_guarded(directory, instance, &captured.producer_id, &captured.files)?;
     let position = ledger.producer_position()?;
     verify_engine_position(&ledger, &position, engine)?;
+    let (clients, receipts) = client_observations(&ledger)?;
     if position.registration_commit != Some(captured.registration_commit.get())
         || position.high_water != captured.ledger_high_water.get()
         || engine.high_water_sequence != captured.engine_high_water.get()
         || position.last_receipt != captured.ledger_receipt
         || engine.latest_receipt != captured.engine_receipt
-        || client_cuts(&ledger)? != captured.clients
+        || clients != captured.clients
     {
         return Err(engine_mismatch());
     }
-    Ok(ledger)
+    Ok((ledger, receipts))
 }
 
 pub(super) fn verify_engine_position(

@@ -32,6 +32,12 @@ To restore, run `rowvane-daemon restore-workspace --package PATH --workspace-dir
 
 With the restored workspace stopped, run `rowvane-daemon inspect-workspace-recovery --workspace-dir NEW_WORKSPACE` to see its last retained client submissions. Add `--comparison-package PATH` to include a newer backup of the same workspace.
 
+To record decisions, create a JSON file with `operation_id` (a new UUID), `report_sha256` and a `decisions` array. For each entry marked `requires_decision`, include its slot, generation, sequence, submission ID and request hash. Set `action` to `discard` or `reapply`. A reapply decision also needs the reviewed `new_request_sha256`.
+
+Run `rowvane-daemon record-workspace-decisions --workspace-dir NEW_WORKSPACE --decisions FILE` with the same comparison package option used for the report. The decision receipt keeps the workspace guarded.
+
+Use `rowvane-daemon inspect-workspace-decisions --workspace-dir NEW_WORKSPACE` to retrieve the recorded receipt.
+
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
 ## Tests

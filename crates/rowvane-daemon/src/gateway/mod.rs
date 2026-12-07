@@ -2,11 +2,15 @@ mod cold;
 mod ledger;
 mod runtime;
 mod workspace_backup;
+mod workspace_decisions;
 mod workspace_reconcile;
 mod workspace_restore;
 
 pub(crate) use runtime::{Gateway, GatewayRoute, GatewayStatus};
 pub(crate) use workspace_backup::{backup_workspace, verify_workspace_backup};
+pub(crate) use workspace_decisions::{
+    inspect_reconciliation_decisions, record_reconciliation_decisions,
+};
 pub(crate) use workspace_reconcile::inspect_reconciliation;
 pub(crate) use workspace_restore::{WorkspaceRestore, restore_workspace, workspace_restore_marker};
 
