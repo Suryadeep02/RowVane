@@ -221,6 +221,31 @@ impl<F: StorageFs> EngineStore<F> {
         let prepared = self.state.prepare_submit(id, sequence, request);
         self.commit(prepared)
     }
+    pub fn apply_producer_slot(&mut self, request: ProducerSlotRequest) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_producer_slot(request);
+        self.commit(prepared)
+    }
+    pub fn submit_in_slot(
+        &mut self,
+        key: ProducerSlotKey,
+        sequence: u64,
+        request: Request,
+    ) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_submit_in_slot(key, sequence, request);
+        self.commit(prepared)
+    }
     fn observe(&mut self, point: CommitPoint) {
         if let Some(observer) = &mut self.observer {
             observer(point, &self.state);
@@ -414,6 +439,12 @@ impl<F: StorageFs> EngineStore<F> {
     }
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         self.state.producer_status(id)
+    }
+    pub fn producer_status_in_slot(&self, key: ProducerSlotKey) -> Result<ProducerStatus> {
+        self.state.producer_status_in_slot(key)
+    }
+    pub fn producer_slots(&self) -> impl ExactSizeIterator<Item = &ProducerSlotPayload> {
+        self.state.producer_slots()
     }
     pub fn producer_label(&self, id: &Id) -> Option<&str> {
         self.state.producer_label(id)

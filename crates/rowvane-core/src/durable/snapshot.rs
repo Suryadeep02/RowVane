@@ -8,6 +8,7 @@ pub(crate) struct CheckpointSource<'a> {
     pub(super) catalog: &'a BTreeMap<Id, Arc<Transition>>,
     pub(super) replacements: &'a BTreeMap<Id, Arc<Transition>>,
     pub(super) producers: &'a BTreeMap<Id, Arc<super::producer::Producer>>,
+    pub(super) slots: &'a super::producer_slot::ProducerSlots,
     pub(super) max_staged_bytes: u64,
 }
 fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -21,6 +22,8 @@ pub struct StateSnapshot {
     pub commit: DecimalU64,
     pub catalog: Vec<Transition>,
     pub producers: Vec<ProducerSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub producer_slots: Vec<ProducerSlotPayload>,
     pub tables: Vec<SnapshotTable>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -141,6 +144,9 @@ impl<'a> CheckpointSource<'a> {
                 latest_receipt: producer.latest.as_ref().map(|latest| &latest.receipt),
             })
     }
+    pub(crate) fn checkpoint_slots(self) -> impl ExactSizeIterator<Item = &'a ProducerSlotPayload> {
+        self.slots.values().map(Arc::as_ref)
+    }
     pub(crate) fn checkpoint_tables(
         self,
     ) -> impl Iterator<Item = (&'a str, &'a std::collections::BTreeMap<crate::Value, Row>)> + 'a
@@ -155,6 +161,7 @@ impl DurableState {
             catalog: &self.catalog,
             replacements: &self.replacements,
             producers: &self.producers,
+            slots: &self.slots,
             max_staged_bytes: self.limits.max_staged_bytes,
         }
     }
@@ -185,6 +192,9 @@ impl DurableState {
                     .saturating_add(latest.bytes.len() as u64)
                     .saturating_add(128);
             }
+        }
+        for slot in self.producer_slots() {
+            bytes = bytes.saturating_add(memory::slot_record_bytes(slot));
         }
         for (_, rows) in self.checkpoint_tables() {
             bytes = bytes.saturating_add((std::mem::size_of::<SnapshotTable>() + 64) as u64);
@@ -217,6 +227,7 @@ impl DurableState {
             commit: DecimalU64::new(self.commit()),
             catalog,
             producers,
+            producer_slots: self.producer_slots().cloned().collect(),
             tables,
         })
     }
@@ -230,6 +241,9 @@ impl DurableState {
             }
             for producer in snapshot.producers {
                 builder.producer(producer)?;
+            }
+            for slot in snapshot.producer_slots {
+                builder.producer_slot(slot)?;
             }
             let mut last_table = None;
             for table in snapshot.tables {
@@ -277,6 +291,9 @@ fn snapshot_input_bytes(snapshot: &StateSnapshot) -> u64 {
                     .as_ref()
                     .map_or(0, String::capacity)) as u64,
         );
+    }
+    for slot in &snapshot.producer_slots {
+        bytes = bytes.saturating_add(memory::slot_record_bytes(slot));
     }
     for table in &snapshot.tables {
         bytes =

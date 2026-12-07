@@ -52,7 +52,11 @@ fn write_source<W: Write>(
     state: CheckpointSource<'_>,
     budget: CheckpointBudget,
 ) -> Result<CheckpointSummary> {
-    let version = if state.has_lifecycle() {
+    let slots = state.checkpoint_slots();
+    let slot_count = slots.len() as u64;
+    let version = if slot_count > 0 {
+        Version::V3
+    } else if state.has_lifecycle() {
         Version::V2
     } else {
         Version::V1
@@ -104,6 +108,9 @@ fn write_source<W: Write>(
             .checked_add(1)
             .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "producer count exhausted"))?;
     }
+    for slot in slots {
+        records.append(5, slot)?;
+    }
     let mut rows = 0u64;
     let mut table_rows = Vec::with_capacity(tables);
     for (table, values) in state.checkpoint_tables() {
@@ -137,6 +144,7 @@ fn write_source<W: Write>(
             commit: DecimalU64::new(state.commit()),
             catalog_records: DecimalU64::new(catalog_records),
             producer_records: DecimalU64::new(producer_records),
+            slot_records: (slot_count > 0).then_some(DecimalU64::new(slot_count)),
             row_records: DecimalU64::new(rows),
             records: DecimalU64::new(total),
             table_rows,

@@ -3,6 +3,7 @@ mod codec;
 mod memory;
 mod payload;
 mod producer;
+mod producer_slot;
 mod replay;
 mod snapshot;
 mod snapshot_restore;
@@ -17,6 +18,10 @@ pub use codec::{decode_transition, encode_transition, request_bytes, request_sha
 pub(crate) use codec::{decode_transition_limited, encode_transition_limited};
 pub use payload::*;
 pub use producer::{MAX_PRODUCERS, ProducerStatus};
+pub use producer_slot::{
+    DELIVERY_PRODUCER_LABEL_PREFIX, ProducerSlotAction, ProducerSlotKey, ProducerSlotPayload,
+    ProducerSlotReceipt, ProducerSlotRequest,
+};
 pub use snapshot::{ProducerSnapshot, SnapshotTable, StateSnapshot};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use view_lifecycle::{

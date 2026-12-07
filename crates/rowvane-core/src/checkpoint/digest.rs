@@ -58,7 +58,7 @@ pub(super) fn derived(
     let mut hash = seed(version.derived_domain(), instance, state.commit());
     for (id, generation, columns, result) in state.database().checkpoint_views() {
         hash.update(identity(&Id::new(id)?));
-        if version == Version::V2 {
+        if version != Version::V1 {
             hash.update(generation.to_le_bytes());
         }
         let schema = canonical_payload(&SchemaRef(columns), budget)?;

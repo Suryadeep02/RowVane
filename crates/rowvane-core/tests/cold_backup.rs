@@ -2,7 +2,11 @@ mod crash_support;
 #[allow(dead_code)]
 mod oracle_support;
 use crash_support::*;
-use rowvane_core::{limits::Limits, storage::*};
+use rowvane_core::{
+    durable::{DecimalU64, ProducerSlotAction, ProducerSlotKey, ProducerSlotRequest},
+    limits::Limits,
+    storage::*,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -67,6 +71,93 @@ fn source(root: &Path) {
     ));
     success(store.submit(&id(PRODUCER), 2, request()));
     drop(store);
+}
+#[test]
+fn cold_restore_preserves_generation_fences_and_the_predecessor_refuses_new_history() {
+    let temp = Temp::new();
+    let root = temp.0.join("source");
+    let predecessor = std::env::var_os("ROWVANE_PRODUCER_PREDECESSOR");
+    let check_predecessor = |code: Option<&str>| {
+        if let Some(bin) = &predecessor {
+            let before = tree(&root);
+            let output = std::process::Command::new(bin)
+                .arg("status")
+                .arg("--data-dir")
+                .arg(&root)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), code.is_none());
+            if let Some(code) = code {
+                let error = String::from_utf8(output.stderr).unwrap();
+                assert!(error.contains(code), "{error}");
+            }
+            assert_eq!(tree(&root), before);
+        }
+    };
+    let mut store = EngineStore::initialize(&root, id(INSTANCE), StoreOptions::default()).unwrap();
+    populate(&mut store);
+    let before = store.base_snapshot();
+    let producer = id(PRODUCER);
+    let status = store.producer_status(&producer).unwrap();
+    drop(store);
+    check_predecessor(None);
+    let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+    let key = ProducerSlotKey {
+        slot: 1,
+        generation: DecimalU64::new(1),
+    };
+    let adopted = success(store.apply_producer_slot(ProducerSlotRequest {
+        key,
+        operation_id: id("11111111-1111-4111-8111-111111111115"),
+        expected_commit: DecimalU64::new(OLD_COMMIT),
+        action: ProducerSlotAction::Adopt {
+            producer_id: producer.clone(),
+        },
+    }));
+    assert_eq!(
+        store.producer_status_in_slot(key).unwrap().latest_receipt,
+        status.latest_receipt
+    );
+    drop(store);
+    check_predecessor(Some("UNSUPPORTED_PAYLOAD_VERSION"));
+    let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
+    let retired = success(store.apply_producer_slot(ProducerSlotRequest {
+        key,
+        operation_id: id("11111111-1111-4111-8111-111111111116"),
+        expected_commit: DecimalU64::new(adopted.commit()),
+        action: ProducerSlotAction::Retire {
+            last_sequence: DecimalU64::new(status.high_water_sequence),
+            last_request_sha256: status.latest_request_sha256,
+        },
+    }));
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+    check_predecessor(Some("UNSUPPORTED_CHECKPOINT_FORMAT"));
+    let package = temp.0.join("package");
+    let backup = ColdSource::open(&root, Limits::default())
+        .unwrap()
+        .backup_to(&package, BackupLimits::default())
+        .unwrap();
+    assert_eq!(backup.commit, retired.commit());
+    let restored = temp.0.join("restored");
+    restore_backup(
+        &package,
+        &restored,
+        StoreOptions::default(),
+        BackupLimits::default(),
+    )
+    .unwrap();
+    let source = ColdSource::open(restored, Limits::default()).unwrap();
+    assert_eq!(source.base_snapshot(), before);
+    assert_eq!(source.report().logical_sha256, backup.logical_sha256);
+    assert!(source.restore_status().is_some());
+    let slot = source.producer_slots().next().unwrap();
+    assert_eq!(slot.receipt.key, key);
+    assert_eq!(slot.receipt.producer_id, producer);
+    assert!(!slot.receipt.active);
 }
 #[test]
 fn cold_package_copies_every_regular_file_and_empty_directory_without_shared_inodes() {

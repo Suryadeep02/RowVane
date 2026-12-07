@@ -45,6 +45,8 @@ struct End {
     commit: DecimalU64,
     catalog_records: DecimalU64,
     producer_records: DecimalU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slot_records: Option<DecimalU64>,
     row_records: DecimalU64,
     records: DecimalU64,
     table_rows: Vec<TableRows>,

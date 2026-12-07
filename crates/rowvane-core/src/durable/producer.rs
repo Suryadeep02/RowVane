@@ -4,6 +4,26 @@ use std::sync::Arc;
 
 pub const MAX_PRODUCERS: usize = 64;
 
+pub(super) fn validate_registration(definition: &RegistrationDefinition) -> Result<()> {
+    if definition.label.is_empty()
+        || definition.label.len() > 256
+        || definition.label.contains('\0')
+    {
+        return Err(Error::new(
+            "INVALID_DURABLE_PAYLOAD",
+            "producer label violates its bounded registration contract",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn generation_required() -> Error {
+    Error::new(
+        "PRODUCER_GENERATION_REQUIRED",
+        "use the producer's current slot and generation",
+    )
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProducerStatus {
     pub published_commit: u64,
@@ -37,6 +57,20 @@ impl DurableState {
         self.producers.len()
     }
 
+    pub(super) fn require_producer_capacity(&self) -> Result<()> {
+        let vacant = self
+            .producer_slots()
+            .filter(|slot| !slot.receipt.active)
+            .count();
+        if self.producer_count() + vacant >= MAX_PRODUCERS {
+            return Err(Error::new(
+                "PRODUCER_LIMIT",
+                "all producer slots are allocated",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn producer_label(&self, id: &Id) -> Option<&str> {
         self.producers
             .get(id)
@@ -50,6 +84,17 @@ impl DurableState {
     }
 
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
+        if self.slot_reserves(id) {
+            return Err(generation_required());
+        }
+        self.active_producer_status(id)
+    }
+
+    pub fn producer_status_in_slot(&self, key: ProducerSlotKey) -> Result<ProducerStatus> {
+        self.active_producer_status(self.slot_producer(key)?)
+    }
+
+    fn active_producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         let p = self
             .producers
             .get(id)
@@ -75,6 +120,9 @@ impl DurableState {
         definition: RegistrationDefinition,
         recovery: bool,
     ) -> Result<DurablePreparation> {
+        if self.slot_reserves(&id) {
+            return Err(generation_required());
+        }
         if let Some(producer) = self.producers.get(&id) {
             if producer.registration().definition == definition {
                 return Ok(DurablePreparation::Existing(DurableReceipt::Producer(
@@ -86,11 +134,8 @@ impl DurableState {
                 "producer has a different immutable registration definition",
             ));
         }
-        if !recovery && self.producer_count() >= MAX_PRODUCERS {
-            return Err(Error::new(
-                "PRODUCER_LIMIT",
-                "all producer slots are allocated",
-            ));
+        if !recovery || self.producer_slots().len() != 0 {
+            self.require_producer_capacity()?;
         }
         let commit = self
             .commit()

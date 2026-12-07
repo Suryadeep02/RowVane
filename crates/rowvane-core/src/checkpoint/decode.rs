@@ -75,6 +75,7 @@ fn read_inner<R: Read>(
     let mut ordinal = 0u64;
     let mut catalogs = 0u64;
     let mut producers = 0u64;
+    let mut slots = 0u64;
     let mut rows = 0u64;
     let mut phase = 0;
     let end = loop {
@@ -118,7 +119,7 @@ fn read_inner<R: Read>(
                 }
                 let lifecycle =
                     value.get("kind").and_then(serde_json::Value::as_str) == Some("view_lifecycle");
-                let expected = if lifecycle && version == Version::V2 {
+                let expected = if lifecycle && version != Version::V1 {
                     "2"
                 } else {
                     "1"
@@ -145,7 +146,7 @@ fn read_inner<R: Read>(
                             return Err(corrupt());
                         }
                     }
-                } else if !matches!(&record, Transition::ViewLifecycle(_) if version == Version::V2)
+                } else if !matches!(&record, Transition::ViewLifecycle(_) if version != Version::V1)
                 {
                     return Err(corrupt());
                 }
@@ -166,10 +167,19 @@ fn read_inner<R: Read>(
                 builder.producer(producer)?;
                 producers = producers.checked_add(1).ok_or_else(corrupt)?;
             }
+            5 => {
+                if phase > 2 || version != Version::V3 {
+                    return Err(corrupt());
+                }
+                phase = 2;
+                versions(&value, "2")?;
+                builder.producer_slot(serde_json::from_value(value).map_err(|_| corrupt())?)?;
+                slots = slots.checked_add(1).ok_or_else(corrupt)?;
+            }
             3 => {
-                if phase < 2 {
+                if phase < 3 {
                     begin_rows(&mut builder, &tables)?;
-                    phase = 2;
+                    phase = 3;
                 }
                 let row: StoredRow = serde_json::from_value(value).map_err(|_| corrupt())?;
                 let count = tables.get_mut(&row.table_id).ok_or_else(corrupt)?;
@@ -178,7 +188,7 @@ fn read_inner<R: Read>(
                 rows = rows.checked_add(1).ok_or_else(corrupt)?;
             }
             4 => {
-                if phase < 2 {
+                if phase < 3 {
                     begin_rows(&mut builder, &tables)?;
                 }
                 let end: End = serde_json::from_value(value).map_err(|_| corrupt())?;
@@ -191,6 +201,8 @@ fn read_inner<R: Read>(
     if end.commit.get() != cut
         || end.catalog_records.get() != catalogs
         || end.producer_records.get() != producers
+        || (version == Version::V3 && slots == 0)
+        || end.slot_records != (slots > 0).then_some(DecimalU64::new(slots))
         || end.row_records.get() != rows
         || end.records.get() != ordinal
         || end.logical_sha256 != logical_sha256

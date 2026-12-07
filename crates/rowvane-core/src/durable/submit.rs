@@ -1,6 +1,7 @@
 use super::{
     memory,
-    producer::{Latest, Producer},
+    producer::{Latest, Producer, generation_required},
+    producer_slot,
     state::EngineCandidate,
     *,
 };
@@ -47,15 +48,40 @@ impl DurableState {
         sequence: u64,
         request: Request,
     ) -> Result<DurablePreparation> {
-        self.prepare_submit_mode(id, sequence, request, false)
+        self.prepare_submit_mode(id, None, sequence, request, false)
+    }
+    pub fn prepare_submit_in_slot(
+        &self,
+        key: ProducerSlotKey,
+        sequence: u64,
+        request: Request,
+    ) -> Result<DurablePreparation> {
+        self.prepare_submit_mode(
+            self.slot_producer(key)?,
+            Some(key),
+            sequence,
+            request,
+            false,
+        )
     }
     pub(super) fn prepare_submit_mode(
         &self,
         id: &Id,
+        slot: Option<ProducerSlotKey>,
         sequence: u64,
         request: Request,
         recovery: bool,
     ) -> Result<DurablePreparation> {
+        match slot {
+            Some(key) if self.slot_producer(key)? != id => {
+                return Err(Error::new(
+                    "PRODUCER_CONFLICT",
+                    "producer does not belong to this slot",
+                ));
+            }
+            None if self.slot_reserves(id) => return Err(generation_required()),
+            _ => {}
+        }
         let producer = self
             .producers
             .get(id)
@@ -159,9 +185,10 @@ impl DurableState {
             operations: batch.operations,
         };
         let transition = Arc::new(Transition::DataBatch(DataPayload {
-            payload_version: "1".into(),
-            semantic_version: "1".into(),
+            payload_version: slot.map_or("1", |_| producer_slot::VERSION).into(),
+            semantic_version: slot.map_or("1", |_| producer_slot::VERSION).into(),
             producer_id: id.clone(),
+            slot,
             sequence: DecimalU64::new(sequence),
             request,
             request_sha256: digest.clone(),

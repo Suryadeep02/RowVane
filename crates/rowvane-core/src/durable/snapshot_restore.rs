@@ -1,5 +1,6 @@
 use super::{
     producer::{Latest, Producer},
+    producer_slot::{self, ProducerSlots},
     snapshot::{checkpoint_error, incompatible},
     *,
 };
@@ -15,6 +16,7 @@ pub(crate) struct SnapshotBuilder {
     catalog: BTreeMap<Id, Arc<Transition>>,
     replacements: BTreeMap<Id, Arc<Transition>>,
     producers: BTreeMap<Id, Arc<Producer>>,
+    slots: ProducerSlots,
     commits: BTreeSet<u64>,
     table_sections: BTreeSet<Id>,
     last_producer: Option<Id>,
@@ -105,6 +107,7 @@ impl SnapshotBuilder {
             catalog: BTreeMap::new(),
             replacements: BTreeMap::new(),
             producers: BTreeMap::new(),
+            slots: BTreeMap::new(),
             commits: BTreeSet::new(),
             table_sections: BTreeSet::new(),
             last_producer: None,
@@ -122,7 +125,12 @@ impl SnapshotBuilder {
         )
     }
     fn metadata_bytes(&self) -> u64 {
-        memory::metadata_bytes(&self.catalog, &self.replacements, &self.producers)
+        memory::metadata_bytes(
+            &self.catalog,
+            &self.replacements,
+            &self.producers,
+            &self.slots,
+        )
     }
     fn workspace_bytes(&self) -> u64 {
         ((self.commits.len() + self.table_sections.len()) * 160 + std::mem::size_of::<Self>() + 256)
@@ -300,8 +308,65 @@ impl SnapshotBuilder {
         );
         self.check_memory()
     }
-    pub(crate) fn table(&mut self, id: &Id) -> Result<()> {
+    pub(crate) fn producer_slot(&mut self, slot: ProducerSlotPayload) -> Result<()> {
+        let next = slot.receipt.key.slot;
+        if self.phase > 2
+            || self
+                .slots
+                .last_key_value()
+                .is_some_and(|(&last, _)| next <= last)
+            || self.slots.values().any(|entry| {
+                entry.receipt.producer_id == slot.receipt.producer_id
+                    || entry.receipt.operation_id == slot.receipt.operation_id
+            })
+        {
+            return Err(Self::corrupt());
+        }
         self.phase = 2;
+        if slot.payload_version != producer_slot::VERSION
+            || slot.semantic_version != producer_slot::VERSION
+        {
+            return Err(Error::new(
+                "UNSUPPORTED_PAYLOAD_VERSION",
+                "unsupported checkpoint producer slot version",
+            ));
+        }
+        slot.validate().map_err(checkpoint_error)?;
+        self.working(memory::slot_record_bytes(&slot).saturating_add(256))?;
+        let producer = self
+            .producers
+            .get(&slot.receipt.producer_id)
+            .map(Arc::as_ref);
+        let commit = slot.receipt.commit.get();
+        match (&slot.request.action, producer) {
+            (ProducerSlotAction::Activate { definition, .. }, Some(producer)) => {
+                let registered = producer.registration();
+                if registered.receipt.registration_commit.get() != commit
+                    || &registered.definition != definition
+                {
+                    return Err(Self::corrupt());
+                }
+            }
+            (ProducerSlotAction::Adopt { .. }, Some(producer)) => {
+                let registered = producer.registration();
+                if registered.receipt.registration_commit.get() >= commit
+                    || registered
+                        .definition
+                        .label
+                        .starts_with(DELIVERY_PRODUCER_LABEL_PREFIX)
+                {
+                    return Err(Self::corrupt());
+                }
+                self.receipt(commit)?;
+            }
+            (ProducerSlotAction::Retire { .. }, None) => self.receipt(commit)?,
+            _ => return Err(Self::corrupt()),
+        }
+        self.slots.insert(next, Arc::new(slot));
+        self.check_memory()
+    }
+    pub(crate) fn table(&mut self, id: &Id) -> Result<()> {
+        self.phase = 3;
         if !matches!(
             self.catalog.get(id).map(Arc::as_ref),
             Some(Transition::Catalog(CatalogPayload {
@@ -315,16 +380,21 @@ impl SnapshotBuilder {
         Ok(())
     }
     pub(crate) fn row(&mut self, table_id: Id, row: Row) -> Result<()> {
-        // Stage A has no table-seeding DDL or producer retirement: without an
-        // accepted data sequence no base row can exist. Refuse before copies.
-        if self
-            .producers
-            .values()
-            .all(|producer| producer.high_water == 0)
+        // A base row needs at least one committed batch, including batches
+        // whose producer has since retired.
+        if self.last_row.is_none()
+            && self
+                .producers
+                .values()
+                .all(|producer| producer.high_water == 0)
+            && self
+                .slots
+                .values()
+                .all(|slot| slot.retired_batches.get() == 0)
         {
             return Err(Self::corrupt());
         }
-        if self.phase != 2 || !self.table_sections.contains(&table_id) {
+        if self.phase != 3 || !self.table_sections.contains(&table_id) {
             return Err(Self::corrupt());
         }
         let Some(Transition::Catalog(CatalogPayload {
@@ -362,8 +432,17 @@ impl SnapshotBuilder {
         // A retained producer sequence or view generation accounts for omitted
         // writes strictly between its creation and latest receipt. They compete
         // for free positions. Assign those intervals by earliest deadline.
-        self.working(((self.producers.len() + self.replacements.len()) as u64).saturating_mul(96))?;
+        self.working(
+            ((self.producers.len() + self.replacements.len() + self.slots.len()) as u64)
+                .saturating_mul(96),
+        )?;
         let mut active = BTreeMap::<u64, u64>::new();
+        for slot in self.slots.values() {
+            let omitted = slot.omitted_commits().ok_or_else(Self::corrupt)?;
+            if omitted > 0 {
+                active.insert(slot.receipt.commit.get(), omitted);
+            }
+        }
         let mut previous = 0u64;
         for &position in &self.commits {
             let mut free = position
@@ -428,14 +507,6 @@ impl SnapshotBuilder {
     pub(crate) fn finish_with_work(
         self,
     ) -> Result<(DurableState, crate::database::ReconstructionWork)> {
-        if self.last_row.is_some()
-            && self
-                .producers
-                .values()
-                .all(|producer| producer.high_water == 0)
-        {
-            return Err(Self::corrupt());
-        }
         let table_count = self
             .catalog
             .values()
@@ -452,10 +523,21 @@ impl SnapshotBuilder {
         if self.table_sections.len() != table_count {
             return Err(Self::corrupt());
         }
-        let mut count = (self.catalog.len() + self.producers.len()) as u64;
+        if !self.slots.is_empty()
+            && self.producers.len()
+                + self
+                    .slots
+                    .values()
+                    .filter(|slot| !slot.receipt.active)
+                    .count()
+                > MAX_PRODUCERS
+        {
+            return Err(Self::corrupt());
+        }
+        let mut count = self.commits.len() as u64;
         for producer in self.producers.values() {
             count = count
-                .checked_add(producer.high_water)
+                .checked_add(producer.high_water.saturating_sub(1))
                 .ok_or_else(Self::corrupt)?;
         }
         for record in self.replacements.values() {
@@ -463,7 +545,12 @@ impl SnapshotBuilder {
                 return Err(Self::corrupt());
             };
             count = count
-                .checked_add(payload.receipt.generation.get() - 1)
+                .checked_add(payload.receipt.generation.get() - 2)
+                .ok_or_else(Self::corrupt)?;
+        }
+        for slot in self.slots.values() {
+            count = count
+                .checked_add(slot.omitted_commits().ok_or_else(Self::corrupt)?)
                 .ok_or_else(Self::corrupt)?;
         }
         if count != self.cut {
@@ -484,6 +571,7 @@ impl SnapshotBuilder {
                 self.catalog,
                 self.replacements,
                 self.producers,
+                self.slots,
             ),
             work,
         ))

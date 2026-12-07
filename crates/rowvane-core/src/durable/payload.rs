@@ -1,4 +1,4 @@
-use super::{DecimalU64, Id, ViewLifecyclePayload};
+use super::{DecimalU64, Id, ProducerSlotKey, ProducerSlotPayload, ViewLifecyclePayload};
 use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::RecordKind};
 use serde::{Deserialize, Deserializer, Serialize};
 pub(super) fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -115,6 +115,8 @@ pub struct DataPayload {
     pub payload_version: String,
     pub semantic_version: String,
     pub producer_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<ProducerSlotKey>,
     pub sequence: DecimalU64,
     pub request: Request,
     pub request_sha256: String,
@@ -127,6 +129,7 @@ pub enum Transition {
     Catalog(CatalogPayload),
     DataBatch(DataPayload),
     ProducerRegistration(ProducerPayload),
+    ProducerSlot(Box<ProducerSlotPayload>),
     ViewLifecycle(Box<ViewLifecyclePayload>),
 }
 impl Transition {
@@ -145,7 +148,9 @@ impl Transition {
         match self {
             Self::Catalog(_) | Self::ViewLifecycle(_) => RecordKind::Catalog,
             Self::DataBatch(_) => RecordKind::DataBatch,
-            Self::ProducerRegistration(_) => RecordKind::ProducerRegistration,
+            Self::ProducerRegistration(_) | Self::ProducerSlot(_) => {
+                RecordKind::ProducerRegistration
+            }
         }
     }
     pub fn commit(&self) -> u64 {
@@ -153,6 +158,7 @@ impl Transition {
             Self::Catalog(p) => p.receipt.commit.get(),
             Self::DataBatch(p) => p.receipt.commit.get(),
             Self::ProducerRegistration(p) => p.receipt.registration_commit.get(),
+            Self::ProducerSlot(p) => p.receipt.commit.get(),
             Self::ViewLifecycle(p) => p.receipt.commit.get(),
         }
     }

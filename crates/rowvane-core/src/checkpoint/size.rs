@@ -16,6 +16,7 @@ pub(crate) struct CheckpointSize {
     catalogs: u64,
     replacements: BTreeMap<Id, u64>,
     producers: BTreeMap<Id, u64>,
+    slots: BTreeMap<u8, u64>,
     tables: BTreeMap<Id, u64>,
 }
 fn drift() -> Error {
@@ -30,7 +31,7 @@ fn length<T: Serialize + ?Sized>(value: &T, budget: u64) -> Result<u64> {
 impl CheckpointSize {
     pub fn estimated_bytes(&self) -> u64 {
         512u64.saturating_add(
-            ((self.producers.len() + self.tables.len() + self.replacements.len()) as u64)
+            ((self.producers.len() + self.tables.len() + self.replacements.len() + self.slots.len()) as u64)
                 .saturating_mul(256),
         )
     }
@@ -48,6 +49,7 @@ impl CheckpointSize {
         Self::preflight(
             source.checkpoint_producers().count()
                 + source.checkpoint_tables().count()
+                + source.checkpoint_slots().len()
                 + source.replacement_count(),
             budget,
         )?;
@@ -57,6 +59,7 @@ impl CheckpointSize {
             catalogs: 0,
             replacements: BTreeMap::new(),
             producers: BTreeMap::new(),
+            slots: BTreeMap::new(),
             tables: BTreeMap::new(),
         };
         for record in source.checkpoint_catalog(budget)? {
@@ -66,6 +69,11 @@ impl CheckpointSize {
             let n = length(&producer, budget)?;
             result.add(n)?;
             result.producers.insert(producer.producer_id.clone(), n);
+        }
+        for slot in source.checkpoint_slots() {
+            let n = length(slot, budget)?;
+            result.add(n)?;
+            result.slots.insert(slot.receipt.key.slot, n);
         }
         for (table, rows) in source.checkpoint_tables() {
             let id = Id::new(table)?;
@@ -133,6 +141,7 @@ impl CheckpointSize {
             self.producers.len()
                 + self.tables.len()
                 + self.replacements.len()
+                + self.slots.len()
                 + 2
                 + usize::from(adds_replacement),
             budget,
@@ -148,6 +157,26 @@ impl CheckpointSize {
             }
             Transition::ProducerRegistration(payload) => {
                 next.replace_producer(candidate.checkpoint_source(), &payload.producer_id, budget)?
+            }
+            Transition::ProducerSlot(payload) => {
+                let n = length(payload.as_ref(), budget)?;
+                if let Some(old) = next.slots.insert(payload.receipt.key.slot, n) {
+                    next.subtract(old)?;
+                }
+                next.add(n)?;
+                if payload.receipt.active {
+                    next.replace_producer(
+                        candidate.checkpoint_source(),
+                        &payload.receipt.producer_id,
+                        budget,
+                    )?;
+                } else {
+                    let old = next
+                        .producers
+                        .remove(&payload.receipt.producer_id)
+                        .ok_or_else(drift)?;
+                    next.subtract(old)?;
+                }
             }
             Transition::DataBatch(payload) => {
                 for change in &payload.changes {
@@ -186,7 +215,7 @@ impl CheckpointSize {
     }
     pub fn bytes(&self, budget: u64) -> Result<u64> {
         Self::preflight(
-            self.producers.len() + self.tables.len() + self.replacements.len(),
+            self.producers.len() + self.tables.len() + self.replacements.len() + self.slots.len(),
             budget,
         )?;
         let rows = self
@@ -196,6 +225,7 @@ impl CheckpointSize {
         let records = self
             .catalogs
             .checked_add(self.producers.len() as u64)
+            .and_then(|n| n.checked_add(self.slots.len() as u64))
             .and_then(|n| n.checked_add(rows))
             .and_then(|n| n.checked_add(1))
             .ok_or_else(drift)?;
@@ -203,6 +233,8 @@ impl CheckpointSize {
             commit: DecimalU64::new(self.cut),
             catalog_records: DecimalU64::new(self.catalogs),
             producer_records: DecimalU64::new(self.producers.len() as u64),
+            slot_records: (!self.slots.is_empty())
+                .then_some(DecimalU64::new(self.slots.len() as u64)),
             row_records: DecimalU64::new(rows),
             records: DecimalU64::new(records),
             table_rows: self

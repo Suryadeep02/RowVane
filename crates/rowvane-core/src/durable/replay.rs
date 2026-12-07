@@ -61,8 +61,12 @@ impl DurableState {
                 Transition::ProducerRegistration(p) => {
                     self.prepare_producer_mode(p.producer_id.clone(), p.definition.clone(), true)?
                 }
+                Transition::ProducerSlot(p) => {
+                    self.prepare_producer_slot_mode(p.request.clone(), true)?
+                }
                 Transition::DataBatch(p) => self.prepare_submit_mode(
                     &p.producer_id,
+                    p.slot,
                     p.sequence.get(),
                     p.request.clone(),
                     true,

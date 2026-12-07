@@ -1,6 +1,6 @@
 use super::{
-    ViewLifecyclePayload, ViewLifecycleRequest, codec::request_sha256, payload::*, view_lifecycle,
-    wire::Id,
+    ViewLifecyclePayload, ViewLifecycleRequest, codec::request_sha256, payload::*, producer,
+    producer_slot, view_lifecycle, wire::Id,
 };
 use crate::{Column, DataType, Error, Identifier, Result, Row, Schema, Value, database::Mutation};
 use std::collections::BTreeSet;
@@ -185,15 +185,24 @@ impl Transition {
             }
             Self::ProducerRegistration(payload) => {
                 versions(&payload.payload_version, &payload.semantic_version, "1")?;
-                if payload.definition.label.is_empty()
-                    || payload.definition.label.len() > 256
-                    || payload.definition.label.contains('\0')
-                {
-                    return Err(invalid());
-                }
+                producer::validate_registration(&payload.definition)?;
+            }
+            Self::ProducerSlot(payload) => {
+                versions(
+                    &payload.payload_version,
+                    &payload.semantic_version,
+                    producer_slot::VERSION,
+                )?;
+                payload.validate()?;
             }
             Self::DataBatch(payload) => {
-                versions(&payload.payload_version, &payload.semantic_version, "1")?;
+                let version = if let Some(slot) = payload.slot {
+                    slot.validate()?;
+                    producer_slot::VERSION
+                } else {
+                    "1"
+                };
+                versions(&payload.payload_version, &payload.semantic_version, version)?;
                 if payload.sequence.get() == 0 {
                     return Err(Error::new(
                         "INVALID_SEQUENCE",

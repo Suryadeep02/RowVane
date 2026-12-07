@@ -2,6 +2,7 @@
 //! once per published state, not again for every Arc copied during preparation.
 use super::{
     producer::{Latest, Producer},
+    producer_slot::ProducerSlots,
     *,
 };
 use crate::database::{Mutation, NormalizedChange};
@@ -86,6 +87,7 @@ pub(super) fn transition(t: &Transition) -> u64 {
                 + p.semantic_version.capacity()
                 + 36) as u64
         }
+        Transition::ProducerSlot(p) => slot_record_bytes(p),
         Transition::DataBatch(p) => {
             let mut bytes = request(&p.request).saturating_add(
                 (p.changes.capacity() * size_of::<Change>()
@@ -116,10 +118,27 @@ pub(super) fn transition(t: &Transition) -> u64 {
     };
     extra.saturating_add((size_of::<Transition>() + 32) as u64)
 }
+pub(super) fn slot_record_bytes(slot: &ProducerSlotPayload) -> u64 {
+    let action = match &slot.request.action {
+        ProducerSlotAction::Adopt { .. } => 36,
+        ProducerSlotAction::Activate { definition, .. } => 36 + definition.label.capacity(),
+        ProducerSlotAction::Retire {
+            last_request_sha256,
+            ..
+        } => last_request_sha256.as_ref().map_or(0, String::capacity),
+    };
+    (size_of::<ProducerSlotPayload>()
+        + 3 * 36
+        + slot.payload_version.capacity()
+        + slot.semantic_version.capacity()
+        + action
+        + 32) as u64
+}
 pub(super) fn metadata_bytes(
     catalog: &BTreeMap<Id, Arc<Transition>>,
     replacements: &BTreeMap<Id, Arc<Transition>>,
     producers: &BTreeMap<Id, Arc<Producer>>,
+    slots: &ProducerSlots,
 ) -> u64 {
     let mut bytes = (size_of::<DurableState>()
         + (catalog.len() + replacements.len() + producers.len())
@@ -141,6 +160,11 @@ pub(super) fn metadata_bytes(
                 .saturating_add(request.len() as u64)
                 .saturating_add((sha256.capacity() + 32) as u64);
         }
+    }
+    for slot in slots.values() {
+        bytes = bytes
+            .saturating_add(slot_record_bytes(slot))
+            .saturating_add(128);
     }
     bytes
 }

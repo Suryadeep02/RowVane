@@ -102,6 +102,11 @@ impl<F: StorageFs> ColdSource<F> {
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         self.state.producer_status(id)
     }
+    pub fn producer_slots(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &crate::durable::ProducerSlotPayload> {
+        self.state.producer_slots()
+    }
     pub fn restore_status(&self) -> Option<&RestoreStatus> {
         self.directory.restore_status.as_ref()
     }
