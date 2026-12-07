@@ -47,13 +47,29 @@ test("exports original UTF-8 bytes after checking the pinned identity, length, c
 test("truncated, re-ordered, mixed-cut, incomplete and over-limit exports produce no download", async () => {
   const manifest = completion(data);
   const onlyOne = encode(header) + encode(rows[0]);
+  const rehashedInvalid = [
+    [rows[1], rows[0]],
+    [rows[0], { ...rows[0], multiplicity: "1" }],
+    [{ ...rows[0], kind: "status" }, rows[1]],
+    [rows[0], { ...rows[1], values: [{ type: "int64", value: "1" }] }],
+    [rows[0], { ...rows[1], multiplicity: "2" }],
+  ].map((records) => {
+    const altered = encode(header) + records.map(encode).join("");
+    return altered + encode(completion(altered));
+  });
   for (const bytes of [data, data + encode(manifest).slice(0, -1),
     encode(header) + rows.toReversed().map(encode).join("") + encode(manifest),
     data + encode({ ...manifest, generation: "3" }),
-    onlyOne + encode(completion(onlyOne))]) {
+    onlyOne + encode(completion(onlyOne)), ...rehashedInvalid]) {
     await assert.rejects(collectSnapshotExport(stream(bytes), page), { code: "EXPORT_INCOMPLETE" });
   }
   await assert.rejects(collectSnapshotExport(stream(data + encode({ kind: "incomplete", code: "SNAPSHOT_EXPIRED" })), page),
     { code: "SNAPSHOT_EXPIRED" });
   await assert.rejects(collectSnapshotExport(stream(data + encode(manifest)), page, 10), { code: "EXPORT_LIMIT" });
+});
+
+test("export row ordering follows Unicode scalar order for TEXT", async () => {
+  const ordered = encode(header) + ["\ue000", "\u{10000}"].map((value) =>
+    encode({ kind: "row", values: [{ type: "text", value }], multiplicity: "2" })).join("");
+  assert.equal(await (await collectSnapshotExport(stream(ordered + encode(completion(ordered))), page)).data.text(), ordered);
 });

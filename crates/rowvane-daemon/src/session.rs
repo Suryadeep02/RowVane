@@ -28,7 +28,7 @@ pub(crate) fn random_id() -> io::Result<String> {
     ))
 }
 
-fn private(metadata: &fs::Metadata, mode: u32) -> bool {
+pub(crate) fn private(metadata: &fs::Metadata, mode: u32) -> bool {
     // SAFETY: geteuid has no arguments and reads the process's effective identity.
     metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == mode
 }
@@ -38,7 +38,7 @@ fn permission(message: &'static str) -> io::Error {
 }
 
 #[cfg(target_os = "macos")]
-fn require_no_extended_acl(file: &File) -> io::Result<()> {
+pub(crate) fn require_no_extended_acl(file: &File) -> io::Result<()> {
     use std::{ffi::c_void, os::fd::AsRawFd};
     unsafe extern "C" {
         fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut c_void;
@@ -59,11 +59,11 @@ fn require_no_extended_acl(file: &File) -> io::Result<()> {
     }
     // SAFETY: acl_get_fd_np returned the working ACL allocation. It is freed once.
     unsafe { acl_free(acl) };
-    Err(permission("runtime paths must have no extended ACL"))
+    Err(permission("private paths must have no extended ACL"))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn require_no_extended_acl(_file: &File) -> io::Result<()> {
+pub(crate) fn require_no_extended_acl(_file: &File) -> io::Result<()> {
     Ok(())
 }
 

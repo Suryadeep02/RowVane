@@ -94,6 +94,13 @@ test("pages stay at the opened cut, generation and schema and require consecutiv
   assert.deepEqual(await good.openSnapshot(view, cut, 1), first);
   assert.deepEqual(await good.snapshotPage(first), second);
   await good.releaseSnapshot(second);
+  for (const invalid of [
+    { ...first, total_multiplicity: "2", rows: [{ ...first.rows[0], multiplicity: "2" }] },
+    { ...first, total_rows: "1", next_cursor: null, total_multiplicity: "2" },
+  ]) {
+    const bad = new LocalClient(token, async () => reply(invalid));
+    await assert.rejects(bad.openSnapshot(view, cut, 1), { code: "PROTOCOL_ERROR" });
+  }
   for (const changed of [
     { published_commit: "26" }, { generation: "2" }, { offset: "0" }, { total_rows: "3" },
     { total_multiplicity: "4" }, { columns: [{ ...first.columns[0], name: "renamed" }] },

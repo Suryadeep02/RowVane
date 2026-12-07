@@ -138,17 +138,20 @@ function materializedResult(value: Record<string, unknown>, maxRows: number): Ma
         typeof column.data_type !== "string" || !kinds.includes(column.data_type)) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
-    return { kind: column.data_type as DataType, nullable: column.nullable };
+    return { name: column.name, data_type: column.data_type as DataType, nullable: column.nullable };
   });
-  for (const raw of value.rows) {
-    const row = object(raw);
-    const cells = row.values;
-    if (!integer(row.multiplicity, 1n, MAX_MULTIPLICITY) || !Array.isArray(cells) || cells.length !== columns.length ||
-        !columns.every((column, index) => cellMatches(cells[index], column.kind, column.nullable))) {
-      throw new ApiFailure("PROTOCOL_ERROR");
-    }
-  }
+  for (const raw of value.rows) checkResultRow(raw, columns);
   return value as MaterializedResult;
+}
+
+export function checkResultRow(raw: unknown, columns: MaterializedResult["columns"]): MaterializedResult["rows"][number] {
+  const row = object(raw);
+  const cells = row.values;
+  if (!integer(row.multiplicity, 1n, MAX_MULTIPLICITY) || !Array.isArray(cells) || cells.length !== columns.length ||
+      !columns.every((column, index) => cellMatches(cells[index], column.data_type, column.nullable))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { values: cells as Cell[], multiplicity: row.multiplicity };
 }
 
 function checkedPage(value: Record<string, unknown>, maxRows: number): SnapshotPage {
@@ -157,9 +160,12 @@ function checkedPage(value: Record<string, unknown>, maxRows: number): SnapshotP
       !integer(value.total_multiplicity, BigInt(value.total_rows), (1n << 128n) - 1n) ||
       (value.next_cursor !== null && !id(value.next_cursor))) throw new ApiFailure("PROTOCOL_ERROR");
   const total = BigInt(value.total_rows);
+  const totalMultiplicities = BigInt(value.total_multiplicity);
   const end = BigInt(value.offset) + BigInt(result.rows.length);
+  const pageWeight = result.rows.reduce((sum, row) => sum + BigInt(row.multiplicity), 0n);
   if (end > total || (end === total) !== (value.next_cursor === null) ||
-      (result.rows.length === 0 && total !== 0n) || (total === 0n && value.total_multiplicity !== "0")) {
+      (result.rows.length === 0 && total !== 0n) || pageWeight + total - BigInt(result.rows.length) > totalMultiplicities ||
+      (value.offset === "0" && end === total && pageWeight !== totalMultiplicities)) {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
   return result as SnapshotPage;

@@ -6,11 +6,11 @@ use rowvane_core::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::Path,
 };
+
+mod spool;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 const FORMAT: &str = "rowvane-results-v1";
@@ -170,27 +170,6 @@ pub(crate) fn export_files(
     view: Id,
     output: &Path,
 ) -> std::result::Result<Completion, Box<dyn std::error::Error>> {
-    let name = output.file_name().ok_or("provide a new result filename")?;
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
-    if parent.starts_with(data_dir.canonicalize()?) {
-        return Err("export must be outside the engine data directory".into());
-    }
-    let target = parent.join(name);
-    let mut manifest_name = name.to_os_string();
-    manifest_name.push(".manifest.json");
-    let manifest_path = parent.join(manifest_name);
-    for path in [&target, &manifest_path] {
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Err("export needs new data and manifest paths".into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-
     let snapshot = source.snapshot_ref(view.as_str())?;
     let rows = snapshot.result.rows();
     let total = rows
@@ -206,59 +185,25 @@ pub(crate) fn export_files(
     };
     let (mut export, mut buffer) =
         ExportEncoder::start(cut, snapshot.columns, rows.len(), total, MAX_EXPORT_BYTES)?;
-    let mut spool = PrivateSpool::new(&parent)?;
+    let publication = spool::Publication::new(data_dir, output)?;
+    let mut spool = publication.data_file()?;
     for (values, count) in rows {
         export.write_row(&mut buffer, values, *count)?;
         if buffer.len() >= 256 * 1024 {
-            spool.file.write_all(&buffer)?;
+            spool.write_all(&buffer)?;
             buffer.clear();
         }
     }
-    spool.file.write_all(&buffer)?;
-    spool.file.sync_all()?;
+    spool.write_all(&buffer)?;
+    spool.sync_all()?;
     let complete = export.finish()?;
 
-    let mut manifest = PrivateSpool::new(&parent)?;
-    serde_json::to_writer_pretty(&mut manifest.file, &complete)?;
-    manifest.file.write_all(b"\n")?;
-    manifest.file.sync_all()?;
-    let output_directory = File::open(parent)?;
-    fs::hard_link(&spool.path, &target)?;
-    output_directory.sync_all()?;
-    fs::hard_link(&manifest.path, &manifest_path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            "export data was written, but the completion manifest could not be installed",
-        )
-    })?;
-    output_directory.sync_all()?;
+    let mut manifest = publication.manifest_file()?;
+    serde_json::to_writer_pretty(&mut manifest, &complete)?;
+    manifest.write_all(b"\n")?;
+    manifest.sync_all()?;
+    publication.publish(&spool, &manifest)?;
     Ok(complete)
-}
-
-struct PrivateSpool {
-    file: File,
-    path: PathBuf,
-}
-
-impl PrivateSpool {
-    fn new(parent: &Path) -> io::Result<Self> {
-        let path = parent.join(format!(
-            ".rowvane-export-{}.partial",
-            crate::session::random_id()?
-        ));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        Ok(Self { file, path })
-    }
-}
-
-impl Drop for PrivateSpool {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 fn line(output: &mut Vec<u8>, remaining: usize, value: impl Serialize) -> Result<()> {

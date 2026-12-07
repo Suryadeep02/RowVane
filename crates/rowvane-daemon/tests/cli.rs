@@ -198,6 +198,21 @@ fn export_results_spools_the_exact_stopped_cut_without_overwriting_files() {
     unsafe_args[8] = "sample/result.ndjson";
     assert!(!run(&root.0, &unsafe_args).status.success());
     assert!(!root.0.join("sample/result.ndjson").exists());
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let data = root.0.join("sample").canonicalize().unwrap();
+        let alias = Path::new("/System/Volumes/Data").join(data.strip_prefix("/").unwrap());
+        if let Ok(alias_meta) = fs::metadata(&alias) {
+            let meta = fs::metadata(data).unwrap();
+            if (alias_meta.dev(), alias_meta.ino()) == (meta.dev(), meta.ino()) {
+                let target = alias.join("alias.ndjson");
+                unsafe_args[8] = target.to_str().unwrap();
+                assert!(!run(&root.0, &unsafe_args).status.success());
+                assert!(!target.exists());
+            }
+        }
+    }
     assert!(fs::read_dir(&root.0).unwrap().all(|entry| {
         !entry
             .unwrap()
@@ -205,6 +220,62 @@ fn export_results_spools_the_exact_stopped_cut_without_overwriting_files() {
             .to_string_lossy()
             .ends_with(".partial")
     }));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn export_refuses_inherited_read_access_before_writing_snapshot_bytes() {
+    use rowvane_core::{
+        Identifier,
+        durable::Id,
+        storage::{CommitOutcome, EngineStore, StoreOptions},
+    };
+    let root = Root::new();
+    success(run(
+        &root.0,
+        &["demo-init", "--sample", "revenue", "--data-dir", "sample"],
+    ));
+    let view = "2d933afa-55d6-4ed0-a1ee-d5d3364dd4f7";
+    let mut store = EngineStore::open(root.0.join("sample"), StoreOptions::default()).unwrap();
+    assert!(matches!(
+        store.register_view(
+            Id::new(view).unwrap(),
+            Identifier::new("order_count", false).unwrap(),
+            "SELECT COUNT(*) AS n FROM orders".into()
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    drop(store);
+    let output = root.0.join("output");
+    fs::DirBuilder::new().mode(0o700).create(&output).unwrap();
+    assert!(
+        Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "everyone allow read,readattr,file_inherit,directory_inherit,only_inherit"
+            ])
+            .arg(&output)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let response = run(
+        &root.0,
+        &[
+            "export-results",
+            "--data-dir",
+            "sample",
+            "--view",
+            view,
+            "--commit",
+            "current",
+            "--output",
+            "output/result.ndjson",
+        ],
+    );
+    assert!(!response.status.success());
+    assert!(String::from_utf8_lossy(&response.stderr).contains("ACL"));
+    assert_eq!(fs::read_dir(output).unwrap().count(), 0);
 }
 
 #[test]

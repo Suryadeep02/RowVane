@@ -35,7 +35,7 @@ function errorText(error: unknown): string {
 }
 
 function App() {
-  const [session, setSession] = useState<{ client: LocalClient; status: Status } | null>(null);
+  const [session, setSession] = useState<{ client: LocalClient; status: Status; connection: number } | null>(null);
   const [connectionError, setConnectionError] = useState<string>();
   const [connecting, setConnecting] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
@@ -60,7 +60,7 @@ function App() {
         throw new ApiFailure("ENGINE_INSTANCE_CHANGED");
       }
       if (!current.signal.aborted) {
-        setSession({ client, status });
+        setSession((prior) => ({ client, status, connection: (prior?.connection ?? 0) + 1 }));
         setReconnecting(false);
       }
     } catch (error) {
@@ -127,9 +127,10 @@ type Inspection = {
   selected: string;
 };
 
-function WorkspaceApp({ client, status, reconnect, disconnect }: {
+function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
   client: LocalClient;
   status: Status;
+  connection: number;
   reconnect: () => void;
   disconnect: () => void;
 }) {
@@ -247,7 +248,7 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
   const views = catalogViews(catalog);
   const selected = views.find((entry) => entry.view_id === inspection.selected);
   const lifecycle = inspection.status.lifecycle.replaceAll("_", " ");
-  const connection = refreshError ? "Stale" : busy ? "Refreshing" : "Connected";
+  const connectionLabel = refreshError ? "Stale" : busy ? "Refreshing" : "Connected";
 
   return (
     <div className="application">
@@ -255,7 +256,7 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
       <header className="bar">
         <span className="brand">RowVane</span>
         <p className="connection" role="status">
-          <span className={refreshError ? "state warning" : "state"}>{connection}</span>
+          <span className={refreshError ? "state warning" : "state"}>{connectionLabel}</span>
           <span>Commit <strong className="numeric">{visibleCommit}</strong></span>
         </p>
         <button type="button" onClick={reconnect}>Reconnect session</button>
@@ -341,7 +342,7 @@ function WorkspaceApp({ client, status, reconnect, disconnect }: {
                   <pre><code>{selected.sql}</code></pre>
                 </section>
               )}
-              {selected && <WorkspaceResults key={`${status.run_id}:${selected.view_id}`} client={client}
+              {selected && <WorkspaceResults key={`${connection}:${status.run_id}:${selected.view_id}`} client={client}
                 viewId={selected.view_id} cut={cut} snapshot={snapshot} wholeLimit={inspection.wholeLimit}
                 paging={inspection.status.capabilities.includes("snapshot_paging")}
                 exporting={inspection.status.capabilities.includes("snapshot_export")} />}

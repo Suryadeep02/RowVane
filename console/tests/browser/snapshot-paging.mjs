@@ -44,6 +44,28 @@ async (page) => {
   await button("Next page").click();
   await page.getByRole("alert").getByText(/local engine is unavailable/).waitFor();
   await range(1, 100).waitFor();
+  let receivedNext;
+  const received = new Promise((resolve) => { receivedNext = resolve; });
+  let sendNext;
+  const resume = new Promise((resolve) => { sendNext = resolve; });
+  await page.route(nextPage, async (route) => {
+    const response = await route.fetch();
+    receivedNext();
+    await resume;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await button("Next page").click();
+  await received;
+  try {
+    await button("Reconnect session").click();
+    await page.getByLabel("Session capability").fill(authorization.slice("Bearer ".length));
+    await button("Connect").click();
+    await button("Open paged snapshot").waitFor();
+  } finally {
+    sendNext();
+  }
+  await button("Open paged snapshot").click();
+  await range(1, 100).waitFor();
   const revised = await write("catalog/view-replacements", { view_id: view, operation_id: replacement,
     expected_commit: original.commit_id, expected_generation: "1", sql: "SELECT COUNT(*) AS n FROM readings" });
   await page.unroute(whole);

@@ -1,5 +1,5 @@
-import { ApiFailure } from "./client.ts";
-import type { SnapshotPage } from "./client.ts";
+import { ApiFailure, checkResultRow } from "./client.ts";
+import type { Cell, SnapshotPage } from "./client.ts";
 
 const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
 const MAX_TERMINAL_BYTES = 4096;
@@ -20,6 +20,24 @@ function record(bytes: Uint8Array): Record<string, unknown> {
 
 function matchesCut(record: Record<string, unknown>, page: SnapshotPage): boolean {
   return record.format === FORMAT && PINNED_FIELDS.every((field) => record[field] === page[field]);
+}
+
+function compareTuple(left: Cell[], right: Cell[], encoder: TextEncoder): number {
+  for (const [index, cell] of left.entries()) {
+    const a = cell.value;
+    const b = right[index]!.value;
+    if (a === b) continue;
+    if (a === null) return -1;
+    if (b === null) return 1;
+    if (typeof a === "boolean") return a ? 1 : -1;
+    if (cell.type !== "text") return BigInt(a) < BigInt(b as string) ? -1 : 1;
+    const aBytes = encoder.encode(a);
+    const bBytes = encoder.encode(b as string);
+    const difference = aBytes.findIndex((byte, i) => i < bBytes.length && byte !== bBytes[i]);
+    if (difference >= 0) return aBytes[difference]! - bBytes[difference]!;
+    if (aBytes.length !== bBytes.length) return aBytes.length - bBytes.length;
+  }
+  return 0;
 }
 
 export async function collectSnapshotExport(stream: ReadableStream<Uint8Array>, page: SnapshotPage, maxBytes = MAX_EXPORT_BYTES) {
@@ -71,9 +89,26 @@ export async function collectSnapshotExport(stream: ReadableStream<Uint8Array>, 
       })) throw new ApiFailure("EXPORT_INCOMPLETE");
 
   let rows = 0;
-  for (let newline = bytes.indexOf(10, headerEnd + 1); newline !== -1 && newline < end;
-    newline = bytes.indexOf(10, newline + 1)) rows++;
-  if (String(rows) !== page.total_rows) throw new ApiFailure("EXPORT_INCOMPLETE");
+  let weight = 0n;
+  let previous: Cell[] | undefined;
+  const encoder = new TextEncoder();
+  for (let start = headerEnd + 1; start < end;) {
+    const newline = bytes.indexOf(10, start);
+    const raw = record(bytes.subarray(start, newline));
+    if (raw.kind !== "row") throw new ApiFailure("EXPORT_INCOMPLETE");
+    let row: ReturnType<typeof checkResultRow>;
+    try {
+      row = checkResultRow(raw, page.columns);
+    } catch {
+      throw new ApiFailure("EXPORT_INCOMPLETE");
+    }
+    if (previous && compareTuple(previous, row.values, encoder) >= 0) throw new ApiFailure("EXPORT_INCOMPLETE");
+    previous = row.values;
+    weight += BigInt(row.multiplicity);
+    rows++;
+    start = newline + 1;
+  }
+  if (String(rows) !== page.total_rows || String(weight) !== page.total_multiplicity) throw new ApiFailure("EXPORT_INCOMPLETE");
   const payload = bytes.subarray(0, end);
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
   const digest = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
