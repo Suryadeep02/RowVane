@@ -5,6 +5,7 @@ mod boundary;
 mod console;
 mod demo;
 mod events;
+mod gateway;
 mod session;
 mod snapshot_export;
 mod snapshot_leases;

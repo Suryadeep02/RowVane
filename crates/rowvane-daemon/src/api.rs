@@ -1,4 +1,5 @@
 use crate::events::{Cursor, Events};
+use crate::gateway::{Gateway, GatewayRoute, GatewayStatus};
 use crate::snapshot_export::MAX_EXPORT_BYTES;
 use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
 use hyper::{Method, StatusCode, body::Bytes};
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::Seria
 use serde_json::{Value, json};
 use std::{
     io,
+    path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     thread,
     time::{Duration, Instant},
@@ -51,6 +53,7 @@ pub(crate) enum Route {
     OpenSnapshot(Id),
     SnapshotPage { handle: Id, cursor: Id },
     ReleaseSnapshot(Id),
+    Gateway(GatewayRoute),
     Checkpoint,
     Diagnostics,
 }
@@ -71,6 +74,9 @@ impl Route {
     }
 
     pub(crate) fn parse(method: &Method, path: &str) -> Option<Self> {
+        if let Some(route) = GatewayRoute::parse(method, path) {
+            return Some(Self::Gateway(route));
+        }
         Some(match (method, path) {
             (&Method::GET, "/api/v1/status") => Self::Status,
             (&Method::GET, "/api/v1/ready") => Self::Ready,
@@ -132,6 +138,7 @@ impl Route {
             }
             Self::BuildView | Self::ReplaceView => Some(view_outcome_unknown),
             Self::Checkpoint => Some(checkpoint_outcome_unknown),
+            Self::Gateway(route) if route.writes() => Some(gateway_outcome_unknown),
             _ => None,
         }
     }
@@ -319,7 +326,9 @@ impl EngineAccess {
             return Ok(Some(command));
         }
         if active.is_some() {
-            return if command.route.unanswered().is_some() {
+            return if command.route.unanswered().is_some()
+                || matches!(command.route, Route::Gateway(_))
+            {
                 Err(AdmissionError::Building)
             } else {
                 Ok(Some(command))
@@ -382,13 +391,14 @@ impl EngineAccess {
         store: &EngineStore,
         events: &Arc<Events>,
         build_finished: bool,
+        gateway: Option<&Gateway>,
         announce: impl FnOnce(),
     ) {
         let mut published = self.published.write().expect("published read root");
         // A reader reacting to an event can only take the lock after its root
         // is installed. An older reader cannot receive a future cursor.
         announce();
-        *published = Some((PublishedRead::capture(store), events.clone()));
+        *published = Some((PublishedRead::capture(store, gateway), events.clone()));
         if build_finished {
             self.active.lock().expect("writer admission").take();
         }
@@ -500,6 +510,7 @@ pub(crate) struct EngineTask {
 pub(crate) fn start(
     open: impl FnOnce() -> rowvane_core::Result<EngineStore> + Send + 'static,
     run_id: String,
+    gateway_dir: Option<PathBuf>,
 ) -> io::Result<EngineTask> {
     let (startup, watcher) = watch::channel(Startup::Recovering);
     let (tx, mut rx) = mpsc::channel::<Envelope>(32);
@@ -515,13 +526,27 @@ pub(crate) fn start(
                     return;
                 }
             };
+            let mut gateway = match gateway_dir
+                .as_deref()
+                .map(|path| Gateway::open(path, &mut store))
+                .transpose()
+            {
+                Ok(gateway) => gateway,
+                Err(error) => {
+                    startup.send_replace(Startup::Failed(error));
+                    return;
+                }
+            };
+            if let Some(gateway) = &mut gateway {
+                while gateway.drive_one(&mut store) {}
+            }
             store.set_commit_summaries(true);
             let events = Arc::new(Events::new(
                 store.published_commit(),
                 run_id,
                 store.instance_id().clone(),
             ));
-            writer.refresh(&store, &events, false, || {});
+            writer.refresh(&store, &events, false, gateway.as_ref(), || {});
             startup.send_replace(Startup::Open(Arc::clone(&events)));
             while let Some(Envelope {
                 id,
@@ -536,20 +561,38 @@ pub(crate) fn start(
                 // A waiter can disappear after admission. The engine still resolves the command.
                 let before = store.published_commit();
                 let kind = route.event_kind();
-                let writing = route.unanswered().is_some();
+                let writing = route.unanswered().is_some() && !matches!(route, Route::Gateway(_));
                 let build_finished = lifecycle.is_some();
                 let (result, lifecycle_receipt) = if let Some(request) = lifecycle {
                     writer.begin();
                     execute_lifecycle(&mut store, &events, id, request, |point| {
                         writer.check_build(point, reply.is_closed())
                     })
+                } else if let Route::Gateway(route) = route {
+                    let result = match &mut gateway {
+                        Some(gateway) => gateway
+                            .execute(route, &body, store.lifecycle())
+                            .map(|value| published(&store, events.run_id(), id, value))
+                            .unwrap_or_else(engine_error),
+                        None => Reply::error(
+                            StatusCode::NOT_FOUND,
+                            "GATEWAY_NOT_CONFIGURED",
+                            "the delivery gateway is not configured",
+                            false,
+                        ),
+                    };
+                    (result, None)
                 } else {
-                    (execute(&mut store, &events, id, route, &body), None)
+                    (
+                        execute_inner(&mut store, &events, id, route, &body, gateway.as_ref())
+                            .unwrap_or_else(engine_error),
+                        None,
+                    )
                 };
                 if writing {
                     let cut = store.published_commit();
                     let trace = store.take_commit_summary().map(|summary| (id, summary));
-                    writer.refresh(&store, &events, build_finished, || {
+                    writer.refresh(&store, &events, build_finished, gateway.as_ref(), || {
                         if before != cut {
                             events.publish(cut, kind, trace, lifecycle_receipt.as_ref());
                         }
@@ -558,6 +601,26 @@ pub(crate) fn start(
                 drop(body);
                 drop(body_budget);
                 let _ = reply.send((result, reply_budget));
+                if let Some(gateway) = &mut gateway {
+                    loop {
+                        let can_deliver = writer.active.lock().expect("writer admission").is_none();
+                        if !can_deliver {
+                            break;
+                        }
+                        let before = store.published_commit();
+                        let progress = gateway.drive_one(&mut store);
+                        let cut = store.published_commit();
+                        let trace = store.take_commit_summary().map(|summary| (id, summary));
+                        writer.refresh(&store, &events, false, Some(gateway), || {
+                            if before != cut {
+                                events.publish(cut, "data_committed", trace, None);
+                            }
+                        });
+                        if !progress || !rx.is_empty() {
+                            break;
+                        }
+                    }
+                }
             }
         })?;
     Ok(EngineTask {
@@ -609,7 +672,7 @@ struct OpenSnapshot {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
-fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
+pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
     let parsed = std::str::from_utf8(body)
         .ok()
         .and_then(|s| canonical::parse_json(s).ok());
@@ -631,8 +694,9 @@ fn lifecycle(status: StoreLifecycle) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn execute(store: &mut EngineStore, events: &Events, id: u64, route: Route, body: &[u8]) -> Reply {
-    execute_inner(store, events, id, route, body).unwrap_or_else(engine_error)
+    execute_inner(store, events, id, route, body, None).unwrap_or_else(engine_error)
 }
 
 fn execute_inner(
@@ -641,11 +705,13 @@ fn execute_inner(
     id: u64,
     route: Route,
     body: &[u8],
+    gateway: Option<&Gateway>,
 ) -> Result<Reply, Error> {
     if route.unanswered().is_none() {
-        return PublishedRead::capture(store).read(events, id, route, body, None);
+        return PublishedRead::capture(store, gateway).read(events, id, route, body, None);
     }
     let run = events.run_id();
+    let reserved_producer = gateway.map(Gateway::producer);
     Ok(match route {
         Route::CreateTable => {
             let input: TableInput = decode(body)?;
@@ -675,6 +741,12 @@ fn execute_inner(
         }
         Route::RegisterProducer => {
             let input: ProducerInput = decode(body)?;
+            reject_reserved_producer(
+                store,
+                &input.producer_id,
+                reserved_producer,
+                Some(&input.definition.label),
+            )?;
             let before = store.published_commit();
             let result = store.register_producer(input.producer_id.clone(), input.definition);
             committed(
@@ -688,6 +760,7 @@ fn execute_inner(
         }
         Route::Submit => {
             let (producer_id, sequence, request) = transaction_request(body)?;
+            reject_reserved_producer(store, &producer_id, reserved_producer, None)?;
             let before = store.published_commit();
             let result = store.submit(&producer_id, sequence.get(), request);
             committed(
@@ -719,6 +792,26 @@ fn execute_inner(
         }
         _ => unreachable!("view lifecycle request is handled by the writer"),
     })
+}
+
+fn reject_reserved_producer(
+    store: &EngineStore,
+    producer: &Id,
+    reserved: Option<&Id>,
+    requested_label: Option<&str>,
+) -> Result<(), Error> {
+    if reserved == Some(producer)
+        || [store.producer_label(producer), requested_label]
+            .into_iter()
+            .flatten()
+            .any(|label| Gateway::owns_label(producer, label))
+    {
+        return Err(Error::new(
+            "GATEWAY_PRODUCER_RESERVED",
+            "the delivery gateway owns this producer",
+        ));
+    }
+    Ok(())
 }
 
 fn transaction_request(body: &[u8]) -> Result<(Id, DecimalU64, Request), Error> {
@@ -771,10 +864,11 @@ struct PublishedRead {
     producer_count: usize,
     checkpoint_cut: DecimalU64,
     wal_generation: DecimalU64,
+    gateway: Option<GatewayStatus>,
 }
 
 impl PublishedRead {
-    fn capture(store: &EngineStore) -> Self {
+    fn capture(store: &EngineStore, gateway: Option<&Gateway>) -> Self {
         let checkpoint = store.checkpoint_generation();
         Self {
             state: store.pin_read_state(),
@@ -785,6 +879,7 @@ impl PublishedRead {
             producer_count: store.producer_count(),
             checkpoint_cut: checkpoint.checkpoint.commit,
             wal_generation: checkpoint.wal.generation,
+            gateway: gateway.map(|gateway| gateway.status(store.lifecycle())),
         }
     }
 
@@ -812,13 +907,26 @@ impl PublishedRead {
             Route::Ready => self.reply(run, id, json!({"ready":true})),
             Route::Status => {
                 let options = &self.options;
-                self.reply(run, id,
-                json!({
+                let mut capabilities = vec![
+                    "typed_json",
+                    "durable_receipts",
+                    "bounded_snapshot",
+                    "ndjson_events",
+                    "request_fingerprint",
+                    "live_commit_trace",
+                    "view_lifecycle",
+                    "snapshot_paging",
+                    "snapshot_export",
+                ];
+                if self.gateway.is_some() {
+                    capabilities.push("delivery_gateway");
+                }
+                let mut document = json!({
                     "api_major":1,
                     "view_build":progress,
                     "view_build_deadline_ms":VIEW_BUILD_TIME.as_millis().to_string(),
                     "lifecycle":lifecycle(self.lifecycle),
-                    "capabilities":["typed_json","durable_receipts","bounded_snapshot","ndjson_events","request_fingerprint","live_commit_trace","view_lifecycle","snapshot_paging","snapshot_export"],
+                    "capabilities":capabilities,
                     "event_cursor":events.cursor(self.state.commit()),
                     "limits":{
                         "request_bytes":1_048_576,
@@ -834,8 +942,11 @@ impl PublishedRead {
                     "usage":{"registered_producers":self.producer_count},
                     "checkpoint":{"cut": self.checkpoint_cut, "generation":self.wal_generation},
                     "replayed_frames":self.recovery.replayed_frames.to_string(),
-                }),
-            )
+                });
+                if let Some(gateway) = &self.gateway {
+                    document["delivery_gateway"] = json!(gateway);
+                }
+                self.reply(run, id, document)
             }
             Route::Diagnostics => {
                 if !body.is_empty() {
@@ -1056,6 +1167,15 @@ fn view_outcome_unknown() -> Reply {
     )
 }
 
+fn gateway_outcome_unknown() -> Reply {
+    Reply::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "OUTCOME_UNKNOWN",
+        "look up or retry the same gateway operation",
+        true,
+    )
+}
+
 pub(crate) fn view_building() -> Reply {
     Reply::error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1067,7 +1187,11 @@ pub(crate) fn view_building() -> Reply {
 
 pub(crate) fn engine_error(e: Error) -> Reply {
     let (status, message, retryable) = match e.code.as_str() {
-        "UNKNOWN_VIEW" | "UNKNOWN_PRODUCER" | "UNKNOWN_TABLE" => (
+        "UNKNOWN_VIEW"
+        | "UNKNOWN_PRODUCER"
+        | "UNKNOWN_TABLE"
+        | "CLIENT_NOT_FOUND"
+        | "SUBMISSION_NOT_FOUND" => (
             StatusCode::NOT_FOUND,
             "the requested object was not found",
             false,
@@ -1092,9 +1216,34 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "snapshot export exceeds the output byte limit",
             false,
         ),
+        "GATEWAY_BODY_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "canonical submission exceeds the gateway byte limit",
+            false,
+        ),
+        "GATEWAY_QUEUE_FULL" | "CLIENT_LIMIT" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway client or pending body capacity reached",
+            true,
+        ),
+        "GATEWAY_STORAGE" | "GATEWAY_FORMAT" | "GATEWAY_FAULTED" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway delivery requires recovery",
+            false,
+        ),
+        "GATEWAY_PRODUCER_RESERVED" => (
+            StatusCode::CONFLICT,
+            "the delivery gateway owns this producer",
+            false,
+        ),
         "SEQUENCE_GAP"
         | "SEQUENCE_EXPIRED"
         | "IDEMPOTENCY_CONFLICT"
+        | "GATEWAY_IDEMPOTENCY_CONFLICT"
+        | "CLIENT_GENERATION_STALE"
+        | "CLIENT_SEQUENCE_GAP"
+        | "CLIENT_SEQUENCE_STALE"
+        | "CLIENT_SUBMISSION_PENDING"
         | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
         | "PRODUCER_CONFLICT"
@@ -1282,7 +1431,7 @@ mod tests {
                 published.send(()).unwrap();
             }
         });
-        let mut task = start(move || Ok(store), "run".into()).unwrap();
+        let mut task = start(move || Ok(store), "run".into(), None).unwrap();
         let events = loop {
             if let Startup::Open(events) = &*task.startup.borrow() {
                 break events.clone();
@@ -1372,6 +1521,7 @@ mod tests {
         } = start(
             move || Ok(store),
             "0187e247-5ce6-4301-b08e-bfe6009d1804".into(),
+            None,
         )
         .unwrap();
         let (reply, response) = oneshot::channel();
@@ -1519,7 +1669,7 @@ mod tests {
         assert!(body.get("rows").is_none());
 
         let access = EngineAccess::default();
-        access.refresh(&store, &Arc::new(events), false, || {});
+        access.refresh(&store, &Arc::new(events), false, None, || {});
         let read = |route, body| {
             let (reply, _) = oneshot::channel();
             let command = Envelope {

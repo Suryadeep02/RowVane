@@ -23,7 +23,8 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
-    path::Path,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -65,7 +66,24 @@ struct App {
 
 impl Server {
     pub async fn bind(address: SocketAddr, data: &Path, runtime: &Path) -> io::Result<Self> {
-        Self::bind_options(address, data, runtime, None, StoreOptions::default()).await
+        Self::bind_options(address, data, runtime, None, None, StoreOptions::default()).await
+    }
+
+    pub async fn bind_gateway(
+        address: SocketAddr,
+        data: &Path,
+        runtime: &Path,
+        gateway: &Path,
+    ) -> io::Result<Self> {
+        Self::bind_options(
+            address,
+            data,
+            runtime,
+            None,
+            Some(gateway),
+            StoreOptions::default(),
+        )
+        .await
     }
 
     pub(crate) async fn bind_options(
@@ -73,12 +91,18 @@ impl Server {
         data: &Path,
         runtime: &Path,
         console_dir: Option<&Path>,
+        gateway_dir: Option<&Path>,
         options: StoreOptions,
     ) -> io::Result<Self> {
         let data_path = data.to_owned();
-        Self::bind_with(address, data, runtime, console_dir, move || {
-            EngineStore::open(data_path, options)
-        })
+        Self::bind_with(
+            address,
+            data,
+            runtime,
+            console_dir,
+            gateway_dir,
+            move || EngineStore::open(data_path, options),
+        )
         .await
     }
 
@@ -87,9 +111,13 @@ impl Server {
         data: &Path,
         runtime: &Path,
         console_dir: Option<&Path>,
+        gateway_dir: Option<&Path>,
         open: impl FnOnce() -> rowvane_core::Result<EngineStore> + Send + 'static,
     ) -> io::Result<Self> {
         let address = boundary::loopback(address)?;
+        let gateway_dir = gateway_dir
+            .map(|gateway| gateway_directory(gateway, data, runtime, console_dir))
+            .transpose()?;
         let console = console_dir
             .map(|dir| ConsoleAssets::load(dir, data, runtime))
             .transpose()?;
@@ -102,7 +130,7 @@ impl Server {
             access: engine_access,
             startup,
             thread: owner,
-        } = api::start(open, session.run_id.clone())?;
+        } = api::start(open, session.run_id.clone(), gateway_dir)?;
         let app = Arc::new(App {
             _session: session,
             policy,
@@ -191,6 +219,36 @@ impl Server {
 struct ReservedReply {
     bytes: Vec<u8>,
     _budget: OwnedSemaphorePermit,
+}
+
+fn gateway_directory(
+    gateway: &Path,
+    data: &Path,
+    runtime: &Path,
+    console: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let gateway = gateway.canonicalize()?;
+    for protected in [Some(data), Some(runtime), console].into_iter().flatten() {
+        let protected = protected.canonicalize()?;
+        if contains_directory(&protected, &gateway)? || contains_directory(&gateway, &protected)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gateway directory must be disjoint from engine data, runtime and console assets",
+            ));
+        }
+    }
+    Ok(gateway)
+}
+
+fn contains_directory(root: &Path, candidate: &Path) -> io::Result<bool> {
+    let root = root.metadata()?;
+    for parent in candidate.ancestors() {
+        let metadata = parent.metadata()?;
+        if (metadata.dev(), metadata.ino()) == (root.dev(), root.ino()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl AsRef<[u8]> for ReservedReply {
@@ -710,6 +768,7 @@ mod tests {
             &data,
             &runtime,
             None,
+            None,
             move || {
                 let mut store = EngineStore::open(open, StoreOptions::default())?;
                 let mut entered = Some(entered);
@@ -893,6 +952,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             &data,
             &runtime,
+            None,
             None,
             move || {
                 pause.recv_timeout(Duration::from_secs(2)).map_err(|_| {

@@ -1,0 +1,377 @@
+use super::ledger::{
+    Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger, Receipt,
+    Submission,
+};
+use crate::api::decode;
+use hyper::Method;
+use rowvane_core::{
+    Error, Result,
+    database::Mutation,
+    durable::{DecimalU64, DurableReceipt, Id, RegistrationDefinition, Request},
+    storage::{CommitOutcome, EngineStore, StoreLifecycle},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::Path;
+
+const MANAGED_PRODUCER_PREFIX: &str = "RowVane managed delivery ";
+
+pub(crate) enum GatewayRoute {
+    Register,
+    Inventory,
+    Client(u32),
+    Submit(u32),
+    Lookup(u32),
+    Fence(u32),
+    Acknowledge(u32),
+}
+
+impl GatewayRoute {
+    pub(crate) fn parse(method: &Method, path: &str) -> Option<Self> {
+        if path == "/api/v1/clients" {
+            return match *method {
+                Method::GET => Some(Self::Inventory),
+                Method::POST => Some(Self::Register),
+                _ => None,
+            };
+        }
+        let rest = path.strip_prefix("/api/v1/clients/")?;
+        let (raw, action) = rest.split_once('/').unwrap_or((rest, ""));
+        let slot: u32 = raw.parse().ok()?;
+        if slot == 0 || slot.to_string() != raw {
+            return None;
+        }
+        match (method, action) {
+            (&Method::GET, "") => Some(Self::Client(slot)),
+            (&Method::POST, "submissions") => Some(Self::Submit(slot)),
+            (&Method::POST, "lookup") => Some(Self::Lookup(slot)),
+            (&Method::POST, "resolve-or-fence") => Some(Self::Fence(slot)),
+            (&Method::POST, "acknowledgements") => Some(Self::Acknowledge(slot)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn writes(&self) -> bool {
+        matches!(
+            self,
+            Self::Register | Self::Submit(_) | Self::Fence(_) | Self::Acknowledge(_)
+        )
+    }
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct GatewayStatus {
+    pub(crate) producer_id: Id,
+    health: &'static str,
+}
+
+pub(crate) struct Gateway {
+    ledger: Ledger,
+    producer: Id,
+    faulted: bool,
+}
+
+impl Gateway {
+    pub(crate) fn open(path: &Path, store: &mut EngineStore) -> Result<Self> {
+        let mut ledger = Ledger::open(path, store.instance_id())?;
+        let EnginePosition {
+            producer,
+            registration_commit,
+            high_water,
+            last_sha256,
+        } = ledger.producer_position()?;
+        if store.lifecycle() == StoreLifecycle::Ready {
+            if store
+                .producer_label(&producer)
+                .is_some_and(|label| !Self::owns_label(&producer, label))
+            {
+                return Err(engine_mismatch());
+            }
+            let engine = match store.producer_status(&producer) {
+                Ok(engine) => engine,
+                Err(error)
+                    if error.code == "UNKNOWN_PRODUCER"
+                        && high_water == 0
+                        && registration_commit.is_none() =>
+                {
+                    match store.register_producer(
+                        producer.clone(),
+                        RegistrationDefinition {
+                            label: format!("{MANAGED_PRODUCER_PREFIX}{}", producer.as_str()),
+                        },
+                    ) {
+                        CommitOutcome::Committed(DurableReceipt::Producer(_)) => {}
+                        CommitOutcome::Committed(_) => return Err(engine_mismatch()),
+                        CommitOutcome::Rejected(error) | CommitOutcome::Unknown(error) => {
+                            return Err(error);
+                        }
+                    }
+                    store.producer_status(&producer)?
+                }
+                Err(error) if error.code == "UNKNOWN_PRODUCER" => return Err(engine_mismatch()),
+                Err(error) => return Err(error),
+            };
+            if registration_commit.is_some_and(|commit| commit != engine.registration_commit) {
+                return Err(engine_mismatch());
+            }
+            if engine.high_water_sequence == high_water {
+                if engine.latest_request_sha256 != last_sha256 {
+                    return Err(engine_mismatch());
+                }
+            } else {
+                let pending = ledger.pending()?.ok_or_else(engine_mismatch)?;
+                let entry = ledger.lookup(&pending)?.ok_or_else(engine_mismatch)?;
+                if entry.state != DeliveryState::Assigned
+                    || entry.engine_sequence != Some(engine.high_water_sequence)
+                    || high_water.checked_add(1) != Some(engine.high_water_sequence)
+                    || engine.latest_request_sha256.as_deref() != Some(pending.sha256.as_str())
+                {
+                    return Err(engine_mismatch());
+                }
+            }
+            ledger.record_registration(engine.registration_commit)?;
+        }
+        Ok(Self {
+            ledger,
+            producer,
+            faulted: false,
+        })
+    }
+
+    pub(crate) fn producer(&self) -> &Id {
+        &self.producer
+    }
+
+    pub(crate) fn owns_label(producer: &Id, label: &str) -> bool {
+        label.strip_prefix(MANAGED_PRODUCER_PREFIX) == Some(producer.as_str())
+    }
+
+    pub(crate) fn status(&self, lifecycle: StoreLifecycle) -> GatewayStatus {
+        let health = match (self.faulted, lifecycle) {
+            (_, StoreLifecycle::ReconciliationRequired) => "reconciliation_required",
+            (true, _) | (_, StoreLifecycle::Faulted) => "faulted",
+            (false, StoreLifecycle::Ready) => "ready",
+        };
+        GatewayStatus {
+            producer_id: self.producer.clone(),
+            health,
+        }
+    }
+
+    pub(crate) fn execute(
+        &mut self,
+        route: GatewayRoute,
+        body: &[u8],
+        lifecycle: StoreLifecycle,
+    ) -> Result<Value> {
+        if route.writes() {
+            if lifecycle == StoreLifecycle::ReconciliationRequired {
+                return Err(Error::new(
+                    "RESTORE_RECONCILIATION_REQUIRED",
+                    "the restored engine requires reconciliation before writes",
+                ));
+            }
+            if self.faulted || lifecycle == StoreLifecycle::Faulted {
+                return Err(Error::new(
+                    "GATEWAY_FAULTED",
+                    "gateway delivery requires recovery",
+                ));
+            }
+        }
+        let result = self.execute_inner(route, body);
+        if result
+            .as_ref()
+            .is_err_and(|error| matches!(error.code.as_str(), "GATEWAY_STORAGE" | "GATEWAY_FORMAT"))
+        {
+            self.faulted = true;
+        }
+        result
+    }
+
+    fn execute_inner(&mut self, route: GatewayRoute, body: &[u8]) -> Result<Value> {
+        match route {
+            GatewayRoute::Register => {
+                let input: RegisterInput = decode(body)?;
+                let client = self.ledger.register(&input.operation_id, &input.label)?;
+                let (client, latest) = self.ledger.inspect_client(client.key.slot)?;
+                Ok(client_document(client, latest))
+            }
+            GatewayRoute::Inventory => Ok(json!({"clients": self.ledger.inventory()?.into_iter()
+                .map(|(client, latest)| client_document(client, latest)).collect::<Vec<_>>()})),
+            GatewayRoute::Client(slot) => {
+                let (client, latest) = self.ledger.inspect_client(slot)?;
+                Ok(client_document(client, latest))
+            }
+            GatewayRoute::Submit(slot) => {
+                let input: SubmissionInput = decode(body)?;
+                let key = IdentityInput {
+                    generation: input.generation,
+                    sequence: input.sequence,
+                    submission_id: input.submission_id,
+                    sha256: input.sha256,
+                }
+                .into_submission(slot);
+                let request = Request {
+                    expected_commit: input.expected_commit,
+                    operations: input.mutations,
+                };
+                self.ledger.admit(&key, &request).map(delivery_document)
+            }
+            GatewayRoute::Lookup(slot)
+            | GatewayRoute::Fence(slot)
+            | GatewayRoute::Acknowledge(slot) => {
+                let input: IdentityInput = decode(body)?;
+                let key = input.into_submission(slot);
+                match route {
+                    GatewayRoute::Lookup(_) => Ok(self.ledger.lookup(&key)?.map(delivery_document)
+                        .unwrap_or_else(|| json!({"state":"not_found_at_read","slot":slot.to_string(),
+                            "generation":key.client.generation.to_string(),"sequence":key.sequence.to_string(),
+                            "submission_id":key.id,"sha256":key.sha256}))),
+                    GatewayRoute::Fence(_) => self.ledger.resolve_or_fence(&key).map(delivery_document),
+                    _ => self.ledger.acknowledge(&key).map(delivery_document),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn drive_one(&mut self, store: &mut EngineStore) -> bool {
+        if self.faulted || store.lifecycle() != StoreLifecycle::Ready {
+            return false;
+        }
+        match self.deliver(store) {
+            Ok(progress) => progress,
+            Err(_) => {
+                self.faulted = true;
+                false
+            }
+        }
+    }
+
+    fn deliver(&mut self, store: &mut EngineStore) -> Result<bool> {
+        let Some(next) = self.ledger.pending()? else {
+            return Ok(false);
+        };
+        let assignment = self.ledger.assign(&next)?;
+        let receipt = deliver_assigned(store, &assignment)?;
+        self.ledger.record_terminal(&assignment, receipt)?;
+        Ok(true)
+    }
+}
+
+fn deliver_assigned(store: &mut EngineStore, assigned: &Assignment) -> Result<Receipt> {
+    let engine = store.producer_status(&assigned.producer)?;
+    if engine.high_water_sequence == assigned.sequence {
+        if engine.latest_request_sha256.as_deref() != Some(assigned.submission.sha256.as_str()) {
+            return Err(engine_mismatch());
+        }
+        return engine
+            .latest_receipt
+            .map(Receipt::Committed)
+            .ok_or_else(engine_mismatch);
+    }
+    if engine.high_water_sequence.checked_add(1) != Some(assigned.sequence) {
+        return Err(engine_mismatch());
+    }
+    match store.submit(
+        &assigned.producer,
+        assigned.sequence,
+        assigned.request.clone(),
+    ) {
+        CommitOutcome::Committed(DurableReceipt::Data(receipt)) => Ok(Receipt::Committed(receipt)),
+        CommitOutcome::Committed(_) => Err(engine_mismatch()),
+        CommitOutcome::Unknown(error) => Err(error),
+        CommitOutcome::Rejected(error) => {
+            if store.lifecycle() != StoreLifecycle::Ready
+                || matches!(
+                    error.code.as_str(),
+                    "SEQUENCE_GAP"
+                        | "SEQUENCE_EXPIRED"
+                        | "IDEMPOTENCY_CONFLICT"
+                        | "UNKNOWN_PRODUCER"
+                        | "CHECKPOINT_MAINTENANCE_FAILED"
+                        | "WRITER_FAULTED"
+                )
+            {
+                return Err(error);
+            }
+            Ok(Receipt::Rejected {
+                code: error.code.to_owned(),
+            })
+        }
+    }
+}
+
+fn engine_mismatch() -> Error {
+    Error::new(
+        "GATEWAY_ENGINE_MISMATCH",
+        "gateway assignment does not match the engine producer history",
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterInput {
+    operation_id: Id,
+    label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityInput {
+    generation: DecimalU64,
+    sequence: DecimalU64,
+    submission_id: Id,
+    sha256: String,
+}
+
+impl IdentityInput {
+    fn into_submission(self, slot: u32) -> Submission {
+        Submission {
+            client: ClientKey {
+                slot,
+                generation: self.generation.get(),
+            },
+            sequence: self.sequence.get(),
+            id: self.submission_id,
+            sha256: self.sha256,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmissionInput {
+    generation: DecimalU64,
+    sequence: DecimalU64,
+    submission_id: Id,
+    sha256: String,
+    expected_commit: Option<DecimalU64>,
+    mutations: Vec<Mutation>,
+}
+
+fn client_document(client: Client, latest: Option<Delivery>) -> Value {
+    json!({"slot":client.key.slot.to_string(),"generation":client.key.generation.to_string(),
+        "label":client.label,"high_water":client.high_water.to_string(),
+        "latest":latest.map(delivery_document)})
+}
+
+fn delivery_document(delivery: Delivery) -> Value {
+    let state = match delivery.state {
+        DeliveryState::Accepted => "accepted",
+        DeliveryState::Assigned => "assigned",
+        DeliveryState::Acknowledged => "acknowledged",
+        DeliveryState::Fenced => "not_accepted_fenced",
+        DeliveryState::Terminal if matches!(delivery.receipt, Some(Receipt::Committed(_))) => {
+            "engine_committed"
+        }
+        DeliveryState::Terminal => "engine_rejected",
+    };
+    let key = delivery.submission;
+    json!({"slot":key.client.slot.to_string(),"generation":key.client.generation.to_string(),
+        "sequence":key.sequence.to_string(),"submission_id":key.id,"sha256":key.sha256,
+        "state":state,"engine_sequence":delivery.engine_sequence.map(|sequence| sequence.to_string()),"receipt":delivery.receipt})
+}
+
+#[cfg(test)]
+#[path = "crash_tests.rs"]
+mod crash_tests;

@@ -37,6 +37,12 @@ impl DurableState {
         self.producers.len()
     }
 
+    pub(crate) fn producer_label(&self, id: &Id) -> Option<&str> {
+        self.producers
+            .get(id)
+            .map(|producer| producer.registration().definition.label.as_str())
+    }
+
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         let p = self
             .producers

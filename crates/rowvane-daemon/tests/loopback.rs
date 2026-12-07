@@ -82,6 +82,221 @@ async fn wait_open(address: SocketAddr, auth: &str) {
 }
 
 #[tokio::test]
+async fn configured_gateway_delivers_once_and_refuses_direct_access_to_its_producer() {
+    use rowvane_core::{
+        Value as Cell,
+        database::Mutation,
+        durable::{Request, request_sha256},
+    };
+    use serde_json::json;
+    let roots = Roots::new();
+    let gateway = roots.0.join("gateway");
+    fs::DirBuilder::new().mode(0o700).create(&gateway).unwrap();
+    let server = Server::bind_gateway(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+        &gateway,
+    )
+    .await
+    .unwrap();
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(roots.0.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    wait_open(address, &auth).await;
+    let request = |method: &str, path: &str, payload: Option<Value>| {
+        let headers = format!("{method} /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}");
+        let message = match payload {
+            Some(payload) => {
+                let text = payload.to_string();
+                format!(
+                    "{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                    text.len()
+                )
+            }
+            None => format!("{headers}\r\n"),
+        };
+        async move { exchange(address, &message).await }
+    };
+    let unauthenticated = format!("GET /api/v1/clients HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    assert_eq!(exchange(address, &unauthenticated).await.0, 401);
+    let (_, status) = request("GET", "status", None).await;
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("delivery_gateway"))
+    );
+    let producer = status["delivery_gateway"]["producer_id"].as_str().unwrap();
+    let (status, rejected) = request(
+        "POST",
+        "transactions",
+        Some(json!({"producer_id":producer,
+        "sequence":"1","expected_commit":null,"mutations":[]})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(rejected["error"]["code"], "GATEWAY_PRODUCER_RESERVED");
+
+    let table = "0a2758bc-650e-4a0c-a7df-224c02089201";
+    let key = "0a2758bc-650e-4a0c-a7df-224c02089202";
+    let view = "0a2758bc-650e-4a0c-a7df-224c02089203";
+    for (path, body) in [
+        (
+            "catalog/tables",
+            json!({"table_id":table,"definition":{"name":"items","primary_key_column_id":key,
+            "columns":[{"column_id":key,"name":"id","type":"int64","nullable":false}]}}),
+        ),
+        (
+            "catalog/views",
+            json!({"view_id":view,"name":"items_count","sql":"SELECT COUNT(*) AS n FROM items"}),
+        ),
+    ] {
+        assert_eq!(request("POST", path, Some(body)).await.0, 200);
+    }
+    let registration =
+        json!({"operation_id":"0a2758bc-650e-4a0c-a7df-224c02089204","label":"Browser fixture"});
+    let (status, client) = request("POST", "clients", Some(registration.clone())).await;
+    assert_eq!(status, 200, "{client}");
+    let (slot, generation) = (
+        client["slot"].as_str().unwrap(),
+        client["generation"].as_str().unwrap(),
+    );
+    let client_path = format!("clients/{slot}");
+    let (_, again) = request("POST", "clients", Some(registration)).await;
+    assert_eq!(again["slot"], slot);
+    let mutation = Mutation::Insert {
+        table_id: table.into(),
+        row: vec![Cell::Int64(Some(42))],
+    };
+    let typed = Request {
+        expected_commit: None,
+        operations: vec![mutation.clone()],
+    };
+    let submission = json!({"generation":generation,"sequence":"1","submission_id":"0a2758bc-650e-4a0c-a7df-224c02089205",
+        "sha256":request_sha256(&typed).unwrap(),"expected_commit":null,"mutations":[mutation]});
+    let (status, accepted) = request(
+        "POST",
+        &format!("{client_path}/submissions"),
+        Some(submission.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["state"], "accepted");
+    let final_state = timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let (status, current) = request("GET", &client_path, None).await;
+            assert_eq!(status, 200, "{current}");
+            if current["latest"]["state"] == "engine_committed" {
+                break current;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(final_state["latest"]["engine_sequence"], "1");
+    assert_eq!(final_state["latest"]["receipt"]["commit"], "4");
+    let (_, retry) = request(
+        "POST",
+        &format!("{client_path}/submissions"),
+        Some(submission.clone()),
+    )
+    .await;
+    assert_eq!(retry["state"], "engine_committed");
+    let identity = json!({"generation":generation,"sequence":"1","submission_id":submission["submission_id"],"sha256":submission["sha256"]});
+    let (_, ack) = request(
+        "POST",
+        &format!("{client_path}/acknowledgements"),
+        Some(identity),
+    )
+    .await;
+    assert_eq!(ack["state"], "acknowledged");
+    let mut delayed = submission;
+    delayed["sequence"] = json!("2");
+    delayed["submission_id"] = json!("0a2758bc-650e-4a0c-a7df-224c02089206");
+    let (_, fenced) = request("POST", &format!("{client_path}/resolve-or-fence"), Some(json!({
+        "generation":generation,"sequence":"2","submission_id":delayed["submission_id"],"sha256":delayed["sha256"]
+    }))).await;
+    assert_eq!(fenced["state"], "not_accepted_fenced");
+    let (_, replay) = request("POST", &format!("{client_path}/submissions"), Some(delayed)).await;
+    assert_eq!(replay["state"], "not_accepted_fenced");
+    let sentinel = "fixture_body_must_not_be_in_diagnostics";
+    let invalid = Mutation::Insert {
+        table_id: table.into(),
+        row: vec![Cell::Text(Some(sentinel.into()))],
+    };
+    let invalid_request = Request {
+        expected_commit: None,
+        operations: vec![invalid.clone()],
+    };
+    let (status, admitted) = request("POST", &format!("{client_path}/submissions"), Some(json!({
+        "generation":generation,"sequence":"3","submission_id":"0a2758bc-650e-4a0c-a7df-224c02089207",
+        "sha256":request_sha256(&invalid_request).unwrap(),"expected_commit":null,"mutations":[invalid]
+    }))).await;
+    assert_eq!(status, 200);
+    assert_eq!(admitted["state"], "accepted");
+    let (_, receipt) = request("GET", &client_path, None).await;
+    assert_eq!(receipt["latest"]["state"], "engine_rejected");
+    for document in [
+        receipt,
+        request("GET", "clients", None).await.1,
+        request("POST", "diagnostics/export", Some(json!({})))
+            .await
+            .1,
+    ] {
+        let diagnostic = document.to_string();
+        assert!(!diagnostic.contains(sentinel));
+        assert!(!diagnostic.contains(session["bearer_token"].as_str().unwrap()));
+    }
+    let (_, snapshot) = request("GET", &format!("views/{view}/snapshot"), None).await;
+    assert_eq!(snapshot["published_commit"], "4");
+    assert_eq!(snapshot["rows"][0]["values"][0]["value"], "1");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(roots.0.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    wait_open(address, &auth).await;
+    let content =
+        json!({"producer_id":producer,"sequence":"2","expected_commit":null,"mutations":[]})
+            .to_string();
+    let direct = format!(
+        "POST /api/v1/transactions HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{content}",
+        content.len()
+    );
+    let (status, rejected) = exchange(address, &direct).await;
+    assert_eq!(status, 409);
+    assert_eq!(rejected["error"]["code"], "GATEWAY_PRODUCER_RESERVED");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_paged_lease_keeps_its_cut_and_generation_across_durable_replacement() {
     use serde_json::json;
     let roots = Roots::new();

@@ -23,7 +23,7 @@ const USAGE: &str =
     "rowvane-daemon init|status|checkpoint|inspect-log|export-diagnostics --data-dir PATH
 rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH
 rowvane-daemon demo-trace --sample revenue
-rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH]
+rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon serve --config PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
@@ -61,6 +61,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--bind",
             "--config",
             "--console-dir",
+            "--gateway-dir",
         ],
         "backup" | "restore" => &["--data-dir", "--package", "--config"],
         "verify-backup" => &["--package", "--config"],
@@ -122,6 +123,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                         .ok_or("bind must be numeric IP:port")?
                         .parse()?,
                     console_dir: flags.get("--console-dir").map(PathBuf::from),
+                    gateway_dir: flags.get("--gateway-dir").map(PathBuf::from),
                     limits: ApiLimits::default(),
                 }
             };
@@ -239,6 +241,7 @@ struct ServeConfig {
     runtime_dir: PathBuf,
     bind: SocketAddr,
     console_dir: Option<PathBuf>,
+    gateway_dir: Option<PathBuf>,
     #[serde(default)]
     limits: ApiLimits,
 }
@@ -294,6 +297,7 @@ async fn serve(config: ServeConfig) -> Result<()> {
         &config.data_dir,
         &config.runtime_dir,
         config.console_dir.as_deref(),
+        config.gateway_dir.as_deref(),
         options,
     )
     .await?;

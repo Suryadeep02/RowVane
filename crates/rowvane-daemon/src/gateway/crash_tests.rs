@@ -1,0 +1,273 @@
+#[path = "../../../../testkit/native_crash_supervisor.rs"]
+mod supervisor;
+
+use super::*;
+use rowvane_core::{
+    Identifier, Value as Cell,
+    durable::{StableReceipt, request_sha256},
+    storage::{CommitPoint, StoreOptions},
+};
+use std::{
+    fs,
+    io::Write,
+    os::unix::{fs::DirBuilderExt, process::ExitStatusExt},
+    path::PathBuf,
+};
+use supervisor::Supervisor;
+
+const CUT: u64 = 3;
+const MARKER: &str = "owned RowVane gateway process fixture";
+
+fn id(tail: u64) -> Id {
+    Id::new(&format!("24460d1e-a893-4c7d-ad9d-{tail:012x}")).unwrap()
+}
+
+fn owned_parent() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/native-gateway-tests")
+}
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new() -> Self {
+        let parent = owned_parent();
+        fs::create_dir_all(&parent).unwrap();
+        let root = parent.join(crate::session::random_id().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("gateway"))
+            .unwrap();
+        fs::write(root.join("OWNED_TEST_DIRECTORY"), MARKER).unwrap();
+        let mut store =
+            EngineStore::initialize(root.join("data"), id(900), StoreOptions::default()).unwrap();
+        let definition = serde_json::from_value(json!({
+            "name":"items","primary_key_column_id":id(901),"columns":[
+                {"column_id":id(901),"name":"id","type":"int64","nullable":false}
+            ],
+        }))
+        .unwrap();
+        assert!(matches!(
+            store.create_table(id(902), definition),
+            CommitOutcome::Committed(_)
+        ));
+        assert!(matches!(
+            store.register_view(
+                id(903),
+                Identifier::new("items_count", false).unwrap(),
+                "SELECT COUNT(*) AS n FROM items".into()
+            ),
+            CommitOutcome::Committed(_)
+        ));
+        let mut gateway = Gateway::open(&root.join("gateway"), &mut store).unwrap();
+        gateway
+            .ledger
+            .register(&id(904), "Process fixture")
+            .unwrap();
+        assert_eq!(store.published_commit(), CUT);
+        Self(root)
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("Retained owned gateway test fixture {}", self.0.display());
+        } else {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn request(sequence: u64, value: i64) -> (Submission, Request) {
+    let request = Request {
+        expected_commit: None,
+        operations: vec![Mutation::Insert {
+            table_id: id(902).as_str().into(),
+            row: vec![Cell::Int64(Some(value))],
+        }],
+    };
+    let key = Submission {
+        client: ClientKey {
+            slot: 1,
+            generation: 1,
+        },
+        sequence,
+        id: id(904 + sequence),
+        sha256: request_sha256(&request).unwrap(),
+    };
+    (key, request)
+}
+
+fn pause(phase: &str, commit: u64) -> ! {
+    println!("ROWVANE_PHASE {}", json!({"phase":phase,"commit":commit}));
+    std::io::stdout().flush().unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+
+#[test]
+fn owned_gateway_child() {
+    let Some(root) = std::env::var_os("ROWVANE_CRASH_CHILD_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root).canonicalize().unwrap();
+    assert!(root.starts_with(owned_parent().canonicalize().unwrap()));
+    assert_eq!(
+        fs::read_to_string(root.join("OWNED_TEST_DIRECTORY")).unwrap(),
+        MARKER
+    );
+    let phase = std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap();
+    let mut store = EngineStore::open(root.join("data"), StoreOptions::default()).unwrap();
+    let mut gateway = Gateway::open(&root.join("gateway"), &mut store).unwrap();
+    let (key, request) = request(1, 42);
+    if phase == "before_acceptance" {
+        pause(&phase, store.published_commit());
+    }
+    gateway.ledger.admit(&key, &request).unwrap();
+    if phase == "accepted" {
+        pause(&phase, store.published_commit());
+    }
+    gateway.ledger.assign(&key).unwrap();
+    if phase == "assigned" {
+        pause(&phase, store.published_commit());
+    }
+    let phase_for_engine = phase.clone();
+    store.set_observer(move |point, state| {
+        if (point, phase_for_engine.as_str()) == (CommitPoint::BeforeAppend, "before_engine_append")
+            || (point, phase_for_engine.as_str())
+                == (CommitPoint::Synchronized, "engine_synchronized")
+            || (point, phase_for_engine.as_str()) == (CommitPoint::Published, "engine_published")
+        {
+            pause(&phase_for_engine, state.commit());
+        }
+    });
+    assert!(gateway.drive_one(&mut store));
+    if phase == "receipt_stored" {
+        pause(&phase, store.published_commit());
+    }
+    gateway.ledger.acknowledge(&key).unwrap();
+    assert_eq!(phase, "client_acknowledged");
+    pause(&phase, store.published_commit());
+}
+
+#[test]
+fn owned_process_kills_preserve_the_gateway_receipt_barrier_and_one_engine_effect() {
+    let executable = std::env::current_exe().unwrap();
+    let child = "gateway::runtime::crash_tests::owned_gateway_child";
+    for (phase, observed) in [
+        ("before_acceptance", CUT),
+        ("accepted", CUT),
+        ("assigned", CUT),
+        ("before_engine_append", CUT),
+        ("engine_synchronized", CUT),
+        ("engine_published", CUT + 1),
+        ("receipt_stored", CUT + 1),
+        ("client_acknowledged", CUT + 1),
+    ] {
+        let root = Root::new();
+        let mut process = Supervisor::launch_controlled(
+            &executable,
+            &root.0,
+            child,
+            phase,
+            observed,
+            &root.0.join("child.stderr"),
+        );
+        assert_eq!(process.kill_and_wait().signal(), Some(libc::SIGKILL));
+        let mut store = EngineStore::open(root.0.join("data"), StoreOptions::default()).unwrap();
+        let mut gateway = Gateway::open(&root.0.join("gateway"), &mut store).unwrap();
+        let (key, typed) = request(1, 42);
+        let before = CUT + u64::from(phase != "before_acceptance");
+        if phase == "before_acceptance" {
+            assert!(gateway.ledger.lookup(&key).unwrap().is_none());
+            assert_eq!(
+                gateway.ledger.resolve_or_fence(&key).unwrap().state,
+                DeliveryState::Fenced
+            );
+            assert_eq!(
+                gateway.ledger.admit(&key, &typed).unwrap().state,
+                DeliveryState::Fenced
+            );
+        } else {
+            while gateway.drive_one(&mut store) {}
+            assert!(!gateway.faulted, "{phase}");
+            let receipt = gateway.ledger.lookup(&key).unwrap().unwrap();
+            assert_eq!(receipt.engine_sequence, Some(1), "{phase}");
+            assert_eq!(
+                receipt.receipt,
+                Some(Receipt::Committed(StableReceipt {
+                    commit: DecimalU64::new(CUT + 1),
+                    operation_count: DecimalU64::new(1),
+                    changed_key_count: DecimalU64::new(1),
+                })),
+                "{phase}"
+            );
+            assert_eq!(gateway.ledger.admit(&key, &typed).unwrap(), receipt);
+            gateway.ledger.acknowledge(&key).unwrap();
+        }
+        assert_eq!(store.published_commit(), before, "{phase}");
+        let (next, next_typed) = request(2, 43);
+        gateway.ledger.admit(&next, &next_typed).unwrap();
+        assert!(gateway.drive_one(&mut store));
+        assert!(!gateway.drive_one(&mut store));
+        assert_eq!(store.published_commit(), before + 1, "{phase}");
+        assert_eq!(
+            store
+                .producer_status(gateway.producer())
+                .unwrap()
+                .high_water_sequence,
+            before + 1 - CUT
+        );
+        let snapshot = store.snapshot(id(903).as_str()).unwrap();
+        assert_eq!(
+            snapshot.result.rows().keys().next().unwrap(),
+            &vec![Cell::Int128(Some(i128::from(before + 1 - CUT)))]
+        );
+    }
+}
+
+#[test]
+fn opening_with_a_divergent_engine_digest_refuses_to_deliver() {
+    let root = Root::new();
+    let mut store = EngineStore::open(root.0.join("data"), StoreOptions::default()).unwrap();
+    let mut gateway = Gateway::open(&root.0.join("gateway"), &mut store).unwrap();
+    let (key, typed) = request(1, 42);
+    gateway.ledger.admit(&key, &typed).unwrap();
+    let assigned = gateway.ledger.assign(&key).unwrap();
+    let (_, changed) = request(1, 41);
+    let outcome = store.submit(gateway.producer(), 1, changed);
+    let CommitOutcome::Committed(DurableReceipt::Data(receipt)) = outcome else {
+        panic!("{outcome:?}");
+    };
+    gateway
+        .ledger
+        .record_terminal(&assigned, Receipt::Committed(receipt))
+        .unwrap();
+    drop(gateway);
+    assert_eq!(
+        Gateway::open(&root.0.join("gateway"), &mut store)
+            .err()
+            .unwrap()
+            .code,
+        "GATEWAY_ENGINE_MISMATCH"
+    );
+    assert_eq!(store.published_commit(), CUT + 1);
+}
+
+#[test]
+fn opening_after_a_rollback_past_producer_registration_does_not_register_or_replay_again() {
+    let root = Root::new();
+    let mut rolled_back =
+        EngineStore::initialize(root.0.join("rolled_back"), id(900), StoreOptions::default())
+            .unwrap();
+    assert_eq!(
+        Gateway::open(&root.0.join("gateway"), &mut rolled_back)
+            .err()
+            .unwrap()
+            .code,
+        "GATEWAY_ENGINE_MISMATCH"
+    );
+    assert_eq!(rolled_back.published_commit(), 0);
+}

@@ -1,0 +1,831 @@
+use crate::session;
+use rowvane_core::{
+    Error, Result,
+    durable::{Id, Request, StableReceipt, request_bytes},
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+    time::Duration,
+};
+
+const LEDGER_FILE: &str = "delivery.sqlite3";
+const LOCK_FILE: &str = "gateway.lock";
+const APPLICATION_ID: u32 = u32::from_be_bytes(*b"RWVG");
+const FORMAT: u32 = 1;
+const MIN_SQLITE_VERSION: i32 = 3_051_003;
+const MAX_CLIENTS: u32 = 16;
+const MAX_SUBMISSION_BYTES: usize = 1024 * 1024;
+const MAX_PENDING_BYTES: i64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ClientKey {
+    pub(super) slot: u32,
+    pub(super) generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Client {
+    pub(super) key: ClientKey,
+    pub(super) label: String,
+    pub(super) high_water: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Submission {
+    pub(super) client: ClientKey,
+    pub(super) sequence: u64,
+    pub(super) id: Id,
+    pub(super) sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeliveryState {
+    Accepted,
+    Assigned,
+    Terminal,
+    Acknowledged,
+    Fenced,
+}
+
+impl DeliveryState {
+    fn from_storage(state: &str) -> Result<Self> {
+        match state {
+            "accepted" => Ok(Self::Accepted),
+            "assigned" => Ok(Self::Assigned),
+            "terminal" => Ok(Self::Terminal),
+            "acknowledged" => Ok(Self::Acknowledged),
+            "fenced" => Ok(Self::Fenced),
+            _ => Err(format_error()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Delivery {
+    pub(super) submission: Submission,
+    pub(super) state: DeliveryState,
+    pub(super) engine_sequence: Option<u64>,
+    pub(super) receipt: Option<Receipt>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Assignment {
+    pub(super) submission: Submission,
+    pub(super) producer: Id,
+    pub(super) sequence: u64,
+    pub(super) request: Request,
+}
+
+pub(super) struct EnginePosition {
+    pub(super) producer: Id,
+    pub(super) registration_commit: Option<u64>,
+    pub(super) high_water: u64,
+    pub(super) last_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Receipt {
+    Committed(StableReceipt),
+    Rejected { code: String },
+}
+
+pub(super) struct Ledger {
+    connection: Connection,
+    _lock: File,
+}
+
+impl Ledger {
+    pub(super) fn open(directory: &Path, instance: &Id) -> Result<Self> {
+        if rusqlite::version_number() < MIN_SQLITE_VERSION {
+            return Err(Error::new(
+                "GATEWAY_FORMAT",
+                "SQLite version is too old for the delivery ledger",
+            ));
+        }
+        let folder = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(directory)
+            .map_err(storage)?;
+        if !session::private(&folder.metadata().map_err(storage)?, 0o700) {
+            return Err(Error::new(
+                "GATEWAY_STORAGE",
+                "gateway directory must be owner-only (0700)",
+            ));
+        }
+        session::require_no_extended_acl(&folder).map_err(storage)?;
+        let directory = directory.canonicalize().map_err(storage)?;
+        let lock = private_file(&directory.join(LOCK_FILE), true).map_err(storage)?;
+        lock.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => {
+                Error::new("GATEWAY_IN_USE", "gateway ledger is already open")
+            }
+            fs::TryLockError::Error(error) => storage(error),
+        })?;
+        let path = directory.join(LEDGER_FILE);
+        private_file(&path, true).map_err(storage)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            match private_file(&directory.join(format!("{LEDGER_FILE}{suffix}")), false) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(storage(error)),
+            }
+        }
+
+        let mut connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql)?;
+        connection
+            .busy_timeout(Duration::from_millis(500))
+            .map_err(sql)?;
+        connection
+            .pragma_update(None, "trusted_schema", "OFF")
+            .map_err(sql)?;
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(sql)?;
+        let app = connection
+            .pragma_query_value(None, "application_id", |row| row.get::<_, u32>(0))
+            .map_err(sql)?;
+        let format = connection
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .map_err(sql)?;
+        let fresh = if app == 0 && format == 0 {
+            let objects = connection
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(sql)?;
+            if objects != 0 {
+                return Err(format_error());
+            }
+            true
+        } else if app == APPLICATION_ID && format == FORMAT {
+            let stored = connection
+                .query_row(
+                    "SELECT engine_instance FROM ledger WHERE id = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(sql)?;
+            if stored != instance.as_str() {
+                return Err(Error::new(
+                    "GATEWAY_INSTANCE_MISMATCH",
+                    "delivery ledger belongs to a different engine",
+                ));
+            }
+            false
+        } else {
+            return Err(format_error());
+        };
+
+        let mode = connection
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
+            .map_err(sql)?;
+        if mode != "wal" {
+            return Err(Error::new(
+                "GATEWAY_STORAGE",
+                "delivery ledger requires SQLite WAL mode",
+            ));
+        }
+        connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(sql)?;
+        #[cfg(target_os = "macos")]
+        {
+            connection
+                .pragma_update(None, "fullfsync", "ON")
+                .map_err(sql)?;
+            connection
+                .pragma_update(None, "checkpoint_fullfsync", "ON")
+                .map_err(sql)?;
+        }
+        if fresh {
+            let producer = Id::new(&session::random_id().map_err(storage)?)?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql)?;
+            transaction
+                .execute_batch(
+                    "CREATE TABLE ledger (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                engine_instance TEXT NOT NULL,
+                engine_producer TEXT NOT NULL,
+                producer_registration_commit BLOB CHECK (length(producer_registration_commit) = 8),
+                producer_high_water BLOB NOT NULL CHECK (length(producer_high_water) = 8),
+                producer_sha256 TEXT CHECK (length(producer_sha256) = 64),
+                CHECK ((producer_high_water = zeroblob(8)) = (producer_sha256 IS NULL))
+            ) STRICT;
+            CREATE TABLE clients (
+                slot INTEGER PRIMARY KEY CHECK (slot > 0),
+                generation BLOB NOT NULL CHECK (length(generation) = 8),
+                registration_id TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL,
+                high_water BLOB NOT NULL CHECK (length(high_water) = 8)
+            ) STRICT;
+            CREATE TABLE submissions (
+                slot INTEGER PRIMARY KEY REFERENCES clients(slot),
+                sequence BLOB NOT NULL CHECK (length(sequence) = 8),
+                submission_id TEXT NOT NULL,
+                sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+                state TEXT NOT NULL CHECK (state IN ('accepted','assigned','terminal','acknowledged','fenced')),
+                body BLOB,
+                engine_sequence BLOB CHECK (length(engine_sequence) = 8),
+                receipt TEXT,
+                CHECK ((state IN ('accepted','assigned','terminal')) = (body IS NOT NULL)),
+                CHECK ((state IN ('assigned','terminal','acknowledged')) = (engine_sequence IS NOT NULL)),
+                CHECK ((state IN ('terminal','acknowledged')) = (receipt IS NOT NULL))
+            ) STRICT;
+            CREATE UNIQUE INDEX one_engine_assignment ON submissions((1)) WHERE state = 'assigned'",
+                )
+                .map_err(sql)?;
+            transaction
+                .execute(
+                    "INSERT INTO ledger VALUES (1, ?1, ?2, NULL, ?3, NULL)",
+                    params![instance.as_str(), producer.as_str(), &0_u64.to_be_bytes()],
+                )
+                .map_err(sql)?;
+            transaction
+                .pragma_update(None, "application_id", APPLICATION_ID)
+                .map_err(sql)?;
+            transaction
+                .pragma_update(None, "user_version", FORMAT)
+                .map_err(sql)?;
+            transaction.commit().map_err(sql)?;
+        }
+        folder.sync_all().map_err(storage)?;
+        Ok(Self {
+            connection,
+            _lock: lock,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn producer(&self) -> Result<Id> {
+        engine_position(&self.connection).map(|position| position.producer)
+    }
+
+    pub(super) fn producer_position(&self) -> Result<EnginePosition> {
+        engine_position(&self.connection)
+    }
+
+    pub(super) fn record_registration(&mut self, commit: u64) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let current = engine_position(&tx)?.registration_commit;
+        if let Some(current) = current {
+            return if current == commit {
+                Ok(())
+            } else {
+                Err(conflict())
+            };
+        }
+        tx.execute(
+            "UPDATE ledger SET producer_registration_commit = ?1 WHERE id = 1",
+            [commit.to_be_bytes()],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)
+    }
+
+    pub(super) fn register(&mut self, operation: &Id, label: &str) -> Result<Client> {
+        if label.trim().is_empty() || label.len() > 128 {
+            return Err(Error::new(
+                "CLIENT_LABEL_INVALID",
+                "client label must use 1 to 128 UTF-8 bytes",
+            ));
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let existing = tx
+            .query_row(
+                "SELECT slot,generation,label,high_water FROM clients WHERE registration_id = ?1",
+                [operation.as_str()],
+                decode_client,
+            )
+            .optional()
+            .map_err(sql)?;
+        if let Some(existing) = existing {
+            if existing.label != label {
+                return Err(conflict());
+            }
+            return Ok(existing);
+        }
+        let previous = tx
+            .query_row("SELECT COALESCE(max(slot), 0) FROM clients", [], |row| {
+                row.get::<_, u32>(0)
+            })
+            .map_err(sql)?;
+        let slot = previous
+            .checked_add(1)
+            .filter(|slot| *slot <= MAX_CLIENTS)
+            .ok_or_else(|| Error::new("CLIENT_LIMIT", "all gateway client slots are occupied"))?;
+        let client = Client {
+            key: ClientKey {
+                slot,
+                generation: 1,
+            },
+            label: label.to_owned(),
+            high_water: 0,
+        };
+        tx.execute(
+            "INSERT INTO clients VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                slot,
+                client.key.generation.to_be_bytes(),
+                operation.as_str(),
+                label,
+                0_u64.to_be_bytes()
+            ],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(client)
+    }
+
+    pub(super) fn lookup(&self, submission: &Submission) -> Result<Option<Delivery>> {
+        let client = client_for(&self.connection, submission.client)?;
+        let found = observe(&self.connection, &client, submission)?;
+        Ok(found.filter(|delivery| delivery.submission.sequence == submission.sequence))
+    }
+
+    pub(super) fn inventory(&self) -> Result<Vec<(Client, Option<Delivery>)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT slot,generation,label,high_water FROM clients ORDER BY slot")
+            .map_err(sql)?;
+        let clients = statement.query_map([], decode_client).map_err(sql)?;
+        clients
+            .map(|client| {
+                let client = client.map_err(sql)?;
+                let latest = latest_for(&self.connection, &client)?;
+                Ok((client, latest))
+            })
+            .collect()
+    }
+
+    pub(super) fn inspect_client(&self, slot: u32) -> Result<(Client, Option<Delivery>)> {
+        let client = client_slot(&self.connection, slot)?;
+        let latest = latest_for(&self.connection, &client)?;
+        Ok((client, latest))
+    }
+
+    pub(super) fn pending(&self) -> Result<Option<Submission>> {
+        let client = self.connection.query_row(
+            "SELECT clients.slot,generation,label,high_water FROM clients JOIN submissions USING (slot)
+             WHERE state IN ('assigned','accepted') ORDER BY state = 'assigned' DESC, clients.slot LIMIT 1",
+            [], decode_client,
+        ).optional().map_err(sql)?;
+        match client {
+            Some(client) => {
+                Ok(latest_for(&self.connection, &client)?.map(|entry| entry.submission))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn admit(&mut self, submission: &Submission, request: &Request) -> Result<Delivery> {
+        let bytes = request_bytes(request)?;
+        if bytes.len() > MAX_SUBMISSION_BYTES {
+            return Err(Error::new(
+                "GATEWAY_BODY_LIMIT",
+                "canonical submission exceeds the gateway byte limit",
+            ));
+        }
+        if format!("{:x}", Sha256::digest(&bytes)) != submission.sha256 {
+            return Err(Error::new(
+                "CLIENT_DIGEST_MISMATCH",
+                "submission digest does not match its typed request",
+            ));
+        }
+        self.admit_or_fence(submission, Some(bytes))
+    }
+
+    pub(super) fn resolve_or_fence(&mut self, submission: &Submission) -> Result<Delivery> {
+        self.admit_or_fence(submission, None)
+    }
+
+    fn admit_or_fence(
+        &mut self,
+        submission: &Submission,
+        bytes: Option<Vec<u8>>,
+    ) -> Result<Delivery> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let client = client_for(&tx, submission.client)?;
+        if let Some(found) = observe(&tx, &client, submission)? {
+            if found.submission.sequence == submission.sequence {
+                return Ok(found);
+            }
+            if !matches!(
+                found.state,
+                DeliveryState::Fenced | DeliveryState::Acknowledged
+            ) {
+                return Err(Error::new(
+                    "CLIENT_SUBMISSION_PENDING",
+                    "resolve and acknowledge the previous submission first",
+                ));
+            }
+            if found.submission.id == submission.id {
+                return Err(conflict());
+            }
+        }
+        let (stored_state, state) = if let Some(bytes) = &bytes {
+            let retained = tx
+                .query_row(
+                    "SELECT COALESCE(sum(length(body)), 0) FROM submissions",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(sql)?;
+            if retained.saturating_add(bytes.len() as i64) > MAX_PENDING_BYTES {
+                return Err(Error::new(
+                    "GATEWAY_QUEUE_FULL",
+                    "gateway pending body budget is full",
+                ));
+            }
+            ("accepted", DeliveryState::Accepted)
+        } else {
+            ("fenced", DeliveryState::Fenced)
+        };
+        tx.execute("INSERT INTO submissions (slot,sequence,submission_id,sha256,state,body)
+            VALUES (?1,?2,?3,?4,?5,?6)
+            ON CONFLICT(slot) DO UPDATE SET sequence=excluded.sequence, submission_id=excluded.submission_id,
+                sha256=excluded.sha256, state=excluded.state, body=excluded.body, engine_sequence=NULL, receipt=NULL",
+            params![submission.client.slot, submission.sequence.to_be_bytes(), submission.id.as_str(), submission.sha256, stored_state, bytes],
+        ).map_err(sql)?;
+        tx.execute(
+            "UPDATE clients SET high_water = ?1 WHERE slot = ?2",
+            params![submission.sequence.to_be_bytes(), submission.client.slot],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(Delivery {
+            submission: submission.clone(),
+            state,
+            engine_sequence: None,
+            receipt: None,
+        })
+    }
+
+    pub(super) fn assign(&mut self, submission: &Submission) -> Result<Assignment> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let current = retained(&tx, submission)?;
+        let EnginePosition {
+            producer,
+            high_water,
+            ..
+        } = engine_position(&tx)?;
+        let sequence = high_water.checked_add(1).ok_or_else(|| {
+            Error::new(
+                "GATEWAY_PRODUCER_EXHAUSTED",
+                "gateway producer sequence is exhausted",
+            )
+        })?;
+        match current.state {
+            DeliveryState::Accepted => {
+                let assigned = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM submissions WHERE state = 'assigned')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(sql)?;
+                if assigned {
+                    return Err(Error::new(
+                        "GATEWAY_ASSIGNMENT_PENDING",
+                        "resolve the previous engine assignment first",
+                    ));
+                }
+                tx.execute("UPDATE submissions SET state = 'assigned', engine_sequence = ?1 WHERE slot = ?2",
+                    params![sequence.to_be_bytes(), submission.client.slot]).map_err(sql)?;
+            }
+            DeliveryState::Assigned if current.engine_sequence == Some(sequence) => {}
+            DeliveryState::Assigned => return Err(format_error()),
+            _ => {
+                return Err(Error::new(
+                    "CLIENT_SUBMISSION_RESOLVED",
+                    "submission already has a final disposition",
+                ));
+            }
+        }
+        let bytes = tx
+            .query_row(
+                "SELECT body FROM submissions WHERE slot = ?1",
+                [submission.client.slot],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .map_err(sql)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != submission.sha256 {
+            return Err(format_error());
+        }
+        let request: Request = serde_json::from_slice(&bytes).map_err(|_| format_error())?;
+        if request_bytes(&request)? != bytes {
+            return Err(format_error());
+        }
+        tx.commit().map_err(sql)?;
+        Ok(Assignment {
+            submission: submission.clone(),
+            producer,
+            sequence,
+            request,
+        })
+    }
+
+    pub(super) fn record_terminal(
+        &mut self,
+        assignment: &Assignment,
+        receipt: Receipt,
+    ) -> Result<Delivery> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let mut current = retained(&tx, &assignment.submission)?;
+        let EnginePosition {
+            producer,
+            high_water,
+            ..
+        } = engine_position(&tx)?;
+        if current.engine_sequence != Some(assignment.sequence)
+            || producer != assignment.producer
+            || rowvane_core::durable::request_sha256(&assignment.request)?
+                != assignment.submission.sha256
+        {
+            return Err(conflict());
+        }
+        if matches!(
+            current.state,
+            DeliveryState::Terminal | DeliveryState::Acknowledged
+        ) {
+            return if current.receipt.as_ref() == Some(&receipt) {
+                Ok(current)
+            } else {
+                Err(conflict())
+            };
+        }
+        if current.state != DeliveryState::Assigned
+            || high_water.checked_add(1) != Some(assignment.sequence)
+        {
+            return Err(format_error());
+        }
+        if let Receipt::Rejected { code } = &receipt
+            && (code.is_empty()
+                || code.len() > 64
+                || !code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'))
+        {
+            return Err(Error::new(
+                "GATEWAY_RECEIPT_INVALID",
+                "engine rejection code is invalid",
+            ));
+        }
+        let serialized = serde_json::to_string(&receipt).map_err(|_| format_error())?;
+        tx.execute(
+            "UPDATE submissions SET state = 'terminal', receipt = ?1 WHERE slot = ?2",
+            params![serialized, assignment.submission.client.slot],
+        )
+        .map_err(sql)?;
+        if matches!(receipt, Receipt::Committed(_)) {
+            tx.execute(
+                "UPDATE ledger SET producer_high_water = ?1, producer_sha256 = ?2 WHERE id = 1",
+                params![
+                    assignment.sequence.to_be_bytes(),
+                    assignment.submission.sha256
+                ],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)?;
+        current.state = DeliveryState::Terminal;
+        current.receipt = Some(receipt);
+        Ok(current)
+    }
+
+    pub(super) fn acknowledge(&mut self, submission: &Submission) -> Result<Delivery> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        let mut current = retained(&tx, submission)?;
+        match current.state {
+            DeliveryState::Acknowledged | DeliveryState::Fenced => return Ok(current),
+            DeliveryState::Terminal => {}
+            _ => {
+                return Err(Error::new(
+                    "CLIENT_SUBMISSION_PENDING",
+                    "a final receipt is not available to acknowledge",
+                ));
+            }
+        }
+        tx.execute(
+            "UPDATE submissions SET state = 'acknowledged', body = NULL WHERE slot = ?1",
+            [submission.client.slot],
+        )
+        .map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        current.state = DeliveryState::Acknowledged;
+        Ok(current)
+    }
+}
+
+fn engine_position(connection: &Connection) -> Result<EnginePosition> {
+    let (producer, registration_commit, high_water, last_sha256) = connection
+        .query_row(
+            "SELECT engine_producer,producer_registration_commit,producer_high_water,producer_sha256 FROM ledger WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<[u8; 8]>>(1)?.map(u64::from_be_bytes),
+                    u64::from_be_bytes(row.get(2)?),
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .map_err(sql)?;
+    Ok(EnginePosition {
+        producer: Id::new(&producer)?,
+        registration_commit,
+        high_water,
+        last_sha256,
+    })
+}
+
+fn retained(connection: &Connection, key: &Submission) -> Result<Delivery> {
+    let client = client_for(connection, key.client)?;
+    observe(connection, &client, key)?
+        .filter(|delivery| delivery.submission.sequence == key.sequence)
+        .ok_or_else(|| Error::new("SUBMISSION_NOT_FOUND", "gateway submission is not recorded"))
+}
+
+fn decode_client(row: &rusqlite::Row<'_>) -> rusqlite::Result<Client> {
+    Ok(Client {
+        key: ClientKey {
+            slot: row.get(0)?,
+            generation: u64::from_be_bytes(row.get(1)?),
+        },
+        label: row.get(2)?,
+        high_water: u64::from_be_bytes(row.get(3)?),
+    })
+}
+
+fn client_for(connection: &Connection, key: ClientKey) -> Result<Client> {
+    let client = client_slot(connection, key.slot)?;
+    if client.key.generation != key.generation {
+        return Err(Error::new(
+            "CLIENT_GENERATION_STALE",
+            "gateway client generation differs",
+        ));
+    }
+    Ok(client)
+}
+
+fn client_slot(connection: &Connection, slot: u32) -> Result<Client> {
+    connection
+        .query_row(
+            "SELECT slot,generation,label,high_water FROM clients WHERE slot = ?1",
+            [slot],
+            decode_client,
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or_else(|| Error::new("CLIENT_NOT_FOUND", "gateway client slot is not registered"))
+}
+
+fn observe(connection: &Connection, client: &Client, key: &Submission) -> Result<Option<Delivery>> {
+    if key.sha256.len() != 64
+        || !key
+            .sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::new(
+            "CLIENT_DIGEST_INVALID",
+            "expected a lowercase SHA-256 digest",
+        ));
+    }
+    if key.sequence == 0 || key.sequence < client.high_water {
+        return Err(Error::new(
+            "CLIENT_SEQUENCE_STALE",
+            "submission sequence is older than the retained receipt",
+        ));
+    }
+    if key.sequence > client.high_water.saturating_add(1) {
+        return Err(Error::new(
+            "CLIENT_SEQUENCE_GAP",
+            "submission sequence skips the next available sequence",
+        ));
+    }
+    let latest = latest_for(connection, client)?;
+    if let Some(entry) = &latest
+        && key.sequence == entry.submission.sequence
+        && *key != entry.submission
+    {
+        return Err(conflict());
+    }
+    Ok(latest)
+}
+
+fn latest_for(connection: &Connection, client: &Client) -> Result<Option<Delivery>> {
+    if client.high_water == 0 {
+        return Ok(None);
+    }
+    let (sequence, id, sha256, state, engine_sequence, receipt) = connection
+        .query_row(
+            "SELECT sequence,submission_id,sha256,state,engine_sequence,receipt FROM submissions WHERE slot = ?1",
+            [client.key.slot],
+            |row| {
+                Ok((
+                    u64::from_be_bytes(row.get(0)?),
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<[u8; 8]>>(4)?.map(u64::from_be_bytes),
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .map_err(sql)?;
+    if sequence != client.high_water {
+        return Err(format_error());
+    }
+    let submission = Submission {
+        client: client.key,
+        sequence,
+        id: Id::new(&id)?,
+        sha256,
+    };
+    Ok(Some(Delivery {
+        submission,
+        state: DeliveryState::from_storage(&state)?,
+        engine_sequence,
+        receipt: receipt
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|_| format_error())?,
+    }))
+}
+
+fn conflict() -> Error {
+    Error::new(
+        "GATEWAY_IDEMPOTENCY_CONFLICT",
+        "gateway identity was reused with different content",
+    )
+}
+
+fn private_file(path: &Path, create: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !session::private(&metadata, 0o600) || metadata.nlink() != 1 {
+        return Err(io::Error::other("gateway file is not private"));
+    }
+    session::require_no_extended_acl(&file)?;
+    Ok(file)
+}
+
+fn storage(_error: io::Error) -> Error {
+    Error::new(
+        "GATEWAY_STORAGE",
+        "delivery ledger needs private writable local storage",
+    )
+}
+
+fn sql(_error: rusqlite::Error) -> Error {
+    Error::new(
+        "GATEWAY_STORAGE",
+        "delivery ledger could not complete a database operation",
+    )
+}
+
+fn format_error() -> Error {
+    Error::new("GATEWAY_FORMAT", "delivery ledger format is unsupported")
+}
+
+#[cfg(test)]
+mod tests;
