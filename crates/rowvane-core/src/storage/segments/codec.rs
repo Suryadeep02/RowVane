@@ -65,7 +65,7 @@ pub(super) fn write_segment(
     writer: impl Write,
     identity: SegmentIdentity,
     entries: impl IntoIterator<Item = Result<SegmentEntry>>,
-    limits: SegmentLimits,
+    limits: SegmentLimits<'_>,
 ) -> Result<SegmentReference> {
     write_segment_chunk(
         writer,
@@ -80,7 +80,7 @@ pub(super) fn write_segment_chunk(
     mut writer: impl Write,
     identity: SegmentIdentity,
     entries: &mut std::iter::Peekable<impl Iterator<Item = Result<SegmentEntry>>>,
-    limits: SegmentLimits,
+    limits: SegmentLimits<'_>,
     split: bool,
 ) -> Result<SegmentReference> {
     if limits.max_bytes < HEADER + FOOTER {
@@ -152,7 +152,8 @@ pub(super) fn write_segment_chunk(
 pub(super) struct SegmentReader<R> {
     input: R,
     pub(super) reference: SegmentReference,
-    limits: SegmentLimits,
+    max_record_bytes: usize,
+    max_working_bytes: u64,
     digest: Sha256,
     bytes: u64,
     count: u64,
@@ -165,7 +166,7 @@ impl<R: Read> SegmentReader<R> {
     pub(super) fn open(
         input: R,
         reference: SegmentReference,
-        limits: SegmentLimits,
+        limits: SegmentLimits<'_>,
     ) -> Result<Self> {
         if reference.bytes > limits.max_bytes {
             return Err(size_limit());
@@ -178,7 +179,8 @@ impl<R: Read> SegmentReader<R> {
         let mut reader = Self {
             input,
             reference,
-            limits,
+            max_record_bytes: limits.max_record_bytes,
+            max_working_bytes: limits.max_working_bytes,
             digest: Sha256::new(),
             bytes: 0,
             count: 0,
@@ -195,7 +197,7 @@ impl<R: Read> SegmentReader<R> {
     }
 
     pub(super) fn limit_workspace(&mut self, maximum: u64) {
-        self.limits.max_working_bytes = self.limits.max_working_bytes.min(maximum);
+        self.max_working_bytes = self.max_working_bytes.min(maximum);
     }
 
     pub(super) fn is_unread(&self) -> bool {
@@ -255,11 +257,10 @@ impl<R: Read> SegmentReader<R> {
         {
             return Err(corrupt());
         }
-        if length > self.limits.max_record_bytes {
+        if length > self.max_record_bytes {
             return Err(size_limit());
         }
         let workspace = self
-            .limits
             .max_working_bytes
             .saturating_sub(self.previous.as_ref().map_or(0, crate::memory::row));
         if length as u64 > workspace {

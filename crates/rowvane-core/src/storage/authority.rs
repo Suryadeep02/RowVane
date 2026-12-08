@@ -79,3 +79,48 @@ pub(super) fn hash(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
 }
+
+pub(super) fn authenticate_manifest(
+    manifest: MetadataRecord,
+    key: Option<&crate::privacy::WorkspaceKey>,
+) -> Result<MetadataRecord> {
+    let Some(key) = key else {
+        return Ok(manifest);
+    };
+    let instance = manifest.instance_id().clone();
+    let proof = key.prove_manifest(
+        super::recover::instance_bytes(&instance),
+        manifest_binding(&manifest)?,
+    )?;
+    Ok(MetadataRecord::ManifestV6(AuthenticatedManifest {
+        format_version: crate::durable::DecimalU64::new(6),
+        semantic_version: crate::durable::DecimalU64::new(1),
+        instance_id: instance,
+        contents: Box::new(manifest),
+        proof,
+    }))
+}
+
+pub(super) fn verify_manifest_authentication(
+    manifest: &MetadataRecord,
+    key: Option<&crate::privacy::WorkspaceKey>,
+) -> Result<()> {
+    match (manifest, key) {
+        (MetadataRecord::ManifestV6(record), Some(key)) => key.validate_manifest(
+            super::recover::instance_bytes(&record.instance_id),
+            manifest_binding(&record.contents)?,
+            &record.proof,
+        ),
+        (_, Some(_)) => Err(Error::new(
+            "KEY_AUTHENTICATION",
+            "encrypted workspace manifest authentication is missing",
+        )),
+        (MetadataRecord::ManifestV6(_), None) => Err(crate::privacy::key_required()),
+        (_, None) => Ok(()),
+    }
+}
+
+fn manifest_binding(manifest: &MetadataRecord) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    Ok(Sha256::digest(encode_metadata(manifest)?).into())
+}

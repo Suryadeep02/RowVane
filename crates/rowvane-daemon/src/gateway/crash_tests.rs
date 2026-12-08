@@ -1,5 +1,5 @@
 use super::*;
-use crate::supervisor::Supervisor;
+use crate::{gateway::ComparisonPackage, supervisor::Supervisor};
 use rowvane_core::{
     Identifier, Value as Cell,
     durable::{StableReceipt, request_sha256},
@@ -27,6 +27,10 @@ struct Root(PathBuf);
 
 impl Root {
     fn new() -> Self {
+        Self::with_options(StoreOptions::default())
+    }
+
+    fn with_options(options: StoreOptions) -> Self {
         let parent = owned_parent();
         fs::create_dir_all(&parent).unwrap();
         let root = parent.join(crate::session::random_id().unwrap());
@@ -36,8 +40,7 @@ impl Root {
             .create(root.join("gateway"))
             .unwrap();
         fs::write(root.join("OWNED_TEST_DIRECTORY"), MARKER).unwrap();
-        let mut store =
-            EngineStore::initialize(root.join("data"), id(900), StoreOptions::default()).unwrap();
+        let mut store = EngineStore::initialize(root.join("data"), id(900), options).unwrap();
         let definition = serde_json::from_value(json!({
             "name":"items","primary_key_column_id":id(901),"columns":[
                 {"column_id":id(901),"name":"id","type":"int64","nullable":false}
@@ -64,6 +67,135 @@ impl Root {
         assert_eq!(store.published_commit(), CUT);
         Self(root)
     }
+}
+
+#[test]
+fn encrypted_workspace_backup_verifies_engine_and_gateway_with_one_key() {
+    use super::super::{
+        backup_workspace, gateway_retention, inspect_reconciliation,
+        record_reconciliation_decisions, restore_workspace, verify_workspace_backup,
+    };
+    use rowvane_core::{
+        privacy::WorkspaceKey,
+        storage::{BackupLimits, CheckpointOutcome, ColdSource},
+    };
+    let options = StoreOptions {
+        disk_state: true,
+        workspace_key: Some(std::sync::Arc::new(WorkspaceKey::generate().unwrap())),
+        ..StoreOptions::default()
+    };
+    let root = Root::with_options(options.clone());
+    let data = root.0.join("data");
+    let gateway_path = root.0.join("gateway");
+    let mut store = EngineStore::open(&data, options.clone()).unwrap();
+    let standalone = id(955);
+    assert!(matches!(
+        store.register_producer(
+            standalone.clone(),
+            rowvane_core::durable::RegistrationDefinition {
+                label: "rotation fixture".into()
+            }
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    assert!(matches!(
+        store.submit(&standalone, 1, request(1, 44).1),
+        CommitOutcome::Committed(_)
+    ));
+    let captured_cut = store.published_commit();
+    let mut gateway = Gateway::open(&gateway_path, &mut store).unwrap();
+    let (pending, request) = request(1, 987_654_321);
+    gateway.ledger.admit(&pending, &request).unwrap();
+    drop(gateway);
+    drop(store);
+    let limits = BackupLimits::default();
+    let source = ColdSource::open_with_options(&data, &options).unwrap();
+    let inventory =
+        serde_json::to_value(gateway_retention(&source, &gateway_path, &limits).unwrap()).unwrap();
+    assert_eq!(inventory["body_count"], 1);
+    assert!(inventory["stored_body_bytes"].as_u64().unwrap() > 96);
+    drop(source);
+    let package = root.0.join("encrypted-workspace");
+    let backup = backup_workspace(&data, &gateway_path, &package, &options, &limits).unwrap();
+    assert_eq!(
+        backup.gateway.clients[0].disposition.as_deref(),
+        Some("accepted")
+    );
+    assert_eq!(
+        verify_workspace_backup(&package, &options, &limits).unwrap(),
+        backup
+    );
+    assert!(verify_workspace_backup(&package, &StoreOptions::default(), &limits).is_err());
+    let output = root.0.join("restored-workspace");
+    assert!(
+        restore_workspace(&package, &output, &options, &limits)
+            .unwrap()
+            .reconciliation_required
+    );
+    let store = EngineStore::open(output.join("engine"), options.clone()).unwrap();
+    assert_eq!(store.lifecycle(), StoreLifecycle::ReconciliationRequired);
+    assert_eq!(store.published_commit(), captured_cut);
+    drop(store);
+
+    let key = std::sync::Arc::new(
+        options
+            .workspace_key
+            .as_ref()
+            .unwrap()
+            .generate_replacement()
+            .unwrap(),
+    );
+    let mut store = EngineStore::open(&data, options.clone()).unwrap();
+    let rotation = store.rotate_key(std::sync::Arc::clone(&key));
+    assert!(
+        matches!(rotation, CheckpointOutcome::Completed(_)),
+        "{rotation:?}"
+    );
+    let updated = StoreOptions {
+        workspace_key: Some(key),
+        ..options.clone()
+    };
+    let mut gateway = Gateway::open(&gateway_path, &mut store).unwrap();
+    assert_eq!(gateway.ledger.retention_usage().unwrap().0, 1);
+    assert!(gateway.ledger.acknowledge(&pending).is_err());
+    drop(gateway);
+    drop(store);
+    let new_package = root.0.join("rotated-workspace");
+    let rotated = backup_workspace(&data, &gateway_path, &new_package, &updated, &limits).unwrap();
+    assert_eq!(
+        rotated.gateway.clients[0].disposition.as_deref(),
+        Some("accepted")
+    );
+    assert!(verify_workspace_backup(&new_package, &options, &limits).is_err());
+    assert!(verify_workspace_backup(&package, &updated, &limits).is_err());
+    assert_eq!(
+        verify_workspace_backup(&package, &options, &limits).unwrap(),
+        backup
+    );
+    assert_eq!(
+        verify_workspace_backup(&new_package, &updated, &limits).unwrap(),
+        rotated
+    );
+    assert_eq!(backup.engine.commit, rotated.engine.commit);
+    assert_ne!(backup.engine.logical_sha256, rotated.engine.logical_sha256);
+    let comparison = Some(ComparisonPackage {
+        path: &new_package,
+        options: &updated,
+    });
+    let report = serde_json::to_value(
+        inspect_reconciliation(&output, comparison, &options, &limits).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["submission_evidence"][0]["requires_decision"], true);
+    let confirmation = root.0.join("decision.json");
+    fs::write(&confirmation, serde_json::to_vec(&json!({
+        "operation_id":id(956), "report_sha256":report["report_sha256"],
+        "decisions":[{"slot":1,"generation":"1","sequence":"1","submission_id":pending.id,"request_sha256":pending.sha256,"action":"discard"}],
+    })).unwrap()).unwrap();
+    assert!(
+        record_reconciliation_decisions(&output, comparison, &confirmation, &options, &limits)
+            .is_ok()
+    );
 }
 
 impl Drop for Root {
@@ -289,7 +421,7 @@ fn cold_capture_preserves_a_retained_sqlite_wal_without_delivering_queued_work()
 #[test]
 fn a_paired_backup_binds_both_stopped_sources_and_refuses_an_omitted_gateway_wal() {
     use super::super::{backup_workspace, verify_workspace_backup};
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     let root = Root::new();
     let executable = std::env::current_exe().unwrap();
     let mut process = Supervisor::launch_controlled(
@@ -306,15 +438,21 @@ fn a_paired_backup_binds_both_stopped_sources_and_refuses_an_omitted_gateway_wal
     let destination = root.0.join("workspace-backup");
     let limits = BackupLimits::default();
     let before = fs::read(gateway.join("delivery.sqlite3-wal")).unwrap();
-    let saved =
-        backup_workspace(&data, &gateway, &destination, &Limits::default(), &limits).unwrap();
+    let saved = backup_workspace(
+        &data,
+        &gateway,
+        &destination,
+        &StoreOptions::default(),
+        &limits,
+    )
+    .unwrap();
     assert_eq!(saved.engine.commit.get(), CUT);
     assert_eq!(
         saved.gateway.clients[0].disposition.as_deref(),
         Some("accepted")
     );
     assert_eq!(
-        verify_workspace_backup(&destination, &Limits::default(), &limits).unwrap(),
+        verify_workspace_backup(&destination, &StoreOptions::default(), &limits).unwrap(),
         saved
     );
     assert_eq!(
@@ -326,7 +464,7 @@ fn a_paired_backup_binds_both_stopped_sources_and_refuses_an_omitted_gateway_wal
         root.0.join("preserved-wal"),
     )
     .unwrap();
-    assert!(verify_workspace_backup(&destination, &Limits::default(), &limits).is_err());
+    assert!(verify_workspace_backup(&destination, &StoreOptions::default(), &limits).is_err());
     assert_eq!(
         fs::read(gateway.join("delivery.sqlite3-wal")).unwrap(),
         before
@@ -336,7 +474,7 @@ fn a_paired_backup_binds_both_stopped_sources_and_refuses_an_omitted_gateway_wal
 #[test]
 fn paired_backup_refuses_a_damaged_or_missing_source_wal_with_committed_gateway_work() {
     use super::super::backup_workspace;
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     for damage in ["missing", "header", "page"] {
         let root = Root::new();
         let mut process = Supervisor::launch_controlled(
@@ -363,7 +501,7 @@ fn paired_backup_refuses_a_damaged_or_missing_source_wal_with_committed_gateway_
             &root.0.join("data"),
             &gateway,
             &package,
-            &Limits::default(),
+            &StoreOptions::default(),
             &BackupLimits::default(),
         );
         assert_eq!(
@@ -385,7 +523,7 @@ fn paired_backup_completion_requires_both_verified_components() {
     use super::super::workspace_backup::{
         WorkspaceBackupPoint, backup_workspace_observed, verify_workspace_backup,
     };
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let root = Root::new();
     let data = root.0.join("data");
@@ -406,7 +544,7 @@ fn paired_backup_completion_requires_both_verified_components() {
                 &data,
                 &gateway,
                 &package,
-                &Limits::default(),
+                &StoreOptions::default(),
                 &limits,
                 |point| assert_ne!(point, phase, "owned workspace backup interruption"),
             )
@@ -415,7 +553,7 @@ fn paired_backup_completion_requires_both_verified_components() {
             interrupted.is_err(),
             "backup returned before the {phase:?} interruption: {interrupted:?}"
         );
-        let result = verify_workspace_backup(&package, &Limits::default(), &limits);
+        let result = verify_workspace_backup(&package, &StoreOptions::default(), &limits);
         if phase == WorkspaceBackupPoint::Published {
             assert_eq!(result.unwrap().engine.commit.get(), CUT);
         } else {
@@ -430,7 +568,7 @@ fn paired_backup_completion_requires_both_verified_components() {
         &data,
         &second.0.join("gateway"),
         &package,
-        &Limits::default(),
+        &StoreOptions::default(),
         &limits,
         |_| {},
     );
@@ -444,7 +582,7 @@ fn paired_backup_completion_requires_both_verified_components() {
             &data,
             &gateway,
             &package,
-            &Limits::default(),
+            &StoreOptions::default(),
             &limits,
             |point| {
                 if point == WorkspaceBackupPoint::CompletionVerified {
@@ -686,7 +824,7 @@ fn missing_or_different_ledger_does_not_allocate_another_managed_producer() {
 #[test]
 fn paired_restore_preserves_pending_gateway_work_under_the_engine_write_guard() {
     use super::super::{backup_workspace, restore_workspace, workspace_restore_marker};
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     let root = Root::new();
     let executable = std::env::current_exe().unwrap();
     let mut process = Supervisor::launch_controlled(
@@ -703,7 +841,8 @@ fn paired_restore_preserves_pending_gateway_work_under_the_engine_write_guard() 
     let package = root.0.join("package");
     let restored = root.0.join("restored-workspace");
     let limits = BackupLimits::default();
-    let backup = backup_workspace(&data, &gateway, &package, &Limits::default(), &limits).unwrap();
+    let backup =
+        backup_workspace(&data, &gateway, &package, &StoreOptions::default(), &limits).unwrap();
     let report = restore_workspace(&package, &restored, &StoreOptions::default(), &limits).unwrap();
     assert!(report.reconciliation_required);
     assert_eq!(report.backup, backup);
@@ -804,7 +943,7 @@ fn paired_restore_preserves_pending_gateway_work_under_the_engine_write_guard() 
 #[test]
 fn a_detached_guarded_engine_refuses_the_original_gateway() {
     use super::super::{backup_workspace, restore_workspace, workspace_restore_marker};
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     let root = Root::new();
     let package = root.0.join("package");
     let restored = root.0.join("restored-workspace");
@@ -814,7 +953,7 @@ fn a_detached_guarded_engine_refuses_the_original_gateway() {
         &root.0.join("data"),
         &gateway,
         &package,
-        &Limits::default(),
+        &StoreOptions::default(),
         &limits,
     )
     .unwrap();
@@ -831,7 +970,7 @@ fn a_detached_guarded_engine_refuses_the_original_gateway() {
 #[test]
 fn paired_restore_keeps_both_receipt_positions_after_restart() {
     use super::super::{backup_workspace, restore_workspace, workspace_restore_marker};
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     let executable = std::env::current_exe().unwrap();
     for (phase, ledger_water, delivery_state) in [
         ("engine_published", "0", "assigned"),
@@ -854,7 +993,7 @@ fn paired_restore_keeps_both_receipt_positions_after_restart() {
             &root.0.join("data"),
             &root.0.join("gateway"),
             &package,
-            &Limits::default(),
+            &StoreOptions::default(),
             &limits,
         )
         .unwrap();
@@ -898,7 +1037,7 @@ fn paired_restore_keeps_both_receipt_positions_after_restart() {
 #[test]
 fn reconciliation_report_is_stable_and_binds_only_verified_cuts() {
     use super::super::{backup_workspace, inspect_reconciliation, restore_workspace};
-    use rowvane_core::{canonical, limits::Limits, storage::BackupLimits};
+    use rowvane_core::{canonical, storage::BackupLimits};
     use sha2::{Digest, Sha256};
     let root = Root::new();
     let data = root.0.join("data");
@@ -909,7 +1048,14 @@ fn reconciliation_report_is_stable_and_binds_only_verified_cuts() {
     let options = StoreOptions::default();
     let limits = BackupLimits::default();
     let capture = |path| {
-        backup_workspace(&data, &gateway_path, path, &Limits::default(), &limits).unwrap();
+        backup_workspace(
+            &data,
+            &gateway_path,
+            path,
+            &StoreOptions::default(),
+            &limits,
+        )
+        .unwrap();
     };
     let (first_key, first_request) = request(1, 1122334455);
     let (second_key, second_request) = request(2, 5544332211);
@@ -932,7 +1078,16 @@ fn reconciliation_report_is_stable_and_binds_only_verified_cuts() {
 
     let report = || {
         serde_json::to_value(
-            inspect_reconciliation(&restored, Some(&second), &options, &limits).unwrap(),
+            inspect_reconciliation(
+                &restored,
+                Some(ComparisonPackage {
+                    path: &second,
+                    options: &options,
+                }),
+                &options,
+                &limits,
+            )
+            .unwrap(),
         )
         .unwrap()
     };
@@ -987,7 +1142,15 @@ fn reconciliation_report_is_stable_and_binds_only_verified_cuts() {
 
     let later = root.0.join("later-restored");
     restore_workspace(&second, &later, &options, &limits).unwrap();
-    let result = inspect_reconciliation(&later, Some(&first), &options, &limits);
+    let result = inspect_reconciliation(
+        &later,
+        Some(ComparisonPackage {
+            path: &first,
+            options: &options,
+        }),
+        &options,
+        &limits,
+    );
     assert_eq!(
         result.err().unwrap().code,
         "RECONCILIATION_HISTORY_MISMATCH"
@@ -997,13 +1160,24 @@ fn reconciliation_report_is_stable_and_binds_only_verified_cuts() {
     assert!(inspect_reconciliation(&restored, None, &options, &limits).is_err());
     drop(open);
     fs::remove_file(second.join("COMPLETE")).unwrap();
-    assert!(inspect_reconciliation(&restored, Some(&second), &options, &limits).is_err());
+    assert!(
+        inspect_reconciliation(
+            &restored,
+            Some(ComparisonPackage {
+                path: &second,
+                options: &options
+            }),
+            &options,
+            &limits
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn reconciliation_report_refuses_a_changed_paired_marker_and_a_gateway_regression() {
     use super::super::{backup_workspace, inspect_reconciliation, restore_workspace};
-    use rowvane_core::{canonical, limits::Limits, storage::BackupLimits};
+    use rowvane_core::{canonical, storage::BackupLimits};
     let root = Root::new();
     let executable = std::env::current_exe().unwrap();
     let mut process = Supervisor::launch_controlled(
@@ -1027,7 +1201,7 @@ fn reconciliation_report_refuses_a_changed_paired_marker_and_a_gateway_regressio
             &source_engine,
             &source_gateway,
             package,
-            &Limits::default(),
+            &StoreOptions::default(),
             &limits,
         )
         .unwrap()
@@ -1041,7 +1215,18 @@ fn reconciliation_report_refuses_a_changed_paired_marker_and_a_gateway_regressio
     }
     assert_eq!(capture(&later).gateway.ledger_high_water.get(), 1);
     restore_workspace(&later, &workspace, &options, &limits).unwrap();
-    assert!(inspect_reconciliation(&workspace, Some(&older), &options, &limits).is_err());
+    assert!(
+        inspect_reconciliation(
+            &workspace,
+            Some(ComparisonPackage {
+                path: &older,
+                options: &options
+            }),
+            &options,
+            &limits
+        )
+        .is_err()
+    );
     let marker = workspace.join("WORKSPACE_RESTORE");
     let exact = fs::read(&marker).unwrap();
     let mut tampered: Value = serde_json::from_slice(&exact).unwrap();
@@ -1103,7 +1288,7 @@ fn reconciliation_decisions_are_exact_and_idempotent_across_process_kills() {
         backup_workspace, inspect_reconciliation, inspect_reconciliation_decisions,
         record_reconciliation_decisions, restore_workspace,
     };
-    use rowvane_core::{canonical, limits::Limits, storage::BackupLimits};
+    use rowvane_core::{canonical, storage::BackupLimits};
     use std::os::unix::fs::OpenOptionsExt;
     let root = Root::new();
     let engine_path = root.0.join("data");
@@ -1121,7 +1306,7 @@ fn reconciliation_decisions_are_exact_and_idempotent_across_process_kills() {
         &engine_path,
         &gateway_path,
         &package,
-        &Limits::default(),
+        &StoreOptions::default(),
         &limits,
     )
     .unwrap();
@@ -1220,7 +1405,7 @@ fn reconciliation_decisions_are_exact_and_idempotent_across_process_kills() {
 #[test]
 fn reconciliation_does_not_require_a_decision_for_a_verified_rejection() {
     use super::super::{backup_workspace, inspect_reconciliation, restore_workspace};
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     let root = Root::new();
     let engine_path = root.0.join("data");
     let gateway_path = root.0.join("gateway");
@@ -1234,7 +1419,7 @@ fn reconciliation_does_not_require_a_decision_for_a_verified_rejection() {
             &engine_path,
             &gateway_path,
             path,
-            &Limits::default(),
+            &StoreOptions::default(),
             &limits,
         )
         .unwrap();
@@ -1270,7 +1455,16 @@ fn reconciliation_does_not_require_a_decision_for_a_verified_rejection() {
         let restored = root.0.join(name);
         restore_workspace(base, &restored, &options, &limits).unwrap();
         let report = serde_json::to_value(
-            inspect_reconciliation(&restored, Some(&later), &options, &limits).unwrap(),
+            inspect_reconciliation(
+                &restored,
+                Some(ComparisonPackage {
+                    path: &later,
+                    options: &options,
+                }),
+                &options,
+                &limits,
+            )
+            .unwrap(),
         )
         .unwrap();
         let evidence = report["submission_evidence"].as_array().unwrap();
@@ -1369,7 +1563,7 @@ fn reconciled_release_is_guarded_until_both_authorities_are_durable() {
         record_reconciliation_decisions, release_workspace, restore_workspace,
         workspace_restore_marker,
     };
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     let root = Root::new();
     let package = root.0.join("package");
     let options = StoreOptions::default();
@@ -1384,7 +1578,7 @@ fn reconciled_release_is_guarded_until_both_authorities_are_durable() {
         &root.0.join("data"),
         &root.0.join("gateway"),
         &package,
-        &Limits::default(),
+        &StoreOptions::default(),
         &limits,
     )
     .unwrap();
@@ -1491,14 +1685,23 @@ fn reconciled_release_is_guarded_until_both_authorities_are_durable() {
             &data,
             &gateway.path,
             &committed,
-            &Limits::default(),
+            &StoreOptions::default(),
             &limits,
         )
         .unwrap();
         let before_release = root.0.join(format!("{phase}-before-comparison"));
         restore_workspace(&package, &before_release, &options, &limits).unwrap();
         let comparison = serde_json::to_value(
-            inspect_reconciliation(&before_release, Some(&committed), &options, &limits).unwrap(),
+            inspect_reconciliation(
+                &before_release,
+                Some(ComparisonPackage {
+                    path: &committed,
+                    options: &options,
+                }),
+                &options,
+                &limits,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(comparison["restored"]["authority_epoch"].is_null());
@@ -1583,7 +1786,7 @@ fn owned_paired_restore_child() {
 #[test]
 fn paired_restore_process_kills_leave_the_destination_guarded() {
     use super::super::{backup_workspace, restore_workspace, workspace_restore_marker};
-    use rowvane_core::{limits::Limits, storage::BackupLimits};
+    use rowvane_core::storage::BackupLimits;
     let root = Root::new();
     let executable = std::env::current_exe().unwrap();
     let package = root.0.join("package");
@@ -1591,7 +1794,7 @@ fn paired_restore_process_kills_leave_the_destination_guarded() {
         &root.0.join("data"),
         &root.0.join("gateway"),
         &package,
-        &Limits::default(),
+        &StoreOptions::default(),
         &BackupLimits::default(),
     )
     .unwrap();

@@ -58,14 +58,18 @@ impl ColdSource<NativeFs> {
         limits: BackupLimits,
         mut observe: impl FnMut(BackupPoint),
     ) -> Result<BackupReport> {
+        let key = self.key.clone();
         let (directory, report, recovery) = self.into_backup_parts();
-        let mut io = native::NativeCopyIo::new(directory.fs.root_path(), path.as_ref())?;
+        let mut io =
+            native::NativeCopyIo::new(directory.fs.root_path(), path.as_ref())?.with_key(key);
         let _source_guard = directory;
         copy::copy_package_observed(&mut io, &report, &recovery, &limits, &mut observe)
     }
 }
 #[cfg(unix)]
-pub use copy::{inspect_backup, verify_backup};
+pub use copy::{
+    inspect_backup, inspect_backup_with_options, verify_backup, verify_backup_with_options,
+};
 
 pub(super) mod format;
 mod path;

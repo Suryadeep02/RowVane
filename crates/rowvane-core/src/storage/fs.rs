@@ -44,6 +44,10 @@ pub enum StorageFile {
     Manifest,
     ManifestTemp,
     Checkpoint(u64),
+    CheckpointGeneration {
+        cut: u64,
+        generation: u64,
+    },
     CheckpointTemp(u64),
     CheckpointAttempt {
         cut: u64,
@@ -103,6 +107,11 @@ impl StorageFile {
             (StorageDir::Checkpoints, _) => {
                 if let Some(n) = numbers(name, "checkpoint-", ".bin", 1) {
                     Self::Checkpoint(n[0])
+                } else if let Some(n) = numbers(name, "checkpoint-", ".bin", 2) {
+                    Self::CheckpointGeneration {
+                        cut: n[0],
+                        generation: n[1],
+                    }
                 } else if let Some(n) = numbers(name, "checkpoint-", ".tmp", 1) {
                     Self::CheckpointTemp(n[0])
                 } else {
@@ -142,9 +151,10 @@ impl StorageFile {
     }
     pub fn directory(self) -> StorageDir {
         match self {
-            Self::Checkpoint(_) | Self::CheckpointTemp(_) | Self::CheckpointAttempt { .. } => {
-                StorageDir::Checkpoints
-            }
+            Self::Checkpoint(_)
+            | Self::CheckpointGeneration { .. }
+            | Self::CheckpointTemp(_)
+            | Self::CheckpointAttempt { .. } => StorageDir::Checkpoints,
             Self::Wal(_) => StorageDir::Wal,
             Self::TailQuarantine { .. } => StorageDir::Diagnostics,
             Self::Segment { .. } | Self::SegmentAttempt { .. } => StorageDir::Segments,
@@ -160,6 +170,9 @@ impl StorageFile {
             Self::Manifest => "MANIFEST".into(),
             Self::ManifestTemp => "MANIFEST.tmp".into(),
             Self::Checkpoint(n) => super::metadata_validate::checkpoint_file(n),
+            Self::CheckpointGeneration { cut, generation } => {
+                format!("checkpoint-{cut:020}-{generation:020}.bin")
+            }
             Self::CheckpointTemp(n) => format!("checkpoint-{n:020}.tmp"),
             Self::CheckpointAttempt { cut, slot } => format!("checkpoint-{cut:020}-{slot:020}.tmp"),
             Self::ManifestAttempt { generation, slot } => {

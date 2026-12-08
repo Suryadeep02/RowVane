@@ -8,6 +8,7 @@ use crate::session;
 use rowvane_core::{
     Error, Result,
     durable::{Id, ProducerStatus, Request, StableReceipt, request_bytes},
+    privacy::WorkspaceKey,
     storage::ReconciledWriteAuthority,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -18,6 +19,7 @@ use std::{
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    sync::Arc,
     time::Duration,
 };
 
@@ -29,6 +31,8 @@ const LOCK_FILE: &str = "gateway.lock";
 const APPLICATION_ID: u32 = u32::from_be_bytes(*b"RWVG");
 const FORMAT: u32 = 2;
 const RECONCILED_FORMAT: u32 = 3;
+const ENCRYPTED_FORMAT: u32 = 4;
+const ENCRYPTED_RECONCILED_FORMAT: u32 = 5;
 const MIN_SQLITE_VERSION: i32 = 3_051_003;
 const MAX_CLIENTS: u32 = 16;
 const MAX_SUBMISSION_BYTES: usize = 1024 * 1024;
@@ -114,6 +118,108 @@ pub(super) struct Ledger {
     _lock: LedgerLock,
     format: u32,
     authority_epoch: Option<Id>,
+    encryption: Option<LedgerCipher>,
+}
+
+struct LedgerCipher {
+    key: Arc<WorkspaceKey>,
+    instance: [u8; 16],
+}
+
+impl LedgerCipher {
+    const PROOF: &'static [u8] = b"rowvane delivery ledger v1";
+
+    fn new(key: Arc<WorkspaceKey>, instance: &Id) -> Self {
+        let bytes = u128::from_str_radix(&instance.as_str().replace('-', ""), 16)
+            .expect("validated instance UUID")
+            .to_be_bytes();
+        Self {
+            key,
+            instance: bytes,
+        }
+    }
+
+    fn proof(&self) -> Result<Vec<u8>> {
+        self.key
+            .seal_gateway_field(self.instance, [0; 32], Self::PROOF, Self::PROOF.len())
+    }
+
+    fn authenticate(&self, proof: &[u8]) -> Result<()> {
+        let clear =
+            self.key
+                .open_gateway_field(self.instance, [0; 32], proof, Self::PROOF.len())?;
+        if clear.as_slice() != Self::PROOF {
+            return Err(format_error());
+        }
+        Ok(())
+    }
+
+    fn bind_body(submission: &Submission) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"rowvane delivery body v1");
+        digest.update(submission.id.as_str().as_bytes());
+        digest.update(submission.client.slot.to_le_bytes());
+        digest.update(submission.client.generation.to_le_bytes());
+        digest.update(submission.sequence.to_le_bytes());
+        digest.update(submission.sha256.as_bytes());
+        digest.finalize().into()
+    }
+
+    fn seal_body(&self, submission: &Submission, clear: Vec<u8>) -> Result<Vec<u8>> {
+        let clear = zeroize::Zeroizing::new(clear);
+        self.key.seal_gateway_field(
+            self.instance,
+            Self::bind_body(submission),
+            &clear,
+            MAX_SUBMISSION_BYTES,
+        )
+    }
+
+    fn open_body(
+        &self,
+        submission: &Submission,
+        sealed: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.key.open_gateway_field(
+            self.instance,
+            Self::bind_body(submission),
+            sealed,
+            MAX_SUBMISSION_BYTES,
+        )
+    }
+
+    fn bind_label(key: ClientKey) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"rowvane delivery label v1");
+        digest.update(key.slot.to_le_bytes());
+        digest.update(key.generation.to_le_bytes());
+        digest.finalize().into()
+    }
+
+    fn label_for_storage(&self, key: ClientKey, label: &str) -> Result<Vec<u8>> {
+        self.key
+            .seal_gateway_field(self.instance, Self::bind_label(key), label.as_bytes(), 128)
+    }
+
+    fn label_from_storage(&self, key: ClientKey, sealed: &[u8]) -> Result<String> {
+        let mut clear =
+            self.key
+                .open_gateway_field(self.instance, Self::bind_label(key), sealed, 128)?;
+        String::from_utf8(std::mem::take(&mut *clear)).map_err(|_| format_error())
+    }
+}
+
+fn stored_label(
+    encryption: Option<&LedgerCipher>,
+    key: ClientKey,
+    label: &str,
+) -> Result<rusqlite::types::Value> {
+    match encryption {
+        Some(mode) => mode
+            .label_for_storage(key, label)
+            .map(rusqlite::types::Value::Blob),
+        None => Ok(rusqlite::types::Value::Text(label.to_owned())),
+    }
 }
 
 struct LedgerLock(File);
@@ -127,6 +233,16 @@ impl Drop for LedgerLock {
 }
 
 impl Ledger {
+    pub(super) fn retention_usage(&self) -> Result<(i64, i64)> {
+        self.connection
+            .query_row(
+                "SELECT count(body), coalesce(sum(length(body)), 0) FROM submissions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql)
+    }
+
     #[cfg(test)]
     pub(super) fn open(directory: &Path, instance: &Id) -> Result<Self> {
         let directory = GatewayDirectory::open(directory).map_err(storage)?;
@@ -141,7 +257,47 @@ impl Ledger {
         producer: Option<&Id>,
         inspection_budget: Option<u64>,
     ) -> Result<Self> {
-        Self::open_mode(directory, instance, producer, inspection_budget, None, None)
+        Self::open_mode(
+            directory,
+            instance,
+            producer,
+            inspection_budget,
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub(super) fn open_for_key(
+        directory: &GatewayDirectory,
+        instance: &Id,
+        producer: Option<&Id>,
+        inspection_budget: Option<u64>,
+        key: Option<Arc<WorkspaceKey>>,
+    ) -> Result<Self> {
+        if let Some(key) = key {
+            Self::open_encrypted(directory, instance, producer, inspection_budget, key)
+        } else {
+            Self::open_for(directory, instance, producer, inspection_budget)
+        }
+    }
+
+    pub(super) fn open_encrypted(
+        directory: &GatewayDirectory,
+        instance: &Id,
+        producer: Option<&Id>,
+        inspection_budget: Option<u64>,
+        key: Arc<WorkspaceKey>,
+    ) -> Result<Self> {
+        Self::open_mode(
+            directory,
+            instance,
+            producer,
+            inspection_budget,
+            None,
+            None,
+            Some(LedgerCipher::new(key, instance)),
+        )
     }
 
     pub(super) fn open_guarded(
@@ -149,6 +305,7 @@ impl Ledger {
         instance: &Id,
         producer: &Id,
         files: &[GatewayFile],
+        key: Option<Arc<WorkspaceKey>>,
     ) -> Result<Self> {
         Self::open_mode(
             directory,
@@ -157,6 +314,7 @@ impl Ledger {
             Some(rowvane_core::storage::BackupLimits::default().max_staged_bytes),
             Some(files),
             None,
+            key.map(|key| LedgerCipher::new(key, instance)),
         )
     }
 
@@ -166,6 +324,7 @@ impl Ledger {
         producer: &Id,
         authority: &ReconciledWriteAuthority,
         inspection_budget: Option<u64>,
+        key: Option<Arc<WorkspaceKey>>,
     ) -> Result<Self> {
         Self::open_mode(
             directory,
@@ -174,6 +333,7 @@ impl Ledger {
             inspection_budget,
             None,
             Some(authority),
+            key.map(|key| LedgerCipher::new(key, instance)),
         )
     }
 
@@ -183,8 +343,9 @@ impl Ledger {
         producer: &Id,
         engine: &ProducerStatus,
         authority: &ReconciledWriteAuthority,
+        key: Option<Arc<WorkspaceKey>>,
     ) -> Result<Self> {
-        match Self::open_reconciled(directory, instance, producer, authority, None) {
+        match Self::open_reconciled(directory, instance, producer, authority, None, key.clone()) {
             Ok(existing) => return Ok(existing),
             Err(error)
                 if matches!(
@@ -193,7 +354,7 @@ impl Ledger {
                 ) => {}
             Err(error) => return Err(error),
         }
-        let mut staged = Self::open_for(directory, instance, None, None)?;
+        let mut staged = Self::open_for_key(directory, instance, None, None, key)?;
         let before = staged.producer_position()?;
         if before.registration_commit.is_some()
             || before.high_water != 0
@@ -242,9 +403,17 @@ impl Ledger {
                 engine.high_water_sequence.to_be_bytes(), engine.latest_request_sha256, receipt,
             ],
         ).map_err(sql)?;
-        tx.pragma_update(None, "user_version", RECONCILED_FORMAT)
-            .map_err(sql)?;
-        verify_contents(&tx, FORMAT)?;
+        tx.pragma_update(
+            None,
+            "user_version",
+            if staged.encryption.is_some() {
+                ENCRYPTED_RECONCILED_FORMAT
+            } else {
+                RECONCILED_FORMAT
+            },
+        )
+        .map_err(sql)?;
+        verify_contents(&tx, FORMAT, staged.encryption.as_ref())?;
         directory.verify().map_err(storage)?;
         tx.commit().map_err(sql)?;
         directory.folder.sync_all().map_err(storage)?;
@@ -259,6 +428,7 @@ impl Ledger {
         inspection_budget: Option<u64>,
         protected: Option<&[GatewayFile]>,
         authority: Option<&ReconciledWriteAuthority>,
+        encryption: Option<LedgerCipher>,
     ) -> Result<Self> {
         if rusqlite::version_number() < MIN_SQLITE_VERSION {
             return Err(Error::new(
@@ -370,6 +540,13 @@ impl Ledger {
         let format = connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
             .map_err(sql)?;
+        if matches!(format, ENCRYPTED_FORMAT | ENCRYPTED_RECONCILED_FORMAT) && encryption.is_none()
+        {
+            return Err(Error::new(
+                "KEY_REQUIRED",
+                "encrypted delivery ledger requires its key",
+            ));
+        }
         let mut authority_epoch = None;
         let fresh = if app == 0 && format == 0 {
             if producer.is_some() {
@@ -386,11 +563,27 @@ impl Ledger {
             true
         } else if app == APPLICATION_ID
             && match format {
-                1 | FORMAT => authority.is_none(),
-                RECONCILED_FORMAT => authority.is_some() || protected.is_some(),
+                1 | FORMAT => authority.is_none() && encryption.is_none(),
+                RECONCILED_FORMAT => {
+                    encryption.is_none() && (authority.is_some() || protected.is_some())
+                }
+                ENCRYPTED_FORMAT => authority.is_none() && encryption.is_some(),
+                ENCRYPTED_RECONCILED_FORMAT => {
+                    encryption.is_some() && (authority.is_some() || protected.is_some())
+                }
                 _ => false,
             }
         {
+            if let Some(encryption) = &encryption {
+                let proof = connection
+                    .query_row(
+                        "SELECT proof FROM encryption WHERE id = 1 AND length(proof) <= 256",
+                        [],
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .map_err(sql)?;
+                encryption.authenticate(&proof)?;
+            }
             let stored = connection
                 .query_row(
                     "SELECT engine_instance FROM ledger WHERE id = 1 AND length(CAST(engine_instance AS BLOB)) = 36",
@@ -412,7 +605,7 @@ impl Ledger {
                     "delivery ledger belongs to a different engine producer",
                 ));
             }
-            if format == RECONCILED_FORMAT {
+            if matches!(format, RECONCILED_FORMAT | ENCRYPTED_RECONCILED_FORMAT) {
                 let (epoch, digest) = connection
                     .query_row(
                         "SELECT epoch, decision_sha256 FROM write_authority WHERE id = 1
@@ -433,9 +626,9 @@ impl Ledger {
                     return Err(format_error());
                 }
                 authority_epoch = Some(epoch);
-                verify_reapplications(&connection)?;
+                verify_reapplications(&connection, encryption.as_ref())?;
             }
-            verify_contents(&connection, format.min(FORMAT))?;
+            verify_contents(&connection, format.min(FORMAT), encryption.as_ref())?;
             false
         } else {
             return Err(format_error());
@@ -473,9 +666,10 @@ impl Ledger {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql)?;
+            let label_type = if encryption.is_some() { "BLOB" } else { "TEXT" };
             transaction
                 .execute_batch(
-                    "CREATE TABLE ledger (
+                    &format!("CREATE TABLE ledger (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 engine_instance TEXT NOT NULL,
                 engine_producer TEXT NOT NULL,
@@ -490,7 +684,7 @@ impl Ledger {
                 slot INTEGER PRIMARY KEY CHECK (slot > 0),
                 generation BLOB NOT NULL CHECK (length(generation) = 8),
                 registration_id TEXT NOT NULL UNIQUE,
-                label TEXT NOT NULL,
+                label {label_type} NOT NULL,
                 high_water BLOB NOT NULL CHECK (length(high_water) = 8),
                 legacy_registration_id TEXT,
                 retirement_id TEXT
@@ -508,7 +702,7 @@ impl Ledger {
                 CHECK ((state IN ('assigned','terminal','acknowledged')) = (engine_sequence IS NOT NULL)),
                 CHECK ((state IN ('terminal','acknowledged')) = (receipt IS NOT NULL))
             ) STRICT;
-            CREATE UNIQUE INDEX one_engine_assignment ON submissions((1)) WHERE state = 'assigned'",
+            CREATE UNIQUE INDEX one_engine_assignment ON submissions((1)) WHERE state = 'assigned'"),
                 )
                 .map_err(sql)?;
             transaction
@@ -521,8 +715,27 @@ impl Ledger {
                 .pragma_update(None, "application_id", APPLICATION_ID)
                 .map_err(sql)?;
             transaction
-                .pragma_update(None, "user_version", FORMAT)
+                .pragma_update(
+                    None,
+                    "user_version",
+                    if encryption.is_some() {
+                        ENCRYPTED_FORMAT
+                    } else {
+                        FORMAT
+                    },
+                )
                 .map_err(sql)?;
+            if let Some(encryption) = &encryption {
+                transaction.execute_batch(
+                    "CREATE TABLE encryption (id INTEGER PRIMARY KEY CHECK (id = 1), proof BLOB NOT NULL) STRICT",
+                ).map_err(sql)?;
+                transaction
+                    .execute(
+                        "INSERT INTO encryption VALUES (1, ?1)",
+                        [encryption.proof()?],
+                    )
+                    .map_err(sql)?;
+            }
             client_slots::create_index(&transaction)?;
             transaction.commit().map_err(sql)?;
         }
@@ -533,6 +746,7 @@ impl Ledger {
             _lock: lock,
             format: if fresh { FORMAT } else { format.min(FORMAT) },
             authority_epoch,
+            encryption,
         })
     }
 
@@ -556,7 +770,7 @@ impl Ledger {
         transaction
             .pragma_update(None, "user_version", FORMAT)
             .map_err(sql)?;
-        verify_contents(&transaction, FORMAT)?;
+        verify_contents(&transaction, FORMAT, self.encryption.as_ref())?;
         directory.verify().map_err(storage)?;
         transaction.commit().map_err(sql)?;
         directory.folder.sync_all().map_err(storage)?;
@@ -604,7 +818,7 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        if let Some(existing) = legacy_retry(&tx, operation, label)? {
+        if let Some(existing) = legacy_retry(&tx, operation, label, self.encryption.as_ref())? {
             return Ok(existing);
         }
         let previous = tx
@@ -631,7 +845,7 @@ impl Ledger {
                 slot,
                 client.key.generation.to_be_bytes(),
                 operation.as_str(),
-                label,
+                stored_label(self.encryption.as_ref(), client.key, label)?,
                 0_u64.to_be_bytes()
             ],
         )
@@ -641,7 +855,12 @@ impl Ledger {
     }
 
     pub(super) fn lookup(&self, submission: &Submission) -> Result<Option<Delivery>> {
-        let client = client_for(&self.connection, submission.client, self.format)?;
+        let client = client_for(
+            &self.connection,
+            submission.client,
+            self.format,
+            self.encryption.as_ref(),
+        )?;
         let found = observe(&self.connection, &client, submission)?;
         Ok(found.filter(|delivery| delivery.submission.sequence == submission.sequence))
     }
@@ -656,7 +875,12 @@ impl Ledger {
     }
 
     pub(super) fn inspect_client(&self, slot: u32) -> Result<(Client, Option<Delivery>)> {
-        let record = slot_record(&self.connection, slot, self.format)?;
+        let record = slot_record(
+            &self.connection,
+            slot,
+            self.format,
+            self.encryption.as_ref(),
+        )?;
         let client = record.active_client()?;
         let latest = latest_for(&self.connection, &client)?;
         Ok((client, latest))
@@ -666,7 +890,7 @@ impl Ledger {
         let client = self.connection.query_row(
             "SELECT clients.slot,generation,label,high_water FROM clients JOIN submissions USING (slot)
              WHERE state IN ('assigned','accepted') ORDER BY state = 'assigned' DESC, clients.slot LIMIT 1",
-            [], decode_client,
+            [], |row| decode_client(row, self.encryption.as_ref()),
         ).optional().map_err(sql)?;
         match client {
             Some(client) => latest_for(&self.connection, &client),
@@ -738,13 +962,13 @@ impl Ledger {
                 {
                     return Err(reapplication_conflict());
                 }
-                Some(_) => return retained(&tx, submission),
+                Some(_) => return retained(&tx, submission, self.encryption.as_ref()),
                 None => Some(review),
             }
         } else {
             None
         };
-        let client = client_for(&tx, submission.client, FORMAT)?;
+        let client = client_for(&tx, submission.client, FORMAT, self.encryption.as_ref())?;
         if let Some(found) = observe(&tx, &client, submission)? {
             if found.submission.sequence == submission.sequence {
                 if fresh_review.is_some() {
@@ -765,6 +989,10 @@ impl Ledger {
                 return Err(conflict());
             }
         }
+        let bytes = match (bytes, self.encryption.as_ref()) {
+            (Some(body), Some(encryption)) => Some(encryption.seal_body(submission, body)?),
+            (body, _) => body,
+        };
         let (stored_state, state) = if let Some(bytes) = &bytes {
             let retained = tx
                 .query_row(
@@ -823,7 +1051,7 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        let current = retained(&tx, submission)?;
+        let current = retained(&tx, submission, self.encryption.as_ref())?;
         let EnginePosition {
             producer,
             high_water,
@@ -862,7 +1090,7 @@ impl Ledger {
                 ));
             }
         }
-        let request = canonical_body(&tx, submission)?;
+        let request = canonical_body(&tx, submission, self.encryption.as_ref())?;
         tx.commit().map_err(sql)?;
         Ok(Assignment {
             submission: submission.clone(),
@@ -881,7 +1109,7 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        let mut current = retained(&tx, &assignment.submission)?;
+        let mut current = retained(&tx, &assignment.submission, self.encryption.as_ref())?;
         let EnginePosition {
             producer,
             high_water,
@@ -949,7 +1177,7 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        let mut current = retained(&tx, submission)?;
+        let mut current = retained(&tx, submission, self.encryption.as_ref())?;
         match current.state {
             DeliveryState::Acknowledged | DeliveryState::Fenced => return Ok(current),
             DeliveryState::Terminal => {}
@@ -1009,25 +1237,38 @@ fn engine_position(connection: &Connection) -> Result<EnginePosition> {
     })
 }
 
-fn canonical_body(connection: &Connection, submission: &Submission) -> Result<Request> {
+fn canonical_body(
+    connection: &Connection,
+    submission: &Submission,
+    encryption: Option<&LedgerCipher>,
+) -> Result<Request> {
+    let stored_limit = MAX_SUBMISSION_BYTES + if encryption.is_some() { 96 } else { 0 };
     let bytes = connection
         .query_row(
             "SELECT body FROM submissions WHERE slot = ?1 AND length(body) <= ?2",
-            params![submission.client.slot, MAX_SUBMISSION_BYTES as i64],
+            params![submission.client.slot, stored_limit as i64],
             |row| row.get::<_, Vec<u8>>(0),
         )
         .map_err(sql)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != submission.sha256 {
+    let bytes = match encryption {
+        Some(encryption) => encryption.open_body(submission, &bytes)?,
+        None => zeroize::Zeroizing::new(bytes),
+    };
+    if format!("{:x}", Sha256::digest(bytes.as_slice())) != submission.sha256 {
         return Err(format_error());
     }
     let request: Request = serde_json::from_slice(&bytes).map_err(|_| format_error())?;
-    if request_bytes(&request)? != bytes {
+    if request_bytes(&request)? != bytes.as_slice() {
         return Err(format_error());
     }
     Ok(request)
 }
 
-fn verify_contents(connection: &Connection, format: u32) -> Result<()> {
+fn verify_contents(
+    connection: &Connection,
+    format: u32,
+    encryption: Option<&LedgerCipher>,
+) -> Result<()> {
     let check = connection
         .query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
         .map_err(sql)?;
@@ -1060,8 +1301,12 @@ fn verify_contents(connection: &Connection, format: u32) -> Result<()> {
     {
         return Err(format_error());
     }
-    client_slots::verify_storage_lengths(connection, format)?;
-    let records = client_slots::inventory_records(connection, format)?;
+    client_slots::verify_storage_lengths(
+        connection,
+        format,
+        if encryption.is_some() { 224 } else { 128 },
+    )?;
+    let records = client_slots::inventory_records(connection, format, encryption)?;
     let mut operations = std::collections::BTreeSet::new();
     for record in &records {
         record.validate(format, &mut operations)?;
@@ -1111,7 +1356,7 @@ fn verify_contents(connection: &Connection, format: u32) -> Result<()> {
             delivery.state,
             DeliveryState::Accepted | DeliveryState::Assigned | DeliveryState::Terminal
         ) {
-            canonical_body(connection, &delivery.submission)?;
+            canonical_body(connection, &delivery.submission, encryption)?;
         }
     }
     Ok(())
@@ -1209,10 +1454,10 @@ fn reapplications(connection: &Connection) -> Result<Vec<(u32, BoundReapplicatio
     .collect()
 }
 
-fn verify_reapplications(connection: &Connection) -> Result<()> {
+fn verify_reapplications(connection: &Connection, encryption: Option<&LedgerCipher>) -> Result<()> {
     for (_, bound) in reapplications(connection)? {
         let submission = bound.submission;
-        let slot = slot_record(connection, submission.client.slot, FORMAT)
+        let slot = slot_record(connection, submission.client.slot, FORMAT, encryption)
             .map_err(|_| format_error())?
             .client;
         if slot.key.generation < submission.client.generation
@@ -1238,20 +1483,42 @@ fn reapplication_conflict() -> Error {
     )
 }
 
-fn retained(connection: &Connection, key: &Submission) -> Result<Delivery> {
-    let client = client_for(connection, key.client, FORMAT)?;
+fn retained(
+    connection: &Connection,
+    key: &Submission,
+    encryption: Option<&LedgerCipher>,
+) -> Result<Delivery> {
+    let client = client_for(connection, key.client, FORMAT, encryption)?;
     observe(connection, &client, key)?
         .filter(|delivery| delivery.submission.sequence == key.sequence)
         .ok_or_else(|| Error::new("SUBMISSION_NOT_FOUND", "gateway submission is not recorded"))
 }
 
-fn decode_client(row: &rusqlite::Row<'_>) -> rusqlite::Result<Client> {
+fn decode_client(
+    row: &rusqlite::Row<'_>,
+    encryption: Option<&LedgerCipher>,
+) -> rusqlite::Result<Client> {
+    let key = ClientKey {
+        slot: row.get(0)?,
+        generation: u64::from_be_bytes(row.get(1)?),
+    };
+    let label = if let Some(encryption) = encryption {
+        let sealed: Vec<u8> = row.get(2)?;
+        encryption
+            .label_from_storage(key, &sealed)
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Blob,
+                    Box::new(error),
+                )
+            })?
+    } else {
+        row.get(2)?
+    };
     Ok(Client {
-        key: ClientKey {
-            slot: row.get(0)?,
-            generation: u64::from_be_bytes(row.get(1)?),
-        },
-        label: row.get(2)?,
+        key,
+        label,
         high_water: u64::from_be_bytes(row.get(3)?),
     })
 }

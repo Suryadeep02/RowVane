@@ -31,7 +31,8 @@ pub(super) fn validate_record(record: &MetadataRecord) -> Result<()> {
         || (matches!(record, MetadataRecord::ManifestV3(_)) && format == 3)
         || (matches!(record, MetadataRecord::ManifestV4(_)) && format == 4)
         || (matches!(record, MetadataRecord::ManifestV5(_)) && format == 5)
-        || (matches!(record, MetadataRecord::Identity(_)) && matches!(format, 2 | 3))
+        || (matches!(record, MetadataRecord::ManifestV6(_)) && format == 6)
+        || (matches!(record, MetadataRecord::Identity(_)) && matches!(format, 2..=4))
     {
         validate_versions(1, semantic)?;
     } else {
@@ -42,6 +43,7 @@ pub(super) fn validate_record(record: &MetadataRecord) -> Result<()> {
                 | MetadataRecord::ManifestV3(_)
                 | MetadataRecord::ManifestV4(_)
                 | MetadataRecord::ManifestV5(_)
+                | MetadataRecord::ManifestV6(_)
         ) {
             return Err(invalid());
         }
@@ -92,10 +94,31 @@ fn validate_body(record: &MetadataRecord) -> Result<()> {
             }
             validate_record(&p.source_manifest)?;
         }
+        MetadataRecord::ManifestV6(p) => {
+            if !matches!(
+                p.contents.as_ref(),
+                MetadataRecord::Manifest(_)
+                    | MetadataRecord::ManifestV2(_)
+                    | MetadataRecord::ManifestV3(_)
+                    | MetadataRecord::ManifestV4(_)
+                    | MetadataRecord::ManifestV5(_)
+            ) || p.contents.instance_id() != &p.instance_id
+            {
+                return Err(invalid());
+            }
+            validate_record(&p.contents)?;
+        }
         MetadataRecord::Identity(p) => {
             if !matches!(
-                (p.format_version.get(), p.family.as_str()),
-                (1, "rowvane") | (2, "rowvane-segmented")
+                (
+                    p.format_version.get(),
+                    p.family.as_str(),
+                    p.key_proof.is_some()
+                ),
+                (1, "rowvane", false)
+                    | (2, "rowvane-segmented", false)
+                    | (3, "rowvane-encrypted", true)
+                    | (4, "rowvane-encrypted-segmented", true)
             ) {
                 return Err(invalid());
             }
@@ -141,6 +164,29 @@ fn validate_body(record: &MetadataRecord) -> Result<()> {
         }
         MetadataRecord::ManifestV3(p) => {
             validate_generation(&p.checkpoint, &p.wal, p.exhausted)?;
+            if p.retiring.len() > 2 || (!p.retiring.is_empty() && p.previous.is_some()) {
+                return Err(invalid());
+            }
+            let mut last_wal = 0;
+            for retiring in &p.retiring {
+                let old = &retiring.generation;
+                validate_generation(
+                    &old.checkpoint,
+                    &old.wal,
+                    old.checkpoint.commit.get() == u64::MAX,
+                )?;
+                if old.checkpoint.file == p.checkpoint.file
+                    || old.wal.generation.get() <= last_wal
+                    || old.wal.generation >= p.wal.generation
+                    || retiring.wal_seal.end_commit < old.checkpoint.commit
+                    || retiring.wal_seal.end_commit > p.checkpoint.commit
+                    || retiring.wal_seal.bytes.get() == 0
+                    || !valid_digest(&retiring.wal_seal.sha256)
+                {
+                    return Err(invalid());
+                }
+                last_wal = old.wal.generation.get();
+            }
             if let Some(previous) = &p.previous {
                 let old = &previous.generation;
                 validate_generation(&old.checkpoint, &old.wal, false)?;
@@ -171,7 +217,7 @@ fn validate_generation(
     exhausted: bool,
 ) -> Result<()> {
     let next = checkpoint.commit.get().checked_add(1);
-    if checkpoint.file != checkpoint_file(checkpoint.commit.get())
+    if checkpoint.storage_file(wal.generation.get()).is_err()
         || wal.file != wal_file(wal.generation.get())
         || wal.generation.get() == 0
         || exhausted != next.is_none()
@@ -192,6 +238,7 @@ impl InitialMetadata {
             semantic_version: one,
             instance_id: id.clone(),
             family: "rowvane".into(),
+            key_proof: None,
         });
         let checkpoint = MetadataRecord::CheckpointZero(ZeroCheckpointMetadata {
             format_version: one,

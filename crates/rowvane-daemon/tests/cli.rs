@@ -42,6 +42,43 @@ fn success(output: Output) -> serde_json::Value {
 }
 
 #[test]
+fn retention_report_and_compaction_use_the_stopped_owner() {
+    use rowvane_core::{
+        durable::{Id, RegistrationDefinition},
+        storage::{CheckpointOutcome, CommitOutcome, EngineStore, StoreOptions},
+    };
+    let root = Root::new();
+    let path = root.0.join("data");
+    let instance = Id::new("4ef7bec2-5a29-4fb8-b106-d13326067b14").unwrap();
+    let producer = Id::new("2fcd3883-9998-4377-a3e3-0ea3b79b0baf").unwrap();
+    let mut engine = EngineStore::initialize(path, instance, StoreOptions::default()).unwrap();
+    assert!(matches!(
+        engine.register_producer(
+            producer,
+            RegistrationDefinition {
+                label: "private synthetic label".into()
+            }
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    assert!(matches!(
+        engine.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(engine);
+
+    let report = || success(run(&root.0, &["retention-report", "--data-dir", "data"]));
+    let before = report();
+    assert_eq!(before["engine"]["previous_recovery"]["files"], 2);
+    assert!(!before.to_string().contains("private synthetic label"));
+    let compacted = success(run(&root.0, &["compact-history", "--data-dir", "data"]));
+    assert_eq!(compacted["retired_files"], 2);
+    let after = report();
+    assert_eq!(after["engine"]["previous_recovery"]["files"], 0);
+    assert_eq!(after["published_commit"], before["published_commit"]);
+}
+
+#[test]
 fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
     use rowvane_core::{
         DataType, Identifier, Value as Scalar,

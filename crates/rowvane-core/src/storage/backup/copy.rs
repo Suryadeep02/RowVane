@@ -17,6 +17,9 @@ pub(super) struct TreeEntry {
 pub(super) trait CopyIo {
     type Reader: Read;
     type File: JournalIo;
+    fn workspace_key(&self) -> Option<&crate::privacy::WorkspaceKey> {
+        None
+    }
     fn prepare_target(&mut self) -> Result<()>;
     fn list(
         &mut self,
@@ -462,10 +465,14 @@ pub(super) fn copy_package_observed<I: CopyIo>(
         derived_sha256: source.derived_sha256.clone(),
         index_sha256: summary.index_sha256.clone(),
     };
-    let complete = BackupComplete {
+    let mut complete = BackupComplete {
         report: report.clone(),
         index_bytes: summary.index_bytes,
+        authentication: None,
     };
+    if let Some(key) = io.workspace_key() {
+        complete.sign(key, limits)?;
+    }
     check_history(io, &report, recovery, limits)?;
     observe(BackupPoint::HistoryVerified);
     verify_index_side(io, &complete, limits, Side::Source)?;
@@ -514,6 +521,7 @@ pub(super) fn verify_package<I: CopyIo>(
     let mut reader = io.read(Side::Package, &control("COMPLETE"))?;
     let complete = decode_complete(&mut reader, limits)?;
     drop(reader);
+    complete.verify(io.workspace_key(), limits)?;
     check_history(io, &complete.report, recovery, limits)?;
     verify_index(io, &complete, limits)?;
     let root = io.list(
@@ -548,6 +556,17 @@ pub fn verify_backup(
 }
 
 #[cfg(unix)]
+pub fn verify_backup_with_options(
+    path: impl AsRef<std::path::Path>,
+    options: &StoreOptions,
+    limits: BackupLimits,
+) -> Result<BackupReport> {
+    options.validate()?;
+    let mut io = NativeCopyIo::for_package(path.as_ref())?.with_key(options.workspace_key.clone());
+    verify_package(&mut io, &options.limits, &limits)
+}
+
+#[cfg(unix)]
 /// Inspects the recovered state of a verified package while its source guard is held.
 pub fn inspect_backup<T>(
     path: impl AsRef<std::path::Path>,
@@ -555,7 +574,24 @@ pub fn inspect_backup<T>(
     limits: BackupLimits,
     inspect: impl FnOnce(&ColdSource<NativeFs>, BackupReport) -> Result<T>,
 ) -> Result<T> {
-    let mut io = NativeCopyIo::for_package(path.as_ref())?;
-    let report = verify_package(&mut io, &recovery, &limits)?;
+    let options = StoreOptions {
+        limits: recovery,
+        ..StoreOptions::default()
+    };
+    inspect_backup_with_options(path, &options, limits, |source, report| {
+        inspect(source, report)
+    })
+}
+
+#[cfg(unix)]
+pub fn inspect_backup_with_options<T>(
+    path: impl AsRef<std::path::Path>,
+    options: &StoreOptions,
+    limits: BackupLimits,
+    inspect: impl FnOnce(&mut ColdSource<NativeFs>, BackupReport) -> Result<T>,
+) -> Result<T> {
+    options.validate()?;
+    let mut io = NativeCopyIo::for_package(path.as_ref())?.with_key(options.workspace_key.clone());
+    let report = verify_package(&mut io, &options.limits, &limits)?;
     inspect(io.inspected_source()?, report)
 }

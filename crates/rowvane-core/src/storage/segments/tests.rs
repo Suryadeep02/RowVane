@@ -17,6 +17,46 @@ fn identity(commit: u64) -> SegmentIdentity {
     }
 }
 
+#[test]
+fn encrypted_segments_never_stage_the_fixture_in_plaintext() {
+    use crate::privacy::WorkspaceKey;
+    let key = WorkspaceKey::generate().unwrap();
+    let limits = SegmentLimits::default().with_key(Some(&key));
+    let mut disk = ModelFs::new();
+    disk.prepare_root().unwrap();
+    disk.create_dir(StorageDir::Segments).unwrap();
+    let marker = "encrypted segment fixture row";
+    let segment =
+        stage_segment(&mut disk, identity(1), [Ok(entry(1, Some(marker)))], limits).unwrap();
+    for bytes in disk.files().values() {
+        assert!(
+            !bytes
+                .windows(marker.len())
+                .any(|part| part == marker.as_bytes())
+        );
+    }
+    let root = SegmentRoot::empty(identity(1).instance.clone())
+        .advance(1, &[], [segment], RootLimits::default())
+        .unwrap();
+    let mut rows = Vec::new();
+    root.read_domain(&mut disk, &identity(1), limits, |row| {
+        rows.push(row);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, [entry(1, Some(marker))]);
+    let wrong = WorkspaceKey::generate().unwrap();
+    assert!(
+        root.read_domain(
+            &mut disk,
+            &identity(1),
+            limits.with_key(Some(&wrong)),
+            |_| Ok(())
+        )
+        .is_err()
+    );
+}
+
 fn entry(key: i64, value: Option<&str>) -> SegmentEntry {
     SegmentEntry {
         key: vec![Value::Int64(Some(key))],

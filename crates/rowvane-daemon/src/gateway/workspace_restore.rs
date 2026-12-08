@@ -171,7 +171,7 @@ pub(super) fn restore_workspace_observed(
     mut observe: impl FnMut(WorkspaceRestorePoint),
 ) -> Result<WorkspaceRestore> {
     let package = GatewayDirectory::open(package).map_err(io)?;
-    let backup = verify_workspace_backup(&package.path, &options.limits, limits)?;
+    let backup = verify_workspace_backup(&package.path, options, limits)?;
     let package_gateway = GatewayDirectory::open(&package.path.join("gateway")).map_err(io)?;
     let parent = destination
         .parent()
@@ -206,7 +206,7 @@ pub(super) fn restore_workspace_observed(
         return Err(corrupt());
     }
     let engine_dir = GatewayDirectory::open(&data).map_err(io)?;
-    let engine = ColdSource::open(&data, options.limits.clone())?;
+    let engine = ColdSource::open_with_options(&data, options)?;
     if !engine
         .restore_status()
         .is_some_and(|status| report.backup.engine.matches_restore(status))

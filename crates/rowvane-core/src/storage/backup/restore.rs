@@ -104,7 +104,8 @@ pub fn restore_backup_observed(
     mut observe: impl FnMut(RestorePoint),
 ) -> Result<RestoreReport> {
     options.validate()?;
-    let mut source = NativeCopyIo::for_package(package.as_ref())?;
+    let mut source =
+        NativeCopyIo::for_package(package.as_ref())?.with_key(options.workspace_key.clone());
     let package_path = source.package_path().to_path_buf();
     let target_fs = NativeFs::new(destination.as_ref())?;
     let destination = target_fs.root_path().to_path_buf();
@@ -269,6 +270,8 @@ pub(super) fn restore_to<I: CopyIo, F: StorageFs>(
         source_manifest: Box::new(source_manifest.base_manifest().clone()),
         restore_marker_sha256: super::super::authority::hash(&marker),
     });
+    let manifest =
+        super::super::authority::authenticate_manifest(manifest, options.workspace_key.as_deref())?;
     let bytes = encode_metadata(&manifest)?;
     let mut file = target.fs.create_file(StorageFile::Manifest)?;
     file.write_all(&bytes).map_err(|_| io_error())?;

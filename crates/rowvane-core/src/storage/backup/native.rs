@@ -42,10 +42,18 @@ pub(super) struct NativeCopyIo {
     direct_data: bool,
     source_packaged: bool,
     data_packaged: bool,
+    key: Option<std::sync::Arc<crate::privacy::WorkspaceKey>>,
 }
 impl NativeCopyIo {
-    pub(super) fn inspected_source(&self) -> Result<&ColdSource<NativeFs>> {
-        self.guard.as_ref().ok_or_else(io_error)
+    pub(super) fn with_key(
+        mut self,
+        key: Option<std::sync::Arc<crate::privacy::WorkspaceKey>>,
+    ) -> Self {
+        self.key = key;
+        self
+    }
+    pub(super) fn inspected_source(&mut self) -> Result<&mut ColdSource<NativeFs>> {
+        self.guard.as_mut().ok_or_else(io_error)
     }
 
     pub fn new(source: &Path, target: &Path) -> Result<Self> {
@@ -64,6 +72,7 @@ impl NativeCopyIo {
             direct_data: false,
             source_packaged: false,
             data_packaged: true,
+            key: None,
         })
     }
     pub fn for_package(target: &Path) -> Result<Self> {
@@ -75,6 +84,7 @@ impl NativeCopyIo {
             direct_data: false,
             source_packaged: false,
             data_packaged: true,
+            key: None,
         })
     }
     pub fn for_restore(source: &Path, target: &Path) -> Result<Self> {
@@ -189,6 +199,9 @@ impl JournalIo for BackupFile {
     }
 }
 impl CopyIo for NativeCopyIo {
+    fn workspace_key(&self) -> Option<&crate::privacy::WorkspaceKey> {
+        self.key.as_deref()
+    }
     type Reader = BackupRead;
     type File = BackupFile;
     fn prepare_target(&mut self) -> Result<()> {
@@ -371,7 +384,11 @@ impl CopyIo for NativeCopyIo {
             } else {
                 NativeFs::new(root)?
             };
-            self.guard = Some(ColdSource::open_with_fs(fs, limits.clone())?);
+            self.guard = Some(ColdSource::open_with_fs_key(
+                fs,
+                limits.clone(),
+                self.key.clone(),
+            )?);
         }
         Ok(self.guard.as_ref().expect("inspected").report().clone())
     }

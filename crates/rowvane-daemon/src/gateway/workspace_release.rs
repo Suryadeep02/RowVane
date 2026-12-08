@@ -66,8 +66,13 @@ pub(super) fn release_workspace_observed(
         if !restored.backup.engine.matches_restore(&guard) {
             return Err(mismatch());
         }
-        let (_archive, _) =
-            open_guarded_ledger(&directory, store.instance_id(), captured, &engine)?;
+        let (_archive, _) = open_guarded_ledger(
+            &directory,
+            store.instance_id(),
+            captured,
+            &engine,
+            store.options().workspace_key.clone(),
+        )?;
         let active = match GatewayDirectory::open(&directory.path.join(ACTIVE_GATEWAY)) {
             Ok(active) => active,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -81,6 +86,7 @@ pub(super) fn release_workspace_observed(
             &captured.producer_id,
             &engine,
             &authority,
+            store.options().workspace_key.clone(),
         )?;
         let position = staged.producer_position()?;
         verify_engine_position(&staged, &position, &engine)?;
@@ -133,7 +139,14 @@ pub(super) fn open_active_gateway(
     let producer = &restored.backup.gateway.producer_id;
     let engine = managed_producer(store, producer)?;
     let active = GatewayDirectory::open(&directory.path.join(ACTIVE_GATEWAY)).map_err(storage)?;
-    let ledger = Ledger::open_reconciled(&active, store.instance_id(), producer, authority, None)?;
+    let ledger = Ledger::open_reconciled(
+        &active,
+        store.instance_id(),
+        producer,
+        authority,
+        None,
+        store.options().workspace_key.clone(),
+    )?;
     let position = ledger.producer_position()?;
     if position.registration_commit != Some(engine.registration_commit) {
         return Err(mismatch());

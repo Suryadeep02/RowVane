@@ -551,7 +551,23 @@ impl EngineAccess {
         }
     }
 
-    pub(crate) fn start_export(&self, handle: &Id) -> rowvane_core::Result<(LeaseExport, Vec<u8>)> {
+    pub(crate) fn start_export(
+        &self,
+        handle: &Id,
+        confirmed: bool,
+    ) -> rowvane_core::Result<(LeaseExport, Vec<u8>)> {
+        let encrypted = self
+            .published
+            .read()
+            .expect("published read root")
+            .as_ref()
+            .is_some_and(|(root, _)| root.options.workspace_key.is_some());
+        if encrypted && !confirmed {
+            return Err(Error::new(
+                "PLAINTEXT_EXPORT_CONFIRMATION",
+                "confirm the download of unencrypted rows before exporting",
+            ));
+        }
         self.snapshots
             .lock()
             .expect("snapshot leases")
@@ -1327,6 +1343,9 @@ impl PublishedRead {
                         "additive_schema_migration",
                         "relationship_completeness",
                     ]);
+                }
+                if options.workspace_key.is_some() {
+                    capabilities.push("encrypted_storage");
                 }
                 if options.group_commit {
                     capabilities.push("group_commit");

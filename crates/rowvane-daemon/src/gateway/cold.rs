@@ -146,6 +146,49 @@ pub(super) fn inspect_capture(
 
 pub(super) type ClientReceipts = BTreeMap<u32, Receipt>;
 
+#[derive(Serialize)]
+pub(crate) struct GatewayRetention {
+    body_count: i64,
+    stored_body_bytes: i64,
+    database_and_wal_bytes: u64,
+}
+
+pub(crate) fn gateway_retention(
+    engine: &ColdSource,
+    path: &Path,
+    limits: &BackupLimits,
+) -> Result<GatewayRetention> {
+    if engine.restore_status().is_some() && engine.write_authority().is_none() {
+        return Err(Error::new(
+            "RECONCILIATION_REQUIRED",
+            "inspect the restored gateway through workspace recovery",
+        ));
+    }
+    let active;
+    let path = if engine.write_authority().is_some() {
+        active = super::workspace_release::active_backup_directory(engine, path)?;
+        active.as_path()
+    } else {
+        path
+    };
+    if overlaps(engine.source_path(), path)? {
+        return Err(Error::new(
+            "BACKUP_PATH_OVERLAP",
+            "engine and gateway require separate source directories",
+        ));
+    }
+    let gateway = ColdGateway::lock(path)?;
+    let scratch = Scratch::new(&[engine.source_path(), gateway.source_path()])?;
+    let files = copy_files(&gateway.directory, &scratch.0, limits)?;
+    let (ledger, _, _) = open_inspection_ledger(engine, &scratch.0, limits)?;
+    let (body_count, stored_body_bytes) = ledger.retention_usage()?;
+    Ok(GatewayRetention {
+        body_count,
+        stored_body_bytes,
+        database_and_wal_bytes: files.iter().map(|file| file.bytes.get()).sum(),
+    })
+}
+
 pub(super) fn inspect_capture_with_receipts(
     engine: &ColdSource,
     captured: &GatewayDirectory,
@@ -184,33 +227,8 @@ pub(super) fn inspect_capture_with_receipts(
     let scratch = Scratch::new(&protected)?;
     let recovered = &scratch.0;
     copy_expected(captured, recovered, &files, limits)?;
-    let mut registered = engine
-        .producer_inventory()
-        .filter(|entry| entry.gateway_managed);
-    let producer = registered.next().ok_or_else(engine_mismatch)?.producer_id;
-    if registered.next().is_some() {
-        return Err(engine_mismatch());
-    }
-    let engine_status = engine.producer_status(producer)?;
-    let ledger = if let Some(authority) = engine.write_authority() {
-        Ledger::open_reconciled(
-            recovered,
-            engine.instance_id(),
-            producer,
-            authority,
-            Some(limits.max_staged_bytes),
-        )?
-    } else {
-        Ledger::open_for(
-            recovered,
-            engine.instance_id(),
-            Some(producer),
-            Some(limits.max_staged_bytes),
-        )?
-    };
-    let position = ledger.producer_position()?;
+    let (ledger, position, engine_status) = open_inspection_ledger(engine, recovered, limits)?;
     let registration = position.registration_commit.ok_or_else(engine_mismatch)?;
-    verify_engine_position(&ledger, &position, &engine_status)?;
     let (clients, receipts) = client_observations(&ledger)?;
     Ok((
         GatewayCapture {
@@ -226,6 +244,46 @@ pub(super) fn inspect_capture_with_receipts(
         },
         receipts,
     ))
+}
+
+fn open_inspection_ledger(
+    engine: &ColdSource,
+    recovered: &GatewayDirectory,
+    limits: &BackupLimits,
+) -> Result<(
+    Ledger,
+    super::ledger::EnginePosition,
+    rowvane_core::durable::ProducerStatus,
+)> {
+    let mut registered = engine
+        .producer_inventory()
+        .filter(|entry| entry.gateway_managed);
+    let producer = registered.next().ok_or_else(engine_mismatch)?.producer_id;
+    if registered.next().is_some() {
+        return Err(engine_mismatch());
+    }
+    let engine_status = engine.producer_status(producer)?;
+    let ledger = if let Some(authority) = engine.write_authority() {
+        Ledger::open_reconciled(
+            recovered,
+            engine.instance_id(),
+            producer,
+            authority,
+            Some(limits.max_staged_bytes),
+            engine.workspace_key().cloned(),
+        )?
+    } else {
+        Ledger::open_for_key(
+            recovered,
+            engine.instance_id(),
+            Some(producer),
+            Some(limits.max_staged_bytes),
+            engine.workspace_key().cloned(),
+        )?
+    };
+    let position = ledger.producer_position()?;
+    verify_engine_position(&ledger, &position, &engine_status)?;
+    Ok((ledger, position, engine_status))
 }
 
 pub(super) fn client_observations(

@@ -41,6 +41,14 @@ fn invalid() -> Error {
 }
 
 impl SegmentRoot {
+    pub(in crate::storage) fn without_segments(&self) -> Self {
+        Self {
+            instance: self.instance.clone(),
+            cut: self.cut,
+            references: Arc::default(),
+            bytes: 0,
+        }
+    }
     pub(in crate::storage) fn empty(instance: Id) -> Self {
         Self {
             instance,
@@ -270,21 +278,23 @@ impl SegmentRoot {
         &self,
         fs: &mut F,
         domain: &SegmentIdentity,
-        limits: SegmentLimits,
-    ) -> Result<SegmentMerge<F::ReadFile>> {
+        mut limits: SegmentLimits<'_>,
+    ) -> Result<SegmentMerge<SegmentInput<F::ReadFile>>> {
         if domain.instance != self.instance {
             return Err(invalid());
         }
-        let mut readers = Vec::new();
-        for reference in self
+        let references = self
             .references
             .iter()
-            .filter(|reference| reference.identity.same_domain(domain))
-        {
+            .filter(|reference| reference.identity.same_domain(domain));
+        let mut readers = Vec::new();
+        let original_limits = limits;
+        limits.reserve_crypto_workspace(references.clone().count())?;
+        for reference in references {
             if readers.len() >= limits.max_merge_sources.min(MAX_MERGE_SOURCES) {
                 return Err(size_limit());
             }
-            readers.push(open_reference(fs, reference, limits)?);
+            readers.push(open_reference(fs, reference, original_limits)?);
         }
         SegmentMerge::open(readers, true, limits)
     }
@@ -332,10 +342,10 @@ pub(super) fn open_reference<F: StorageFs>(
     fs: &mut F,
     reference: &SegmentReference,
     limits: SegmentLimits,
-) -> Result<SegmentReader<F::ReadFile>> {
+) -> Result<SegmentReader<SegmentInput<F::ReadFile>>> {
     let file = StorageFile::Segment {
         commit: reference.identity.commit,
         ordinal: reference.identity.ordinal,
     };
-    SegmentReader::open(fs.open_readonly(file)?, reference.clone(), limits)
+    open_segment(fs.open_readonly(file)?, reference.clone(), limits)
 }

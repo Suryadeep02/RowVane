@@ -2,7 +2,7 @@ use super::{
     GatewayDirectory, WorkspaceRestore,
     cold::{existing_file, open_at, owner_file},
     workspace_reconcile::{
-        ReconciliationReport, SubmissionEvidence, digest, observed_restored_cut,
+        ComparisonPackage, ReconciliationReport, SubmissionEvidence, digest, observed_restored_cut,
         open_reconciliation,
     },
     workspace_restore_marker,
@@ -131,7 +131,7 @@ impl Decision {
 
 pub(crate) fn record_reconciliation_decisions(
     workspace: &Path,
-    comparison: Option<&Path>,
+    comparison: Option<ComparisonPackage<'_>>,
     confirmation: &Path,
     options: &StoreOptions,
     limits: &BackupLimits,
@@ -141,7 +141,7 @@ pub(crate) fn record_reconciliation_decisions(
 
 pub(super) fn record_decisions_observed(
     workspace: &Path,
-    comparison: Option<&Path>,
+    comparison: Option<ComparisonPackage<'_>>,
     confirmation: &Path,
     options: &StoreOptions,
     limits: &BackupLimits,
@@ -154,7 +154,7 @@ pub(super) fn record_decisions_observed(
         .map_err(|_| invalid())?;
     let input = file.metadata().map_err(|_| invalid())?;
     let (mut confirmation, _) = read_document::<Confirmation>(file)?;
-    let stopped = open_reconciliation(workspace, options)?;
+    let mut stopped = open_reconciliation(workspace, options)?;
     let root = &stopped.root;
     match existing_file(root, DECISION_TEMP, libc::O_RDONLY) {
         Ok(pending) => {
@@ -183,7 +183,7 @@ pub(super) fn record_decisions_observed(
             Ok(prior)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let verified = stopped.report(comparison, options, limits)?;
+            let verified = stopped.report(comparison, limits)?;
             check_decisions(&verified, &mut confirmation)?;
             let report = serde_json::to_value(verified).map_err(|_| invalid())?;
             let mut receipt = DecisionReceipt {
@@ -197,7 +197,7 @@ pub(super) fn record_decisions_observed(
                 receipt_sha256: String::new(),
             };
             receipt.receipt_sha256 = checksum(&receipt)?;
-            publish_receipt(root, &receipt, observe)?;
+            publish_receipt(&stopped.root, &receipt, observe)?;
             Ok(receipt)
         }
         Err(_) => Err(storage()),
@@ -215,7 +215,7 @@ pub(crate) fn inspect_reconciliation_decisions(
     let restored = workspace_restore_marker(&data, Some(&directory))
         .map_err(|_| storage())?
         .ok_or_else(storage)?;
-    let engine = ColdSource::open(&data, options.limits.clone())?;
+    let engine = ColdSource::open_with_options(&data, options)?;
     if let Some(authority) = engine.write_authority() {
         let receipt = read_receipt(&root, &restored)?;
         if &receipt.authority(restored.backup.engine.commit) != authority {

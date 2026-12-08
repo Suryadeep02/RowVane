@@ -15,7 +15,7 @@ impl<F: StorageFs> EngineStore<F> {
     }
 
     pub fn write_authority(&self) -> Option<&super::ReconciledWriteAuthority> {
-        match &self.directory.metadata.manifest {
+        match self.directory.metadata.manifest.manifest_contents() {
             super::MetadataRecord::ManifestV5(manifest) => Some(&manifest.authority),
             _ => None,
         }
@@ -46,7 +46,7 @@ impl<F: StorageFs> EngineStore<F> {
             restored_commit: DecimalU64::new(expected.commit),
             decision_sha256: decision_sha256.into(),
         };
-        let base = match &self.directory.metadata.manifest {
+        let base = match self.directory.metadata.manifest.manifest_contents() {
             MetadataRecord::ManifestV5(current)
                 if current.authority == authority
                     && current.restore_marker_sha256 == guard_digest =>
@@ -79,6 +79,10 @@ impl<F: StorageFs> EngineStore<F> {
             restore_marker_sha256: guard_digest,
             authority,
         });
+        let manifest = super::authority::authenticate_manifest(
+            manifest,
+            self.options.workspace_key.as_deref(),
+        )?;
         let generation = self.directory.metadata.current().wal.generation.get();
         let fs = &mut self.directory.fs;
         let pending = available_slot(fs, |slot| StorageFile::ManifestAttempt { generation, slot })?;

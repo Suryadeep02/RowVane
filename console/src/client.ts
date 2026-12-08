@@ -400,7 +400,7 @@ export class LocalClient {
     this.#fetcher = fetcher;
   }
 
-  async #fetch(path: string, signal?: AbortSignal, body?: string, method = body === undefined ? "GET" : "POST"): Promise<Response> {
+  async #fetch(path: string, signal?: AbortSignal, body?: string, method = body === undefined ? "GET" : "POST", confirmPlaintext = false): Promise<Response> {
     try {
       return await this.#fetcher("/api/v1" + path, {
         method,
@@ -408,6 +408,7 @@ export class LocalClient {
           Authorization: "Bearer " + this.#token, "X-RowVane-API-Major": "1",
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
           ...(method === "POST" && this.#writeEpoch ? { "X-RowVane-Write-Epoch": this.#writeEpoch } : {}),
+          ...(confirmPlaintext ? { "X-RowVane-Plaintext-Export": "yes" } : {}),
         },
         body,
         cache: "no-store",
@@ -737,9 +738,9 @@ export class LocalClient {
     if (result.handle !== page.handle || result.released !== true) throw new ApiFailure("PROTOCOL_ERROR");
   }
 
-  async snapshotExportStream(page: SnapshotPage, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>> {
+  async snapshotExportStream(page: SnapshotPage, signal?: AbortSignal, confirmPlaintext = false): Promise<ReadableStream<Uint8Array>> {
     if (!id(page.handle)) throw new ApiFailure("PROTOCOL_ERROR");
-    const response = await this.#fetch(`/snapshot-handles/${page.handle}/export`, signal);
+    const response = await this.#fetch(`/snapshot-handles/${page.handle}/export`, signal, undefined, "GET", confirmPlaintext);
     if (!response.ok) await this.#readJson(response, signal);
     if (!response.body || response.headers.get("Content-Type") !== "application/x-ndjson") {
       throw new ApiFailure("PROTOCOL_ERROR");

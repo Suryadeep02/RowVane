@@ -12,6 +12,7 @@ pub(in crate::storage) struct PinnedBase {
     table: Id,
     schema: Schema,
     schema_version: u64,
+    key: Option<Arc<crate::privacy::WorkspaceKey>>,
 }
 
 impl BaseReadPin {
@@ -39,6 +40,7 @@ impl<F: StorageFs> EngineStore<F> {
             table: table.clone(),
             schema,
             schema_version,
+            key: self.options.workspace_key.clone(),
         });
         self.base_pins.push(Arc::downgrade(&pinned));
         Ok(BaseReadPin(pinned))
@@ -60,7 +62,7 @@ impl<F: StorageFs> EngineStore<F> {
                 "base pin belongs to a different writer",
             ));
         }
-        let mut limits = SegmentLimits::default();
+        let mut limits = SegmentLimits::default().with_key(pin.0.key.as_deref());
         limits.max_working_bytes = limits
             .max_working_bytes
             .min(self.options.limits.max_staged_bytes);

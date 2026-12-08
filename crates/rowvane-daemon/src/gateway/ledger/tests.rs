@@ -25,6 +25,63 @@ fn engine() -> Id {
 }
 
 #[test]
+fn gateway_admission_encrypts_a_submission_before_sqlite_can_persist_it() {
+    use rowvane_core::{Value, database::Mutation};
+    let root = Root::new();
+    let folder = GatewayDirectory::open(&root.0).unwrap();
+    let key = Arc::new(WorkspaceKey::generate().unwrap());
+    let mut ledger = Ledger::open_encrypted(&folder, &engine(), None, None, key.clone()).unwrap();
+    let label = "sqlite privacy fixture label";
+    let client = ledger.register(&id(1), label).unwrap();
+    let marker = "sqlite privacy fixture body";
+    let request = Request {
+        expected_commit: None,
+        schema_versions: Default::default(),
+        operations: vec![Mutation::Insert {
+            table_id: id(2).as_str().into(),
+            row: vec![Value::Int64(Some(2)), Value::Text(Some(marker.into()))],
+        }],
+    };
+    let pending = submission(client.key, 1, 3, &request);
+    ledger.admit(&pending, &request).unwrap();
+    for file in fs::read_dir(&root.0).unwrap() {
+        let path = file.unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            !bytes
+                .windows(label.len())
+                .any(|part| part == label.as_bytes()),
+            "{path:?}"
+        );
+        assert!(
+            !bytes
+                .windows(marker.len())
+                .any(|part| part == marker.as_bytes()),
+            "{path:?}"
+        );
+    }
+    drop(ledger);
+    assert_eq!(
+        Ledger::open(&root.0, &engine()).err().unwrap().code,
+        "KEY_REQUIRED"
+    );
+    let wrong = Arc::new(WorkspaceKey::generate().unwrap());
+    assert_eq!(
+        Ledger::open_encrypted(&folder, &engine(), None, None, wrong)
+            .err()
+            .unwrap()
+            .code,
+        "KEY_AUTHENTICATION",
+    );
+    let mut ledger = Ledger::open_encrypted(&folder, &engine(), None, None, key).unwrap();
+    assert_eq!(
+        ledger.inspect_client(client.key.slot).unwrap().0.label,
+        label
+    );
+    assert_eq!(ledger.assign(&pending).unwrap().request, request);
+}
+
+#[test]
 fn owner_only_wal_full_ledger_binds_an_engine_and_reopens_with_the_same_producer() {
     let root = Root::new();
     let instance = engine();

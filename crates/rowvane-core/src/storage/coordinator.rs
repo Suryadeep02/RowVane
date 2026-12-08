@@ -22,6 +22,7 @@ pub struct StoreOptions {
     pub checkpoint_commits: u64,
     pub group_commit: bool,
     pub disk_state: bool,
+    pub workspace_key: Option<Arc<crate::privacy::WorkspaceKey>>,
 }
 impl Default for StoreOptions {
     fn default() -> Self {
@@ -34,6 +35,7 @@ impl Default for StoreOptions {
             checkpoint_commits: 10_000,
             group_commit: false,
             disk_state: false,
+            workspace_key: None,
         }
     }
 }
@@ -43,6 +45,12 @@ impl StoreOptions {
             return Err(Error::new(
                 "INVALID_CONFIGURATION",
                 "new payload limit exceeds the v1 frame bound",
+            ));
+        }
+        if self.workspace_key.is_some() && self.group_commit {
+            return Err(Error::new(
+                "UNSUPPORTED_STORAGE_FORMAT",
+                "encrypted storage uses individual journal commits",
             ));
         }
         Ok(())
@@ -126,15 +134,32 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn initialize_with_fs(fs: F, instance: Id, options: StoreOptions) -> Result<Self> {
         options.validate()?;
         super::recover::empty_state(&options.limits)?;
-        let directory = OwnedDirectory::initialize_mode(fs, instance, options.disk_state)?;
+        let directory = OwnedDirectory::initialize_mode(
+            fs,
+            instance,
+            options.disk_state,
+            options.workspace_key.as_deref(),
+        )?;
         Self::recover(directory, options)
     }
     pub fn open_with_fs(fs: F, options: StoreOptions) -> Result<Self> {
         options.validate()?;
-        Self::recover(
+        let mut store = Self::recover(
             OwnedDirectory::open_with_budget(fs, options.limits.max_staged_bytes)?,
             options,
-        )
+        )?;
+        if store.options.workspace_key.is_some()
+            && store.report.replayed_frames != 0
+            && store.restore_status.is_none()
+        {
+            match store.checkpoint() {
+                CheckpointOutcome::Completed(_) => {}
+                CheckpointOutcome::Rejected(error) | CheckpointOutcome::Unknown(error) => {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(store)
     }
     pub(super) fn recover(
         mut directory: OwnedDirectory<F>,
@@ -146,7 +171,10 @@ impl<F: StorageFs> EngineStore<F> {
         if options.disk_state {
             options.group_commit = false;
         }
-        if matches!(directory.metadata.manifest, MetadataRecord::ManifestV5(_)) {
+        if matches!(
+            directory.metadata.manifest.manifest_contents(),
+            MetadataRecord::ManifestV5(_)
+        ) {
             // A previous attempt may have replaced the manifest before its
             // directory synchronization returned. Stabilize it before use.
             directory.fs.sync_dir(StorageDir::Root)?;
@@ -220,7 +248,8 @@ impl<F: StorageFs> EngineStore<F> {
             return faulted();
         }
         let prepared = if let Some(root) = &self.segment_root {
-            let mut limits = segments::SegmentLimits::default();
+            let mut limits =
+                segments::SegmentLimits::default().with_key(self.options.workspace_key.as_deref());
             limits.max_working_bytes = limits
                 .max_working_bytes
                 .min(self.options.limits.max_staged_bytes / 4);
@@ -390,7 +419,15 @@ impl<F: StorageFs> EngineStore<F> {
             slot,
             sequence,
             request,
-            &mut |state, batch, budget| root.load_base_before(fs, state, batch, budget),
+            &mut |state, batch, budget| {
+                root.load_base_before(
+                    fs,
+                    state,
+                    batch,
+                    budget,
+                    self.options.workspace_key.as_deref(),
+                )
+            },
             false,
         )
     }
@@ -409,12 +446,12 @@ impl<F: StorageFs> EngineStore<F> {
             .limits
             .max_staged_bytes
             .saturating_sub(candidate.staged_bytes_estimate());
-        let payload = encode_transition_limited(
-            candidate.transition(),
-            self.options.max_payload_bytes,
-            available,
-        )?;
-        if payload.len() > self.options.max_payload_bytes {
+        let payload_limit = self
+            .options
+            .max_payload_bytes
+            .saturating_sub(self.journal_envelope_overhead());
+        let payload = encode_transition_limited(candidate.transition(), payload_limit, available)?;
+        if payload.len() > payload_limit {
             return Err(Error::new(
                 "FRAME_LIMIT",
                 "normalized payload exceeds new-write limit",
@@ -477,7 +514,8 @@ impl<F: StorageFs> EngineStore<F> {
                 .limits
                 .max_staged_bytes
                 .saturating_sub(candidate.staged_bytes_estimate());
-            let mut limits = segments::SegmentLimits::default();
+            let mut limits =
+                segments::SegmentLimits::default().with_key(self.options.workspace_key.as_deref());
             limits.max_working_bytes = limits
                 .max_working_bytes
                 .min(budget.saturating_sub(frame.payload.capacity() as u64));
@@ -515,7 +553,9 @@ impl<F: StorageFs> EngineStore<F> {
                 &next,
                 &replaced,
                 &next.references()[added..],
-                self.options.max_payload_bytes,
+                self.options
+                    .max_payload_bytes
+                    .saturating_sub(self.journal_envelope_overhead()),
                 budget,
             ) {
                 Ok(bound) => bound,
@@ -540,6 +580,10 @@ impl<F: StorageFs> EngineStore<F> {
                 &frame,
                 held,
                 &self.options.limits,
+                super::recover::FrameKeys {
+                    key: self.options.workspace_key.as_deref(),
+                    stored: false,
+                },
             ) {
                 Ok((verified, Some(observed))) if observed.references() == next.references() => {
                     (Box::new(verified), Some(observed))
@@ -555,6 +599,23 @@ impl<F: StorageFs> EngineStore<F> {
                 Ok(size) => size,
                 Err(error) => return CommitOutcome::Rejected(error),
             };
+        if let Some(key) = &self.options.workspace_key {
+            let staged = candidate.staged_bytes_estimate().saturating_add(
+                (frame.payload.capacity() as u64)
+                    .saturating_mul(3)
+                    .saturating_add(512),
+            );
+            if staged > self.options.limits.max_staged_bytes {
+                return CommitOutcome::Rejected(Error::new(
+                    "MEMORY_LIMIT",
+                    "encrypted journal staging exceeds the available estimate",
+                ));
+            }
+            frame = match key.seal_frame(frame, self.options.max_payload_bytes) {
+                Ok(frame) => frame,
+                Err(error) => return CommitOutcome::Rejected(error),
+            };
+        }
         self.observe(CommitPoint::BeforeAppend);
         if let Err(error) = check(LifecycleCheck::BeforeAppend) {
             return CommitOutcome::Rejected(error);

@@ -7,6 +7,8 @@ mod pin;
 mod root;
 use crate::{Error, Result, Row, Value, durable::Id};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{self, Read};
 
 use crate::{
     journal::JournalIo,
@@ -45,6 +47,10 @@ impl SegmentIdentity {
 
     fn version(&self) -> (u64, u32) {
         (self.commit, self.ordinal)
+    }
+
+    fn encryption_binding(&self) -> Result<[u8; 32]> {
+        Ok(Sha256::digest(codec::header(self)?).into())
     }
 }
 
@@ -88,15 +94,16 @@ impl SegmentEntry {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct SegmentLimits {
+pub(super) struct SegmentLimits<'a> {
     max_bytes: u64,
     max_record_bytes: usize,
     pub(super) max_working_bytes: u64,
     pub(super) max_staged_disk_bytes: u64,
     max_merge_sources: usize,
+    key: Option<&'a crate::privacy::WorkspaceKey>,
 }
 
-impl Default for SegmentLimits {
+impl Default for SegmentLimits<'_> {
     fn default() -> Self {
         Self {
             max_bytes: 32 * 1_048_576,
@@ -104,8 +111,67 @@ impl Default for SegmentLimits {
             max_working_bytes: 64 * 1_048_576,
             max_staged_disk_bytes: u64::MAX,
             max_merge_sources: MAX_MERGE_SOURCES,
+            key: None,
         }
     }
+}
+
+impl<'a> SegmentLimits<'a> {
+    pub(super) fn with_key(mut self, key: Option<&'a crate::privacy::WorkspaceKey>) -> Self {
+        self.key = key;
+        self
+    }
+
+    fn reserve_crypto_workspace(&mut self, streams: usize) -> Result<()> {
+        if self.key.is_some() {
+            self.max_working_bytes = self
+                .max_working_bytes
+                .checked_sub(crate::privacy::CHECKPOINT_WORKSPACE.saturating_mul(streams as u64))
+                .ok_or_else(memory_limit)?;
+        }
+        Ok(())
+    }
+
+    fn stored_bytes(&self, plain: u64) -> u64 {
+        if self.key.is_some() {
+            crate::privacy::checkpoint_wire_bytes(plain)
+        } else {
+            plain
+        }
+    }
+}
+
+enum SegmentInput<R> {
+    Plain(R),
+    Encrypted(Box<crate::privacy::EncryptedInput<R>>),
+}
+
+impl<R: Read> Read for SegmentInput<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(reader) => reader.read(bytes),
+            Self::Encrypted(reader) => reader.read(bytes),
+        }
+    }
+}
+
+fn open_segment<R: Read>(
+    reader: R,
+    reference: SegmentReference,
+    mut limits: SegmentLimits<'_>,
+) -> Result<SegmentReader<SegmentInput<R>>> {
+    let reader = if let Some(key) = limits.key {
+        limits.reserve_crypto_workspace(1)?;
+        let identity = &reference.identity;
+        SegmentInput::Encrypted(Box::new(key.segment_reader(
+            reader,
+            super::recover::instance_bytes(&identity.instance),
+            identity.encryption_binding()?,
+        )?))
+    } else {
+        SegmentInput::Plain(reader)
+    };
+    SegmentReader::open(reader, reference, limits)
 }
 
 fn size_limit() -> Error {
@@ -171,12 +237,27 @@ fn stage_segment_chunk(
         fs.remove_file(temporary)?;
     }
     let mut file = fs.create_file(temporary)?;
-    let reference = write_segment_chunk(&mut file, identity, entries, limits, split)?;
+    let reference = if let Some(key) = limits.key {
+        let mut accounted = limits;
+        accounted.reserve_crypto_workspace(1)?;
+        let mut output = key.segment_writer(
+            &mut file,
+            super::recover::instance_bytes(&identity.instance),
+            identity.encryption_binding()?,
+        )?;
+        let reference = write_segment_chunk(&mut output, identity, entries, accounted, split)?;
+        let proof = output.finish().map_err(crate::privacy::file_error)?;
+        if proof.bytes != limits.stored_bytes(reference.bytes) {
+            return Err(corrupt());
+        }
+        reference
+    } else {
+        write_segment_chunk(&mut file, identity, entries, limits, split)?
+    };
     file.sync_all()
         .map_err(|_| Error::new("STORAGE_IO", "state segment synchronization failed"))?;
     drop(file);
-    let mut readback =
-        SegmentReader::open(fs.open_readonly(temporary)?, reference.clone(), limits)?;
+    let mut readback = open_segment(fs.open_readonly(temporary)?, reference.clone(), limits)?;
     while readback.next_entry()?.is_some() {}
     drop(readback);
     fs.rename(temporary, final_file)?;

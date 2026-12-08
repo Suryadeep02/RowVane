@@ -59,7 +59,11 @@ impl SlotRecord {
     }
 }
 
-pub(super) fn verify_storage_lengths(connection: &Connection, format: u32) -> Result<()> {
+pub(super) fn verify_storage_lengths(
+    connection: &Connection,
+    format: u32,
+    label_limit: usize,
+) -> Result<()> {
     let newer_columns = if format == 1 {
         ""
     } else {
@@ -67,7 +71,7 @@ pub(super) fn verify_storage_lengths(connection: &Connection, format: u32) -> Re
           OR (retirement_id IS NOT NULL AND length(CAST(retirement_id AS BLOB)) != 36)"
     };
     let query = format!("SELECT EXISTS(SELECT 1 FROM clients
-        WHERE length(CAST(registration_id AS BLOB)) != 36 OR length(CAST(label AS BLOB)) > 128{newer_columns})");
+        WHERE length(CAST(registration_id AS BLOB)) != 36 OR length(CAST(label AS BLOB)) > {label_limit}{newer_columns})");
     if connection
         .query_row(&query, [], |row| row.get::<_, bool>(0))
         .map_err(sql)?
@@ -112,19 +116,29 @@ pub(super) fn create_index(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn decode_slot(row: &rusqlite::Row<'_>) -> rusqlite::Result<SlotRecord> {
+fn decode_slot(
+    row: &rusqlite::Row<'_>,
+    encryption: Option<&LedgerCipher>,
+) -> rusqlite::Result<SlotRecord> {
     Ok(SlotRecord {
-        client: decode_client(row)?,
+        client: decode_client(row, encryption)?,
         registration_id: row.get(4)?,
         legacy_registration_id: row.get(5)?,
         retirement_id: row.get(6)?,
     })
 }
 
-pub(super) fn inventory_records(connection: &Connection, format: u32) -> Result<Vec<SlotRecord>> {
+pub(super) fn inventory_records(
+    connection: &Connection,
+    format: u32,
+    encryption: Option<&LedgerCipher>,
+) -> Result<Vec<SlotRecord>> {
     let mut statement = connection.prepare(slot_query(format)).map_err(sql)?;
     let mut records = Vec::new();
-    for row in statement.query_map([], decode_slot).map_err(sql)? {
+    for row in statement
+        .query_map([], |row| decode_slot(row, encryption))
+        .map_err(sql)?
+    {
         if records.len() == MAX_CLIENTS as usize {
             return Err(format_error());
         }
@@ -134,32 +148,46 @@ pub(super) fn inventory_records(connection: &Connection, format: u32) -> Result<
     Ok(records)
 }
 
-pub(super) fn slot_record(connection: &Connection, slot: u32, format: u32) -> Result<SlotRecord> {
+pub(super) fn slot_record(
+    connection: &Connection,
+    slot: u32,
+    format: u32,
+    encryption: Option<&LedgerCipher>,
+) -> Result<SlotRecord> {
     connection
         .query_row(
             &format!("{} WHERE slot = ?1", slot_query(format)),
             [slot],
-            decode_slot,
+            |row| decode_slot(row, encryption),
         )
         .optional()
         .map_err(sql)?
         .ok_or_else(|| Error::new("CLIENT_NOT_FOUND", "gateway client slot is not registered"))
 }
 
-pub(super) fn client_for(connection: &Connection, key: ClientKey, format: u32) -> Result<Client> {
-    let slot = slot_record(connection, key.slot, format)?;
+pub(super) fn client_for(
+    connection: &Connection,
+    key: ClientKey,
+    format: u32,
+    encryption: Option<&LedgerCipher>,
+) -> Result<Client> {
+    let slot = slot_record(connection, key.slot, format, encryption)?;
     if slot.client.key != key {
         return Err(stale());
     }
     slot.active_client()
 }
 
-fn registration_record(connection: &Connection, operation: &Id) -> Result<Option<SlotRecord>> {
+fn registration_record(
+    connection: &Connection,
+    operation: &Id,
+    encryption: Option<&LedgerCipher>,
+) -> Result<Option<SlotRecord>> {
     connection
         .query_row(
             &format!("{SLOT_QUERY} WHERE registration_id = ?1 OR legacy_registration_id = ?1"),
             [operation.as_str()],
-            decode_slot,
+            |row| decode_slot(row, encryption),
         )
         .optional()
         .map_err(sql)
@@ -169,8 +197,9 @@ pub(super) fn legacy_retry(
     connection: &Connection,
     operation: &Id,
     label: &str,
+    encryption: Option<&LedgerCipher>,
 ) -> Result<Option<Client>> {
-    let Some(record) = registration_record(connection, operation)? else {
+    let Some(record) = registration_record(connection, operation, encryption)? else {
         return Ok(None);
     };
     if record.client.key.generation != 1 {
@@ -184,7 +213,7 @@ pub(super) fn legacy_retry(
 
 impl Ledger {
     pub(in crate::gateway) fn client_slots(&self) -> Result<Vec<(SlotRecord, Option<Delivery>)>> {
-        inventory_records(&self.connection, self.format)?
+        inventory_records(&self.connection, self.format, self.encryption.as_ref())?
             .into_iter()
             .map(|slot| {
                 let latest = latest_for(&self.connection, &slot.client)?;
@@ -203,7 +232,7 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        let slot = slot_record(&tx, key.slot, FORMAT)?;
+        let slot = slot_record(&tx, key.slot, FORMAT, self.encryption.as_ref())?;
         if slot.client.key != key {
             return Err(stale());
         }
@@ -259,11 +288,11 @@ impl Ledger {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        let slot = slot_record(&tx, key.slot, FORMAT)?;
+        let slot = slot_record(&tx, key.slot, FORMAT, self.encryption.as_ref())?;
         if slot.client.key.generation > key.generation {
             return Err(stale());
         }
-        if let Some(prior) = registration_record(&tx, operation)? {
+        if let Some(prior) = registration_record(&tx, operation, self.encryption.as_ref())? {
             if prior.client.key == key
                 && key.generation > 1
                 && prior.registration_id == operation.as_str()
@@ -289,7 +318,7 @@ impl Ledger {
         tx.execute("DELETE FROM submissions WHERE slot = ?1", [key.slot])
             .map_err(sql)?;
         tx.execute("UPDATE clients SET generation = ?1, registration_id = ?2, label = ?3, high_water = zeroblob(8), retirement_id = NULL WHERE slot = ?4",
-            params![next.to_be_bytes(), operation.as_str(), label, key.slot]).map_err(sql)?;
+            params![next.to_be_bytes(), operation.as_str(), stored_label(self.encryption.as_ref(), key, label)?, key.slot]).map_err(sql)?;
         tx.commit().map_err(sql)?;
         Ok(Client {
             key,

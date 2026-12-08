@@ -108,6 +108,7 @@ impl<F: StorageFs> EngineStore<F> {
         if self.restore_status.is_some()
             || self.faulted
             || self.segment_root.is_some()
+            || self.options.workspace_key.is_some()
             || remaining < 2
         {
             return None;

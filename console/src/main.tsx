@@ -426,7 +426,12 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
         const page = held.current!;
         const controller = new AbortController();
         exportRequest.current = controller;
-        const stream = await client.snapshotExportStream(page, controller.signal);
+        const stream = await client.snapshotExportStream(page, controller.signal).catch((error: unknown) => {
+          if (!(error instanceof ApiFailure) || error.code !== "PLAINTEXT_EXPORT_CONFIRMATION") throw error;
+          if (!mounted.current || !window.confirm("Export these results as an unencrypted file?")) return undefined;
+          return client.snapshotExportStream(page, controller.signal, true);
+        });
+        if (!stream) return;
         const result = await collectSnapshotExport(stream, page);
         if (mounted.current) setDownload({ ...result, name: `rowvane-results-${page.published_commit}-g${page.generation}.ndjson` });
         return;

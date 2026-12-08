@@ -158,6 +158,7 @@ impl Gateway {
                 store.instance_id(),
                 captured,
                 &store.producer_status(&captured.producer_id)?,
+                store.options().workspace_key.clone(),
             )?;
             return Ok(Self {
                 ledger,
@@ -172,7 +173,13 @@ impl Gateway {
                 reapplications: Vec::new(),
             });
         }
-        let mut ledger = Ledger::open_for(directory, store.instance_id(), known.as_ref(), None)?;
+        let mut ledger = Ledger::open_for_key(
+            directory,
+            store.instance_id(),
+            known.as_ref(),
+            None,
+            store.options().workspace_key.clone(),
+        )?;
         let position = ledger.producer_position()?;
         let producer = position.producer.clone();
         if store.lifecycle() == StoreLifecycle::Ready {
@@ -453,8 +460,15 @@ pub(super) fn open_guarded_ledger(
     instance: &Id,
     captured: &GatewayCapture,
     engine: &ProducerStatus,
+    key: Option<std::sync::Arc<rowvane_core::privacy::WorkspaceKey>>,
 ) -> Result<(Ledger, ClientReceipts)> {
-    let ledger = Ledger::open_guarded(directory, instance, &captured.producer_id, &captured.files)?;
+    let ledger = Ledger::open_guarded(
+        directory,
+        instance,
+        &captured.producer_id,
+        &captured.files,
+        key,
+    )?;
     let position = ledger.producer_position()?;
     verify_engine_position(&ledger, &position, engine)?;
     let (clients, receipts) = client_observations(&ledger)?;

@@ -6,6 +6,21 @@ use crate::{
     journal::Frame,
 };
 impl<F: StorageFs> EngineStore<F> {
+    pub(super) fn journal_envelope_overhead(&self) -> usize {
+        if self.options.workspace_key.is_some() {
+            crate::privacy::JOURNAL_ENVELOPE_BYTES
+        } else {
+            0
+        }
+    }
+    pub(super) fn stored_checkpoint_bytes(&self, plaintext: u64) -> u64 {
+        if self.options.workspace_key.is_some() {
+            crate::privacy::checkpoint_wire_bytes(plaintext)
+        } else {
+            plaintext
+        }
+    }
+
     pub(super) fn maintain_before_append(
         &mut self,
         candidate: &PreparedTransition,
@@ -30,7 +45,9 @@ impl<F: StorageFs> EngineStore<F> {
         let future =
             self.checkpoint_size
                 .candidate(&self.state, candidate, budget.max_staged_bytes)?;
-        let future_bytes = future.bytes_with_root(budget.max_staged_bytes, segment_root)?;
+        let future_bytes = self.stored_checkpoint_bytes(
+            future.bytes_with_root(budget.max_staged_bytes, segment_root)?,
+        );
         if candidate
             .state_bytes_estimate()
             .saturating_add(future.estimated_bytes())
@@ -42,7 +59,8 @@ impl<F: StorageFs> EngineStore<F> {
             ));
         }
         let current = self.directory.metadata.current();
-        let frame_bytes = (frame.payload.len() as u64).saturating_add(96);
+        let frame_bytes = (frame.payload.len() as u64)
+            .saturating_add(96 + self.journal_envelope_overhead() as u64);
         let over_ceiling = self
             .writer
             .position()
@@ -69,8 +87,10 @@ impl<F: StorageFs> EngineStore<F> {
         let mut needed = future_bytes;
         if due && self.state.commit() != current.checkpoint.commit.get() {
             needed = needed.max(
-                self.checkpoint_size
-                    .bytes_with_root(budget.max_staged_bytes, self.segment_root.as_ref())?,
+                self.stored_checkpoint_bytes(
+                    self.checkpoint_size
+                        .bytes_with_root(budget.max_staged_bytes, self.segment_root.as_ref())?,
+                ),
             );
         }
         let reserve = needed

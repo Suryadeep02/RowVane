@@ -66,6 +66,16 @@ For a new workspace, set `"disk_state": true` in the configuration's `limits` an
 
 This mode keeps base rows on disk and keeps query results and indexes in memory. Writes may read the touched tables and compact their segments. Use the default memory mode for source imports and windows, relationship scans, additive schema changes, and group commit.
 
+## Encrypted workspaces
+
+For a new workspace, set `key_file` in the JSON config to a new file outside the data and gateway directories. Run `rowvane-daemon init --config config.json`, then `serve --config config.json`. RowVane prompts for the passphrase in the terminal. It encrypts journal records, checkpoints, disk-backed rows and delivery payloads. Group commit is disabled in this mode.
+
+Keep the wrapped recovery file separately from each backup. With the workspace stopped, run `rotate-key --config config.json --new-key-file NEW_PATH` to replace the engine data key. Point `key_file` at the new file after rotation and keep the previous file for earlier backups. `rewrap-key` takes the same options and writes another copy of the current key under a new passphrase. The delivery ledger keeps its own key across engine rotations. To compare backups from different key generations during recovery, pass the newer backup's key file as `--comparison-key-file`.
+
+Run `retention-report --config config.json` to see what is still stored. Add `--package`, `--workspace-package` or `--output` to inspect a selected backup or export. `compact-history --config config.json` verifies a replacement before removing old recovery files. It keeps the latest producer requests needed for retries. You manage copies and backups stored outside the workspace.
+
+The console asks before exporting unencrypted result rows. Stopped CLI exports require `--confirm-plaintext yes`. An interrupted export can leave a partial file at the selected path. Use the completion manifest to verify a finished export.
+
 ## Import a file
 
 Stop the daemon and create a private progress directory with `mkdir -m 700 import-progress`.

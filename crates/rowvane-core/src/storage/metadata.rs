@@ -14,6 +14,8 @@ pub struct IdentityMetadata {
     pub semantic_version: DecimalU64,
     pub instance_id: Id,
     pub family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_proof: Option<crate::privacy::KeyProof>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +43,17 @@ pub struct CheckpointReference {
     pub file: String,
     pub commit: DecimalU64,
     pub sha256: String,
+}
+impl CheckpointReference {
+    pub(super) fn storage_file(&self, generation: u64) -> crate::Result<super::StorageFile> {
+        let cut = self.commit.get();
+        let ordinary = super::StorageFile::Checkpoint(cut);
+        let replacement = super::StorageFile::CheckpointGeneration { cut, generation };
+        [ordinary, replacement]
+            .into_iter()
+            .find(|file| file.name() == self.file)
+            .ok_or_else(super::authority::corrupt)
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +123,8 @@ pub struct SealedCheckpointManifest {
     pub wal: WalReference,
     #[serde(deserialize_with = "required_sealed_previous")]
     pub previous: Option<SealedGenerationReference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retiring: Vec<SealedGenerationReference>,
     pub exhausted: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -147,8 +162,18 @@ pub enum MetadataRecord {
     ManifestV3(SealedCheckpointManifest),
     ManifestV4(RestoreManifest),
     ManifestV5(ReconciledManifest),
+    ManifestV6(AuthenticatedManifest),
     CheckpointZero(ZeroCheckpointMetadata),
     WalHeader(WalHeaderMetadata),
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthenticatedManifest {
+    pub format_version: DecimalU64,
+    pub semantic_version: DecimalU64,
+    pub instance_id: Id,
+    pub contents: Box<MetadataRecord>,
+    pub proof: crate::privacy::KeyProof,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InitialMetadata {
@@ -168,11 +193,18 @@ impl MetadataKind {
     }
 }
 impl MetadataRecord {
-    pub(super) fn base_manifest(&self) -> &Self {
+    pub(super) fn manifest_contents(&self) -> &Self {
         match self {
+            Self::ManifestV6(record) => &record.contents,
+            _ => self,
+        }
+    }
+
+    pub(super) fn base_manifest(&self) -> &Self {
+        match self.manifest_contents() {
             Self::ManifestV4(p) => &p.source_manifest,
             Self::ManifestV5(p) => &p.source_manifest,
-            _ => self,
+            record => record,
         }
     }
 
@@ -184,6 +216,7 @@ impl MetadataRecord {
             Self::ManifestV3(_) => MetadataKind::Manifest,
             Self::ManifestV4(_) => MetadataKind::Manifest,
             Self::ManifestV5(_) => MetadataKind::Manifest,
+            Self::ManifestV6(_) => MetadataKind::Manifest,
             Self::CheckpointZero(_) => MetadataKind::CheckpointZero,
             Self::WalHeader(_) => MetadataKind::WalHeader,
         }
@@ -196,6 +229,7 @@ impl MetadataRecord {
             Self::ManifestV3(p) => &p.instance_id,
             Self::ManifestV4(p) => &p.instance_id,
             Self::ManifestV5(p) => &p.instance_id,
+            Self::ManifestV6(p) => &p.instance_id,
             Self::CheckpointZero(p) => &p.instance_id,
             Self::WalHeader(p) => &p.instance_id,
         }
@@ -208,6 +242,7 @@ impl MetadataRecord {
             Self::ManifestV3(p) => (p.format_version.get(), p.semantic_version.get()),
             Self::ManifestV4(p) => (p.format_version.get(), p.semantic_version.get()),
             Self::ManifestV5(p) => (p.format_version.get(), p.semantic_version.get()),
+            Self::ManifestV6(p) => (p.format_version.get(), p.semantic_version.get()),
             Self::CheckpointZero(p) => (p.format_version.get(), p.semantic_version.get()),
             Self::WalHeader(p) => (p.format_version.get(), p.semantic_version.get()),
         }

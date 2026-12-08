@@ -201,13 +201,19 @@ fn submission_evidence(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ComparisonPackage<'a> {
+    pub path: &'a Path,
+    pub options: &'a StoreOptions,
+}
+
 pub(crate) fn inspect_reconciliation(
     workspace: &Path,
-    comparison: Option<&Path>,
+    comparison: Option<ComparisonPackage<'_>>,
     options: &StoreOptions,
     limits: &BackupLimits,
 ) -> Result<ReconciliationReport> {
-    open_reconciliation(workspace, options)?.report(comparison, options, limits)
+    open_reconciliation(workspace, options)?.report(comparison, limits)
 }
 
 pub(super) fn open_reconciliation(
@@ -223,7 +229,7 @@ pub(super) fn open_reconciliation(
         .ok_or_else(workspace_error)?;
     // Use the stopped read-only engine path and hold both writer locks while
     // verifying the guarded cut and the independently captured comparison.
-    let engine = ColdSource::open(&data, options.limits.clone())?;
+    let engine = ColdSource::open_with_options(&data, options)?;
     if !engine
         .restore_status()
         .is_some_and(|guard| restored.backup.engine.matches_restore(guard))
@@ -246,6 +252,7 @@ pub(super) fn open_reconciliation(
         engine.instance_id(),
         captured,
         &engine.producer_status(&captured.producer_id)?,
+        options.workspace_key.clone(),
     )?;
     root.verify().map_err(|_| workspace_error())?;
     gateway.verify().map_err(|_| workspace_error())?;
@@ -260,21 +267,26 @@ pub(super) fn open_reconciliation(
 
 impl StoppedReconciliation {
     pub(super) fn report(
-        &self,
-        comparison: Option<&Path>,
-        options: &StoreOptions,
+        &mut self,
+        comparison: Option<ComparisonPackage<'_>>,
         limits: &BackupLimits,
     ) -> Result<ReconciliationReport> {
         let restored = &self.restored;
         let comparison = comparison
             .map(|package| {
-                let (other, receipts) = verify_workspace_backup_protected(
-                    package,
-                    &options.limits,
+                let (other, receipts, content) = verify_workspace_backup_protected(
+                    package.path,
+                    package.options,
                     limits,
                     &[&self.root.path],
+                    Some(&restored.backup.engine),
                 )?;
-                validate_comparison(&restored.backup, &other)?;
+                let same_contents = if let Some(digest) = content {
+                    self._engine.content_sha256()? == digest
+                } else {
+                    false
+                };
+                validate_comparison(&restored.backup, &other, same_contents)?;
                 ObservedCut::from_backup(&other, receipts, true)
             })
             .transpose()?;
@@ -309,7 +321,11 @@ pub(super) fn digest(value: &serde_json::Value) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(canonical::encode(value)?)))
 }
 
-fn validate_comparison(base: &WorkspaceBackup, other: &WorkspaceBackup) -> Result<()> {
+fn validate_comparison(
+    base: &WorkspaceBackup,
+    other: &WorkspaceBackup,
+    same_contents: bool,
+) -> Result<()> {
     let same_authority = base.gateway.authority_epoch == other.gateway.authority_epoch;
     if other.engine.instance_id != base.engine.instance_id
         || other.gateway.producer_id != base.gateway.producer_id
@@ -317,7 +333,7 @@ fn validate_comparison(base: &WorkspaceBackup, other: &WorkspaceBackup) -> Resul
         || other.engine.commit.get() < base.engine.commit.get()
         || (same_authority && !gateway_follows(base, other))
         || (other.engine.commit == base.engine.commit
-            && (other.engine.logical_sha256 != base.engine.logical_sha256
+            && ((!same_contents && other.engine.logical_sha256 != base.engine.logical_sha256)
                 || other.engine.derived_sha256 != base.engine.derived_sha256))
     {
         return Err(Error::new(

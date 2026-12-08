@@ -86,7 +86,8 @@ impl Server {
         .await
     }
 
-    pub(crate) async fn bind_options(
+    /// Bind a loopback server with the selected storage and delivery options.
+    pub async fn bind_options(
         address: SocketAddr,
         data: &Path,
         runtime: &Path,
@@ -374,6 +375,10 @@ impl App {
             .and_then(|path| path.strip_suffix("/export"))
             .ok_or_else(not_found)?;
         let handle = Id::new(path).map_err(|_| not_found())?;
+        let confirmed = request
+            .headers()
+            .get("x-rowvane-plaintext-export")
+            .is_some_and(|header| header.as_bytes() == b"yes");
         let slot = Arc::new(
             Arc::clone(&self.exports)
                 .try_acquire_owned()
@@ -385,7 +390,7 @@ impl App {
         let (started, ready) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _slot = job_slot;
-            let (mut export, header) = match access.start_export(&handle) {
+            let (mut export, header) = match access.start_export(&handle, confirmed) {
                 Ok(export) => export,
                 Err(error) => {
                     let _ = started.send(Err(error));

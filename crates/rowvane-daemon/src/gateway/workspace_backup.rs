@@ -10,8 +10,10 @@ use super::{
 use rowvane_core::{
     Error, Result, canonical,
     durable::{DecimalU64, Id},
-    limits::Limits,
-    storage::{BackupLimits, BackupReport, ColdSource, RestoreStatus, inspect_backup},
+    storage::{
+        BackupLimits, BackupReport, ColdSource, RestoreStatus, StoreOptions,
+        inspect_backup_with_options,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,6 +43,8 @@ pub(crate) struct WorkspaceBackup {
     format_version: String,
     pub(super) engine: EngineBackup,
     pub(super) gateway: GatewayCapture,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authentication: Option<rowvane_core::privacy::KeyProof>,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -57,6 +61,41 @@ pub(super) struct EngineBackup {
 }
 
 impl WorkspaceBackup {
+    fn instance_bytes(&self) -> [u8; 16] {
+        u128::from_str_radix(&self.engine.instance_id.as_str().replace('-', ""), 16)
+            .expect("validated workspace ID")
+            .to_be_bytes()
+    }
+
+    fn binding(&self) -> Result<[u8; 32]> {
+        let mut unsigned = serde_json::to_value(self).map_err(|_| corrupt())?;
+        unsigned
+            .as_object_mut()
+            .ok_or_else(corrupt)?
+            .remove("authentication");
+        let mut digest = Sha256::new();
+        digest.update(b"rowvane coordinated backup completion v1\0");
+        digest.update(canonical::encode(&unsigned)?);
+        Ok(digest.finalize().into())
+    }
+
+    fn verify_authentication(&self, recovery: &StoreOptions) -> Result<()> {
+        match (recovery.workspace_key.as_deref(), &self.authentication) {
+            (Some(key), Some(proof)) => {
+                key.verify_backup(self.instance_bytes(), self.binding()?, proof)
+            }
+            (None, Some(_)) => Err(Error::new(
+                "KEY_REQUIRED",
+                "encrypted workspace backup requires its key",
+            )),
+            (Some(_), None) => Err(Error::new(
+                "KEY_AUTHENTICATION",
+                "workspace backup has no authenticated completion",
+            )),
+            (None, None) => Ok(()),
+        }
+    }
+
     pub(super) fn fingerprint(&self) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(encode(self)?)))
     }
@@ -102,7 +141,7 @@ pub(crate) fn backup_workspace(
     data: &Path,
     gateway: &Path,
     destination: &Path,
-    recovery: &Limits,
+    recovery: &StoreOptions,
     limits: &BackupLimits,
 ) -> Result<WorkspaceBackup> {
     backup_workspace_observed(data, gateway, destination, recovery, limits, |_| {})
@@ -112,11 +151,11 @@ pub(super) fn backup_workspace_observed(
     data: &Path,
     gateway: &Path,
     destination: &Path,
-    recovery: &Limits,
+    recovery: &StoreOptions,
     limits: &BackupLimits,
     mut observe: impl FnMut(WorkspaceBackupPoint),
 ) -> Result<WorkspaceBackup> {
-    let engine = ColdSource::open(data, recovery.clone())?;
+    let engine = ColdSource::open_with_options(data, recovery)?;
     let gateway_root = gateway;
     let active;
     let gateway = if engine.write_authority().is_some() {
@@ -149,7 +188,7 @@ pub(super) fn backup_workspace_observed(
         remaining_limits(limits, &captured)?,
     )?;
     observe(WorkspaceBackupPoint::EngineVerified);
-    let manifest = WorkspaceBackup {
+    let mut manifest = WorkspaceBackup {
         kind: KIND.into(),
         format_version: if captured.authority_epoch.is_some() {
             "2"
@@ -159,7 +198,12 @@ pub(super) fn backup_workspace_observed(
         .into(),
         engine: report.into(),
         gateway: captured,
+        authentication: None,
     };
+    if let Some(key) = &recovery.workspace_key {
+        manifest.authentication =
+            Some(key.prove_backup(manifest.instance_bytes(), manifest.binding()?)?);
+    }
     publish(
         &parent,
         &package,
@@ -174,18 +218,20 @@ pub(super) fn backup_workspace_observed(
 
 pub(crate) fn verify_workspace_backup(
     package: &Path,
-    recovery: &Limits,
+    recovery: &StoreOptions,
     limits: &BackupLimits,
 ) -> Result<WorkspaceBackup> {
-    verify_workspace_backup_protected(package, recovery, limits, &[]).map(|(backup, _)| backup)
+    verify_workspace_backup_protected(package, recovery, limits, &[], None)
+        .map(|(backup, _, _)| backup)
 }
 
 pub(super) fn verify_workspace_backup_protected(
     package: &Path,
-    recovery: &Limits,
+    recovery: &StoreOptions,
     limits: &BackupLimits,
     protected: &[&Path],
-) -> Result<(WorkspaceBackup, ClientReceipts)> {
+    compare: Option<&EngineBackup>,
+) -> Result<(WorkspaceBackup, ClientReceipts, Option<String>)> {
     let package = GatewayDirectory::open(package).map_err(io)?;
     owner_directory(&package)?;
     let manifest = read_completion(&package, c"COMPLETE", limits)?;
@@ -204,26 +250,42 @@ pub(super) fn verify_workspace_backup_protected(
     if members != 3 {
         return Err(corrupt());
     }
-    let (_, receipts) = verify_components(&package, &manifest, recovery, limits, protected)?;
+    let compare_content = compare.is_some_and(|before| {
+        before.commit == manifest.engine.commit
+            && before.logical_sha256 != manifest.engine.logical_sha256
+    });
+    let components = verify_components(
+        &package,
+        &manifest,
+        recovery,
+        limits,
+        protected,
+        compare_content,
+    )?;
     package.verify().map_err(io)?;
-    Ok((manifest, receipts))
+    Ok((manifest, components.receipts, components.content_sha256))
+}
+
+struct VerifiedComponents {
+    directories: [GatewayDirectory; 2],
+    receipts: ClientReceipts,
+    content_sha256: Option<String>,
 }
 
 fn verify_components(
     package: &GatewayDirectory,
     manifest: &WorkspaceBackup,
-    recovery: &Limits,
+    recovery: &StoreOptions,
     limits: &BackupLimits,
     protected: &[&Path],
-) -> Result<([GatewayDirectory; 2], ClientReceipts)> {
+    compare_content: bool,
+) -> Result<VerifiedComponents> {
+    manifest.verify_authentication(recovery)?;
     let gateway = GatewayDirectory::open(&package.path.join("gateway")).map_err(io)?;
     let engine = GatewayDirectory::open(&package.path.join("engine")).map_err(io)?;
     let engine_limits = remaining_limits(limits, &manifest.gateway)?;
-    let receipts = inspect_backup(
-        &engine.path,
-        recovery.clone(),
-        engine_limits,
-        |source, report| {
+    let (receipts, content_sha256) =
+        inspect_backup_with_options(&engine.path, recovery, engine_limits, |source, report| {
             let (captured, receipts) = inspect_capture_with_receipts(
                 source,
                 &gateway,
@@ -234,12 +296,20 @@ fn verify_components(
             if EngineBackup::from(report) != manifest.engine || captured != manifest.gateway {
                 return Err(corrupt());
             }
-            Ok(receipts)
-        },
-    )?;
+            Ok((
+                receipts,
+                compare_content
+                    .then(|| source.content_sha256())
+                    .transpose()?,
+            ))
+        })?;
     engine.verify().map_err(io)?;
     gateway.verify().map_err(io)?;
-    Ok(([engine, gateway], receipts))
+    Ok(VerifiedComponents {
+        directories: [engine, gateway],
+        receipts,
+        content_sha256,
+    })
 }
 
 pub(super) fn remaining_limits(
@@ -267,7 +337,7 @@ fn publish(
     parent: &GatewayDirectory,
     package: &GatewayDirectory,
     manifest: &WorkspaceBackup,
-    recovery: &Limits,
+    recovery: &StoreOptions,
     limits: &BackupLimits,
     protected: &[&Path],
     mut observe: impl FnMut(WorkspaceBackupPoint),
@@ -291,11 +361,11 @@ fn publish(
         return Err(corrupt());
     }
     observe(WorkspaceBackupPoint::CompletionVerified);
-    let (components, _) = verify_components(package, manifest, recovery, limits, protected)?;
+    let components = verify_components(package, manifest, recovery, limits, protected, false)?;
     package.folder.sync_all().map_err(io)?;
     parent.verify().map_err(io)?;
     package.verify().map_err(io)?;
-    for component in &components {
+    for component in &components.directories {
         component.verify().map_err(io)?;
     }
     // SAFETY: both fixed names are relative to the same pinned private directory.
@@ -322,7 +392,7 @@ fn publish(
         })?;
     observe(WorkspaceBackupPoint::Published);
     package.verify().map_err(io)?;
-    for component in &components {
+    for component in &components.directories {
         component.verify().map_err(io)?;
     }
     Ok(())

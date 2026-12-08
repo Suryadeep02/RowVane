@@ -185,16 +185,18 @@ pub(crate) fn export_files(
     };
     let (mut export, mut buffer) =
         ExportEncoder::start(cut, snapshot.columns, rows.len(), total, MAX_EXPORT_BYTES)?;
-    let publication = spool::Publication::new(data_dir, output)?;
-    let mut spool = publication.data_file()?;
+    let mut publication = spool::Publication::new(data_dir, output)?;
+    let mut spool = publication.data_file(source.workspace_key().is_some())?;
     for (values, count) in rows {
         export.write_row(&mut buffer, values, *count)?;
         if buffer.len() >= 256 * 1024 {
             spool.write_all(&buffer)?;
+            zeroize::Zeroize::zeroize(buffer.as_mut_slice());
             buffer.clear();
         }
     }
     spool.write_all(&buffer)?;
+    zeroize::Zeroize::zeroize(buffer.as_mut_slice());
     spool.sync_all()?;
     let complete = export.finish()?;
 

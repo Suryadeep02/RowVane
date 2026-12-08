@@ -84,6 +84,7 @@ fn parse(p: &[u8], limits: &BackupLimits, held: u64) -> Result<serde_json::Value
 pub(super) struct BackupComplete {
     pub report: BackupReport,
     pub index_bytes: u64,
+    pub authentication: Option<crate::privacy::KeyProof>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,8 +101,49 @@ struct CompleteWire {
     total_file_bytes: DecimalU64,
     logical_sha256: String,
     derived_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authentication: Option<crate::privacy::KeyProof>,
 }
 impl BackupComplete {
+    pub(super) fn sign(
+        &mut self,
+        key: &crate::privacy::WorkspaceKey,
+        limits: &BackupLimits,
+    ) -> Result<()> {
+        self.authentication =
+            Some(key.prove_backup(uuid(&self.report.instance_id), self.binding(limits)?)?);
+        Ok(())
+    }
+
+    pub(super) fn verify(
+        &self,
+        key: Option<&crate::privacy::WorkspaceKey>,
+        limits: &BackupLimits,
+    ) -> Result<()> {
+        match (key, &self.authentication) {
+            (Some(key), Some(proof)) => {
+                key.verify_backup(uuid(&self.report.instance_id), self.binding(limits)?, proof)
+            }
+            (None, Some(_)) => Err(crate::privacy::key_required()),
+            (Some(_), None) => Err(Error::new(
+                "KEY_AUTHENTICATION",
+                "backup has no authenticated completion",
+            )),
+            (None, None) => Ok(()),
+        }
+    }
+
+    fn binding(&self, limits: &BackupLimits) -> Result<[u8; 32]> {
+        let unsigned = Self {
+            authentication: None,
+            ..self.clone()
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"rowvane engine backup completion v1\0");
+        digest.update(encode_complete(&unsigned, limits)?);
+        Ok(digest.finalize().into())
+    }
+
     fn validate(&self, limits: &BackupLimits) -> Result<()> {
         if ![
             &self.report.index_sha256,
@@ -143,6 +185,7 @@ pub(super) fn encode_complete(v: &BackupComplete, limits: &BackupLimits) -> Resu
         total_file_bytes: DecimalU64::new(r.bytes),
         logical_sha256: r.logical_sha256.clone(),
         derived_sha256: r.derived_sha256.clone(),
+        authentication: v.authentication.clone(),
     };
     encode_envelope(b"RVNBCMP2", b"RVNBEND1", &wire, limits)
 }
@@ -168,6 +211,7 @@ pub(super) fn decode_complete<R: Read>(
     }
     let v = BackupComplete {
         index_bytes: wire.index_bytes.get(),
+        authentication: wire.authentication,
         report: BackupReport {
             instance_id: wire.instance_id,
             commit: wire.commit.get(),
@@ -631,6 +675,7 @@ mod tests {
     fn expected() -> BackupComplete {
         BackupComplete {
             index_bytes: 1282,
+            authentication: None,
             report: BackupReport {
                 instance_id: Id::new("11111111-1111-4111-8111-111111111111").unwrap(),
                 commit: 0,
@@ -644,6 +689,44 @@ mod tests {
                 derived_sha256: "1e2e1a67b95e3f4e38050edee4a4aed7a032d8a48cb5c17243ba441e987b6e02"
                     .into(),
             },
+        }
+    }
+
+    #[test]
+    fn encrypted_completion_binds_the_index_and_its_captured_cut() {
+        let limits = BackupLimits::default();
+        let key = crate::privacy::WorkspaceKey::generate().unwrap();
+        let mut complete = expected();
+        assert_eq!(
+            complete.verify(Some(&key), &limits).unwrap_err().code,
+            "KEY_AUTHENTICATION"
+        );
+        complete.sign(&key, &limits).unwrap();
+        let encoded = encode_complete(&complete, &limits).unwrap();
+        let complete = decode_complete(&mut Cursor::new(encoded), &limits).unwrap();
+        complete.verify(Some(&key), &limits).unwrap();
+        assert_eq!(
+            complete.verify(None, &limits).unwrap_err().code,
+            "KEY_REQUIRED"
+        );
+        for altered in [
+            BackupReport {
+                commit: 1,
+                ..complete.report.clone()
+            },
+            BackupReport {
+                index_sha256: "a".repeat(64),
+                ..complete.report.clone()
+            },
+        ] {
+            let replacement = BackupComplete {
+                report: altered,
+                ..complete.clone()
+            };
+            assert_eq!(
+                replacement.verify(Some(&key), &limits).unwrap_err().code,
+                "KEY_AUTHENTICATION"
+            );
         }
     }
     #[test]

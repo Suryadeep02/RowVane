@@ -3,9 +3,9 @@ use crate::{
     api::CHECKPOINT_UNKNOWN,
     demo,
     gateway::{
-        backup_workspace, inspect_reconciliation, inspect_reconciliation_decisions,
-        record_reconciliation_decisions, release_workspace, restore_workspace,
-        verify_workspace_backup,
+        ComparisonPackage, backup_workspace, gateway_retention, inspect_reconciliation,
+        inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
+        restore_workspace, verify_workspace_backup,
     },
     ingest, session, snapshot_export,
 };
@@ -14,7 +14,7 @@ use rowvane_core::{
     durable::{DecimalU64, Id},
     storage::{
         BackupLimits, BackupReport, CheckpointOutcome, ColdSource, EngineStore, StoreOptions,
-        restore_backup, verify_backup,
+        restore_backup, verify_backup_with_options,
     },
 };
 use serde::Deserialize;
@@ -30,7 +30,9 @@ use std::{
 };
 
 const USAGE: &str =
-    "rowvane-daemon init|status|checkpoint|inspect-log|export-diagnostics --data-dir PATH
+    "rowvane-daemon init|status|checkpoint|compact-history|inspect-log|export-diagnostics --data-dir PATH
+rowvane-daemon retention-report --data-dir PATH [--gateway-dir PATH] [--package PATH] [--workspace-package PATH] [--output PATH]
+rowvane-daemon rotate-key|rewrap-key --config PATH --new-key-file NEW_PATH
 rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH
 rowvane-daemon demo-trace --sample revenue
 rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
@@ -40,11 +42,11 @@ rowvane-daemon verify-backup --package PATH
 rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PATH
 rowvane-daemon verify-workspace-backup --package PATH
 rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_PATH
-rowvane-daemon inspect-workspace-recovery --workspace-dir PATH [--comparison-package PATH]
-rowvane-daemon record-workspace-decisions --workspace-dir PATH --decisions FILE [--comparison-package PATH]
+rowvane-daemon inspect-workspace-recovery --workspace-dir PATH [--comparison-package PATH] [--comparison-key-file PATH]
+rowvane-daemon record-workspace-decisions --workspace-dir PATH --decisions FILE [--comparison-package PATH] [--comparison-key-file PATH]
 rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
-rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH
+rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
@@ -84,17 +86,39 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "backup" | "restore" => &["--data-dir", "--package", "--config"],
         "backup-workspace" => &["--data-dir", "--gateway-dir", "--package", "--config"],
         "restore-workspace" => &["--workspace-dir", "--package", "--config"],
-        "inspect-workspace-recovery" => &["--workspace-dir", "--comparison-package", "--config"],
+        "inspect-workspace-recovery" => &[
+            "--workspace-dir",
+            "--comparison-package",
+            "--comparison-key-file",
+            "--config",
+        ],
         "record-workspace-decisions" => &[
             "--workspace-dir",
             "--decisions",
             "--comparison-package",
+            "--comparison-key-file",
             "--config",
         ],
         "inspect-workspace-decisions" => &["--workspace-dir", "--config"],
         "release-workspace" => &["--workspace-dir", "--receipt-sha256", "--config"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
-        "export-results" => &["--data-dir", "--config", "--view", "--commit", "--output"],
+        "retention-report" => &[
+            "--data-dir",
+            "--config",
+            "--gateway-dir",
+            "--package",
+            "--workspace-package",
+            "--output",
+        ],
+        "rotate-key" | "rewrap-key" => &["--config", "--new-key-file"],
+        "export-results" => &[
+            "--data-dir",
+            "--config",
+            "--view",
+            "--commit",
+            "--output",
+            "--confirm-plaintext",
+        ],
         "ingest-file" => &[
             "--data-dir",
             "--config",
@@ -102,9 +126,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--input",
             "--progress-dir",
         ],
-        "init" | "status" | "checkpoint" | "inspect-log" | "export-diagnostics" => {
-            &["--data-dir", "--config"]
-        }
+        "init" | "status" | "checkpoint" | "compact-history" | "inspect-log"
+        | "export-diagnostics" => &["--data-dir", "--config"],
         _ => return Err("unknown command. See --help".into()),
     };
     let mut flags = BTreeMap::new();
@@ -138,14 +161,36 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .or_else(|| config.as_ref().map(|config| config.data_dir.as_path()))
             .ok_or("missing --data-dir")
     };
-    let options = config
+    let mut options = config
         .as_ref()
         .map(|config| config.limits.store_options())
         .unwrap_or_default();
+    let key_file = config
+        .as_ref()
+        .and_then(|config| config.key_file.as_deref());
+    if let Some(path) = key_file
+        && command != "init"
+    {
+        options.workspace_key = Some(crate::keyfile::unlock(path, data_dir().ok())?);
+    }
     let backup_limits = BackupLimits {
         max_staged_bytes: options.limits.max_staged_bytes,
         ..BackupLimits::default()
     };
+    let mut comparison_options = options.clone();
+    if let Some(path) = flags.get("--comparison-key-file") {
+        get("--comparison-package")?;
+        comparison_options.workspace_key = Some(crate::keyfile::unlock(
+            Path::new(path),
+            Some(Path::new(get("--workspace-dir")?)),
+        )?);
+    }
+    let comparison = flags
+        .get("--comparison-package")
+        .map(|path| ComparisonPackage {
+            path: Path::new(path),
+            options: &comparison_options,
+        });
     match command {
         "serve" => {
             let config = if let Some(config) = config {
@@ -160,16 +205,20 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                         .parse()?,
                     console_dir: flags.get("--console-dir").map(PathBuf::from),
                     gateway_dir: flags.get("--gateway-dir").map(PathBuf::from),
+                    key_file: None,
                     limits: ApiLimits::default(),
                 }
             };
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(serve(config))?;
+                .block_on(serve(config, options))?;
         }
         "init" => {
             let id = Id::new(&session::random_id()?)?;
+            if let Some(path) = key_file {
+                options.workspace_key = Some(crate::keyfile::create(path, data_dir()?, &id)?);
+            }
             let store = EngineStore::initialize(data_dir()?, id, options)?;
             output(json!({"instance_id":store.instance_id(),"published_commit":"0"}))?;
         }
@@ -183,9 +232,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             if get("--commit")? != "current" {
                 return Err("use --commit current for the stopped engine's published cut".into());
             }
+            if options.workspace_key.is_some()
+                && flags
+                    .get("--confirm-plaintext")
+                    .and_then(|value| value.to_str())
+                    != Some("yes")
+            {
+                return Err("this writes an unencrypted result file at the selected path. Use --confirm-plaintext yes to proceed.".into());
+            }
             let directory = data_dir()?;
             let view = Id::new(get("--view")?.to_str().ok_or("view ID must be UTF-8")?)?;
-            let source = ColdSource::open(directory, options.limits)?;
+            let source = ColdSource::open_with_options(directory, &options)?;
             let manifest = snapshot_export::export_files(
                 &source,
                 directory,
@@ -195,7 +252,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             output(serde_json::to_value(manifest)?)?;
         }
         "status" | "inspect-log" | "export-diagnostics" => {
-            let source = ColdSource::open(data_dir()?, options.limits)?;
+            let source = ColdSource::open_with_options(data_dir()?, &options)?;
             let info = source.report();
             output(json!({
                 "instance_id":info.instance_id,
@@ -206,15 +263,22 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 "incomplete_tail_bytes":info.incomplete_tail_bytes.to_string(),
                 "logical_sha256":info.logical_sha256,
                 "derived_sha256":info.derived_sha256,
+                "encrypted_storage":source.workspace_key().is_some(),
+                "storage_key_id":source.workspace_key().map(|key| format!("{:032x}", u128::from_be_bytes(key.id()))),
             }))?;
         }
-        "checkpoint" => {
+        "checkpoint" | "compact-history" => {
             let mut store = EngineStore::open(data_dir()?, options)?;
-            match store.checkpoint() {
+            let outcome = if command == "compact-history" {
+                store.compact_history()
+            } else {
+                store.checkpoint()
+            };
+            match outcome {
                 CheckpointOutcome::Completed(report) => output(json!({
                     "instance_id":store.instance_id(),"cut":report.cut.to_string(),
                     "bytes":report.bytes.to_string(),"generation":report.generation.to_string(),
-                    "already_current":report.already_current,
+                    "already_current":report.already_current,"retired_files":report.retired_files,
                 }))?,
                 CheckpointOutcome::Rejected(error) => return Err(error.into()),
                 CheckpointOutcome::Unknown(_) => {
@@ -224,6 +288,76 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 }
             };
         }
+        "retention-report" => {
+            let mut source = ColdSource::open_with_options(data_dir()?, &options)?;
+            let gateway = flags
+                .get("--gateway-dir")
+                .map(Path::new)
+                .or_else(|| {
+                    config
+                        .as_ref()
+                        .and_then(|config| config.gateway_dir.as_deref())
+                })
+                .map(|path| gateway_retention(&source, path, &backup_limits))
+                .transpose()?;
+            let backup = flags
+                .get("--package")
+                .map(|path| {
+                    verify_backup_with_options(path, &options, backup_limits.clone())
+                        .map(backup_json)
+                })
+                .transpose()?;
+            let workspace_backup = flags
+                .get("--workspace-package")
+                .map(|path| verify_workspace_backup(Path::new(path), &options, &backup_limits))
+                .transpose()?;
+            let export = flags
+                .get("--output")
+                .map(|path| export_inventory(Path::new(path)))
+                .transpose()?;
+            let engine = source.retention_inventory()?;
+            output(json!({
+                "instance_id":source.instance_id(),"published_commit":source.report().commit.to_string(),
+                "encrypted_storage":source.workspace_key().is_some(),"engine":engine,
+                "gateway":gateway,"active_snapshot_handles":0,"selected_export":export,
+                "selected_backup":backup,"selected_workspace_backup":workspace_backup,
+            }))?;
+        }
+        "rewrap-key" | "rotate-key" => {
+            let key = options
+                .workspace_key
+                .clone()
+                .ok_or("configure a recovery key file first")?;
+            let new_path = Path::new(get("--new-key-file")?);
+            let data = data_dir()?;
+            if command == "rewrap-key" {
+                let source = ColdSource::open_with_options(data, &options)?;
+                crate::keyfile::save(new_path, data, source.instance_id(), &key)?;
+                output(
+                    json!({"storage_key_id":format!("{:032x}", u128::from_be_bytes(key.id()))}),
+                )?;
+            } else {
+                let mut engine = EngineStore::open(data, options)?;
+                let replacement = std::sync::Arc::new(key.generate_replacement()?);
+                let new_id = replacement.id();
+                crate::keyfile::save(new_path, data, engine.instance_id(), &replacement)?;
+                match engine.rotate_key(replacement) {
+                    CheckpointOutcome::Completed(report) => output(json!({
+                        "storage_key_id":format!("{:032x}",u128::from_be_bytes(new_id)),
+                        "cut":report.cut.to_string(),"generation":report.generation.to_string(),
+                        "retired_files":report.retired_files,
+                    }))?,
+                    CheckpointOutcome::Rejected(error) => return Err(error.into()),
+                    CheckpointOutcome::Unknown(_) => {
+                        return Err(rowvane_core::Error::new(
+                            "OUTCOME_UNKNOWN",
+                            "keep both recovery files and check stopped status with each key file",
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
         "ingest-file" => output(ingest::run(
             data_dir()?,
             Path::new(get("--manifest")?),
@@ -232,26 +366,26 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             options,
         )?)?,
         "backup" => {
-            let source = ColdSource::open(data_dir()?, options.limits)?;
+            let source = ColdSource::open_with_options(data_dir()?, &options)?;
             output(backup_json(
                 source.backup_to(get("--package")?, backup_limits)?,
             ))?;
         }
-        "verify-backup" => output(backup_json(verify_backup(
+        "verify-backup" => output(backup_json(verify_backup_with_options(
             get("--package")?,
-            options.limits,
+            &options,
             backup_limits,
         )?))?,
         "backup-workspace" => output(serde_json::to_value(backup_workspace(
             data_dir()?,
             Path::new(get("--gateway-dir")?),
             Path::new(get("--package")?),
-            &options.limits,
+            &options,
             &backup_limits,
         )?)?)?,
         "verify-workspace-backup" => output(serde_json::to_value(verify_workspace_backup(
             Path::new(get("--package")?),
-            &options.limits,
+            &options,
             &backup_limits,
         )?)?)?,
         "restore-workspace" => output(serde_json::to_value(restore_workspace(
@@ -262,14 +396,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         )?)?)?,
         "inspect-workspace-recovery" => output(serde_json::to_value(inspect_reconciliation(
             Path::new(get("--workspace-dir")?),
-            flags.get("--comparison-package").map(Path::new),
+            comparison,
             &options,
             &backup_limits,
         )?)?)?,
         "record-workspace-decisions" => {
             output(serde_json::to_value(record_reconciliation_decisions(
                 Path::new(get("--workspace-dir")?),
-                flags.get("--comparison-package").map(Path::new),
+                comparison,
                 Path::new(get("--decisions")?),
                 &options,
                 &backup_limits,
@@ -318,6 +452,24 @@ fn output(v: serde_json::Value) -> io::Result<()> {
     out.flush()
 }
 
+fn export_inventory(path: &Path) -> io::Result<serde_json::Value> {
+    fn regular_size(path: &Path) -> io::Result<u64> {
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("select a regular export file"));
+        }
+        Ok(metadata.len())
+    }
+    let mut manifest = path.as_os_str().to_owned();
+    manifest.push(".manifest.json");
+    let completion_bytes = match regular_size(Path::new(&manifest)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok(json!({"bytes":regular_size(path)?,"completion_manifest_bytes":completion_bytes}))
+}
+
 fn backup_json(report: BackupReport) -> serde_json::Value {
     json!({
         "instance_id":report.instance_id,"commit":report.commit.to_string(),
@@ -335,6 +487,7 @@ struct ServeConfig {
     bind: SocketAddr,
     console_dir: Option<PathBuf>,
     gateway_dir: Option<PathBuf>,
+    key_file: Option<PathBuf>,
     #[serde(default)]
     limits: ApiLimits,
 }
@@ -390,11 +543,10 @@ impl ApiLimits {
     }
 }
 
-async fn serve(config: ServeConfig) -> Result<()> {
+async fn serve(config: ServeConfig, options: StoreOptions) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let options = config.limits.store_options();
     let server = Server::bind_options(
         config.bind,
         &config.data_dir,

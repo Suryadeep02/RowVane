@@ -60,7 +60,11 @@ pub(super) fn recover<F: StorageFs>(
         verified_hash,
         segment_root,
         checkpoint_segments,
-    } = super::inspect::inspect_history(directory, &options.limits)?;
+    } = super::inspect::inspect_history(
+        directory,
+        &options.limits,
+        options.workspace_key.as_deref(),
+    )?;
     let mut wal = directory.fs.open_file(StorageFile::Wal(generation))?;
     let quarantine_file = if scan.incomplete_tail.is_empty() {
         None
@@ -109,18 +113,53 @@ pub(super) fn recover<F: StorageFs>(
         checkpoint_segments,
     ))
 }
+pub(super) struct FrameKeys<'a> {
+    pub key: Option<&'a crate::privacy::WorkspaceKey>,
+    pub stored: bool,
+}
+
+pub(super) fn decode_protected_frame(
+    frame: &Frame,
+    retained: &mut u64,
+    limits: &Limits,
+    key: Option<&crate::privacy::WorkspaceKey>,
+) -> Result<Option<Frame>> {
+    if let Some(key) = key {
+        *retained = retained.saturating_add((frame.payload.capacity() as u64).saturating_mul(2));
+        if *retained > limits.max_staged_bytes {
+            return Err(resource_error(Error::new(
+                "MEMORY_LIMIT",
+                "encrypted journal decode exceeds the available estimate",
+            )));
+        }
+        Ok(Some(key.open_frame(
+            frame.clone(),
+            crate::journal::MAX_FRAME_BYTES - 96,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(super) fn prepare_record<F: StorageFs>(
     fs: &mut F,
     root: Option<&SegmentRoot>,
     state: &mut DurableState,
     frame: &Frame,
-    retained: u64,
+    mut retained: u64,
     limits: &Limits,
+    keys: FrameKeys<'_>,
 ) -> Result<(PreparedTransition, Option<SegmentRoot>)> {
+    let opened = if keys.stored {
+        decode_protected_frame(frame, &mut retained, limits, keys.key)?
+    } else {
+        None
+    };
+    let frame = opened.as_ref().unwrap_or(frame);
     let workspace = limits.max_staged_bytes.saturating_sub(retained);
     let sizing =
         crate::canonical::metrics::input(&frame.payload, workspace).map_err(resource_error)?;
-    let mut segment_limits = SegmentLimits::default();
+    let mut segment_limits = SegmentLimits::default().with_key(keys.key);
     segment_limits.max_working_bytes = segment_limits.max_working_bytes.min(workspace);
     let (transition, next_root) = if let Some(root) = root {
         let budget = workspace.saturating_add(frame.payload.capacity() as u64);
@@ -164,7 +203,7 @@ pub(super) fn prepare_record<F: StorageFs>(
                 frame.commit,
                 replay_budget,
                 Some(ReplayInput::Before(&mut |state, batch, budget| {
-                    root.load_base_before(fs, state, batch, budget)
+                    root.load_base_before(fs, state, batch, budget, keys.key)
                 })),
             )?
         }
@@ -189,6 +228,7 @@ pub(super) fn validate_tail_payload<F: StorageFs>(
     state: &mut DurableState,
     context: FrameContext,
     limits: &Limits,
+    key: Option<&crate::privacy::WorkspaceKey>,
 ) -> Result<()> {
     // Every durable transition is a nonempty versioned JSON object. Once the
     // complete declared length is zero, no missing header/footer suffix can
@@ -218,7 +258,15 @@ pub(super) fn validate_tail_payload<F: StorageFs>(
     };
     // Validate all decidable typed/semantic effects, but never publish a record
     // with an incomplete footer. A valid tail is still discarded and retried.
-    prepare_record(fs, root, state, &frame, held, limits)?;
+    prepare_record(
+        fs,
+        root,
+        state,
+        &frame,
+        held,
+        limits,
+        FrameKeys { key, stored: true },
+    )?;
     Ok(())
 }
 pub(super) fn resource_error(error: Error) -> Error {

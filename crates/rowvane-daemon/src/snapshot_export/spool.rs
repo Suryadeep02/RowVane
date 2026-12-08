@@ -24,6 +24,8 @@ pub(super) struct Publication {
     stage_name: CString,
     target_name: CString,
     manifest_name: CString,
+    direct_target: Option<(u64, u64)>,
+    complete: bool,
 }
 
 impl Publication {
@@ -66,6 +68,8 @@ impl Publication {
             stage_name,
             target_name,
             manifest_name,
+            direct_target: None,
+            complete: false,
         };
         if !session::private(&publication.stage.metadata()?, 0o700) {
             return Err(io::Error::other("export spool is not owner-only"));
@@ -74,18 +78,24 @@ impl Publication {
         Ok(publication)
     }
 
-    pub(super) fn data_file(&self) -> io::Result<File> {
-        self.open_file(ROWS)
+    pub(super) fn data_file(&mut self, explicit_plaintext_output: bool) -> io::Result<File> {
+        if explicit_plaintext_output {
+            let file = Self::create_leaf(&self.parent, &self.target_name)?;
+            self.direct_target = Some(identity(&file)?);
+            Ok(file)
+        } else {
+            Self::create_leaf(&self.stage, ROWS)
+        }
     }
 
     pub(super) fn manifest_file(&self) -> io::Result<File> {
-        self.open_file(MANIFEST)
+        Self::create_leaf(&self.stage, MANIFEST)
     }
 
-    fn open_file(&self, name: &CStr) -> io::Result<File> {
+    fn create_leaf(directory: &File, name: &CStr) -> io::Result<File> {
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let file = open_at(&self.stage, name, flags, 0o600)?;
+        let file = open_at(directory, name, flags, 0o600)?;
         if !session::private(&file.metadata()?, 0o600) {
             return Err(io::Error::other("export file is not owner-only"));
         }
@@ -93,8 +103,18 @@ impl Publication {
         Ok(file)
     }
 
-    pub(super) fn publish(&self, data: &File, manifest: &File) -> io::Result<()> {
-        self.install(ROWS, &self.target_name, data)?;
+    pub(super) fn publish(&mut self, data: &File, manifest: &File) -> io::Result<()> {
+        if let Some(expected) = self.direct_target {
+            if expected != identity(data)?
+                || entry_identity(&self.parent, &self.target_name)? != expected
+            {
+                return Err(io::Error::other(
+                    "export destination changed before completion",
+                ));
+            }
+        } else {
+            self.install(ROWS, &self.target_name, data)?;
+        }
         self.parent.sync_all()?;
         self.install(MANIFEST, &self.manifest_name, manifest)
             .map_err(|error| {
@@ -103,6 +123,7 @@ impl Publication {
                     "export data was written, but the completion manifest could not be installed",
                 )
             })?;
+        self.complete = true;
         self.parent.sync_all()
     }
 
@@ -135,6 +156,12 @@ impl Publication {
 
 impl Drop for Publication {
     fn drop(&mut self) {
+        if !self.complete
+            && let Some(expected) = self.direct_target
+            && entry_identity(&self.parent, &self.target_name).ok() == Some(expected)
+        {
+            let _ = unlink_at(&self.parent, &self.target_name, 0);
+        }
         let _ = unlink_at(&self.stage, ROWS, 0);
         let _ = unlink_at(&self.stage, MANIFEST, 0);
         if let Ok(stage) = identity(&self.stage)
@@ -264,8 +291,8 @@ mod tests {
         let chosen = root.0.join("chosen");
         let moved = root.0.join("moved");
         let output = chosen.join("result");
-        let publication = Publication::new(&root.0.join("engine"), &output).unwrap();
-        let mut data = publication.data_file().unwrap();
+        let mut publication = Publication::new(&root.0.join("engine"), &output).unwrap();
+        let mut data = publication.data_file(false).unwrap();
         let mut manifest = publication.manifest_file().unwrap();
         data.write_all(b"pinned rows").unwrap();
         manifest.write_all(b"manifest").unwrap();
@@ -293,8 +320,8 @@ mod tests {
         let root = Root::new();
         let chosen = root.0.join("chosen");
         let output = chosen.join("result");
-        let publication = Publication::new(&root.0.join("engine"), &output).unwrap();
-        let mut data = publication.data_file().unwrap();
+        let mut publication = Publication::new(&root.0.join("engine"), &output).unwrap();
+        let mut data = publication.data_file(false).unwrap();
         let manifest = publication.manifest_file().unwrap();
         data.write_all(b"original rows").unwrap();
         data.sync_all().unwrap();
@@ -306,5 +333,96 @@ mod tests {
         assert!(publication.publish(&data, &manifest).is_err());
         assert!(!output.exists());
         assert!(!chosen.join("result.manifest.json").exists());
+    }
+
+    #[test]
+    fn confirmed_plaintext_output_uses_only_the_selected_data_file() {
+        let root = Root::new();
+        let chosen = root.0.join("chosen");
+        let output = chosen.join("result");
+        let engine = root.0.join("engine");
+        let mut publication = Publication::new(&engine, &output).unwrap();
+        let mut data = publication.data_file(true).unwrap();
+        data.write_all(b"part of a confirmed export").unwrap();
+        let stage = chosen.join(std::ffi::OsStr::from_bytes(
+            publication.stage_name.as_bytes(),
+        ));
+        assert!(!stage.join("rows").exists());
+        drop(publication);
+        assert!(!output.exists());
+        let mut publication = Publication::new(&engine, &output).unwrap();
+        let mut data = publication.data_file(true).unwrap();
+        let mut manifest = publication.manifest_file().unwrap();
+        data.write_all(b"confirmed result").unwrap();
+        manifest.write_all(b"complete").unwrap();
+        data.sync_all().unwrap();
+        manifest.sync_all().unwrap();
+        publication.publish(&data, &manifest).unwrap();
+        drop(publication);
+        assert_eq!(fs::read(&output).unwrap(), b"confirmed result");
+        assert_eq!(
+            fs::read(chosen.join("result.manifest.json")).unwrap(),
+            b"complete"
+        );
+        assert_eq!(fs::read_dir(&chosen).unwrap().count(), 2);
+    }
+
+    const INTERRUPTED_EXPORT_MARKER: &str = "owned confirmed export fixture";
+
+    #[test]
+    fn confirmed_export_child() {
+        let Some(root) = std::env::var_os("ROWVANE_CRASH_CHILD_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        if std::env::var("ROWVANE_CRASH_CHILD_PHASE").as_deref() != Ok("export-rows-written") {
+            return;
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("OWNED_EXPORT_FIXTURE")).unwrap(),
+            INTERRUPTED_EXPORT_MARKER
+        );
+        let mut publication =
+            Publication::new(&root.join("engine"), &root.join("chosen/result")).unwrap();
+        let mut data = publication.data_file(true).unwrap();
+        data.write_all(INTERRUPTED_EXPORT_MARKER.as_bytes())
+            .unwrap();
+        data.sync_all().unwrap();
+        println!("\nROWVANE_PHASE {{\"phase\":\"export-rows-written\",\"commit\":1}}");
+        io::stdout().flush().unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn interrupted_confirmed_export_leaves_only_the_authorized_destination_with_rows() {
+        use std::os::unix::process::ExitStatusExt;
+        let root = Root::new();
+        fs::write(
+            root.0.join("OWNED_EXPORT_FIXTURE"),
+            INTERRUPTED_EXPORT_MARKER,
+        )
+        .unwrap();
+        let mut child = crate::supervisor::Supervisor::launch_controlled(
+            &std::env::current_exe().unwrap(),
+            &root.0,
+            "snapshot_export::spool::tests::confirmed_export_child",
+            "export-rows-written",
+            1,
+            &root.0.join("child.log"),
+        );
+        assert_eq!(child.kill_and_wait().signal(), Some(libc::SIGKILL));
+        let chosen = root.0.join("chosen");
+        assert_eq!(
+            fs::read_to_string(chosen.join("result")).unwrap(),
+            INTERRUPTED_EXPORT_MARKER
+        );
+        assert!(!chosen.join("result.manifest.json").exists());
+        for entry in fs::read_dir(chosen).unwrap().map(Result::unwrap) {
+            if entry.file_type().unwrap().is_dir() {
+                assert_eq!(fs::read_dir(entry.path()).unwrap().count(), 0);
+            }
+        }
+        assert_eq!(fs::read_dir(root.0.join("engine")).unwrap().count(), 0);
     }
 }

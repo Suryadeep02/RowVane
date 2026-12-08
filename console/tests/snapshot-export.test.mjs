@@ -44,6 +44,17 @@ test("exports original UTF-8 bytes after checking the pinned identity, length, c
   assert.deepEqual(result.manifest, manifest);
 });
 
+test("export sends plaintext consent only on a confirmed request", async () => {
+  const seen = [];
+  const client = new LocalClient("a".repeat(64), async (_, init) => {
+    seen.push(new Headers(init.headers).get("X-RowVane-Plaintext-Export"));
+    return new Response(stream(data), { headers: { "Content-Type": "application/x-ndjson" } });
+  });
+  await client.snapshotExportStream(page);
+  await client.snapshotExportStream(page, undefined, true);
+  assert.deepEqual(seen, [null, "yes"]);
+});
+
 test("truncated, re-ordered, mixed-cut, incomplete and over-limit exports produce no download", async () => {
   const manifest = completion(data);
   const onlyOne = encode(header) + encode(rows[0]);

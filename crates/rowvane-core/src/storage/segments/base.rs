@@ -54,6 +54,40 @@ fn overlay_changes<'a>(
 }
 
 impl SegmentRoot {
+    pub(in crate::storage) fn rewrite_live(
+        &self,
+        fs: &mut impl StorageFs,
+        input_key: Option<&crate::privacy::WorkspaceKey>,
+        output_key: Option<&crate::privacy::WorkspaceKey>,
+        options: &crate::storage::StoreOptions,
+        memory: u64,
+    ) -> Result<Self> {
+        let root_limits = RootLimits::with_bytes(options.limits.max_live_segment_bytes);
+        let mut input = SegmentLimits::default().with_key(input_key);
+        input.max_working_bytes = input.max_working_bytes.min(memory / 2);
+        let mut output = input.with_key(output_key);
+        output.max_staged_disk_bytes = fs
+            .available_space()?
+            .saturating_sub(options.minimum_free_bytes);
+        let mut added = Vec::new();
+        for (index, reference) in self.references().iter().enumerate() {
+            let mut identity = reference.identity.clone();
+            if self.references()[..index]
+                .iter()
+                .any(|prior| prior.identity.same_domain(&identity))
+            {
+                continue;
+            }
+            identity.commit = self.cut;
+            let start = added.len();
+            let rows = self.merged_domain(fs, &identity, input)?;
+            self.stage_domain(fs, identity.clone(), rows, output, root_limits, &mut added)?;
+            let expected = self.merged_domain(fs, &identity, input)?;
+            verify_domain(fs, added[start..].iter(), expected, output)?;
+        }
+        Self::from_checkpoint(self.instance().clone(), self.cut, added, root_limits)
+    }
+
     pub(crate) fn validate_base_domains(
         &self,
         mut version: impl FnMut(&str) -> Result<u64>,
@@ -102,13 +136,14 @@ impl SegmentRoot {
         state: &DurableState,
         batch: &Batch,
         memory: u64,
+        key: Option<&crate::privacy::WorkspaceKey>,
     ) -> Result<(BeforeImages, u64)> {
         if state.commit() != self.cut {
             return Err(delta_mismatch());
         }
         let mut needed = BeforeImages::new();
         let mut retained = 0_u64;
-        let mut limits = SegmentLimits::default();
+        let mut limits = SegmentLimits::default().with_key(key);
         limits.max_working_bytes = limits.max_working_bytes.min(memory / 2);
         let mut reserve = |bytes: u64| -> Result<()> {
             retained = retained
@@ -251,22 +286,51 @@ impl SegmentRoot {
         let mut chunks = 0;
         let mut available = root_limits
             .max_bytes
-            .min(limits.max_staged_disk_bytes)
             .saturating_sub(added.iter().map(|reference| reference.bytes).sum::<u64>());
+        let mut physical = limits.max_staged_disk_bytes.saturating_sub(
+            added
+                .iter()
+                .map(|reference| limits.stored_bytes(reference.bytes))
+                .sum::<u64>(),
+        );
         while entries.peek().is_some() {
             if added.len() == root_limits.max_segments.min(256) || chunks == MAX_MERGE_SOURCES {
                 return Err(size_limit());
             }
-            identity.ordinal = added.len() as u32;
-            self.prepare_next_slot(fs, &identity)?;
+            if identity.commit == self.cut {
+                let first = added
+                    .last()
+                    .map_or(0, |reference| reference.identity.ordinal + 1);
+                identity.ordinal = self.replacement_ordinal(fs, first)?;
+            } else {
+                identity.ordinal = added.len() as u32;
+                self.prepare_next_slot(fs, &identity)?;
+            }
             let mut writing = limits;
-            writing.max_bytes = writing.max_bytes.min(available);
+            let overhead = limits.stored_bytes(physical).saturating_sub(physical);
+            writing.max_bytes = writing
+                .max_bytes
+                .min(available)
+                .min(physical.saturating_sub(overhead));
             let reference = stage_segment_chunk(fs, identity.clone(), &mut entries, writing, true)?;
             available -= reference.bytes;
+            physical -= limits.stored_bytes(reference.bytes);
             added.push(reference);
             chunks += 1;
         }
         Ok(())
+    }
+
+    fn replacement_ordinal(&self, fs: &mut impl StorageFs, first: u32) -> Result<u32> {
+        for ordinal in first..65_536 {
+            if !fs.file_exists(StorageFile::Segment {
+                commit: self.cut,
+                ordinal,
+            })? {
+                return Ok(ordinal);
+            }
+        }
+        Err(size_limit())
     }
 
     pub(in crate::storage) fn verify_base_changes(

@@ -92,10 +92,15 @@ impl OwnedDirectory<NativeFs> {
 }
 impl<F: StorageFs> OwnedDirectory<F> {
     pub fn initialize_with(fs: F, id: Id) -> Result<Self> {
-        Self::initialize_mode(fs, id, false)
+        Self::initialize_mode(fs, id, false, None)
     }
 
-    pub(super) fn initialize_mode(mut fs: F, id: Id, disk_state: bool) -> Result<Self> {
+    pub(super) fn initialize_mode(
+        mut fs: F,
+        id: Id,
+        disk_state: bool,
+        key: Option<&crate::privacy::WorkspaceKey>,
+    ) -> Result<Self> {
         if !fs.root_empty()? {
             return Err(Error::new(
                 "DIRECTORY_NOT_EMPTY",
@@ -103,9 +108,24 @@ impl<F: StorageFs> OwnedDirectory<F> {
             ));
         }
         let mut metadata = InitialMetadata::new(id)?;
-        if disk_state && let MetadataRecord::Identity(identity) = &mut metadata.identity {
-            identity.format_version = DecimalU64::new(2);
-            identity.family = "rowvane-segmented".into();
+        metadata.manifest = super::authority::authenticate_manifest(metadata.manifest, key)?;
+        if let MetadataRecord::Identity(identity) = &mut metadata.identity {
+            if let Some(key) = key {
+                identity.format_version = DecimalU64::new(if disk_state { 4 } else { 3 });
+                identity.family = if disk_state {
+                    "rowvane-encrypted-segmented"
+                } else {
+                    "rowvane-encrypted"
+                }
+                .into();
+                identity.key_proof = Some(key.prove(
+                    super::recover::instance_bytes(&identity.instance_id),
+                    disk_state,
+                )?);
+            } else if disk_state {
+                identity.format_version = DecimalU64::new(2);
+                identity.family = "rowvane-segmented".into();
+            }
         }
         fs.prepare_root()?;
         fs.sync_parent()?;
@@ -226,7 +246,10 @@ impl<F: StorageFs> OwnedDirectory<F> {
             MetadataKind::Identity,
             max_staged_bytes,
         )?;
-        let checkpoint_bytes = if reference.checkpoint.commit.get() == 0 {
+        let checkpoint_path = reference
+            .checkpoint
+            .storage_file(reference.wal.generation.get())?;
+        let checkpoint_bytes = if checkpoint_path == StorageFile::Checkpoint(0) {
             let (checkpoint, bytes) = read_record(
                 &mut fs,
                 StorageFile::Checkpoint(0),
@@ -241,11 +264,7 @@ impl<F: StorageFs> OwnedDirectory<F> {
             }
             bytes
         } else {
-            verify_file(
-                &mut fs,
-                StorageFile::Checkpoint(reference.checkpoint.commit.get()),
-                &reference.checkpoint.sha256,
-            )?
+            verify_file(&mut fs, checkpoint_path, &reference.checkpoint.sha256)?
         };
         let (wal_header, wal_header_bytes) = read_record(
             &mut fs,
@@ -260,7 +279,7 @@ impl<F: StorageFs> OwnedDirectory<F> {
         };
         metadata.validate()?;
         let mut restore_status = super::restoration::read_status(&mut fs, max_staged_bytes)?;
-        let expected_guard = match &metadata.manifest {
+        let expected_guard = match metadata.manifest.manifest_contents() {
             MetadataRecord::ManifestV4(p) => Some((&p.restore_marker_sha256, None)),
             MetadataRecord::ManifestV5(p) => Some((&p.restore_marker_sha256, Some(&p.authority))),
             _ => None,

@@ -31,10 +31,6 @@ impl<F: StorageFs> EngineStore<F> {
         previous: &segments::SegmentRoot,
         budget: u64,
     ) -> Result<usize> {
-        let current = self
-            .segment_root
-            .as_ref()
-            .ok_or_else(super::authority::corrupt)?;
         if self
             .directory
             .metadata
@@ -45,6 +41,18 @@ impl<F: StorageFs> EngineStore<F> {
         }
         // Files referenced after the sealed checkpoint must have been
         // introduced by a retained WAL frame or inherited from its root.
+        self.remove_unreachable_segments(previous.cut, Some(previous), budget)
+    }
+
+    pub(super) fn remove_unreachable_segments(
+        &mut self,
+        cut: u64,
+        previous: Option<&segments::SegmentRoot>,
+        budget: u64,
+    ) -> Result<usize> {
+        let Some(current) = &self.segment_root else {
+            return Ok(0);
+        };
         self.base_pins.retain(|pin| pin.strong_count() != 0);
         let pinned: Vec<_> = self
             .base_pins
@@ -55,7 +63,7 @@ impl<F: StorageFs> EngineStore<F> {
             matches!(
                 file,
                 StorageFile::Segment { commit, ordinal }
-                    if commit <= previous.cut && !previous.contains(commit, ordinal)
+                    if commit <= cut && !previous.is_some_and(|root| root.contains(commit, ordinal))
                         && !current.contains(commit, ordinal)
                         && !pinned.iter().any(|pin| pin.root.contains(commit, ordinal))
             )
@@ -68,13 +76,7 @@ impl<F: StorageFs> EngineStore<F> {
         end_commit: u64,
         budget: u64,
     ) -> Result<usize> {
-        let SealedGenerationReference {
-            generation: old,
-            wal_seal,
-        } = sealed;
-        if wal_seal.end_commit.get() != end_commit {
-            return Err(super::authority::corrupt());
-        }
+        let old = &sealed.generation;
         let current = self.directory.metadata.current();
         let previous = self
             .directory
@@ -88,26 +90,71 @@ impl<F: StorageFs> EngineStore<F> {
         {
             return Err(super::authority::corrupt());
         }
-        let checkpoint = StorageFile::Checkpoint(old.checkpoint.commit.get());
+        let files = self.verify_retirement_candidate(&sealed, end_commit, budget, false)?;
+        self.unlink_retired_generation(files)
+    }
+
+    pub(super) fn verify_retirement_candidate(
+        &mut self,
+        sealed: &SealedGenerationReference,
+        end_commit: u64,
+        budget: u64,
+        may_be_retired: bool,
+    ) -> Result<[Option<StorageFile>; 2]> {
+        let SealedGenerationReference {
+            generation: old,
+            wal_seal,
+        } = sealed;
+        if wal_seal.end_commit.get() != end_commit {
+            return Err(super::authority::corrupt());
+        }
+        let checkpoint = old.checkpoint.storage_file(old.wal.generation.get())?;
         let wal = StorageFile::Wal(old.wal.generation.get());
         let limit = usize::try_from(budget / 1024)
             .unwrap_or(usize::MAX)
             .min(4096);
-        for role in [checkpoint, wal] {
+        let mut remaining = [None; 2];
+        for (index, role) in [checkpoint, wal].into_iter().enumerate() {
             let inventory = self.directory.fs.inventory(role.directory(), limit)?;
-            if !inventory
+            match inventory
                 .iter()
-                .any(|entry| entry.file == Some(role) && entry.kind == StorageEntryKind::File)
+                .find(|entry| entry.name == role.name().as_str())
             {
-                return Err(Error::new(
-                    "MISSING_REFERENCED_FILE",
-                    "retirement candidate is missing or not an ordinary typed file; preserve history",
-                ));
+                Some(entry) if entry.file == Some(role) && entry.kind == StorageEntryKind::File => {
+                    remaining[index] = Some(role)
+                }
+                None if may_be_retired => continue,
+                _ => {
+                    return Err(Error::new(
+                        "MISSING_REFERENCED_FILE",
+                        "retirement candidate is missing or not an ordinary typed file; preserve history",
+                    ));
+                }
             }
         }
         // The old manifest bound this exact checkpoint. Validate before either
         // unlink; a corrupt or unknown generation remains diagnostic evidence.
-        super::directory::verify_file(&mut self.directory.fs, checkpoint, &old.checkpoint.sha256)?;
+        if remaining[0].is_some() {
+            super::directory::verify_file(
+                &mut self.directory.fs,
+                checkpoint,
+                &old.checkpoint.sha256,
+            )?;
+        }
+        if remaining[1].is_some() {
+            self.verify_retired_wal(wal, old, wal_seal, budget)?;
+        }
+        self.checkpoint_observe(CheckpointPoint::RetirementVerified);
+        Ok(remaining)
+    }
+
+    fn verify_retired_wal(
+        &mut self,
+        wal: StorageFile,
+        old: &GenerationReference,
+        wal_seal: &WalSeal,
+        budget: u64,
+    ) -> Result<()> {
         let (header, _) = super::directory::read_record(
             &mut self.directory.fs,
             wal,
@@ -132,14 +179,24 @@ impl<F: StorageFs> EngineStore<F> {
                 "retired WAL differs from its verified sealed prefix; preserve it",
             ));
         }
-        self.checkpoint_observe(CheckpointPoint::RetirementVerified);
-        self.directory.fs.remove_file(checkpoint)?;
-        self.checkpoint_observe(CheckpointPoint::RetiredCheckpoint);
-        self.directory.fs.remove_file(wal)?;
-        self.checkpoint_observe(CheckpointPoint::RetiredWal);
+        Ok(())
+    }
+
+    pub(super) fn unlink_retired_generation(
+        &mut self,
+        [checkpoint, wal]: [Option<StorageFile>; 2],
+    ) -> Result<usize> {
+        if let Some(checkpoint) = checkpoint {
+            self.directory.fs.remove_file(checkpoint)?;
+            self.checkpoint_observe(CheckpointPoint::RetiredCheckpoint);
+        }
+        if let Some(wal) = wal {
+            self.directory.fs.remove_file(wal)?;
+            self.checkpoint_observe(CheckpointPoint::RetiredWal);
+        }
         self.directory.fs.sync_dir(StorageDir::Checkpoints)?;
         self.directory.fs.sync_dir(StorageDir::Wal)?;
         self.checkpoint_observe(CheckpointPoint::RetirementSynchronized);
-        Ok(2)
+        Ok(usize::from(checkpoint.is_some()) + usize::from(wal.is_some()))
     }
 }

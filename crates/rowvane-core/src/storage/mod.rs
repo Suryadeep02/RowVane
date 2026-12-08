@@ -2,6 +2,8 @@ mod authority;
 mod checkpoint;
 mod coordinator;
 mod directory;
+#[cfg(test)]
+mod encrypted_tests;
 mod fs;
 mod group;
 pub use group::{GroupOrigin, GroupSubmission};
@@ -29,14 +31,15 @@ pub use metadata_codec::{decode_metadata, encode_metadata};
 pub use metadata_validate::validate_metadata_set;
 
 mod inspect;
-pub use inspect::{ColdSource, ColdSourceReport};
+pub use inspect::{ArtifactUsage, ColdSource, ColdSourceReport, RetentionInventory};
 
 #[cfg_attr(not(unix), allow(dead_code))]
 mod backup;
 pub use backup::{BackupLimits, BackupPoint, BackupReport};
 #[cfg(unix)]
 pub use backup::{
-    RestoreReport, inspect_backup, restore_backup, restore_backup_observed, verify_backup,
+    RestoreReport, inspect_backup, inspect_backup_with_options, restore_backup,
+    restore_backup_observed, verify_backup, verify_backup_with_options,
 };
 
 mod restoration;

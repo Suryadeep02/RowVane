@@ -20,6 +20,10 @@ use tokio::{
 struct Roots(PathBuf);
 impl Roots {
     fn new() -> Self {
+        Self::with_options(StoreOptions::default())
+    }
+
+    fn with_options(options: StoreOptions) -> Self {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();
         let root =
@@ -33,7 +37,7 @@ impl Roots {
             EngineStore::initialize(
                 root.join("data"),
                 Id::new("24460d1e-a893-4c7d-ad9d-f8ef93bf9a74").unwrap(),
-                StoreOptions::default(),
+                options,
             )
             .unwrap(),
         );
@@ -761,12 +765,29 @@ async fn configured_gateway_delivers_once_and_refuses_direct_access_to_its_produ
 
 #[tokio::test]
 async fn a_paged_lease_keeps_its_cut_and_generation_across_durable_replacement() {
+    paged_lease_export(false).await;
+}
+
+#[tokio::test]
+async fn an_encrypted_paged_lease_requires_explicit_consent_for_authenticated_plaintext_export() {
+    paged_lease_export(true).await;
+}
+
+async fn paged_lease_export(encrypted: bool) {
     use serde_json::json;
-    let roots = Roots::new();
-    let server = Server::bind(
+    let options = StoreOptions {
+        workspace_key: encrypted
+            .then(|| std::sync::Arc::new(rowvane_core::privacy::WorkspaceKey::generate().unwrap())),
+        ..StoreOptions::default()
+    };
+    let roots = Roots::with_options(options.clone());
+    let server = Server::bind_options(
         "127.0.0.1:0".parse().unwrap(),
         &roots.0.join("data"),
         &roots.0.join("runtime"),
+        None,
+        None,
+        options.clone(),
     )
     .await
     .unwrap();
@@ -912,8 +933,16 @@ async fn a_paged_lease_keeps_its_cut_and_generation_across_durable_replacement()
             .0,
         401
     );
+    let consent = if encrypted {
+        let (status, error) = request("GET", &format!("{lease}/export"), None, true).await;
+        assert_ne!(status, 200);
+        assert_eq!(error["error"]["code"], "PLAINTEXT_EXPORT_CONFIRMATION");
+        "X-RowVane-Plaintext-Export: yes\r\n"
+    } else {
+        ""
+    };
     let export_request =
-        format!("GET /api/v1/{lease}/export HTTP/1.0\r\nHost: {address}\r\n{auth}\r\n");
+        format!("GET /api/v1/{lease}/export HTTP/1.0\r\nHost: {address}\r\n{auth}{consent}\r\n");
     let (status, export) = exchange_text(address, &export_request).await;
     assert_eq!(status, 200, "{export}");
     let records = export
@@ -957,10 +986,13 @@ async fn a_paged_lease_keeps_its_cut_and_generation_across_durable_replacement()
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 
-    let server = Server::bind(
+    let server = Server::bind_options(
         "127.0.0.1:0".parse().unwrap(),
         &roots.0.join("data"),
         &roots.0.join("runtime"),
+        None,
+        None,
+        options,
     )
     .await
     .unwrap();

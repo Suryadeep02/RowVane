@@ -7,6 +7,7 @@ mod demo;
 mod events;
 mod gateway;
 mod ingest;
+mod keyfile;
 mod relationships;
 mod session;
 mod snapshot_export;
