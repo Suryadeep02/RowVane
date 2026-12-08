@@ -11,6 +11,7 @@ pub struct Limits {
     pub max_groups: usize,
     pub max_state_bytes: u64,
     pub max_staged_bytes: u64,
+    pub max_live_segment_bytes: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -26,6 +27,7 @@ impl Default for Limits {
             max_groups: 100_000,
             max_state_bytes: 256 * 1_048_576,
             max_staged_bytes: 256 * 1_048_576,
+            max_live_segment_bytes: 4 * 1_073_741_824,
         }
     }
 }
@@ -43,6 +45,7 @@ impl Limits {
             max_groups: usize::MAX,
             max_state_bytes: self.max_state_bytes,
             max_staged_bytes: self.max_staged_bytes,
+            max_live_segment_bytes: self.max_live_segment_bytes,
         }
     }
 }

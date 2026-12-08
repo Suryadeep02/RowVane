@@ -107,7 +107,7 @@ impl Database {
                 .expect("cloned dependent view");
             view.plan = plan;
             view.initialize_state(&mut budget)?;
-            next.materialize_view(view_id, &mut view, &mut budget)?;
+            next.materialize_view(view_id, &mut view, &mut budget, None)?;
             next.views.insert(key, view);
         }
         if next.estimated_bytes() > limits.max_state_bytes {

@@ -105,6 +105,13 @@ impl Database {
             commit,
         };
         let mut next = self.clone();
+        if let Some(counts) = &mut next.cold_rows {
+            budget.reserve_bytes(
+                self.cold_counts_bytes()
+                    .saturating_add(id.len() as u64 + 96),
+            )?;
+            Arc::make_mut(counts).insert(id.into(), 0);
+        }
         next.catalog.tables.insert(
             name.clone(),
             CatalogTable {
@@ -164,7 +171,7 @@ impl Database {
         sql: &str,
         limits: &Limits,
     ) -> Result<PreparedCatalog> {
-        self.prepare_view_candidate(id, name, sql, ViewAdmission::Register, limits)
+        self.prepare_view_candidate(id, name, sql, ViewAdmission::Register, limits, None)
     }
 
     pub fn build_view(
@@ -174,7 +181,8 @@ impl Database {
         sql: &str,
         expected_commit: Option<u64>,
     ) -> Result<ViewChangeReceipt> {
-        let candidate = self.prepare_loaded_view(id, name, sql, expected_commit, &self.limits)?;
+        let candidate =
+            self.prepare_loaded_view(id, name, sql, expected_commit, &self.limits, None)?;
         self.publish_view_change(candidate)
     }
 
@@ -185,9 +193,10 @@ impl Database {
         sql: &str,
         expected_commit: Option<u64>,
         limits: &Limits,
+        rows: Option<&mut VisitBaseRows<'_>>,
     ) -> Result<PreparedCatalog> {
         self.check_expected_commit(expected_commit)?;
-        self.prepare_view_candidate(id, name, sql, ViewAdmission::Build, limits)
+        self.prepare_view_candidate(id, name, sql, ViewAdmission::Build, limits, rows)
     }
 
     pub fn replace_view(
@@ -203,6 +212,7 @@ impl Database {
             sql,
             expected_commit,
             &self.limits,
+            None,
         )?;
         self.publish_view_change(candidate)
     }
@@ -214,6 +224,7 @@ impl Database {
         sql: &str,
         expected_commit: Option<u64>,
         limits: &Limits,
+        rows: Option<&mut VisitBaseRows<'_>>,
     ) -> Result<PreparedCatalog> {
         self.check_view_replacement(id, expected_generation, expected_commit)?;
         let view = &self.views[id];
@@ -223,6 +234,7 @@ impl Database {
             sql,
             ViewAdmission::Replace(view),
             limits,
+            rows,
         )
     }
 
@@ -261,6 +273,7 @@ impl Database {
         sql: &str,
         admission: ViewAdmission<'_>,
         limits: &Limits,
+        rows: Option<&mut VisitBaseRows<'_>>,
     ) -> Result<PreparedCatalog> {
         valid_id(id)?;
         if !matches!(admission, ViewAdmission::Replace(_)) {
@@ -303,18 +316,23 @@ impl Database {
         let plan = sql::bind(sql, &self.catalog)?;
         budget.charge((plan.outputs.len() + plan.group_by.len() + plan.inputs.len()) as u64)?;
         budget.reserve_bytes(crate::memory::plan(&plan))?;
-        if !loaded {
-            for input in &plan.inputs {
-                let table = self
-                    .tables
-                    .get(&input.id)
-                    .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
-                if !table.rows.is_empty() {
-                    return Err(Error::new(
-                        "VIEW_REQUIRES_EMPTY_INPUT",
-                        "Stage A requires registration before input load",
-                    ));
-                }
+        for input in &plan.inputs {
+            let table = self
+                .tables
+                .get(&input.id)
+                .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
+            let count = self.cold_row_count(&input.id);
+            if loaded && rows.is_none() && count.is_some_and(|rows| rows != 0) {
+                return Err(Error::new(
+                    "COLD_VIEW_BUILD_REQUIRED",
+                    "loaded cold views need a streaming row source",
+                ));
+            }
+            if !loaded && count.unwrap_or(table.rows.len()) != 0 {
+                return Err(Error::new(
+                    "VIEW_REQUIRES_EMPTY_INPUT",
+                    "Stage A requires registration before input load",
+                ));
             }
         }
         let commit = self.next_commit()?;
@@ -341,7 +359,7 @@ impl Database {
         };
         view.initialize_state(&mut budget)?;
         if loaded {
-            self.materialize_view(id, &mut view, &mut budget)?;
+            self.materialize_view(id, &mut view, &mut budget, rows)?;
         }
         let mut next = self.clone();
         next.views.insert(id.into(), view);
@@ -362,6 +380,7 @@ impl Database {
         id: &str,
         view: &mut View,
         budget: &mut crate::operators::WorkBudget,
+        mut rows: Option<&mut VisitBaseRows<'_>>,
     ) -> Result<()> {
         let mut inputs = BTreeMap::new();
         for input in &view.plan.inputs {
@@ -371,24 +390,29 @@ impl Database {
                 .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
             let mut additions = Delta::default();
             let clock = self.rolling_clock_for(&input.id);
-            for row in table.rows.values() {
+            let mut add = |row: &Row| {
                 if let Some(window) = view.plan.window.as_deref() {
                     budget.charge(1)?;
                     let watermark = self.window_frontiers.get(&input.id).copied();
                     if window.geometry.phase(window.bounds(row)?, watermark)
                         == crate::window::WindowPhase::Expired
                     {
-                        continue;
+                        return Ok(());
                     }
                 }
                 if let Some(plan) = view.plan.rolling.as_deref().copied() {
                     let clock = clock.ok_or_else(super::rolling::clock_required)?;
                     let index = view.rolling.as_mut().expect("initialized rolling index");
                     if !index.insert(row, plan, input.schema.primary_key(), clock, budget)? {
-                        continue;
+                        return Ok(());
                     }
                 }
-                budget.emit_clone(&mut additions, row, 1)?;
+                budget.emit_clone(&mut additions, row, 1)
+            };
+            if let Some(visit) = &mut rows {
+                visit(&input.id, &table.schema, table.schema_version, &mut add)?;
+            } else {
+                table.rows.values().try_for_each(add)?;
             }
             if !additions.is_empty() {
                 budget.reserve_bytes(input.id.len() as u64 + 80)?;
@@ -541,7 +565,7 @@ mod tests {
         };
         assert_eq!(
             loaded
-                .prepare_loaded_view(&id(11), name("backfill"), sql, None, &limits)
+                .prepare_loaded_view(&id(11), name("backfill"), sql, None, &limits, None)
                 .unwrap()
                 .work_units,
             11
@@ -625,7 +649,7 @@ mod tests {
         };
         let extra = "88000000-0000-4000-8000-000000000095";
         assert_eq!(
-            db.prepare_loaded_view(extra, name("too_large"), inner_sql, None, &tight)
+            db.prepare_loaded_view(extra, name("too_large"), inner_sql, None, &tight, None)
                 .unwrap_err()
                 .code,
             "JOIN_BUCKET_LIMIT"
@@ -823,7 +847,7 @@ mod tests {
         let mut without_old_views = db.clone();
         without_old_views.views.clear();
         let work_without_copies = without_old_views
-            .prepare_loaded_view(projection, name("ids"), sql, None, &limits)
+            .prepare_loaded_view(projection, name("ids"), sql, None, &limits, None)
             .unwrap()
             .work_units;
         let shared_budget = Limits {
@@ -831,7 +855,7 @@ mod tests {
             ..limits
         };
         assert_eq!(
-            db.prepare_loaded_view(projection, name("ids"), sql, None, &shared_budget)
+            db.prepare_loaded_view(projection, name("ids"), sql, None, &shared_budget, None)
                 .unwrap()
                 .work_units,
             work_without_copies
@@ -904,7 +928,7 @@ mod tests {
         .unwrap();
         let sql = "SELECT COUNT(*) AS total FROM facts";
         let candidate = db
-            .prepare_loaded_view(view, name("total"), sql, None, &limits)
+            .prepare_loaded_view(view, name("total"), sql, None, &limits, None)
             .unwrap();
         let lower_work = Limits {
             max_work: candidate.work_units - 1,
@@ -916,7 +940,7 @@ mod tests {
         };
         for (limits, code) in [(&lower_work, "WORK_LIMIT"), (&lower_bytes, "MEMORY_LIMIT")] {
             assert_eq!(
-                db.prepare_loaded_view(view, name("total"), sql, None, limits)
+                db.prepare_loaded_view(view, name("total"), sql, None, limits, None)
                     .unwrap_err()
                     .code,
                 code

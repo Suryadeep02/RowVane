@@ -6,6 +6,7 @@ mod payload;
 mod producer;
 mod producer_slot;
 mod replay;
+pub(crate) use replay::ReplayInput;
 mod rolling_clock;
 mod snapshot;
 mod snapshot_restore;

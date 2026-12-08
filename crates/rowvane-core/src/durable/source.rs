@@ -359,6 +359,12 @@ impl DurableState {
         definition: SourceDefinition,
         recovery: bool,
     ) -> Result<DurablePreparation> {
+        if self.database.uses_cold_rows() {
+            return Err(Error::new(
+                "UNSUPPORTED_STORAGE_FORMAT",
+                "source ingestion requires in-memory base state",
+            ));
+        }
         definition.validate()?;
         if let Some(source) = self.sources.get(&source_id) {
             if source.registration.definition == definition {

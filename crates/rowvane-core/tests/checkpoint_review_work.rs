@@ -138,7 +138,10 @@ fn private_rebuild_allocation_volume_is_bounded_and_rebuilt_indexes_retract_exac
         allocated < 64 * 1_048_576,
         "growing-state reconstruction clones allocated {allocated}"
     );
-    assert_eq!(restored.database().base_snapshot(), store.base_snapshot());
+    assert_eq!(
+        restored.database().base_snapshot().unwrap(),
+        store.base_snapshot().unwrap()
+    );
     drop(store);
     let reopened = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
     let work = &reopened.recovery_report().checkpoint_work;
@@ -247,7 +250,7 @@ fn checkpoint_rebuilds_shared_join_arrangements_once_and_both_views_retract() {
     assert_eq!(reopened.snapshot(filtered).unwrap(), projected);
 
     let mut oracle = oracle_support::OracleClient::new().unwrap();
-    let expected_tables = reopened.base_snapshot();
+    let expected_tables = reopened.base_snapshot().unwrap();
     assert_eq!(expected_tables[0].rows, [row(1, Some(10)), row(2, None)]);
     assert_eq!(expected_tables[1].rows, [vec![Value::Int64(Some(2))]]);
     let response = oracle

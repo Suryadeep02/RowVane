@@ -6,7 +6,11 @@ use crate::{
     journal::{Frame, JournalWriter, MAX_FRAME_BYTES, WriterStatus},
     limits::Limits,
 };
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
@@ -17,6 +21,7 @@ pub struct StoreOptions {
     pub checkpoint_wal_bytes: u64,
     pub checkpoint_commits: u64,
     pub group_commit: bool,
+    pub disk_state: bool,
 }
 impl Default for StoreOptions {
     fn default() -> Self {
@@ -28,6 +33,7 @@ impl Default for StoreOptions {
             checkpoint_wal_bytes: 64 * 1_048_576,
             checkpoint_commits: 10_000,
             group_commit: false,
+            disk_state: false,
         }
     }
 }
@@ -93,6 +99,9 @@ pub(super) type CheckpointObserver = Box<dyn FnMut(CheckpointPoint, &DurableStat
 pub struct EngineStore<F: StorageFs = NativeFs> {
     pub(super) writer: JournalWriter<F::File>,
     pub(super) state: Arc<DurableState>,
+    pub(super) segment_root: Option<segments::SegmentRoot>,
+    pub(super) checkpoint_segments: Option<segments::SegmentRoot>,
+    pub(super) base_pins: Vec<Weak<segments::PinnedBase>>,
     pub(super) options: StoreOptions,
     report: RecoveryReport,
     pub(super) restore_status: Option<RestoreStatus>,
@@ -117,7 +126,8 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn initialize_with_fs(fs: F, instance: Id, options: StoreOptions) -> Result<Self> {
         options.validate()?;
         super::recover::empty_state(&options.limits)?;
-        Self::recover(OwnedDirectory::initialize_with(fs, instance)?, options)
+        let directory = OwnedDirectory::initialize_mode(fs, instance, options.disk_state)?;
+        Self::recover(directory, options)
     }
     pub fn open_with_fs(fs: F, options: StoreOptions) -> Result<Self> {
         options.validate()?;
@@ -126,9 +136,16 @@ impl<F: StorageFs> EngineStore<F> {
             options,
         )
     }
-    pub(super) fn recover(mut directory: OwnedDirectory<F>, options: StoreOptions) -> Result<Self> {
-        let (state, writer, report, checkpoint_summary) =
+    pub(super) fn recover(
+        mut directory: OwnedDirectory<F>,
+        mut options: StoreOptions,
+    ) -> Result<Self> {
+        let (state, writer, report, checkpoint_summary, segment_root, checkpoint_segments) =
             super::recover::recover(&mut directory, &options)?;
+        options.disk_state = segment_root.is_some();
+        if options.disk_state {
+            options.group_commit = false;
+        }
         if matches!(directory.metadata.manifest, MetadataRecord::ManifestV5(_)) {
             // A previous attempt may have replaced the manifest before its
             // directory synchronization returned. Stabilize it before use.
@@ -152,6 +169,9 @@ impl<F: StorageFs> EngineStore<F> {
             checkpoint_size,
             writer,
             state: Arc::new(state),
+            segment_root,
+            checkpoint_segments,
+            base_pins: Vec::new(),
             options,
             report,
             faulted: false,
@@ -199,9 +219,29 @@ impl<F: StorageFs> EngineStore<F> {
         if self.faulted {
             return faulted();
         }
-        let prepared = self
-            .state
-            .prepare_view_lifecycle_mode(request, false, || check(LifecycleCheck::BeforeStaging));
+        let prepared = if let Some(root) = &self.segment_root {
+            let mut limits = segments::SegmentLimits::default();
+            limits.max_working_bytes = limits
+                .max_working_bytes
+                .min(self.options.limits.max_staged_bytes / 4);
+            let fs = &mut self.directory.fs;
+            self.state.prepare_view_lifecycle_mode(
+                request,
+                false,
+                Some((
+                    limits.max_working_bytes,
+                    &mut |table, schema, version, emit| {
+                        root.visit_base_rows(fs, table, schema, version, limits, emit)
+                    },
+                )),
+                || check(LifecycleCheck::BeforeStaging),
+            )
+        } else {
+            self.state
+                .prepare_view_lifecycle_mode(request, false, None, || {
+                    check(LifecycleCheck::BeforeStaging)
+                })
+        };
         self.commit_guarded(prepared, check)
     }
     pub fn register_producer(
@@ -225,7 +265,11 @@ impl<F: StorageFs> EngineStore<F> {
         if self.faulted {
             return faulted();
         }
-        let prepared = self.state.prepare_submit(id, sequence, request);
+        let prepared = if self.state.database().uses_cold_rows() {
+            self.prepare_cold_submit(id, None, sequence, request)
+        } else {
+            self.state.prepare_submit(id, sequence, request)
+        };
         self.commit(prepared)
     }
     pub fn register_source(&mut self, source: Id, definition: SourceDefinition) -> CommitOutcome {
@@ -317,8 +361,38 @@ impl<F: StorageFs> EngineStore<F> {
         if self.faulted {
             return faulted();
         }
-        let prepared = self.state.prepare_submit_in_slot(key, sequence, request);
+        let prepared = if self.state.database().uses_cold_rows() {
+            match self.state.slot_producer(key).cloned() {
+                Ok(producer) => self.prepare_cold_submit(&producer, Some(key), sequence, request),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.state.prepare_submit_in_slot(key, sequence, request)
+        };
         self.commit(prepared)
+    }
+
+    fn prepare_cold_submit(
+        &mut self,
+        id: &Id,
+        slot: Option<ProducerSlotKey>,
+        sequence: u64,
+        request: Request,
+    ) -> Result<DurablePreparation> {
+        let root = self
+            .segment_root
+            .as_ref()
+            .ok_or_else(|| Error::new("COLD_STORAGE_REQUIRED", "cold base has no segment root"))?;
+        let state = &self.state;
+        let fs = &mut self.directory.fs;
+        state.prepare_cold_submit(
+            id,
+            slot,
+            sequence,
+            request,
+            &mut |state, batch, budget| root.load_base_before(fs, state, batch, budget),
+            false,
+        )
     }
     pub(super) fn observe(&mut self, point: CommitPoint) {
         if let Some(observer) = &mut self.observer {
@@ -397,10 +471,90 @@ impl<F: StorageFs> EngineStore<F> {
         if let Err(error) = check(LifecycleCheck::BeforeMaintenance) {
             return CommitOutcome::Rejected(error);
         }
-        let future_size = match self.maintain_before_append(&candidate, &mut frame) {
-            Ok(size) => size,
-            Err(error) => return CommitOutcome::Rejected(error),
+        let (candidate, next_segment_root) = if let Some(root) = &self.segment_root {
+            let budget = self
+                .options
+                .limits
+                .max_staged_bytes
+                .saturating_sub(candidate.staged_bytes_estimate());
+            let mut limits = segments::SegmentLimits::default();
+            limits.max_working_bytes = limits
+                .max_working_bytes
+                .min(budget.saturating_sub(frame.payload.capacity() as u64));
+            if !candidate.changes().is_empty() {
+                let checkpoint = match self.checkpoint_size.bytes_with_root(budget, Some(root)) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return CommitOutcome::Rejected(error),
+                };
+                let reserve = checkpoint
+                    .saturating_add(self.options.max_payload_bytes as u64)
+                    .saturating_add(96)
+                    .max(self.options.minimum_free_bytes);
+                limits.max_staged_disk_bytes = match self.directory.fs.available_space() {
+                    Ok(free) if free > reserve => free - reserve,
+                    Ok(_) => return CommitOutcome::Rejected(super::maintenance::capacity()),
+                    Err(error) => return CommitOutcome::Rejected(error),
+                };
+            }
+            let (next, replaced) = match root.stage_base_changes(
+                &mut self.directory.fs,
+                &self.state,
+                frame.commit,
+                candidate.changes(),
+                limits,
+                segments::RootLimits::with_bytes(self.options.limits.max_live_segment_bytes),
+            ) {
+                Ok(root) => root,
+                Err(error) => return CommitOutcome::Rejected(error),
+            };
+            let added = next
+                .references()
+                .partition_point(|reference| reference.identity.commit < frame.commit);
+            frame = match segments::bind_commit(
+                frame,
+                &next,
+                &replaced,
+                &next.references()[added..],
+                self.options.max_payload_bytes,
+                budget,
+            ) {
+                Ok(bound) => bound,
+                Err(error) => return CommitOutcome::Rejected(error),
+            };
+            // The canonical bytes must also fit the owner’s restart path.
+            // Drop the first private candidate before reconstructing it.
+            drop(candidate);
+            let held = ((frame.payload.capacity() + std::mem::size_of_val(&frame)) as u64)
+                .saturating_add(self.state.estimated_clone_bytes());
+            if held > self.options.limits.max_staged_bytes {
+                return CommitOutcome::Rejected(Error::new(
+                    "MEMORY_LIMIT",
+                    "segment readback exceeds the staged byte estimate",
+                ));
+            }
+            let mut replay = self.state.as_ref().clone();
+            match super::recover::prepare_record(
+                &mut self.directory.fs,
+                Some(root),
+                &mut replay,
+                &frame,
+                held,
+                &self.options.limits,
+            ) {
+                Ok((verified, Some(observed))) if observed.references() == next.references() => {
+                    (Box::new(verified), Some(observed))
+                }
+                Ok(_) => return CommitOutcome::Rejected(super::authority::corrupt()),
+                Err(error) => return CommitOutcome::Rejected(error),
+            }
+        } else {
+            (candidate, None)
         };
+        let future_size =
+            match self.maintain_before_append(&candidate, &mut frame, next_segment_root.as_ref()) {
+                Ok(size) => size,
+                Err(error) => return CommitOutcome::Rejected(error),
+            };
         self.observe(CommitPoint::BeforeAppend);
         if let Err(error) = check(LifecycleCheck::BeforeAppend) {
             return CommitOutcome::Rejected(error);
@@ -433,6 +587,7 @@ impl<F: StorageFs> EngineStore<F> {
             }
         };
         self.state = Arc::new(next);
+        self.segment_root = next_segment_root;
         self.checkpoint_size = future_size;
         self.faulted = false;
         self.commit_summary = observation.map(
@@ -509,7 +664,7 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn published_state_bytes_estimate(&self) -> u64 {
         self.state.state_bytes_estimate()
     }
-    pub fn base_snapshot(&self) -> Vec<crate::database::BaseSnapshot> {
+    pub fn base_snapshot(&self) -> Result<Vec<crate::database::BaseSnapshot>> {
         self.state.database().base_snapshot()
     }
     pub fn lifecycle(&self) -> StoreLifecycle {

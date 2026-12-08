@@ -144,13 +144,13 @@ fn checkpoint_repacking_respects_the_published_state_budget() {
     )
     .unwrap();
     assert_eq!(
-        recovered.database().base_snapshot(),
-        state.database().base_snapshot()
+        recovered.database().base_snapshot().unwrap(),
+        state.database().base_snapshot().unwrap()
     );
     let recovered = DurableState::from_snapshot(state.snapshot_state().unwrap(), limits).unwrap();
     assert_eq!(
-        recovered.database().base_snapshot(),
-        state.database().base_snapshot()
+        recovered.database().base_snapshot().unwrap(),
+        state.database().base_snapshot().unwrap()
     );
 }
 
@@ -286,7 +286,7 @@ fn final_state() -> DurableState {
     state
 }
 fn verify(state: &DurableState, client: &mut oracle_support::OracleClient) {
-    let response=client.exchange(&serde_json::json!({"tables":state.database().base_snapshot(),"queries":[{"id":id(3),"sql":"SELECT label, SUM(amount) AS total, COUNT(*) AS n FROM facts JOIN dims ON facts.dim = dims.id GROUP BY dims.id, dims.label","types":["text","int128","int128"]},{"id":id(4),"sql":"SELECT id, amount FROM facts","types":["int64","int64"]},{"id":id(5),"sql":"SELECT COUNT(*) AS n, SUM(amount) AS total FROM facts","types":["int128","int128"]}]})).unwrap();
+    let response=client.exchange(&serde_json::json!({"tables":state.database().base_snapshot().unwrap(),"queries":[{"id":id(3),"sql":"SELECT label, SUM(amount) AS total, COUNT(*) AS n FROM facts JOIN dims ON facts.dim = dims.id GROUP BY dims.id, dims.label","types":["text","int128","int128"]},{"id":id(4),"sql":"SELECT id, amount FROM facts","types":["int64","int64"]},{"id":id(5),"sql":"SELECT COUNT(*) AS n, SUM(amount) AS total FROM facts","types":["int128","int128"]}]})).unwrap();
     assert_eq!(response["outcome"], "ok");
     assert_eq!(response["version"], "2.0.0");
     for result in response["results"].as_array().unwrap() {
@@ -486,8 +486,8 @@ fn checkpoint_preserves_sparse_original_receipts_and_latest_retry() {
         DurableState::from_snapshot(state.snapshot_state().unwrap(), Limits::default()).unwrap();
     assert_eq!(rebuilt.commit(), 9);
     assert_eq!(
-        rebuilt.database().base_snapshot(),
-        state.database().base_snapshot()
+        rebuilt.database().base_snapshot().unwrap(),
+        state.database().base_snapshot().unwrap()
     );
     assert_eq!(rebuilt.database().snapshot(id(3).as_str()).unwrap(), joined);
     verify(&rebuilt, &mut client);
@@ -506,8 +506,8 @@ fn checkpoint_preserves_sparse_original_receipts_and_latest_retry() {
         vec![row(1, 10, Some(7)), row(4, 20, Some(5))]
     );
     assert_eq!(
-        rebuilt.database().base_snapshot(),
-        state.database().base_snapshot()
+        rebuilt.database().base_snapshot().unwrap(),
+        state.database().base_snapshot().unwrap()
     );
     for view in [3, 4, 5] {
         assert_eq!(
@@ -556,8 +556,8 @@ fn checkpoint_reconstruction_ignores_new_admission_but_preserves_memory_budgets(
     };
     let rebuilt = DurableState::from_snapshot(snapshot.clone(), limits).unwrap();
     assert_eq!(
-        rebuilt.database().base_snapshot(),
-        original.database().base_snapshot()
+        rebuilt.database().base_snapshot().unwrap(),
+        original.database().base_snapshot().unwrap()
     );
     assert_eq!(rebuilt.commit(), 12);
     for limits in [

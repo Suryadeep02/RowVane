@@ -224,7 +224,7 @@ pub fn expected_labels(commit: u64) -> Vec<Row> {
 pub fn assert_cut<F: StorageFs>(store: &EngineStore<F>) {
     let cut = store.published_commit();
     let expected = expected_rows(cut);
-    let base = store.base_snapshot();
+    let base = store.base_snapshot().unwrap();
     assert_eq!(base.len(), 2);
     assert_eq!(base[0].id, TABLE);
     assert_eq!(base[0].rows, expected);
@@ -264,7 +264,7 @@ pub fn assert_oracle<F: StorageFs>(
     client: &mut crate::oracle_support::OracleClient,
 ) {
     assert_cut(store);
-    let mut expected = store.base_snapshot();
+    let mut expected = store.base_snapshot().unwrap();
     expected[0].rows = expected_rows(store.published_commit());
     expected[1].rows = expected_labels(store.published_commit());
     let response=client.exchange(&serde_json::json!({"tables":expected,"queries":[{"id":VIEW,"sql":JOIN_SQL,"types":["int128","int128"]},{"id":BASE_VIEW,"sql":"SELECT id, amount FROM facts","types":["int64","int64"]}]})).unwrap();

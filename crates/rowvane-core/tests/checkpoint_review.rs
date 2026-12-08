@@ -181,13 +181,13 @@ fn skewed_checkpoint_reopens_in_both_table_orders_under_original_staging_and_ret
             ));
         }
         assert_eq!(store.published_commit(), 269);
-        let bases = store.base_snapshot();
+        let bases = store.base_snapshot().unwrap();
         drop(store);
         let mut store = EngineStore::open_with_fs(disk.clone(), options.clone()).unwrap();
         checkpoint(store.checkpoint());
         drop(store);
         let mut store = EngineStore::open_with_fs(disk, options).unwrap();
-        assert_eq!(store.base_snapshot(), bases);
+        assert_eq!(store.base_snapshot().unwrap(), bases);
         assert_eq!(
             store.snapshot(VIEW).unwrap().result.rows(),
             &std::collections::BTreeMap::from([(vec![Value::Int128(Some(264))], 1)])

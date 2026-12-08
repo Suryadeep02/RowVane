@@ -204,7 +204,7 @@ fn native_group_kill_recovers_an_ordered_prefix_and_exact_retries() {
             [GROUP_BASE + 1, GROUP_BASE + 2]
         );
         assert_eq!(
-            recovered.base_snapshot()[0].rows,
+            recovered.base_snapshot().unwrap()[0].rows,
             [row(1, Some(20)), row(3, Some(42))]
         );
         drop(recovered);
@@ -243,7 +243,7 @@ fn owned_native_view_lifecycle_kills_resolve_the_committed_generation_and_receip
                 success(store.apply_view_lifecycle(lifecycle_build()));
             }
             let old_cut = store.published_commit();
-            let base = store.base_snapshot();
+            let base = store.base_snapshot().unwrap();
             assert_lifecycle(&store, generation - 1);
             drop(store);
             let observed_cut =
@@ -270,7 +270,7 @@ fn owned_native_view_lifecycle_kills_resolve_the_committed_generation_and_receip
                 }
             }
             assert_lifecycle(&recovered, generation - u64::from(cut == old_cut));
-            assert_eq!(recovered.base_snapshot(), base);
+            assert_eq!(recovered.base_snapshot().unwrap(), base);
             let receipt = success(recovered.apply_view_lifecycle(operation.clone()));
             assert_eq!(receipt.commit(), old_cut + 1);
             assert_eq!(
@@ -337,7 +337,7 @@ fn owned_native_sigkill_at_each_commit_boundary_recovers_and_matches_independent
         assert_oracle(&recovered, &mut client);
         let base_sha = format!(
             "{:x}",
-            Sha256::digest(serde_json::to_vec(&recovered.base_snapshot()).unwrap())
+            Sha256::digest(serde_json::to_vec(&recovered.base_snapshot().unwrap()).unwrap())
         );
         let receipt = success(recovered.submit(&id(PRODUCER), 2, request()));
         assert_eq!(receipt.commit(), NEW_COMMIT);

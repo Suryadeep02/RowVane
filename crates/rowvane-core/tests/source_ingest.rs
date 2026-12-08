@@ -632,7 +632,7 @@ fn owned_process_kills_recover_the_control_receipt_and_window_expiration_togethe
         assert_eq!(success(store.apply_source_control(input)), receipt);
         assert_eq!(store.source_clock(&source).unwrap().watermark, Some(10));
         assert!(store.snapshot(VIEW).unwrap().result.rows().is_empty());
-        assert_eq!(store.base_snapshot()[0].rows.len(), 1);
+        assert_eq!(store.base_snapshot().unwrap()[0].rows.len(), 1);
     }
 }
 
@@ -726,7 +726,7 @@ fn owned_process_kills_recover_the_rolling_clock_and_crossing_rows_together() {
                 store.snapshot(VIEW).unwrap().result.rows(),
                 &std::collections::BTreeMap::from([(vec![Value::Int64(Some(key))], 1)])
             );
-            assert_eq!(store.base_snapshot()[0].rows.len(), 2);
+            assert_eq!(store.base_snapshot().unwrap()[0].rows.len(), 2);
         };
         snapshot(&store, 1);
         drop(store);

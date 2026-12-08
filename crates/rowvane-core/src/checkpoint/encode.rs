@@ -2,6 +2,7 @@ use super::{digest::*, format::*, *};
 use crate::{
     Error, Result,
     durable::{CheckpointSource, DurableState},
+    storage::SegmentRoot,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -44,17 +45,42 @@ pub fn write_checkpoint<W: Write>(
     state: &DurableState,
     budget: CheckpointBudget,
 ) -> Result<CheckpointSummary> {
-    write_source(writer, instance, state.checkpoint_source(), budget)
+    write_checkpoint_with_root(writer, instance, state, None, budget)
+}
+
+pub(crate) fn write_checkpoint_with_root<W: Write>(
+    writer: &mut W,
+    instance: &Id,
+    state: &DurableState,
+    segment_root: Option<&SegmentRoot>,
+    budget: CheckpointBudget,
+) -> Result<CheckpointSummary> {
+    write_source(
+        writer,
+        instance,
+        state.checkpoint_source(),
+        segment_root,
+        budget,
+    )
 }
 fn write_source<W: Write>(
     writer: &mut W,
     instance: &Id,
     state: CheckpointSource<'_>,
+    segment_root: Option<&SegmentRoot>,
     budget: CheckpointBudget,
 ) -> Result<CheckpointSummary> {
     let slots = state.checkpoint_slots();
     let slot_count = slots.len() as u64;
-    let version = if state.has_versioned_schemas() {
+    let cold = state.database().uses_cold_rows();
+    let version = if let Some(root) = segment_root {
+        if !cold || !root.matches_frame(identity(instance), state.commit()) {
+            return Err(corrupt());
+        }
+        Version::V8
+    } else if cold {
+        return Err(corrupt());
+    } else if state.has_versioned_schemas() {
         Version::V7
     } else if state.has_rolling_clocks() {
         Version::V6
@@ -155,8 +181,23 @@ fn write_source<W: Write>(
         }
         table_rows.push(TableRows {
             table_id,
-            rows: DecimalU64::new(values.len() as u64),
+            rows: DecimalU64::new(
+                state
+                    .database()
+                    .cold_row_count(table)
+                    .unwrap_or(values.len()) as u64,
+            ),
         });
+    }
+    let root_value = segment_root
+        .map(|root| root.checkpoint_value(available))
+        .transpose()?;
+    if cold {
+        logical_record(
+            &mut records.logical,
+            4,
+            &canonical_payload(&(&table_rows, &root_value), available)?,
+        );
     }
     let logical_sha256 = format!("{:x}", records.logical.clone().finalize());
     let total = records
@@ -176,6 +217,7 @@ fn write_source<W: Write>(
             table_rows,
             logical_sha256: logical_sha256.clone(),
             derived_sha256: derived_sha256.clone(),
+            segment_root: root_value,
         },
     )?;
     Ok(CheckpointSummary {

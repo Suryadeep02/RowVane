@@ -47,7 +47,7 @@ fn insert_upsert_delete_and_late_duplicate_are_ordered_and_atomic() {
         db.table_rows(ORDERS).unwrap().get(&i(1)),
         Some(&order(1, 7, Some(20)))
     );
-    let before = db.base_snapshot();
+    let before = db.base_snapshot().unwrap();
     let commit = db.commit();
     assert_eq!(
         db.apply_batch(&batch(vec![
@@ -58,7 +58,7 @@ fn insert_upsert_delete_and_late_duplicate_are_ordered_and_atomic() {
         .code,
         "DUPLICATE_KEY"
     );
-    assert_eq!(db.base_snapshot(), before);
+    assert_eq!(db.base_snapshot().unwrap(), before);
     assert_eq!(db.commit(), commit);
     db.apply_batch(&batch(vec![delete(ORDERS, 1)])).unwrap();
     assert!(db.table_rows(ORDERS).unwrap().is_empty());
@@ -94,7 +94,7 @@ fn net_noops_advance_commit_but_not_normalized_changes() {
 fn invalid_late_row_wrong_delete_type_and_stale_expected_commit_leave_all_tables_unchanged() {
     let mut db = orders(Limits::default());
     customers(&mut db);
-    let before = db.base_snapshot();
+    let before = db.base_snapshot().unwrap();
     let commit = db.commit();
     let invalid = vec![i(2), i(7), t("wrong")];
     assert!(
@@ -104,7 +104,7 @@ fn invalid_late_row_wrong_delete_type_and_stale_expected_commit_leave_all_tables
         ]))
         .is_err()
     );
-    assert_eq!(db.base_snapshot(), before);
+    assert_eq!(db.base_snapshot().unwrap(), before);
     assert_eq!(db.commit(), commit);
     assert!(
         db.apply_batch(&batch(vec![Mutation::Delete {
@@ -129,7 +129,7 @@ fn final_row_limit_allows_replacement_set_but_rejects_growth_atomically() {
     });
     db.apply_batch(&batch(vec![insert(ORDERS, order(1, 7, Some(1)))]))
         .unwrap();
-    let before = db.base_snapshot();
+    let before = db.base_snapshot().unwrap();
     let commit = db.commit();
     assert_eq!(
         db.apply_batch(&batch(vec![insert(ORDERS, order(2, 7, Some(1)))]))
@@ -137,7 +137,7 @@ fn final_row_limit_allows_replacement_set_but_rejects_growth_atomically() {
             .code,
         "ROW_LIMIT"
     );
-    assert_eq!(db.base_snapshot(), before);
+    assert_eq!(db.base_snapshot().unwrap(), before);
     assert_eq!(db.commit(), commit);
     db.apply_batch(&batch(vec![
         insert(ORDERS, order(2, 7, Some(1))),
@@ -164,7 +164,7 @@ fn view_failure_rolls_back_other_views_base_rows_and_commit() {
     .unwrap();
     let before1 = db.snapshot(VIEW).unwrap();
     let before2 = db.snapshot(VIEW2).unwrap();
-    let base = db.base_snapshot();
+    let base = db.base_snapshot().unwrap();
     assert_eq!(
         db.apply_batch(&batch(vec![
             insert(ORDERS, order(1, 1, Some(1))),
@@ -176,7 +176,7 @@ fn view_failure_rolls_back_other_views_base_rows_and_commit() {
     );
     assert_eq!(db.snapshot(VIEW).unwrap(), before1);
     assert_eq!(db.snapshot(VIEW2).unwrap(), before2);
-    assert_eq!(db.base_snapshot(), base);
+    assert_eq!(db.base_snapshot().unwrap(), base);
 }
 
 #[test]
@@ -211,9 +211,9 @@ fn stale_prepared_candidate_cannot_replace_newer_published_state() {
         .unwrap();
     db.apply_batch(&batch(vec![insert(ORDERS, order(2, 7, Some(2)))]))
         .unwrap();
-    let before = db.base_snapshot();
+    let before = db.base_snapshot().unwrap();
     assert_eq!(db.publish(old).unwrap_err().code, "CONFLICT");
-    assert_eq!(db.base_snapshot(), before);
+    assert_eq!(db.base_snapshot().unwrap(), before);
 }
 
 #[test]

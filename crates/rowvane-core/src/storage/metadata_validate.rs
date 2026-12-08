@@ -31,6 +31,7 @@ pub(super) fn validate_record(record: &MetadataRecord) -> Result<()> {
         || (matches!(record, MetadataRecord::ManifestV3(_)) && format == 3)
         || (matches!(record, MetadataRecord::ManifestV4(_)) && format == 4)
         || (matches!(record, MetadataRecord::ManifestV5(_)) && format == 5)
+        || (matches!(record, MetadataRecord::Identity(_)) && matches!(format, 2 | 3))
     {
         validate_versions(1, semantic)?;
     } else {
@@ -92,7 +93,10 @@ fn validate_body(record: &MetadataRecord) -> Result<()> {
             validate_record(&p.source_manifest)?;
         }
         MetadataRecord::Identity(p) => {
-            if p.family != "rowvane" {
+            if !matches!(
+                (p.format_version.get(), p.family.as_str()),
+                (1, "rowvane") | (2, "rowvane-segmented")
+            ) {
                 return Err(invalid());
             }
         }

@@ -7,8 +7,9 @@ use crate::{
     durable::{DecimalU64, Id},
 };
 pub use decode::read_checkpoint;
-pub(crate) use decode::read_checkpoint_with_work;
+pub(crate) use decode::{ReadSegmentRows, read_checkpoint_with_root, read_segment_index};
 mod size;
+pub(crate) use encode::write_checkpoint_with_root;
 pub use encode::{measure_checkpoint, write_checkpoint};
 use serde::{Deserialize, Serialize};
 pub(crate) use size::CheckpointSize;
@@ -54,6 +55,8 @@ struct End {
     table_rows: Vec<TableRows>,
     logical_sha256: String,
     derived_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    segment_root: Option<serde_json::Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

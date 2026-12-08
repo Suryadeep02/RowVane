@@ -367,7 +367,7 @@ fn projected_distinct_limit_refuses_a_whole_batch() {
         expected_commit: None,
     })
     .unwrap();
-    let before = db.base_snapshot();
+    let before = db.base_snapshot().unwrap();
     let result = db.snapshot(view).unwrap();
     assert_eq!(
         db.apply_batch(&Batch {
@@ -378,7 +378,7 @@ fn projected_distinct_limit_refuses_a_whole_batch() {
         .code,
         "GROUP_LIMIT"
     );
-    assert_eq!(db.base_snapshot(), before);
+    assert_eq!(db.base_snapshot().unwrap(), before);
     assert_eq!(db.snapshot(view).unwrap(), result);
     db.apply_batch(&Batch {
         operations: vec![remove(1), remove(2), insert(3, 9, 10)],

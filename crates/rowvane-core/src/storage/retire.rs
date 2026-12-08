@@ -1,6 +1,67 @@
 use super::*;
 use crate::{Error, Result};
+
+pub(super) fn remove_segments(
+    fs: &mut impl StorageFs,
+    budget: u64,
+    mut obsolete: impl FnMut(StorageFile) -> bool,
+) -> Result<usize> {
+    let limit = usize::try_from(budget / 512)
+        .unwrap_or(usize::MAX)
+        .min(65_536);
+    let mut removed = 0;
+    for entry in fs.inventory(StorageDir::Segments, limit)? {
+        if entry.kind == StorageEntryKind::File
+            && let Some(file) = entry.file
+            && obsolete(file)
+        {
+            fs.remove_file(file)?;
+            removed += 1;
+        }
+    }
+    if removed != 0 {
+        fs.sync_dir(StorageDir::Segments)?;
+    }
+    Ok(removed)
+}
+
 impl<F: StorageFs> EngineStore<F> {
+    pub(super) fn retire_segments(
+        &mut self,
+        previous: &segments::SegmentRoot,
+        budget: u64,
+    ) -> Result<usize> {
+        let current = self
+            .segment_root
+            .as_ref()
+            .ok_or_else(super::authority::corrupt)?;
+        if self
+            .directory
+            .metadata
+            .previous()
+            .is_none_or(|sealed| sealed.checkpoint.commit.get() != previous.cut)
+        {
+            return Err(super::authority::corrupt());
+        }
+        // Files referenced after the sealed checkpoint must have been
+        // introduced by a retained WAL frame or inherited from its root.
+        self.base_pins.retain(|pin| pin.strong_count() != 0);
+        let pinned: Vec<_> = self
+            .base_pins
+            .iter()
+            .filter_map(|pin| pin.upgrade())
+            .collect();
+        remove_segments(&mut self.directory.fs, budget, |file| {
+            matches!(
+                file,
+                StorageFile::Segment { commit, ordinal }
+                    if commit <= previous.cut && !previous.contains(commit, ordinal)
+                        && !current.contains(commit, ordinal)
+                        && !pinned.iter().any(|pin| pin.root.contains(commit, ordinal))
+            )
+        })
+    }
+
     pub(super) fn retire_generation(
         &mut self,
         sealed: SealedGenerationReference,

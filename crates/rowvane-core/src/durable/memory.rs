@@ -148,6 +148,8 @@ pub(super) fn metadata_bytes(
     slots: &ProducerSlots,
 ) -> u64 {
     let mut bytes = (size_of::<DurableState>()
+        - crate::database::Database::DISK_STATE_FIELDS_BYTES
+        - size_of::<u64>()
         + (catalog.len() + replacements.len() + producers.len())
             * (size_of::<(Id, Arc<Transition>)>() + 36 + 80)) as u64;
     for record in catalog.values().chain(replacements.values()) {

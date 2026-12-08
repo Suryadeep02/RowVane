@@ -1,10 +1,13 @@
 use super::*;
 use crate::{
     Error, Result,
-    durable::{DurableState, Id, decode_transition_limited},
-    journal::{FrameContext, JournalIo, JournalWriter},
+    durable::{
+        DurableState, Id, PreparedTransition, ReplayInput, Transition, decode_transition_limited,
+    },
+    journal::{Frame, FrameContext, JournalIo, JournalWriter},
     limits::Limits,
 };
+use segments::{RootLimits, SegmentLimits, SegmentRoot};
 use std::io::{SeekFrom, Write};
 
 pub(super) fn instance_bytes(id: &Id) -> [u8; 16] {
@@ -34,6 +37,8 @@ type Recovered<F> = (
     JournalWriter<<F as StorageFs>::File>,
     RecoveryReport,
     crate::checkpoint::CheckpointSummary,
+    Option<SegmentRoot>,
+    Option<SegmentRoot>,
 );
 pub(super) fn recover<F: StorageFs>(
     directory: &mut OwnedDirectory<F>,
@@ -53,6 +58,8 @@ pub(super) fn recover<F: StorageFs>(
         scan,
         wal_cut: cut,
         verified_hash,
+        segment_root,
+        checkpoint_segments,
     } = super::inspect::inspect_history(directory, &options.limits)?;
     let mut wal = directory.fs.open_file(StorageFile::Wal(generation))?;
     let quarantine_file = if scan.incomplete_tail.is_empty() {
@@ -76,6 +83,17 @@ pub(super) fn recover<F: StorageFs>(
         JournalWriter::resume_exhausted(wal, resumed, options.max_payload_bytes)?
     }
     .with_verified_prefix(verified_hash, cut)?;
+    if segment_root.is_some() && directory.restore_status.is_none() {
+        super::retire::remove_segments(
+            &mut directory.fs,
+            options.limits.max_staged_bytes,
+            |file| match file {
+                StorageFile::Segment { commit, .. } => commit > scan.last_commit,
+                StorageFile::SegmentAttempt { .. } => true,
+                _ => false,
+            },
+        )?;
+    }
     Ok((
         state,
         writer,
@@ -87,13 +105,90 @@ pub(super) fn recover<F: StorageFs>(
             quarantine_file,
         },
         checkpoint_summary,
+        segment_root,
+        checkpoint_segments,
     ))
 }
-pub(super) fn validate_tail_payload(
+pub(super) fn prepare_record<F: StorageFs>(
+    fs: &mut F,
+    root: Option<&SegmentRoot>,
+    state: &mut DurableState,
+    frame: &Frame,
+    retained: u64,
+    limits: &Limits,
+) -> Result<(PreparedTransition, Option<SegmentRoot>)> {
+    let workspace = limits.max_staged_bytes.saturating_sub(retained);
+    let sizing =
+        crate::canonical::metrics::input(&frame.payload, workspace).map_err(resource_error)?;
+    let mut segment_limits = SegmentLimits::default();
+    segment_limits.max_working_bytes = segment_limits.max_working_bytes.min(workspace);
+    let (transition, next_root) = if let Some(root) = root {
+        let budget = workspace.saturating_add(frame.payload.capacity() as u64);
+        let (transition, next) = segments::recover_commit(
+            frame,
+            root,
+            fs,
+            segment_limits,
+            RootLimits::with_bytes(limits.max_live_segment_bytes),
+            budget,
+        )
+        .map_err(resource_error)?;
+        (transition, Some(next))
+    } else {
+        (
+            decode_transition_limited(frame, workspace).map_err(resource_error)?,
+            None,
+        )
+    };
+    let replay_budget = retained.saturating_add(sizing.working_bytes());
+    let candidate = if state.database().uses_cold_rows()
+        && let Some(root) = root
+    {
+        if matches!(transition, Transition::ViewLifecycle(_)) {
+            let mut limits = segment_limits;
+            limits.max_working_bytes = limits.max_working_bytes.min(workspace / 4);
+            state.prepare_replay_with_loader(
+                &transition,
+                frame.commit,
+                replay_budget,
+                Some(ReplayInput::Build((
+                    limits.max_working_bytes,
+                    &mut |table, schema, version, emit| {
+                        root.visit_base_rows(fs, table, schema, version, limits, emit)
+                    },
+                ))),
+            )?
+        } else {
+            state.prepare_replay_with_loader(
+                &transition,
+                frame.commit,
+                replay_budget,
+                Some(ReplayInput::Before(&mut |state, batch, budget| {
+                    root.load_base_before(fs, state, batch, budget)
+                })),
+            )?
+        }
+    } else {
+        state.prepare_replay_reserved(&transition, frame.commit, replay_budget)?
+    };
+    if let (Some(previous), Some(next)) = (root, &next_root) {
+        segment_limits.max_working_bytes = segment_limits
+            .max_working_bytes
+            .min(workspace.saturating_sub(candidate.staged_bytes_estimate()));
+        previous
+            .verify_base_changes(fs, state, next, candidate.changes(), segment_limits)
+            .map_err(resource_error)?;
+    }
+    Ok((candidate, next_root))
+}
+
+pub(super) fn validate_tail_payload<F: StorageFs>(
+    fs: &mut F,
+    root: Option<&SegmentRoot>,
     tail: &Vec<u8>,
     state: &mut DurableState,
     context: FrameContext,
-    max_staged: u64,
+    limits: &Limits,
 ) -> Result<()> {
     // Every durable transition is a nonempty versioned JSON object. Once the
     // complete declared length is zero, no missing header/footer suffix can
@@ -112,7 +207,7 @@ pub(super) fn validate_tail_payload(
         return Ok(());
     }
     let held = (tail.capacity() + std::mem::size_of::<crate::journal::Frame>()) as u64 + payload;
-    if held > max_staged {
+    if held > limits.max_staged_bytes {
         return Err(Error::new(
             "RECOVERY_RESOURCE_INCOMPATIBLE",
             "tail payload validation exceeds staging estimate",
@@ -121,17 +216,9 @@ pub(super) fn validate_tail_payload(
     let Some(frame) = crate::journal::complete_payload(tail, context)? else {
         return Ok(());
     };
-    let available = max_staged - held;
-    let sizing =
-        crate::canonical::metrics::input(&frame.payload, available).map_err(resource_error)?;
-    let transition = decode_transition_limited(&frame, available).map_err(resource_error)?;
     // Validate all decidable typed/semantic effects, but never publish a record
     // with an incomplete footer. A valid tail is still discarded and retried.
-    state.prepare_replay_reserved(
-        &transition,
-        frame.commit,
-        held.saturating_add(sizing.working_bytes()),
-    )?;
+    prepare_record(fs, root, state, &frame, held, limits)?;
     Ok(())
 }
 pub(super) fn resource_error(error: Error) -> Error {

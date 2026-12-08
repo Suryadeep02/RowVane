@@ -1,6 +1,10 @@
 use super::*;
 
 impl Database {
+    // Keep the memory-only logical estimate stable across the storage format
+    // change. A disk root accounts for its mode-specific fields separately.
+    pub(crate) const DISK_STATE_FIELDS_BYTES: usize =
+        std::mem::size_of::<Option<Arc<BTreeMap<String, usize>>>>() + std::mem::size_of::<u64>();
     pub(super) fn catalog_budget(&self, limits: &Limits) -> Result<crate::operators::WorkBudget> {
         let mut budget = crate::operators::WorkBudget::new(limits);
         budget.charge(1)?;
@@ -10,11 +14,17 @@ impl Database {
     pub(crate) fn estimated_bytes(&self) -> u64 {
         self.estimate_bytes(true)
     }
-    pub(super) fn estimated_clone_bytes(&self) -> u64 {
+    pub(crate) fn estimated_clone_bytes(&self) -> u64 {
         self.estimate_bytes(false)
     }
     fn estimate_bytes(&self, include_pages: bool) -> u64 {
-        let mut bytes = std::mem::size_of::<Self>() as u64;
+        let mut bytes = (std::mem::size_of::<Self>() - Self::DISK_STATE_FIELDS_BYTES) as u64;
+        if self.uses_cold_rows() {
+            bytes += Self::DISK_STATE_FIELDS_BYTES as u64;
+        }
+        if include_pages {
+            bytes = bytes.saturating_add(self.cold_counts_bytes());
+        }
         for table_id in self
             .window_frontiers
             .keys()

@@ -5,7 +5,7 @@ use super::{
     path::BackupPath,
 };
 use crate::{
-    checkpoint::{CheckpointBudget, measure_checkpoint},
+    checkpoint::{CheckpointBudget, write_checkpoint_with_root},
     journal::JournalIo,
 };
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -284,9 +284,11 @@ pub(super) fn restore_to<I: CopyIo, F: StorageFs>(
     {
         return Err(corrupt());
     }
-    let actual = measure_checkpoint(
+    let actual = write_checkpoint_with_root(
+        &mut std::io::sink(),
         &backup.instance_id,
         &store.state,
+        store.segment_root.as_ref(),
         CheckpointBudget {
             max_staged_bytes: options
                 .limits

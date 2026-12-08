@@ -417,7 +417,7 @@ fn cold_restore_preserves_generation_fences_and_the_predecessor_refuses_new_hist
     };
     let mut store = EngineStore::initialize(&root, id(INSTANCE), StoreOptions::default()).unwrap();
     populate(&mut store);
-    let before = store.base_snapshot();
+    let before = store.base_snapshot().unwrap();
     let producer = id(PRODUCER);
     let status = store.producer_status(&producer).unwrap();
     drop(store);
@@ -472,7 +472,7 @@ fn cold_restore_preserves_generation_fences_and_the_predecessor_refuses_new_hist
     )
     .unwrap();
     let source = ColdSource::open(restored, Limits::default()).unwrap();
-    assert_eq!(source.base_snapshot(), before);
+    assert_eq!(source.base_snapshot().unwrap(), before);
     assert_eq!(source.report().logical_sha256, backup.logical_sha256);
     assert!(source.restore_status().is_some());
     let slot = source.producer_slots().next().unwrap();
@@ -678,7 +678,7 @@ fn counted_values_preserve_the_commit_on_capacity_refusal_and_recover_exactly() 
     let replacement_receipt = success(store.apply_view_lifecycle(replace.clone()));
     let producer = id(PRODUCER);
     let cut = store.published_commit();
-    let before = store.base_snapshot();
+    let before = store.base_snapshot().unwrap();
     let original = store.snapshot(LIFECYCLE_VIEW).unwrap();
     let prior = store.producer_status(&producer).unwrap();
     let mut request = Request {
@@ -706,7 +706,7 @@ fn counted_values_preserve_the_commit_on_capacity_refusal_and_recover_exactly() 
     );
     assert_eq!(store.published_commit(), cut);
     assert_eq!(store.producer_status(&producer).unwrap(), prior);
-    assert_eq!(store.base_snapshot(), before);
+    assert_eq!(store.base_snapshot().unwrap(), before);
     assert_eq!(store.snapshot(LIFECYCLE_VIEW).unwrap(), original);
     // A second row of the same value consumes multiplicity without another distinct slot.
     request.operations.push(Mutation::Insert {

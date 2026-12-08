@@ -1310,18 +1310,24 @@ impl PublishedRead {
                     "snapshot_paging",
                     "snapshot_export",
                     "producer_slots",
-                    "ordered_sources",
-                    "source_watermarks",
-                    "tumbling_windows",
-                    "window_source_retention",
-                    "rolling_windows",
-                    "additive_schema_migration",
                     "left_join",
-                    "relationship_completeness",
                     "counted_aggregates",
                     "fixed_decimal",
                     "timestamp_utc",
                 ];
+                if options.disk_state {
+                    capabilities.push("disk_backed_base");
+                } else {
+                    capabilities.extend([
+                        "ordered_sources",
+                        "source_watermarks",
+                        "tumbling_windows",
+                        "window_source_retention",
+                        "rolling_windows",
+                        "additive_schema_migration",
+                        "relationship_completeness",
+                    ]);
+                }
                 if options.group_commit {
                     capabilities.push("group_commit");
                 }
@@ -1451,7 +1457,7 @@ impl PublishedRead {
                     .as_ref()
                     .is_some_and(|join| join.kind == sql::JoinKind::Left);
                 for (side, input) in plan.inputs.iter().enumerate() {
-                    let rows = database.table_rows(&input.id)?.len() as u64;
+                    let rows = database.table_row_count(&input.id)? as u64;
                     inputs.push(json!({"table_id":input.id,"rows":DecimalU64::new(rows)}));
                     candidate_rows = candidate_rows.saturating_mul(if side == 1 && left_join {
                         rows.max(1)
@@ -2011,7 +2017,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(accepted["state"], "accepted");
-        assert!(store.base_snapshot()[0].rows.is_empty());
+        assert!(store.base_snapshot().unwrap()[0].rows.is_empty());
 
         let before = store.published_commit();
         let events = Arc::new(Events::new(before, "run".into(), instance));
@@ -2049,7 +2055,7 @@ mod tests {
         assert_eq!(result.into_parts(1).0, StatusCode::OK);
         assert_eq!(store.published_commit(), before + 2);
         assert_eq!(
-            store.base_snapshot()[0].rows,
+            store.base_snapshot().unwrap()[0].rows,
             [vec![
                 rowvane_core::Value::Int64(Some(1)),
                 rowvane_core::Value::Text(None)

@@ -284,7 +284,7 @@ fn each_retirement_unlink_and_directory_sync_failure_preserves_current_and_previ
         let before = disk.trace();
         success(store.submit(&id(PRODUCER), 2, request()));
         assert_eq!(disk.trace(), before);
-        let bases = store.base_snapshot();
+        let bases = store.base_snapshot().unwrap();
         success(store.submit(
             &id(PRODUCER),
             3,
@@ -295,7 +295,7 @@ fn each_retirement_unlink_and_directory_sync_failure_preserves_current_and_previ
             },
         ));
         assert_eq!(store.published_commit(), 8);
-        assert_eq!(store.base_snapshot(), bases);
+        assert_eq!(store.base_snapshot().unwrap(), bases);
         completed(store.checkpoint());
         for role in [
             StorageFile::Checkpoint(NEW_COMMIT),

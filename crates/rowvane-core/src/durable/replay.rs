@@ -1,5 +1,12 @@
+use super::submit::LoadBefore;
 use super::*;
 use crate::{Error, Result};
+
+pub(crate) enum ReplayInput<'a> {
+    Before(LoadBefore<'a>),
+    Build(crate::database::BuildRows<'a>),
+}
+
 impl DurableState {
     /// Apply only validated committed history into a private recovering root.
     /// The owning store must finish the complete required WAL and sync repairs
@@ -22,16 +29,27 @@ impl DurableState {
         commit: u64,
         reserved: u64,
     ) -> Result<PreparedTransition> {
+        self.prepare_replay_with_loader(transition, commit, reserved, None)
+    }
+
+    pub(crate) fn prepare_replay_with_loader(
+        &mut self,
+        transition: &Transition,
+        commit: u64,
+        reserved: u64,
+        load: Option<ReplayInput<'_>>,
+    ) -> Result<PreparedTransition> {
         let previous_limit = self.limits.max_staged_bytes;
         self.limits.max_staged_bytes = previous_limit.saturating_sub(reserved);
-        let result = self.prepare_replay(transition, commit);
+        let result = self.prepare_replay_mode(transition, commit, load);
         self.limits.max_staged_bytes = previous_limit;
         result
     }
-    pub(crate) fn prepare_replay(
+    fn prepare_replay_mode(
         &self,
         transition: &Transition,
         commit: u64,
+        load: Option<ReplayInput<'_>>,
     ) -> Result<PreparedTransition> {
         if self.commit().checked_add(1) != Some(commit) || transition.commit() != commit {
             return Err(Error::new(
@@ -64,15 +82,29 @@ impl DurableState {
                 Transition::ProducerSlot(p) => {
                     self.prepare_producer_slot_mode(p.request.clone(), true)?
                 }
-                Transition::DataBatch(p) => self.prepare_submit_mode(
-                    &p.producer_id,
-                    p.slot,
-                    p.sequence.get(),
-                    p.request.clone(),
-                    true,
-                )?,
+                Transition::DataBatch(p) => match load {
+                    Some(ReplayInput::Before(load)) => self.prepare_cold_submit(
+                        &p.producer_id,
+                        p.slot,
+                        p.sequence.get(),
+                        p.request.clone(),
+                        load,
+                        true,
+                    )?,
+                    _ => self.prepare_submit_mode(
+                        &p.producer_id,
+                        p.slot,
+                        p.sequence.get(),
+                        p.request.clone(),
+                        true,
+                    )?,
+                },
                 Transition::ViewLifecycle(p) => {
-                    self.prepare_view_lifecycle_mode(p.request.clone(), true, || Ok(()))?
+                    let disk_rows = match load {
+                        Some(ReplayInput::Build(rows)) => Some(rows),
+                        _ => None,
+                    };
+                    self.prepare_view_lifecycle_mode(p.request.clone(), true, disk_rows, || Ok(()))?
                 }
                 Transition::SourceRegistration(p) => self.prepare_source_registration(
                     p.source_id.clone(),

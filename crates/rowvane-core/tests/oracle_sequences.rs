@@ -20,6 +20,7 @@ impl Model {
     fn empty(db: &Database) -> Self {
         let tables = db
             .base_snapshot()
+            .unwrap()
             .into_iter()
             .map(|table| {
                 assert!(table.rows.is_empty());
@@ -87,7 +88,7 @@ fn verify(
 ) {
     let payload = json!({"tables":model.snapshots(),"queries":checks.iter().map(|q|json!({"id":q.id,"sql":q.sql,"types":q.types})).collect::<Vec<_>>()});
     let result = (|| -> Result<(), String> {
-        if db.base_snapshot() != model.snapshots() {
+        if db.base_snapshot().unwrap() != model.snapshots() {
             return Err("BASE_MODEL_MISMATCH".into());
         }
         let response = client.exchange(&payload)?;
@@ -153,7 +154,7 @@ fn verify(
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/oracle-failures");
         let _ = std::fs::create_dir_all(&root);
-        let failure = json!({"context":context,"error":error,"expected_base":model.snapshots(),"actual_base":db.base_snapshot(),"queries":payload["queries"],"history":history});
+        let failure = json!({"context":context,"error":error,"expected_base":model.snapshots(),"actual_base":db.base_snapshot().unwrap(),"queries":payload["queries"],"history":history});
         let _ = std::fs::write(
             root.join(format!("{context}.json")),
             serde_json::to_vec_pretty(&failure).unwrap(),
@@ -171,7 +172,7 @@ fn oracle_subprocess_returns_complete_typed_results_for_a_published_cut() {
     ]))
     .unwrap();
     let mut client = OracleClient::new().unwrap();
-    let response=client.exchange(&json!({"tables":db.base_snapshot(),"queries":[{"id":"q","sql":"SELECT SUM(amount_minor) AS total, COUNT(*) AS n FROM orders","types":["int128","int128"]}]})).unwrap();
+    let response=client.exchange(&json!({"tables":db.base_snapshot().unwrap(),"queries":[{"id":"q","sql":"SELECT SUM(amount_minor) AS total, COUNT(*) AS n FROM orders","types":["int128","int128"]}]})).unwrap();
     assert_eq!(response["outcome"], "ok");
     assert_eq!(response["version"], "2.0.0");
     assert_eq!(

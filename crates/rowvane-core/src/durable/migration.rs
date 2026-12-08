@@ -150,6 +150,12 @@ impl DurableState {
         recovery: bool,
         before_staging: impl FnOnce() -> Result<()>,
     ) -> Result<DurablePreparation> {
+        if self.database.uses_cold_rows() {
+            return Err(Error::new(
+                "UNSUPPORTED_STORAGE_FORMAT",
+                "schema migration requires in-memory base state",
+            ));
+        }
         if let Some(receipt) = self.schema_migration_receipt(&request)? {
             return Ok(DurablePreparation::Existing(
                 DurableReceipt::SchemaMigration(receipt.clone()),

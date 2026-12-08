@@ -1,5 +1,9 @@
 use super::{metadata_codec::encoded_length, *};
-use crate::{Error, Result, durable::Id, journal::JournalIo};
+use crate::{
+    Error, Result,
+    durable::{DecimalU64, Id},
+    journal::JournalIo,
+};
 use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
@@ -87,14 +91,22 @@ impl OwnedDirectory<NativeFs> {
     }
 }
 impl<F: StorageFs> OwnedDirectory<F> {
-    pub fn initialize_with(mut fs: F, id: Id) -> Result<Self> {
+    pub fn initialize_with(fs: F, id: Id) -> Result<Self> {
+        Self::initialize_mode(fs, id, false)
+    }
+
+    pub(super) fn initialize_mode(mut fs: F, id: Id, disk_state: bool) -> Result<Self> {
         if !fs.root_empty()? {
             return Err(Error::new(
                 "DIRECTORY_NOT_EMPTY",
                 "initialization requires an absent or empty selected directory",
             ));
         }
-        let metadata = InitialMetadata::new(id)?;
+        let mut metadata = InitialMetadata::new(id)?;
+        if disk_state && let MetadataRecord::Identity(identity) = &mut metadata.identity {
+            identity.format_version = DecimalU64::new(2);
+            identity.family = "rowvane-segmented".into();
+        }
         fs.prepare_root()?;
         fs.sync_parent()?;
         let mut lock = fs.create_lock()?;
@@ -107,6 +119,10 @@ impl<F: StorageFs> OwnedDirectory<F> {
         ] {
             fs.create_dir(dir)?;
             fs.sync_dir(dir)?;
+        }
+        if disk_state {
+            fs.create_dir(StorageDir::Segments)?;
+            fs.sync_dir(StorageDir::Segments)?;
         }
         fs.sync_dir(StorageDir::Root)?;
         write_record(&mut fs, StorageFile::IdentityTemp, &metadata.identity)?;

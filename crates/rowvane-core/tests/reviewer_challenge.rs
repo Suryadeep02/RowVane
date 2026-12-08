@@ -193,7 +193,7 @@ fn independent_sensor_challenge_preserves_exact_bags_and_rollback_across_reopen(
     let mut oracle = oracle_support::OracleClient::new().unwrap();
     oracle.set_timeout(Duration::from_secs(5));
     let checked = oracle.exchange(&json!({
-        "tables": store.base_snapshot(),
+        "tables": store.base_snapshot().unwrap(),
         "queries": [{"id": "zone", "sql": GROUPED_SQL, "types": ["text", "int128", "int128", "int128"]}],
     })).unwrap();
     assert_eq!(checked["outcome"], "ok", "{checked}");

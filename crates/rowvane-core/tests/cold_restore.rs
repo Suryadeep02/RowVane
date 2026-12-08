@@ -105,7 +105,7 @@ fn protected_backup_restores_the_replaced_generation_and_keeps_writes_guarded() 
         CheckpointOutcome::Completed(_)
     ));
     success(store.apply_view_lifecycle(lifecycle_replace()));
-    let expected_base = store.base_snapshot();
+    let expected_base = store.base_snapshot().unwrap();
     let expected_view = store.snapshot(LIFECYCLE_VIEW).unwrap();
     drop(store);
     let before = image(&source);
@@ -127,7 +127,7 @@ fn protected_backup_restores_the_replaced_generation_and_keeps_writes_guarded() 
     let mut store = EngineStore::open(&destination, StoreOptions::default()).unwrap();
     assert_eq!(store.lifecycle(), StoreLifecycle::ReconciliationRequired);
     assert_eq!(store.published_commit(), LIFECYCLE_REPLACE_CUT);
-    assert_eq!(store.base_snapshot(), expected_base);
+    assert_eq!(store.base_snapshot().unwrap(), expected_base);
     assert_eq!(store.snapshot(LIFECYCLE_VIEW).unwrap(), expected_view);
     assert_lifecycle(&store, 2);
     all_mutations_blocked(&mut store);

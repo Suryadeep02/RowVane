@@ -126,7 +126,7 @@ fn owned_producer_checkpoint_kills_preserve_the_retired_slot() {
             },
         };
         let retired = success(store.apply_producer_slot(retire.clone()));
-        let before = store.base_snapshot();
+        let before = store.base_snapshot().unwrap();
         drop(store);
         let mut child = Supervisor::launch_controlled(
             &executable,
@@ -141,7 +141,7 @@ fn owned_producer_checkpoint_kills_preserve_the_retired_slot() {
         #[cfg(unix)]
         assert_eq!(exit.signal(), Some(9));
         let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
-        assert_eq!(store.base_snapshot(), before);
+        assert_eq!(store.base_snapshot().unwrap(), before);
         assert_eq!(store.published_commit(), retired.commit());
         assert_eq!(
             store.checkpoint_generation().checkpoint.commit.get(),
@@ -183,7 +183,7 @@ fn owned_generation_checkpoint_kills_keep_the_acknowledged_replacement_and_previ
         let creation = success(store.apply_view_lifecycle(lifecycle_build()));
         completed(store.checkpoint());
         let replacement = success(store.apply_view_lifecycle(lifecycle_replace()));
-        let base = store.base_snapshot();
+        let base = store.base_snapshot().unwrap();
         drop(store);
         let mut child = Supervisor::launch_controlled(
             &executable,
@@ -200,7 +200,7 @@ fn owned_generation_checkpoint_kills_keep_the_acknowledged_replacement_and_previ
         let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(store.published_commit(), LIFECYCLE_REPLACE_CUT);
         assert_lifecycle(&store, 2);
-        assert_eq!(store.base_snapshot(), base);
+        assert_eq!(store.base_snapshot().unwrap(), base);
         let MetadataRecord::ManifestV3(manifest) = decode_metadata(
             &fs::read(root.join("MANIFEST")).unwrap(),
             MetadataKind::Manifest,
@@ -314,7 +314,7 @@ fn owned_checkpoint_sigkill_boundaries_preserve_acknowledged_state_previous_gene
             success(store.submit(&id(PRODUCER), 3, next.clone())).commit(),
             8
         );
-        let bases = store.base_snapshot();
+        let bases = store.base_snapshot().unwrap();
         assert_eq!(bases[0].rows, vec![row(1, Some(20)), row(3, None)]);
         assert_eq!(bases[1].rows, expected_labels(NEW_COMMIT));
         let bag = store.snapshot(VIEW).unwrap().result;
@@ -328,7 +328,7 @@ fn owned_checkpoint_sigkill_boundaries_preserve_acknowledged_state_previous_gene
         drop(store);
         let mut store = EngineStore::open(&root, StoreOptions::default()).unwrap();
         assert_eq!(store.published_commit(), 8);
-        assert_eq!(store.base_snapshot(), bases);
+        assert_eq!(store.base_snapshot().unwrap(), bases);
         assert_eq!(store.snapshot(VIEW).unwrap().result, bag);
         assert_eq!(success(store.submit(&id(PRODUCER), 3, next)).commit(), 8);
         reports.push(serde_json::json!({"profile":"checkpoint-native-process-crash","seed":"two-table-retirement-v1","binary_sha256":build,"os":std::env::consts::OS,"architecture":std::env::consts::ARCH,"filesystem":supervisor::filesystem_name(&root),"phase":phase.name(),"acknowledged_cut":"7","recovered_cut":"7","checkpoint_cut":manifest.checkpoint.commit.get().to_string(),"checkpoint_acknowledged":phase==Phase::Response,"oracle":"match","next_mutation_commit":"8","next_sum_is_null":true,"power_loss_validated":false}));

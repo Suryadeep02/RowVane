@@ -55,7 +55,7 @@ fn view_lifecycle_io_failures_recover_a_whole_generation_and_the_exact_receipt()
         if generation == 2 {
             success(baseline.apply_view_lifecycle(lifecycle_build()));
         }
-        let base = baseline.base_snapshot();
+        let base = baseline.base_snapshot().unwrap();
         let cut = baseline.published_commit();
         reference.short_writes(31);
         let start = reference.trace().len();
@@ -89,7 +89,7 @@ fn view_lifecycle_io_failures_recover_a_whole_generation_and_the_exact_receipt()
                 assert_eq!(recovered_cut, cut);
             }
             assert_lifecycle(&recovered, generation - u64::from(recovered_cut == cut));
-            assert_eq!(recovered.base_snapshot(), base);
+            assert_eq!(recovered.base_snapshot().unwrap(), base);
             assert_eq!(
                 success(recovered.apply_view_lifecycle(request.clone())),
                 receipt
@@ -136,7 +136,7 @@ fn catalog_and_registration_io_failures_replay_whole_metadata_and_original_recei
             if rejected {
                 assert_eq!(cut, step - 1);
             }
-            let base = recovered.base_snapshot();
+            let base = recovered.base_snapshot().unwrap();
             assert_eq!(base.len(), usize::from(cut >= 1));
             assert!(base.iter().all(|table| table.rows.is_empty()));
             let queries = if cut >= 2 {
@@ -165,7 +165,7 @@ fn catalog_and_registration_io_failures_replay_whole_metadata_and_original_recei
             }
             assert_eq!(success(catalog_step(&mut recovered, step)), receipt);
             assert_eq!(recovered.published_commit(), step);
-            assert_eq!(recovered.base_snapshot().len(), 1);
+            assert_eq!(recovered.base_snapshot().unwrap().len(), 1);
             if step >= 2 {
                 assert_eq!(recovered.snapshot(VIEW).unwrap().commit, step);
             }

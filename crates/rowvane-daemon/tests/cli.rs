@@ -224,7 +224,7 @@ fn demo_setup_installs_only_empty_schemas_in_a_fresh_directory() {
     );
     assert_eq!(store.published_commit(), 2);
     assert_eq!(store.catalog_operations().len(), 2);
-    let sources = store.base_snapshot();
+    let sources = store.base_snapshot().unwrap();
     assert_eq!(sources.len(), 2);
     assert!(sources.iter().all(|source| source.rows.is_empty()));
     assert!(
@@ -612,4 +612,144 @@ fn stopped_operator_commands_use_the_same_recovery_preset_as_serve() {
             "bundle",
         ],
     ));
+}
+
+#[test]
+fn binary_initializes_disk_state_and_can_checkpoint_and_reopen_without_config() {
+    use rowvane_core::{
+        DataType, Identifier, Value as Scalar,
+        database::Mutation,
+        durable::{Id, RegistrationDefinition, Request, StoredColumn, TableDefinition},
+        storage::{CommitOutcome, EngineStore, StoreOptions},
+    };
+    let root = Root::new();
+    fs::write(
+        root.0.join("disk.json"),
+        br#"{"bind":"127.0.0.1:0","data_dir":"source","runtime_dir":"runtime","limits":{"disk_state":true,"max_live_segment_bytes":"512"}}"#,
+    ).unwrap();
+    success(run(&root.0, &["init", "--config", "disk.json"]));
+    success(run(
+        &root.0,
+        &[
+            "backup",
+            "--config",
+            "disk.json",
+            "--package",
+            "empty-package",
+        ],
+    ));
+    let restored = success(run(
+        &root.0,
+        &[
+            "restore",
+            "--data-dir",
+            "empty-restore",
+            "--package",
+            "empty-package",
+        ],
+    ));
+    assert_eq!(restored["recovered_commit"], "0");
+    let mut store = EngineStore::open(root.0.join("source"), StoreOptions::default()).unwrap();
+    assert!(store.options().disk_state);
+    let id = |n| Id::new(&format!("12345678-1234-4000-8000-{n:012x}")).unwrap();
+    let name = |text| Identifier::new(text, false).unwrap();
+    let table = id(1);
+    let view = id(2);
+    let producer = id(3);
+    assert!(matches!(
+        store.create_table(
+            table.clone(),
+            TableDefinition {
+                name: name("facts"),
+                primary_key_column_id: id(4),
+                columns: vec![
+                    StoredColumn {
+                        column_id: id(4),
+                        name: name("id"),
+                        data_type: DataType::Int64,
+                        nullable: false
+                    },
+                    StoredColumn {
+                        column_id: id(5),
+                        name: name("note"),
+                        data_type: DataType::Text,
+                        nullable: true
+                    },
+                ],
+            }
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    assert!(matches!(
+        store.register_view(
+            view.clone(),
+            name("total"),
+            "SELECT COUNT(*) AS n FROM facts".into()
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    assert!(matches!(
+        store.register_producer(
+            producer.clone(),
+            RegistrationDefinition {
+                label: "writer".into()
+            }
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    let put = |note| Request {
+        expected_commit: None,
+        schema_versions: Default::default(),
+        operations: vec![Mutation::Upsert {
+            table_id: table.as_str().into(),
+            row: vec![Scalar::Int64(Some(1)), Scalar::Text(note)],
+        }],
+    };
+    assert!(matches!(
+        store.submit(&producer, 1, put(None)),
+        CommitOutcome::Committed(_)
+    ));
+    drop(store);
+    let limits = rowvane_core::limits::Limits {
+        max_live_segment_bytes: 512,
+        ..Default::default()
+    };
+    let mut store = EngineStore::open(
+        root.0.join("source"),
+        StoreOptions {
+            limits,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        store.submit(&producer, 2, put(Some("x".repeat(1024)))),
+        CommitOutcome::Rejected(error) if error.code == "SEGMENT_LIMIT"
+    ));
+    assert_eq!(store.published_commit(), 4);
+    assert!(matches!(
+        store.submit(&producer, 2, put(Some("short".into()))),
+        CommitOutcome::Committed(_)
+    ));
+    drop(store);
+    success(run(&root.0, &["checkpoint", "--config", "disk.json"]));
+    let status = success(run(&root.0, &["status", "--data-dir", "source"]));
+    assert_eq!(status["published_commit"], "5");
+    assert_eq!(status["replayed_frames"], "0");
+    let mut store = EngineStore::open(root.0.join("source"), StoreOptions::default()).unwrap();
+    assert_eq!(store.database().table_row_count(table.as_str()).unwrap(), 1);
+    let pin = store.pin_base_rows(&table).unwrap();
+    let mut notes = Vec::new();
+    store
+        .visit_pinned_base(&pin, |row| {
+            notes.push(row[1].clone());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(notes, [Scalar::Text(Some("short".into()))]);
+    let snapshot = store.snapshot(view.as_str()).unwrap();
+    assert_eq!(
+        snapshot.result.rows().iter().next(),
+        Some((&vec![Scalar::Int128(Some(1))], &1))
+    );
 }

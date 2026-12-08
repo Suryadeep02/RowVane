@@ -317,11 +317,11 @@ fn checkpoint_repacking_keeps_a_narrow_wal_tail_within_its_staging_budget() {
     let operation = upsert(85, "changed light");
     let receipt = submit(&mut store, operation.clone());
     assert_eq!(receipt.commit(), checkpoint.cut + 1);
-    let snapshot = store.base_snapshot();
+    let snapshot = store.base_snapshot().unwrap();
     drop(store);
 
     let mut store = EngineStore::open(&temp.0, options).unwrap();
-    assert_eq!(store.base_snapshot(), snapshot);
+    assert_eq!(store.base_snapshot().unwrap(), snapshot);
     assert_eq!(store.recovery_report().replayed_frames, 1);
     assert_eq!(
         success(store.submit(
@@ -344,12 +344,12 @@ fn checkpoint_then_tail_restart_preserves_bases_results_original_receipts_and_re
         EngineStore::initialize_with_fs(disk.clone(), id(INSTANCE), StoreOptions::default())
             .unwrap();
     populate(&mut store);
-    let original = store.base_snapshot();
+    let original = store.base_snapshot().unwrap();
     let report = completed(store.checkpoint());
     assert_eq!(report.cut, OLD_COMMIT);
     assert_eq!(report.generation, 2);
     assert!(!report.already_current);
-    assert_eq!(store.base_snapshot(), original);
+    assert_eq!(store.base_snapshot().unwrap(), original);
     assert_cut(&store);
     let before = disk.trace();
     assert!(completed(store.checkpoint()).already_current);
@@ -436,7 +436,7 @@ fn checkpoint_publication_rereads_then_syncs_each_authority_dependency_before_ma
     store.set_checkpoint_observer(move |point, state| {
         assert_eq!(state.commit(), OLD_COMMIT);
         assert_eq!(
-            state.database().base_snapshot()[0].rows,
+            state.database().base_snapshot().unwrap()[0].rows,
             expected_rows(OLD_COMMIT)
         );
         seen.lock().unwrap().push(point);
@@ -911,7 +911,10 @@ fn terminal_tail_and_exhausted_checkpoint_reopen_serve_reads_and_saved_retry_wit
     disk.crash();
     let mut store = EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
     assert_eq!(store.recovery_report().replayed_frames, 0);
-    assert_eq!(store.base_snapshot(), state.database().base_snapshot());
+    assert_eq!(
+        store.base_snapshot().unwrap(),
+        state.database().base_snapshot().unwrap()
+    );
     assert_eq!(
         success(store.submit(&id(PRODUCER), sequence, body)).commit(),
         u64::MAX

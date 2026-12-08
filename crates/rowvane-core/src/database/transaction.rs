@@ -32,7 +32,17 @@ impl Database {
         limits: &Limits,
         recovery: bool,
     ) -> Result<PreparedBatch> {
-        self.prepare_internal(batch, limits, recovery, None, None)
+        self.prepare_internal(batch, limits, recovery, None, None, None)
+    }
+
+    pub(crate) fn prepare_cold_policy(
+        &self,
+        batch: &Batch,
+        limits: &Limits,
+        recovery: bool,
+        before: &BeforeImages,
+    ) -> Result<PreparedBatch> {
+        self.prepare_internal(batch, limits, recovery, None, None, Some(before))
     }
 
     pub(crate) fn prepare_source_watermark(
@@ -53,6 +63,7 @@ impl Database {
                 watermark,
                 retire_rows,
             }),
+            None,
         )
     }
     pub(crate) fn prepare_source_clock(
@@ -68,13 +79,14 @@ impl Database {
             recovery,
             None,
             Some(SourceAdvance::Rolling { table, time }),
+            None,
         )
     }
 
     pub fn prepare_recorded(&self, batch: &Batch) -> Result<(PreparedBatch, RecordedTrace)> {
         let mut trace = TraceBuilder::new(self.commit);
         let candidate =
-            self.prepare_internal(batch, &self.limits, false, Some(&mut trace), None)?;
+            self.prepare_internal(batch, &self.limits, false, Some(&mut trace), None, None)?;
         Ok((candidate, trace.finish()))
     }
 
@@ -85,8 +97,15 @@ impl Database {
         recovery: bool,
         mut trace: Option<&mut TraceBuilder>,
         advance: Option<SourceAdvance<'_>>,
+        disk_before: Option<&BeforeImages>,
     ) -> Result<PreparedBatch> {
         self.check_expected_commit(batch.expected_commit)?;
+        if advance.is_some() && self.cold_rows.is_some() {
+            return Err(Error::new(
+                "COLD_SOURCE_CONTROL",
+                "source controls need cold storage maintenance",
+            ));
+        }
         if batch.operations.len() > limits.max_batch_ops {
             return Err(Error::new("BATCH_LIMIT", "batch operation limit exceeded"));
         }
@@ -144,10 +163,33 @@ impl Database {
             let images = match overlay.entry((table_id.clone(), key.clone())) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    if let Some(before) = table.rows.get(&key) {
+                    let loaded = if self.cold_row_count(table_id).is_some() {
+                        let value = disk_before
+                            .and_then(|rows| rows.get(table_id))
+                            .and_then(|rows| rows.get(&key))
+                            .ok_or_else(|| {
+                                Error::new(
+                                    "COLD_BEFORE_IMAGE_REQUIRED",
+                                    "storage must supply the old row for this key",
+                                )
+                            })?;
+                        if let Some(row) = value {
+                            table.schema.validate(row)?;
+                            if row[table.schema.primary_key()] != key {
+                                return Err(Error::new(
+                                    "COLD_BEFORE_IMAGE_MISMATCH",
+                                    "old row has another primary key",
+                                ));
+                            }
+                        }
+                        value.as_ref()
+                    } else {
+                        table.rows.get(&key)
+                    };
+                    if let Some(before) = loaded {
                         budget.reserve_bytes(crate::memory::row(before).saturating_mul(2))?;
                     }
-                    let before = table.rows.get(&key).cloned();
+                    let before = loaded.cloned();
                     entry.insert((before.clone(), before))
                 }
             };
@@ -191,10 +233,22 @@ impl Database {
         }
         let mut staged_base_rows_copied = 0;
         budget.reserve_bytes(self.estimated_clone_bytes())?;
+        if !changes.is_empty() {
+            budget.reserve_bytes(self.cold_counts_bytes())?;
+        }
         let mut next = self.clone();
         for change in &changes {
             if let Some(trace) = trace.as_deref_mut() {
                 trace.source(change);
+            }
+            if let Some(counts) = &mut next.cold_rows
+                && let Some(count) = Arc::make_mut(counts).get_mut(&change.table_id)
+            {
+                *count = count
+                    .checked_sub(usize::from(change.before.is_some()))
+                    .and_then(|count| count.checked_add(usize::from(change.after.is_some())))
+                    .ok_or_else(|| Error::new("ROW_LIMIT", "cold table row count overflow"))?;
+                continue;
             }
             let table = next
                 .tables
@@ -221,15 +275,16 @@ impl Database {
             }
         }
         let mut total = 0_usize;
-        for table in next.tables.values() {
-            if table.rows.len() > limits.max_rows_per_table {
+        for (id, table) in &next.tables {
+            let count = next.cold_row_count(id).unwrap_or(table.rows.len());
+            if count > limits.max_rows_per_table {
                 return Err(Error::new(
                     "ROW_LIMIT",
                     "candidate table row limit exceeded",
                 ));
             }
             total = total
-                .checked_add(table.rows.len())
+                .checked_add(count)
                 .ok_or_else(|| Error::new("ROW_LIMIT", "total row counter overflow"))?;
         }
         if total > limits.max_total_rows {

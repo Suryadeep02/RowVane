@@ -9,6 +9,7 @@ mod maintenance;
 mod metadata;
 mod native;
 mod recover;
+mod segments;
 pub use authority::DirectoryAuthority;
 pub use checkpoint::{CheckpointOutcome, CheckpointPoint, CheckpointReport};
 pub use coordinator::{
@@ -17,6 +18,8 @@ pub use coordinator::{
 };
 pub use directory::OwnedDirectory;
 pub use fs::{DirectoryLock, StorageDir, StorageEntry, StorageEntryKind, StorageFile, StorageFs};
+pub use segments::BaseReadPin;
+pub(crate) use segments::{RootLimits as SegmentRootLimits, SegmentRoot};
 mod retire;
 pub use native::NativeFs;
 mod metadata_codec;

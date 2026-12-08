@@ -92,7 +92,7 @@ fn metadata_rejects_impossible_lengths_future_versions_wrong_kinds_and_noncanoni
     unknown["unexpected"] = serde_json::json!(true);
     assert!(decode_metadata(&envelope(&unknown, b"RVNIDENT"), MetadataKind::Identity).is_err());
     let mut future = body;
-    future["format_version"] = serde_json::json!("2");
+    future["format_version"] = serde_json::json!("99");
     assert!(
         decode_metadata(&envelope(&future, b"RVNIDENT"), MetadataKind::Identity)
             .unwrap_err()

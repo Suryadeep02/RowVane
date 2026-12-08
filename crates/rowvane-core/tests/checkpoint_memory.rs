@@ -201,8 +201,8 @@ fn checkpoint_resource_preflight_and_optional_large_stream_are_bounded() {
         "whole input allocation: {read_peak}"
     );
     assert_eq!(
-        restored.database().base_snapshot(),
-        state.database().base_snapshot()
+        restored.database().base_snapshot().unwrap(),
+        state.database().base_snapshot().unwrap()
     );
     assert_eq!(
         restored.database().snapshot(VIEW).unwrap(),

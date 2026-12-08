@@ -496,12 +496,12 @@ fn latest_exact_retry_precedes_expected_commit_even_after_unrelated_commits() {
 #[test]
 fn rejected_or_unpublished_preparations_never_advance_data_or_retry_state() {
     let (mut state, _) = ready(Limits::default());
-    let before = state.database().base_snapshot();
+    let before = state.database().base_snapshot().unwrap();
     let candidate = state
         .prepare_submit(&id(PRODUCER), 1, request(1, Some(10), None))
         .unwrap();
     assert_eq!(state.commit(), 3);
-    assert_eq!(state.database().base_snapshot(), before);
+    assert_eq!(state.database().base_snapshot().unwrap(), before);
     assert_eq!(
         state
             .producer_status(&id(PRODUCER))
@@ -530,7 +530,7 @@ fn rejected_or_unpublished_preparations_never_advance_data_or_retry_state() {
         "CONFLICT"
     );
     assert_eq!(state.commit(), 3);
-    assert_eq!(state.database().base_snapshot(), before);
+    assert_eq!(state.database().base_snapshot().unwrap(), before);
     assert_eq!(
         state
             .producer_status(&id(PRODUCER))
@@ -727,8 +727,8 @@ fn text_primary_keys_and_ordered_normalization_replay_without_losing_exact_ident
         recovered.apply_replay(&t, t.commit()).unwrap();
     }
     assert_eq!(
-        recovered.database().base_snapshot(),
-        state.database().base_snapshot()
+        recovered.database().base_snapshot().unwrap(),
+        state.database().base_snapshot().unwrap()
     );
     assert!(matches!(
         recovered.prepare_submit(&id(PRODUCER), 1, input).unwrap(),
@@ -780,8 +780,8 @@ fn replay_reconstructs_exact_data_views_catalog_and_latest_retry_receipt() {
     }
     assert_eq!(recovered.commit(), state.commit());
     assert_eq!(
-        recovered.database().base_snapshot(),
-        state.database().base_snapshot()
+        recovered.database().base_snapshot().unwrap(),
+        state.database().base_snapshot().unwrap()
     );
     assert_eq!(
         recovered.database().snapshot(VIEW).unwrap(),
@@ -856,7 +856,7 @@ fn replay_refuses_mismatched_before_images_receipts_bound_metadata_and_commit_or
     for t in &history {
         recovered.apply_replay(t, t.commit()).unwrap();
     }
-    let before = recovered.database().base_snapshot();
+    let before = recovered.database().base_snapshot().unwrap();
     let mut bad = update.clone();
     let Transition::DataBatch(payload) = &mut bad else {
         panic!("batch")
@@ -867,7 +867,7 @@ fn replay_refuses_mismatched_before_images_receipts_bound_metadata_and_commit_or
         "REPLAY_MISMATCH"
     );
     assert_eq!(recovered.commit(), 4);
-    assert_eq!(recovered.database().base_snapshot(), before);
+    assert_eq!(recovered.database().base_snapshot().unwrap(), before);
     assert_eq!(
         recovered.apply_replay(&update, 6).unwrap_err().code,
         "REPLAY_ORDER"

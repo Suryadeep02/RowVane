@@ -347,6 +347,8 @@ struct ApiLimits {
     checkpoint_wal_bytes: Option<DecimalU64>,
     checkpoint_commits: Option<DecimalU64>,
     group_commit: bool,
+    disk_state: bool,
+    max_live_segment_bytes: Option<DecimalU64>,
 }
 impl ServeConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -363,6 +365,7 @@ impl ApiLimits {
     fn store_options(&self) -> StoreOptions {
         let mut options = StoreOptions {
             group_commit: self.group_commit,
+            disk_state: self.disk_state,
             ..StoreOptions::default()
         };
         if let Some(n) = self.max_batch_ops {
@@ -373,6 +376,9 @@ impl ApiLimits {
         }
         if let Some(n) = self.max_staged_bytes {
             options.limits.max_staged_bytes = n.get();
+        }
+        if let Some(n) = self.max_live_segment_bytes {
+            options.limits.max_live_segment_bytes = n.get();
         }
         if let Some(n) = self.checkpoint_wal_bytes {
             options.checkpoint_wal_bytes = n.get();

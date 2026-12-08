@@ -288,6 +288,7 @@ pub(super) fn validate_state(
     status: &RestoreStatus,
     state: &DurableState,
     checkpoint: &crate::checkpoint::CheckpointSummary,
+    segment_root: Option<&super::segments::SegmentRoot>,
     limits: &Limits,
     retained: u64,
 ) -> Result<()> {
@@ -301,9 +302,11 @@ pub(super) fn validate_state(
             return Err(corrupt());
         }
     } else {
-        let summary = crate::checkpoint::measure_checkpoint(
+        let summary = crate::checkpoint::write_checkpoint_with_root(
+            &mut std::io::sink(),
             &status.instance_id,
             state,
+            segment_root,
             crate::checkpoint::CheckpointBudget {
                 max_staged_bytes: limits
                     .max_staged_bytes

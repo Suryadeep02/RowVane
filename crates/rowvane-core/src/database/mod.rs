@@ -1,12 +1,14 @@
 mod arrangements;
 mod catalog;
+mod cold;
+pub(crate) use cold::BeforeImages;
 mod memory;
 mod migration;
 mod recorded_trace;
 pub use recorded_trace::{RecordedTrace, TraceRecord};
 mod restore;
 pub use restore::ReconstructionWork;
-pub(crate) use restore::RestoreDatabase;
+pub(crate) use restore::{BuildRows, RestoreDatabase, VisitBaseRows};
 mod rolling;
 mod row_pages;
 pub use row_pages::TableRows;
@@ -168,6 +170,7 @@ pub struct Database {
     views: BTreeMap<String, View>,
     window_frontiers: BTreeMap<String, i64>,
     rolling_clocks: BTreeMap<String, i64>,
+    cold_rows: Option<Arc<BTreeMap<String, usize>>>,
     root: Arc<()>,
 }
 
@@ -181,6 +184,7 @@ impl Database {
             views: BTreeMap::new(),
             window_frontiers: BTreeMap::new(),
             rolling_clocks: BTreeMap::new(),
+            cold_rows: None,
             root: Arc::new(()),
         }
     }
@@ -197,13 +201,30 @@ impl Database {
             .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view not found"))
     }
     pub fn table_rows(&self, id: &str) -> Result<&TableRows> {
+        if self.cold_row_count(id).is_some() {
+            return Err(Error::new(
+                "COLD_STORAGE_REQUIRED",
+                "disk-backed base rows require a storage reader",
+            ));
+        }
         self.tables
             .get(id)
             .map(|t| &t.rows)
             .ok_or_else(|| Error::new("UNKNOWN_TABLE", "table not found"))
     }
-    pub fn base_snapshot(&self) -> Vec<BaseSnapshot> {
-        self.tables
+    pub fn table_row_count(&self, id: &str) -> Result<usize> {
+        self.cold_row_count(id)
+            .map_or_else(|| self.table_rows(id).map(TableRows::len), Ok)
+    }
+    pub fn base_snapshot(&self) -> Result<Vec<BaseSnapshot>> {
+        if self.uses_cold_rows() {
+            return Err(Error::new(
+                "COLD_STORAGE_REQUIRED",
+                "disk-backed base rows require a storage reader",
+            ));
+        }
+        Ok(self
+            .tables
             .iter()
             .map(|(id, t)| BaseSnapshot {
                 id: id.clone(),
@@ -211,7 +232,7 @@ impl Database {
                 schema: t.schema.clone(),
                 rows: t.rows.values().cloned().collect(),
             })
-            .collect()
+            .collect())
     }
     pub fn snapshot_ref<'a>(&'a self, view_id: &'a str) -> Result<SnapshotRef<'a>> {
         let view = self

@@ -60,6 +60,12 @@ A later backup captures the active engine and delivery ledger. Keep the earlier 
 
 Run `target/debug/rowvane-daemon --help` for the other commands.
 
+## Disk-backed tables
+
+For a new workspace, set `"disk_state": true` in the configuration's `limits` and run `rowvane-daemon init --config config.json`. The workspace remembers its storage mode. Set `"max_live_segment_bytes"` to a quoted byte count to cap the live segment files.
+
+This mode keeps base rows on disk and keeps query results and indexes in memory. Writes may read the touched tables and compact their segments. Use the default memory mode for source imports and windows, relationship scans, additive schema changes, and group commit.
+
 ## Import a file
 
 Stop the daemon and create a private progress directory with `mkdir -m 700 import-progress`.

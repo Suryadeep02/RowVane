@@ -156,7 +156,7 @@ impl DurableState {
         &self,
         request: ViewLifecycleRequest,
     ) -> Result<DurablePreparation> {
-        self.prepare_view_lifecycle_mode(request, false, || Ok(()))
+        self.prepare_view_lifecycle_mode(request, false, None, || Ok(()))
     }
 
     fn require_window_source(&self, plan: &crate::sql::Plan, replaced: Option<&str>) -> Result<()> {
@@ -209,6 +209,7 @@ impl DurableState {
         &self,
         request: ViewLifecycleRequest,
         recovery: bool,
+        disk_rows: Option<crate::database::BuildRows<'_>>,
         before_staging: impl FnOnce() -> Result<()>,
     ) -> Result<DurablePreparation> {
         let (view_id, operation_id, sql) = match &request {
@@ -259,6 +260,12 @@ impl DurableState {
                 .saturating_add((std::mem::size_of::<ViewLifecyclePayload>() + 384) as u64),
         )?;
         let request_sha256 = request.fingerprint()?;
+        let rows = if let Some((reader_bytes, visit)) = disk_rows {
+            budget.reserve_bytes(reader_bytes)?;
+            Some(visit)
+        } else {
+            None
+        };
         let available = self.core_limits(&budget, recovery);
         let (engine, name) = match &request {
             ViewLifecycleRequest::Build(body) => (
@@ -268,6 +275,7 @@ impl DurableState {
                     sql,
                     body.expected_commit.map(DecimalU64::get),
                     &available,
+                    rows,
                 )?,
                 &body.name,
             ),
@@ -278,6 +286,7 @@ impl DurableState {
                     sql,
                     body.expected_commit.map(DecimalU64::get),
                     &available,
+                    rows,
                 )?,
                 &original
                     .and_then(Transition::view_definition)

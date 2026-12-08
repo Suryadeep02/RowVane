@@ -94,8 +94,14 @@ fn cold_inspection_holds_process_lock_and_never_writes_or_syncs_source() {
     );
     assert_eq!(report.logical_sha256, expected.logical_sha256);
     assert_eq!(report.derived_sha256, expected.derived_sha256);
-    assert_eq!(source.base_snapshot()[0].rows, expected_rows(NEW_COMMIT));
-    assert_eq!(source.base_snapshot()[1].rows, expected_labels(NEW_COMMIT));
+    assert_eq!(
+        source.base_snapshot().unwrap()[0].rows,
+        expected_rows(NEW_COMMIT)
+    );
+    assert_eq!(
+        source.base_snapshot().unwrap()[1].rows,
+        expected_labels(NEW_COMMIT)
+    );
     assert_eq!(
         source.snapshot(BASE_VIEW).unwrap().result.rows(),
         &expected_rows(NEW_COMMIT)
@@ -190,7 +196,10 @@ fn cold_inspection_preserves_complete_unknown_outcome_and_valid_incomplete_eof()
         source.report().incomplete_tail_bytes,
         frame.len() as u64 - 8
     );
-    assert_eq!(source.base_snapshot()[0].rows, expected_rows(NEW_COMMIT));
+    assert_eq!(
+        source.base_snapshot().unwrap()[0].rows,
+        expected_rows(NEW_COMMIT)
+    );
     no_mutations(&disk.trace()[start..]);
     assert_eq!(disk.files(), before);
     drop(source);
@@ -316,7 +325,10 @@ fn native_cold_source_refuses_owned_live_process_then_reads_all_immutable_0400_f
     let source = ColdSource::open(&root, Limits::default()).unwrap();
     assert_eq!(source.report().commit, OLD_COMMIT);
     assert_eq!(source.report().replayed_frames, 0);
-    assert_eq!(source.base_snapshot()[0].rows, expected_rows(OLD_COMMIT));
+    assert_eq!(
+        source.base_snapshot().unwrap()[0].rows,
+        expected_rows(OLD_COMMIT)
+    );
     drop(source);
     for (role, bytes) in roles.into_iter().zip(before) {
         assert_eq!(fs::read(root.join(role.relative())).unwrap(), bytes);

@@ -78,7 +78,7 @@ fn normalized_images_and_candidate_growth_are_independently_reserved() {
         Some("MEMORY_LIMIT")
     );
     assert_eq!(db.commit(), commit);
-    assert!(db.base_snapshot()[0].rows.is_empty());
+    assert!(db.base_snapshot().unwrap()[0].rows.is_empty());
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn catalog_creation_checks_work_and_staging_before_publication() {
             code
         );
         assert_eq!(db.commit(), 0);
-        assert!(db.base_snapshot().is_empty());
+        assert!(db.base_snapshot().unwrap().is_empty());
     }
 }
 
@@ -145,7 +145,7 @@ fn view_catalog_admission_counts_new_plan_and_unrelated_loaded_state() {
         vec![i(1), t("unrelated loaded row")],
     )]))
     .unwrap();
-    let before = db.base_snapshot();
+    let before = db.base_snapshot().unwrap();
     let commit = db.commit();
     let query = format!(
         "SELECT id FROM empty WHERE category = '{}'",
@@ -158,7 +158,7 @@ fn view_catalog_admission_counts_new_plan_and_unrelated_loaded_state() {
         "MEMORY_LIMIT"
     );
     assert_eq!(db.commit(), commit);
-    assert_eq!(db.base_snapshot(), before);
+    assert_eq!(db.base_snapshot().unwrap(), before);
     assert!(db.snapshot(VIEW).is_err());
     // Identity lookup precedes allocation admission for an already created item.
     assert_eq!(

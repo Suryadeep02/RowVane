@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Error, Result,
-    checkpoint::{CheckpointBudget, CheckpointSummary, measure_checkpoint, write_checkpoint},
+    checkpoint::{CheckpointBudget, CheckpointSummary, write_checkpoint_with_root},
     durable::{DecimalU64, DurableState},
     journal::{FrameContext, JournalIo, JournalWriter},
 };
@@ -82,20 +82,40 @@ impl<F: StorageFs> EngineStore<F> {
             .cloned()
             .map(Ok)
             .unwrap_or_else(|| {
-                measure_checkpoint(self.directory.instance_id(), &self.state, budget)
+                write_checkpoint_with_root(
+                    &mut std::io::sink(),
+                    self.directory.instance_id(),
+                    &self.state,
+                    self.segment_root.as_ref(),
+                    budget,
+                )
             }) {
             Ok(summary) => summary,
             Err(error) => return CheckpointOutcome::Rejected(error),
         };
         if current.checkpoint.commit.get() == self.state.commit() {
-            return CheckpointOutcome::Completed(report(
-                &summary,
-                current.wal.generation.get(),
-                started,
-                true,
-            ));
+            let mut report = report(&summary, current.wal.generation.get(), started, true);
+            if self.segment_root.is_some() && self.directory.metadata.previous().is_some() {
+                self.faulted = true;
+                match self
+                    .verify_retained_generation(budget)
+                    .and_then(|(_, start)| {
+                        self.retire_segments(
+                            &start.ok_or_else(super::authority::corrupt)?,
+                            budget.max_staged_bytes,
+                        )
+                    }) {
+                    Ok(retired) => report.retired_files = retired,
+                    Err(error) => return CheckpointOutcome::Unknown(error),
+                }
+                self.faulted = false;
+            }
+            return CheckpointOutcome::Completed(report);
         }
-        match self.checkpoint_size.bytes(budget.max_staged_bytes) {
+        match self
+            .checkpoint_size
+            .bytes_with_root(budget.max_staged_bytes, self.segment_root.as_ref())
+        {
             Ok(bytes) if bytes == summary.bytes => {}
             Ok(_) => {
                 return CheckpointOutcome::Rejected(Error::new(
@@ -108,7 +128,7 @@ impl<F: StorageFs> EngineStore<F> {
         self.faulted = true;
         self.checkpoint_observe(CheckpointPoint::Frozen);
         let seal = match self.verify_retained_generation(budget) {
-            Ok(seal) => seal,
+            Ok((seal, _)) => seal,
             Err(error) => return CheckpointOutcome::Unknown(error),
         };
         let reserve = summary
@@ -136,8 +156,10 @@ impl<F: StorageFs> EngineStore<F> {
         match self.publish_checkpoint(&summary, budget, seal) {
             Ok(generation) => {
                 self.checkpoint_summary = Some(summary.clone());
+                let sealed_segments =
+                    std::mem::replace(&mut self.checkpoint_segments, self.segment_root.clone());
                 self.checkpoint_observe(CheckpointPoint::WriterSwitched);
-                let retired_files = if let Some((previous, end)) = retire {
+                let mut retired_files = if let Some((previous, end)) = retire {
                     match self.retire_generation(previous, end, budget.max_staged_bytes) {
                         Ok(count) => count,
                         Err(error) => return CheckpointOutcome::Unknown(error),
@@ -145,6 +167,12 @@ impl<F: StorageFs> EngineStore<F> {
                 } else {
                     0
                 };
+                if let Some(sealed) = &sealed_segments {
+                    match self.retire_segments(sealed, budget.max_staged_bytes) {
+                        Ok(count) => retired_files += count,
+                        Err(error) => return CheckpointOutcome::Unknown(error),
+                    }
+                }
                 self.faulted = false;
                 let mut report = report(&summary, generation, started, false);
                 report.retired_files = retired_files;
@@ -192,8 +220,13 @@ impl<F: StorageFs> EngineStore<F> {
                 StorageFile::CheckpointAttempt { cut, slot }
             })?;
             let mut file = self.directory.fs.create_file(temp)?;
-            let written =
-                write_checkpoint(&mut file, self.directory.instance_id(), &self.state, budget)?;
+            let written = write_checkpoint_with_root(
+                &mut file,
+                self.directory.instance_id(),
+                &self.state,
+                self.segment_root.as_ref(),
+                budget,
+            )?;
             if written != *summary {
                 return Err(super::authority::corrupt().into());
             }
@@ -328,7 +361,8 @@ impl<F: StorageFs> EngineStore<F> {
         budget: CheckpointBudget,
     ) -> std::result::Result<(), CheckpointPublishError> {
         let source = self.state.checkpoint_source();
-        if !source.database().has_window_views()
+        if self.segment_root.is_none()
+            && !source.database().has_window_views()
             && !source.has_lifecycle()
             && source.checkpoint_slots().len() == 0
             && !source.has_source_controls()
@@ -360,9 +394,9 @@ impl<F: StorageFs> EngineStore<F> {
             .checked_sub(limits.max_state_bytes)
             .ok_or(CheckpointPublishError::ReadbackLimit)?;
         let mut file = self.directory.fs.open_readonly(path)?;
-        let (_, observed) = crate::checkpoint::read_checkpoint(
+        let (state, observed, _, root) = super::inspect::read_store_checkpoint(
             &mut file,
-            self.directory.instance_id(),
+            &mut self.directory,
             expected.cut,
             limits,
         )
@@ -376,9 +410,17 @@ impl<F: StorageFs> EngineStore<F> {
         if observed != *expected {
             return Err(super::authority::corrupt().into());
         }
+        if root.is_some() != self.segment_root.is_some()
+            || state.database().uses_cold_rows() != self.state.database().uses_cold_rows()
+        {
+            return Err(super::authority::corrupt().into());
+        }
         Ok(())
     }
-    fn verify_retained_generation(&mut self, budget: CheckpointBudget) -> Result<WalSeal> {
+    fn verify_retained_generation(
+        &mut self,
+        budget: CheckpointBudget,
+    ) -> Result<(WalSeal, Option<segments::SegmentRoot>)> {
         let (bytes, end, sha256) = self.writer.verified_prefix().ok_or_else(|| {
             Error::new(
                 "CORRUPT_JOURNAL",
@@ -420,11 +462,42 @@ impl<F: StorageFs> EngineStore<F> {
         if observed != bytes {
             return Err(super::authority::corrupt());
         }
-        Ok(WalSeal {
+        let seal = WalSeal {
             bytes: DecimalU64::new(bytes),
             end_commit: DecimalU64::new(end),
             sha256,
-        })
+        };
+        let mut retained_start = None;
+        if let Some(active) = &self.segment_root {
+            let checkpoint = self
+                .checkpoint_segments
+                .as_ref()
+                .ok_or_else(super::authority::corrupt)?;
+            let mut limits = self.options.limits.clone();
+            limits.max_staged_bytes = budget.max_staged_bytes;
+            if let Some(previous) =
+                super::inspect::verify_sealed_segments(&mut self.directory, &limits)?
+            {
+                if previous.end.references() != checkpoint.references() {
+                    return Err(super::authority::corrupt());
+                }
+                retained_start = Some(previous.start);
+            }
+            let sealed = SealedGenerationReference {
+                generation: current,
+                wal_seal: seal.clone(),
+            };
+            let observed = super::inspect::verify_segment_generation(
+                &mut self.directory,
+                checkpoint.clone(),
+                &sealed,
+                &limits,
+            )?;
+            if observed.references() != active.references() {
+                return Err(super::authority::corrupt());
+            }
+        }
+        Ok((seal, retained_start))
     }
 }
 fn report(

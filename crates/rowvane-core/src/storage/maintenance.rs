@@ -10,6 +10,7 @@ impl<F: StorageFs> EngineStore<F> {
         &mut self,
         candidate: &PreparedTransition,
         frame: &mut Frame,
+        segment_root: Option<&segments::SegmentRoot>,
     ) -> Result<CheckpointSize> {
         // The prepared private root and canonical payload remain owned while
         // checkpointing the unchanged published root. They are not free space.
@@ -29,7 +30,7 @@ impl<F: StorageFs> EngineStore<F> {
         let future =
             self.checkpoint_size
                 .candidate(&self.state, candidate, budget.max_staged_bytes)?;
-        let future_bytes = future.bytes(budget.max_staged_bytes)?;
+        let future_bytes = future.bytes_with_root(budget.max_staged_bytes, segment_root)?;
         if candidate
             .state_bytes_estimate()
             .saturating_add(future.estimated_bytes())
@@ -67,7 +68,10 @@ impl<F: StorageFs> EngineStore<F> {
             || over_ceiling;
         let mut needed = future_bytes;
         if due && self.state.commit() != current.checkpoint.commit.get() {
-            needed = needed.max(self.checkpoint_size.bytes(budget.max_staged_bytes)?);
+            needed = needed.max(
+                self.checkpoint_size
+                    .bytes_with_root(budget.max_staged_bytes, self.segment_root.as_ref())?,
+            );
         }
         let reserve = needed
             .saturating_add(self.options.max_payload_bytes as u64)
@@ -113,7 +117,7 @@ impl<F: StorageFs> EngineStore<F> {
         Ok(future)
     }
 }
-fn capacity() -> Error {
+pub(super) fn capacity() -> Error {
     Error::new(
         "DISK_BUDGET_EXCEEDED",
         "WAL ceiling or advisory checkpoint-plus-frame reserve cannot admit this request",

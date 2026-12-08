@@ -105,7 +105,11 @@ impl<F: StorageFs> EngineStore<F> {
         remaining: usize,
         mut load: impl FnMut(&Self, usize) -> Result<GroupSubmission>,
     ) -> Option<Group> {
-        if self.restore_status.is_some() || self.faulted || remaining < 2 {
+        if self.restore_status.is_some()
+            || self.faulted
+            || self.segment_root.is_some()
+            || remaining < 2
+        {
             return None;
         }
         let group_len = remaining.min(MAX_GROUP_FRAMES);

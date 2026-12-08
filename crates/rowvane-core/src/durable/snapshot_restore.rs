@@ -187,6 +187,8 @@ impl SnapshotBuilder {
     fn workspace_bytes(&self) -> u64 {
         ((self.commits.len() + self.table_sections.len() + self.rolling_catalog.len()) * 160
             + std::mem::size_of::<Self>()
+            - crate::database::Database::DISK_STATE_FIELDS_BYTES
+            - std::mem::size_of::<u64>()
             + 256) as u64
             + self
                 .last_row
@@ -1157,10 +1159,31 @@ impl SnapshotBuilder {
     }
 
     pub(crate) fn finish(self) -> Result<DurableState> {
-        self.finish_with_work().map(|(state, _)| state)
+        self.finish_with_work(None).map(|(state, _)| state)
+    }
+    pub(crate) fn set_cold_counts(&mut self, counts: BTreeMap<String, usize>) -> Result<()> {
+        if !self.sources.is_empty()
+            || (counts.values().any(|count| *count > 0)
+                && self
+                    .producers
+                    .values()
+                    .all(|producer| producer.high_water == 0)
+                && self
+                    .slots
+                    .values()
+                    .all(|slot| slot.retired_batches.get() == 0))
+        {
+            return Err(Self::corrupt());
+        }
+        self.database.set_cold_counts(counts)?;
+        self.check_memory()
+    }
+    pub(crate) fn cold_schema_version(&self, table: &str) -> Result<u64> {
+        self.database.table_schema_version(table)
     }
     pub(crate) fn finish_with_work(
         mut self,
+        cold_rows: Option<&mut crate::database::VisitBaseRows<'_>>,
     ) -> Result<(DurableState, crate::database::ReconstructionWork)> {
         let table_count = self
             .catalog
@@ -1321,7 +1344,7 @@ impl SnapshotBuilder {
         limits.max_state_bytes = limits.max_state_bytes.saturating_sub(self.metadata_bytes());
         let (database, work) = self
             .database
-            .finish(self.cut, &limits)
+            .finish(self.cut, &limits, cold_rows)
             .map_err(checkpoint_error)?;
         for source in self.sources.values() {
             let table = source.registration.definition.table_id.as_str();

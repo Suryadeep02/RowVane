@@ -5,7 +5,10 @@ use super::{
     state::EngineCandidate,
     *,
 };
-use crate::{Error, Result, database::Batch};
+use crate::{
+    Error, Result,
+    database::{Batch, BeforeImages},
+};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
@@ -14,6 +17,16 @@ use std::{
 struct Counter {
     bytes: usize,
     limit: usize,
+}
+
+pub(crate) type LoadBefore<'a> =
+    &'a mut dyn FnMut(&DurableState, &Batch, u64) -> Result<(BeforeImages, u64)>;
+
+#[derive(Default)]
+struct SubmitScope<'a> {
+    recovery: bool,
+    retained: u64,
+    load: Option<LoadBefore<'a>>,
 }
 impl Write for Counter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -72,7 +85,16 @@ impl DurableState {
         request: Request,
         recovery: bool,
     ) -> Result<DurablePreparation> {
-        self.prepare_submit_bounded(id, slot, sequence, request, recovery, 0)
+        self.prepare_submit_bounded(
+            id,
+            slot,
+            sequence,
+            request,
+            SubmitScope {
+                recovery,
+                ..SubmitScope::default()
+            },
+        )
     }
 
     pub(crate) fn prepare_group_submit(
@@ -83,7 +105,38 @@ impl DurableState {
         request: Request,
         retained: u64,
     ) -> Result<DurablePreparation> {
-        self.prepare_submit_bounded(id, slot, sequence, request, false, retained)
+        self.prepare_submit_bounded(
+            id,
+            slot,
+            sequence,
+            request,
+            SubmitScope {
+                retained,
+                ..SubmitScope::default()
+            },
+        )
+    }
+
+    pub(crate) fn prepare_cold_submit(
+        &self,
+        id: &Id,
+        slot: Option<ProducerSlotKey>,
+        sequence: u64,
+        request: Request,
+        load: LoadBefore<'_>,
+        recovery: bool,
+    ) -> Result<DurablePreparation> {
+        self.prepare_submit_bounded(
+            id,
+            slot,
+            sequence,
+            request,
+            SubmitScope {
+                load: Some(load),
+                recovery,
+                ..SubmitScope::default()
+            },
+        )
     }
 
     fn prepare_submit_bounded(
@@ -92,9 +145,13 @@ impl DurableState {
         slot: Option<ProducerSlotKey>,
         sequence: u64,
         request: Request,
-        recovery: bool,
-        retained: u64,
+        scope: SubmitScope<'_>,
     ) -> Result<DurablePreparation> {
+        let SubmitScope {
+            recovery,
+            retained,
+            load,
+        } = scope;
         match slot {
             Some(key) if self.slot_producer(key)? != id => {
                 return Err(Error::new(
@@ -207,9 +264,24 @@ impl DurableState {
             expected_commit: request.expected_commit.map(DecimalU64::get),
             operations: request.operations,
         };
-        let candidate =
+        let candidate = if let Some(load) = load {
+            self.database.check_expected_commit(batch.expected_commit)?;
+            let limits = self.core_limits(&budget, recovery);
+            if batch.operations.len() > limits.max_batch_ops {
+                return Err(Error::new("BATCH_LIMIT", "batch operation limit exceeded"));
+            }
+            let (before, held) = load(self, &batch, limits.max_staged_bytes)?;
+            budget.reserve_bytes(held)?;
+            self.database.prepare_cold_policy(
+                &batch,
+                &self.core_limits(&budget, recovery),
+                recovery,
+                &before,
+            )?
+        } else {
             self.database
-                .prepare_policy(&batch, &self.core_limits(&budget, recovery), recovery)?;
+                .prepare_policy(&batch, &self.core_limits(&budget, recovery), recovery)?
+        };
         budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
         budget.charge(candidate.receipt().work_units)?;
         budget.reserve_bytes(memory::changes(candidate.changes()))?;

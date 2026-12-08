@@ -88,7 +88,7 @@ fn migration_retries_and_historical_producer_receipts_survive_checkpoint() {
         store.snapshot(VIEW).unwrap().result
     );
     assert_eq!(
-        store.base_snapshot()[0].rows[0][2],
+        store.base_snapshot().unwrap()[0].rows[0][2],
         Value::Bool(Some(false))
     );
     assert_eq!(
@@ -123,7 +123,10 @@ fn migration_retries_and_historical_producer_receipts_survive_checkpoint() {
     );
     let current_receipt = success(store.submit(&producer, 2, current.clone()));
     assert_eq!(current_receipt.commit(), migration.commit() + 1);
-    assert_eq!(store.base_snapshot()[0].rows[0][2], Value::Bool(Some(true)));
+    assert_eq!(
+        store.base_snapshot().unwrap()[0].rows[0][2],
+        Value::Bool(Some(true))
+    );
     success(
         store.apply_view_lifecycle(ViewLifecycleRequest::Replace(ReplaceViewRequest {
             operation_id: id("77660000-0000-4000-8000-00000000000b"),
@@ -135,7 +138,7 @@ fn migration_retries_and_historical_producer_receipts_survive_checkpoint() {
     );
     let mut oracle = oracle_support::OracleClient::new().unwrap();
     let truth = oracle.exchange(&serde_json::json!({
-        "tables":store.base_snapshot(),
+        "tables":store.base_snapshot().unwrap(),
         "queries":[{"id":VIEW,"types":["int128","int128"],"sql":"SELECT COUNT(paid), SUM(amount) FROM facts"}],
     })).unwrap();
     assert_eq!(truth["outcome"], "ok", "{truth}");
@@ -230,7 +233,7 @@ fn versioned_sources_keep_revision_fingerprints_across_schema_versions() {
     let mut store = EngineStore::open(&data, options).unwrap();
     assert_eq!(success(store.submit_source(update)), receipt);
     assert_eq!(
-        store.base_snapshot()[0].rows,
+        store.base_snapshot().unwrap()[0].rows,
         [
             extended(9, true),
             vec![
@@ -328,7 +331,10 @@ fn migration_process_kills_preserve_one_schema_and_retry_receipt() {
             _ => assert_eq!(version, 2),
         }
         assert_eq!(store.published_commit(), before + version - 1);
-        assert_eq!(store.base_snapshot()[0].rows[0].len(), version as usize + 1);
+        assert_eq!(
+            store.base_snapshot().unwrap()[0].rows[0].len(),
+            version as usize + 1
+        );
         let receipt = success(store.apply_schema_migration(append_paid()));
         assert_eq!(receipt.commit(), before + 1);
         assert_eq!(
@@ -336,7 +342,7 @@ fn migration_process_kills_preserve_one_schema_and_retry_receipt() {
             receipt
         );
         assert_eq!(
-            store.base_snapshot()[0].rows[0][2],
+            store.base_snapshot().unwrap()[0].rows[0][2],
             Value::Bool(Some(false))
         );
         if phase == Phase::Response {
@@ -366,7 +372,7 @@ fn migration_process_kills_preserve_one_schema_and_retry_receipt() {
             let store = EngineStore::open(&restored, options).unwrap();
             assert_eq!(store.table_schema_version(&id(TABLE)).unwrap().get(), 2);
             assert_eq!(
-                store.base_snapshot()[0].rows[0][2],
+                store.base_snapshot().unwrap()[0].rows[0][2],
                 Value::Bool(Some(false))
             );
         }

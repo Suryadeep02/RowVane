@@ -429,7 +429,7 @@ fn durable_clock_retracts_and_activates_rows_and_advances_after_end() {
     let mut oracle = oracle_support::OracleClient::new().unwrap();
     let mut compare = |store: &EngineStore, clock: i64| {
         let response = oracle.exchange(&serde_json::json!({
-            "tables":store.base_snapshot(),
+            "tables":store.base_snapshot().unwrap(),
             "queries":[{"id":VIEW,"types":["int128","int128","int128","int128"],
                 "sql":format!("SELECT COUNT(*), COUNT(amount), SUM(amount), COUNT(DISTINCT amount) FROM facts WHERE occurred > {} AND occurred <= {clock}", clock - 10)}]
         })).unwrap();
@@ -462,7 +462,7 @@ fn durable_clock_retracts_and_activates_rows_and_advances_after_end() {
     );
     let before = store.snapshot(VIEW).unwrap();
     let position = store.source_status(&id(SOURCE), 0).unwrap();
-    let rows = store.base_snapshot();
+    let rows = store.base_snapshot().unwrap();
     drop(store);
     let mut limited = options.clone();
     limited.limits.max_delta_rows = 1;
@@ -470,7 +470,7 @@ fn durable_clock_retracts_and_activates_rows_and_advances_after_end() {
     assert!(matches!(store.apply_rolling_clock(clock(2, 11)),
         CommitOutcome::Rejected(error) if error.code == "DELTA_LIMIT"));
     assert_eq!(store.source_status(&id(SOURCE), 0).unwrap(), position);
-    assert_eq!(store.base_snapshot(), rows);
+    assert_eq!(store.base_snapshot().unwrap(), rows);
     assert_eq!(store.snapshot(VIEW).unwrap(), before);
     drop(store);
     let mut store = EngineStore::open(&path, options.clone()).unwrap();
@@ -548,7 +548,7 @@ fn durable_clock_retracts_and_activates_rows_and_advances_after_end() {
         store.snapshot(VIEW).unwrap().result.rows(),
         &expected(0, 0, None, 0)
     );
-    assert_eq!(store.base_snapshot()[0].rows.len(), 5);
+    assert_eq!(store.base_snapshot().unwrap()[0].rows.len(), 5);
     compare(&store, 23);
     let checkpoint = store.checkpoint();
     assert!(
@@ -562,7 +562,7 @@ fn durable_clock_retracts_and_activates_rows_and_advances_after_end() {
         store.snapshot(VIEW).unwrap().result.rows(),
         &expected(0, 0, None, 0)
     );
-    assert_eq!(store.base_snapshot()[0].rows.len(), 5);
+    assert_eq!(store.base_snapshot().unwrap()[0].rows.len(), 5);
     drop(store);
     let mut read_only_work = options;
     read_only_work.limits.max_work = 0;

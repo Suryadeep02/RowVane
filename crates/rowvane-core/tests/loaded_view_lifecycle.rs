@@ -25,7 +25,7 @@ fn revenue(
 
 fn verify_oracle(db: &Database, oracle: &mut oracle_support::OracleClient) {
     let checked = oracle.exchange(&json!({
-        "tables": db.base_snapshot(),
+        "tables": db.base_snapshot().unwrap(),
         "queries": [{"id": "revenue", "sql": REVENUE, "types": ["text", "int128", "int128", "int128"]}],
     })).unwrap();
     assert_eq!(checked["outcome"], "ok", "{checked}");

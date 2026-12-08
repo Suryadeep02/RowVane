@@ -12,6 +12,7 @@ pub(super) enum Version {
     V5 = 5,
     V6 = 6,
     V7 = 7,
+    V8 = 8,
 }
 
 impl Version {
@@ -24,6 +25,7 @@ impl Version {
             Self::V5 => b"rowvane-logical-state-v5\0",
             Self::V6 => b"rowvane-logical-state-v6\0",
             Self::V7 => b"rowvane-logical-state-v7\0",
+            Self::V8 => b"rowvane-logical-state-v8\0",
         }
     }
 
@@ -36,6 +38,7 @@ impl Version {
             Self::V5 => b"rowvane-derived-state-v5\0",
             Self::V6 => b"rowvane-derived-state-v6\0",
             Self::V7 => b"rowvane-derived-state-v7\0",
+            Self::V8 => b"rowvane-derived-state-v8\0",
         }
     }
 }
@@ -101,6 +104,7 @@ pub(super) fn validate_header(bytes: &[u8; 64], instance: &Id, cut: u64) -> Resu
         (5, 5) => Version::V5,
         (6, 6) => Version::V6,
         (7, 7) => Version::V7,
+        (8, 8) => Version::V8,
         (1, _) => {
             return Err(Error::new(
                 "UNSUPPORTED_SEMANTICS",

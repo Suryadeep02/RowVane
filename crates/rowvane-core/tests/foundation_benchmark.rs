@@ -94,7 +94,7 @@ fn verify_oracle(db: &Database, model: &Model, oracle: &mut oracle_support::Orac
         };
         inputs.entry(table_id).or_default().push(row);
     }
-    let base = db.base_snapshot();
+    let base = db.base_snapshot().unwrap();
     assert_eq!(base.len(), 2);
     for table in &base {
         assert_eq!(inputs.remove(&table.id).unwrap_or_default(), table.rows);

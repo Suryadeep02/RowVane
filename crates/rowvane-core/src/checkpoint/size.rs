@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
 pub(crate) struct CheckpointSize {
     cut: u64,
+    cold: bool,
     payload_bytes: u64,
     catalogs: u64,
     replacements: BTreeMap<Id, u64>,
@@ -61,6 +62,7 @@ impl CheckpointSize {
         )?;
         let mut result = Self {
             cut: source.commit(),
+            cold: source.database().uses_cold_rows(),
             payload_bytes: 0,
             catalogs: 0,
             replacements: BTreeMap::new(),
@@ -97,7 +99,11 @@ impl CheckpointSize {
                     budget,
                 )?)?;
             }
-            result.tables.insert(id, rows.len() as u64);
+            let count = source
+                .database()
+                .cold_row_count(table)
+                .unwrap_or(rows.len());
+            result.tables.insert(id, count as u64);
         }
         result.bytes(budget)?;
         Ok(result)
@@ -309,7 +315,9 @@ impl CheckpointSize {
         after: Option<&Row>,
         budget: u64,
     ) -> Result<()> {
-        if let Some(values) = before {
+        if !self.cold
+            && let Some(values) = before
+        {
             self.subtract(length(
                 &RowRef {
                     table_id,
@@ -319,7 +327,9 @@ impl CheckpointSize {
                 budget,
             )?)?;
         }
-        if let Some(values) = after {
+        if !self.cold
+            && let Some(values) = after
+        {
             self.add(length(
                 &RowRef {
                     table_id,
@@ -445,6 +455,14 @@ impl CheckpointSize {
     }
 
     pub fn bytes(&self, budget: u64) -> Result<u64> {
+        self.bytes_with_root(budget, None)
+    }
+
+    pub fn bytes_with_root(
+        &self,
+        budget: u64,
+        root: Option<&crate::storage::SegmentRoot>,
+    ) -> Result<u64> {
         Self::preflight(
             self.producers.len()
                 + self.tables.len()
@@ -453,10 +471,13 @@ impl CheckpointSize {
                 + self.sources.len(),
             budget,
         )?;
-        let rows = self
-            .tables
-            .values()
-            .try_fold(0u64, |n, count| n.checked_add(*count).ok_or_else(drift))?;
+        let rows = if self.cold {
+            0
+        } else {
+            self.tables
+                .values()
+                .try_fold(0u64, |n, count| n.checked_add(*count).ok_or_else(drift))?
+        };
         let source_records = self.sources.values().try_fold(0u64, |n, (count, _)| {
             n.checked_add(*count).ok_or_else(drift)
         })?;
@@ -469,6 +490,7 @@ impl CheckpointSize {
             .and_then(|n| n.checked_add(1))
             .ok_or_else(drift)?;
         let end = End {
+            segment_root: root.map(|root| root.checkpoint_value(budget)).transpose()?,
             commit: DecimalU64::new(self.cut),
             catalog_records: DecimalU64::new(self.catalogs),
             producer_records: DecimalU64::new(self.producers.len() as u64),

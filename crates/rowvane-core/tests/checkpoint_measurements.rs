@@ -77,7 +77,7 @@ fn setup(root: &std::path::Path, rows: i64, config: StoreOptions) -> (EngineStor
     (store, sequence)
 }
 fn verify(store: &EngineStore, rows: i64, oracle: &mut oracle_support::OracleClient) {
-    let base = store.base_snapshot();
+    let base = store.base_snapshot().unwrap();
     assert_eq!(
         base[0].rows,
         (1..=rows)

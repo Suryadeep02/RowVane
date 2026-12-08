@@ -21,6 +21,7 @@ pub enum StorageDir {
     Wal,
     Staging,
     Diagnostics,
+    Segments,
 }
 impl StorageDir {
     pub fn relative(self) -> &'static str {
@@ -30,6 +31,7 @@ impl StorageDir {
             Self::Wal => "wal",
             Self::Staging => "staging",
             Self::Diagnostics => "diagnostics",
+            Self::Segments => "segments",
         }
     }
 }
@@ -56,6 +58,14 @@ pub enum StorageFile {
         generation: u64,
         cut: u64,
         slot: u64,
+    },
+    Segment {
+        commit: u64,
+        ordinal: u32,
+    },
+    SegmentAttempt {
+        commit: u64,
+        ordinal: u32,
     },
 }
 impl StorageFile {
@@ -112,6 +122,20 @@ impl StorageFile {
                     slot: n[2],
                 }
             }
+            (StorageDir::Segments, _) => {
+                if let Some(n) = numbers(name, "state-", ".seg", 2) {
+                    Self::Segment {
+                        commit: n[0],
+                        ordinal: n[1].try_into().ok()?,
+                    }
+                } else {
+                    let n = numbers(name, "state-", ".tmp", 2)?;
+                    Self::SegmentAttempt {
+                        commit: n[0],
+                        ordinal: n[1].try_into().ok()?,
+                    }
+                }
+            }
             _ => return None,
         };
         (candidate.name() == name).then_some(candidate)
@@ -123,6 +147,7 @@ impl StorageFile {
             }
             Self::Wal(_) => StorageDir::Wal,
             Self::TailQuarantine { .. } => StorageDir::Diagnostics,
+            Self::Segment { .. } | Self::SegmentAttempt { .. } => StorageDir::Segments,
             _ => StorageDir::Root,
         }
     }
@@ -146,6 +171,10 @@ impl StorageFile {
                 cut,
                 slot,
             } => format!("tail-{generation:020}-{cut:020}-{slot:020}.bin"),
+            Self::Segment { commit, ordinal } => format!("state-{commit:020}-{ordinal:020}.seg"),
+            Self::SegmentAttempt { commit, ordinal } => {
+                format!("state-{commit:020}-{ordinal:020}.tmp")
+            }
         }
     }
     pub fn relative(self) -> String {

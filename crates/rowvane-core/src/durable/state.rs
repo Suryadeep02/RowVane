@@ -121,7 +121,7 @@ impl PreparedTransition {
         self.state_bytes
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DurableState {
     pub(super) database: Database,
     pub(super) limits: Limits,
@@ -133,6 +133,15 @@ pub struct DurableState {
     root: Arc<()>,
 }
 impl DurableState {
+    pub(crate) fn estimated_clone_bytes(&self) -> u64 {
+        self.database.estimated_clone_bytes().saturating_add(
+            512 + (self.catalog.len() + self.replacements.len() + self.producers.len()) as u64
+                * 192,
+        )
+    }
+    pub(crate) fn evict_base_rows(&mut self) {
+        self.database.evict_base_rows();
+    }
     pub(super) fn reconstructed(
         database: Database,
         limits: Limits,
@@ -233,7 +242,13 @@ impl DurableState {
         });
         let metadata_entries = self.catalog.len() + self.replacements.len() + self.producers.len();
         budget.charge((1 + metadata_entries) as u64)?;
-        budget.reserve_bytes((std::mem::size_of::<PreparedTransition>() + 64) as u64)?;
+        let candidate = std::mem::size_of::<PreparedTransition>() + 64;
+        let disk_fields = if self.database.uses_cold_rows() {
+            0
+        } else {
+            Database::DISK_STATE_FIELDS_BYTES
+        };
+        budget.reserve_bytes((candidate - disk_fields) as u64)?;
         budget.reserve_bytes(
             (metadata_entries * (std::mem::size_of::<(Id, Arc<Transition>)>() + 36 + 80)) as u64,
         )?;

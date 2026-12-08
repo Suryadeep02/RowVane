@@ -172,11 +172,11 @@ fn window_only_sources_retire_data_after_all_views_and_fence_revisions() {
     );
     assert_eq!(store.snapshot(VIEW).unwrap().result.rows().len(), 1);
     assert_eq!(store.snapshot(LONG).unwrap().result.rows().len(), 2);
-    assert_eq!(store.base_snapshot()[0].rows.len(), 3);
+    assert_eq!(store.base_snapshot().unwrap()[0].rows.len(), 3);
     let retire = report(2, 43);
     let before_short = store.snapshot(VIEW).unwrap();
     let before_long = store.snapshot(LONG).unwrap();
-    let before_rows = store.base_snapshot();
+    let before_rows = store.base_snapshot().unwrap();
     drop(store);
     let mut limited = options.clone();
     limited.limits.max_delta_rows = 1;
@@ -191,7 +191,7 @@ fn window_only_sources_retire_data_after_all_views_and_fence_revisions() {
     assert_eq!(status.retired_keys.get(), 0);
     assert_eq!(store.snapshot(VIEW).unwrap(), before_short);
     assert_eq!(store.snapshot(LONG).unwrap(), before_long);
-    assert_eq!(store.base_snapshot(), before_rows);
+    assert_eq!(store.base_snapshot().unwrap(), before_rows);
     drop(store);
     let mut store = EngineStore::open(&data, options.clone()).unwrap();
     let retirement = success(store.apply_source_control(retire.clone()));
@@ -204,7 +204,7 @@ fn window_only_sources_retire_data_after_all_views_and_fence_revisions() {
         2
     );
     assert_eq!(
-        store.base_snapshot()[0].rows,
+        store.base_snapshot().unwrap()[0].rows,
         [vec![Value::Int64(Some(2)), Value::TimestampUtc(Some(25))]]
     );
     assert_eq!(success(store.submit_source(first)), first_receipt);
@@ -252,12 +252,12 @@ fn window_only_sources_retire_data_after_all_views_and_fence_revisions() {
     );
     success(store.apply_view_lifecycle(replace(window(29))));
     assert_eq!(store.snapshot(SHORTER).unwrap().generation, 2);
-    let expected = store.base_snapshot();
+    let expected = store.base_snapshot().unwrap();
     drop(store);
     predecessor_refuses(&data);
     let mut store = EngineStore::open(&data, options.clone()).unwrap();
     assert_eq!(success(store.apply_source_control(retire)), retirement);
-    assert_eq!(store.base_snapshot(), expected);
+    assert_eq!(store.base_snapshot().unwrap(), expected);
     let checkpoint = store.checkpoint();
     assert!(
         matches!(checkpoint, CheckpointOutcome::Completed(_)),
@@ -266,7 +266,7 @@ fn window_only_sources_retire_data_after_all_views_and_fence_revisions() {
     drop(store);
     predecessor_refuses(&data);
     let mut store = EngineStore::open(&data, options.clone()).unwrap();
-    assert_eq!(store.base_snapshot(), expected);
+    assert_eq!(store.base_snapshot().unwrap(), expected);
     assert_eq!(
         store
             .source_status(&id(SOURCE), 0)
@@ -325,7 +325,7 @@ fn window_only_sources_retire_data_after_all_views_and_fence_revisions() {
     )
     .unwrap();
     let store = EngineStore::open(&restored, options).unwrap();
-    assert_eq!(store.base_snapshot(), expected);
+    assert_eq!(store.base_snapshot().unwrap(), expected);
     let status = store.source_status(&id(SOURCE), 0).unwrap();
     assert_eq!(status.latest_receipt.as_ref(), Some(receipt));
     assert_eq!(status.retired_keys.get(), 2);
@@ -423,7 +423,7 @@ fn retention_proof_cannot_name_a_catalog_commit() {
     );
     let view_commit = store.published_commit();
     success(store.apply_source_control(report(2, 23)));
-    assert_eq!(store.base_snapshot()[0].rows.len(), 1);
+    assert_eq!(store.base_snapshot().unwrap()[0].rows.len(), 1);
     assert!(store.snapshot(VIEW).unwrap().result.rows().is_empty());
 
     let mut snapshot =
@@ -487,13 +487,13 @@ fn a_large_same_instant_cohort_retires_with_the_default_journal_limit() {
             .collect();
         success(store.submit_source(batch(offset, events)));
     }
-    assert_eq!(store.base_snapshot()[0].rows.len(), 600);
+    assert_eq!(store.base_snapshot().unwrap()[0].rows.len(), 600);
     let request = SourceControl {
         expected_offset: DecimalU64::new(60),
         ..report(1, 23)
     };
     let receipt = success(store.apply_source_control(request.clone()));
-    assert!(store.base_snapshot()[0].rows.is_empty());
+    assert!(store.base_snapshot().unwrap()[0].rows.is_empty());
     assert!(store.snapshot(VIEW).unwrap().result.rows().is_empty());
     let checkpoint = store.checkpoint();
     assert!(

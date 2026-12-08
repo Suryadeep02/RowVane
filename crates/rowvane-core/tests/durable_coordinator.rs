@@ -170,13 +170,13 @@ fn adopting_and_reusing_a_producer_slot_preserves_receipts_and_fences_old_writes
         rejection(store.submit_in_slot(old, 2, request(11))),
         "PRODUCER_SLOT_VACANT"
     );
-    let without_active_producer = store.base_snapshot();
+    let without_active_producer = store.base_snapshot().unwrap();
     assert_eq!(checkpoint(&mut store).cut, 6);
     drop(store);
     disk.crash();
     let mut store = EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
     assert_eq!(store.recovery_report().replayed_frames, 0);
-    assert_eq!(store.base_snapshot(), without_active_producer);
+    assert_eq!(store.base_snapshot().unwrap(), without_active_producer);
     assert_eq!(success(store.apply_producer_slot(retire.clone())), retired);
 
     let current = ProducerSlotKey {

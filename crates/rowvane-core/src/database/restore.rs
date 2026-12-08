@@ -25,6 +25,10 @@ pub(crate) struct RestoreDatabase {
     bytes: u64,
     work: ReconstructionWork,
 }
+pub(crate) type VisitBaseRows<'a> =
+    dyn FnMut(&str, &Schema, u64, &mut dyn FnMut(&Row) -> Result<()>) -> Result<()> + 'a;
+pub(crate) type BuildRows<'a> = (u64, &'a mut VisitBaseRows<'a>);
+
 impl RestoreDatabase {
     pub(crate) fn new(limits: Limits) -> Result<Self> {
         let database = Database::new(limits);
@@ -51,6 +55,21 @@ impl RestoreDatabase {
     }
     pub(crate) fn table_schema_version(&self, id: &str) -> Result<u64> {
         self.database.table_schema_version(id)
+    }
+
+    pub(crate) fn set_cold_counts(&mut self, counts: BTreeMap<String, usize>) -> Result<()> {
+        if counts.keys().ne(self.database.tables.keys()) {
+            return Err(Error::new(
+                "CORRUPT_CHECKPOINT",
+                "cold table inventory differs from catalog",
+            ));
+        }
+        self.database.cold_rows = Some(Arc::new(counts));
+        self.bytes = self
+            .bytes
+            .saturating_add(Database::DISK_STATE_FIELDS_BYTES as u64)
+            .saturating_add(self.database.cold_counts_bytes());
+        Ok(())
     }
 
     pub(crate) fn source_watermark(
@@ -128,6 +147,7 @@ impl RestoreDatabase {
                         &body.sql,
                         body.expected_commit.map(DecimalU64::get),
                         limits,
+                        None,
                     )?,
                     ViewLifecycleRequest::Replace(body) => {
                         // The first generation is known to have remained active until a direct
@@ -159,6 +179,7 @@ impl RestoreDatabase {
                             &body.sql,
                             body.expected_commit.map(DecimalU64::get),
                             limits,
+                            None,
                         )?
                     }
                 };
@@ -267,8 +288,33 @@ impl RestoreDatabase {
         mut self,
         cut: u64,
         limits: &Limits,
+        mut cold_rows: Option<&mut VisitBaseRows<'_>>,
     ) -> Result<(Database, ReconstructionWork)> {
         let mut state = RebuildBudget::new(self.bytes, limits)?;
+        let tables = &self.database.tables;
+        let mut visit = |id: &str, emit: &mut dyn FnMut(&Row) -> Result<()>| {
+            let table = &tables[id];
+            match &mut cold_rows {
+                Some(stream) => stream(id, &table.schema, table.schema_version, emit),
+                None => table.rows.values().try_for_each(emit),
+            }
+        };
+        if let Some(counts) = &self.database.cold_rows {
+            for (id, count_expected) in counts.iter() {
+                let mut observed = 0u64;
+                visit(id, &mut |_| count(&mut observed))?;
+                if observed != *count_expected as u64 {
+                    return Err(Error::new(
+                        "CORRUPT_CHECKPOINT",
+                        "cold table row count differs",
+                    ));
+                }
+                self.work.base_rows =
+                    self.work.base_rows.checked_add(observed).ok_or_else(|| {
+                        Error::new("COUNTER_OVERFLOW", "reconstruction base row count overflow")
+                    })?;
+            }
+        }
         let mut pending = std::mem::take(&mut self.database.views);
         while let Some((id, mut view)) = pending.pop_first() {
             // Initial global-aggregate output is replaced once, never per row.
@@ -293,25 +339,22 @@ impl RestoreDatabase {
                         .ok_or_else(|| {
                             Error::new("INVALID_PLAN", "rebuild arrangement key is missing")
                         })?;
-                        for row in self.database.tables[&view.plan.inputs[side].id]
-                            .rows
-                            .values()
-                        {
+                        visit(&view.plan.inputs[side].id, &mut |row| {
                             index.restore_row(row, &mut state)?;
                             if !row[key.column()].is_null() {
                                 count(&mut self.work.arrangement_rows)?;
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                 }
             }
             let plan = &view.plan;
             let aggregate = &mut view.aggregate;
             let result = &mut view.result;
-            let left = &self.database.tables[&plan.inputs[0].id];
             if let Some(join) = &plan.join {
                 let right = &view.indexes.as_ref().expect("bound join indexes").1;
-                for l in left.rows.values() {
+                visit(&plan.inputs[0].id, &mut |l| {
                     let key = &l[join.left];
                     if let Some(bucket) = right.bucket(key) {
                         for (r, weight) in bucket.rows() {
@@ -335,7 +378,8 @@ impl RestoreDatabase {
                         let row = joined_row(l, &right, &mut work)?;
                         restore_output(plan, aggregate, result, &row, &mut state, work)?;
                     }
-                }
+                    Ok(())
+                })?;
             } else {
                 let rolling = plan
                     .rolling
@@ -349,7 +393,7 @@ impl RestoreDatabase {
                             .ok_or_else(super::rolling::clock_required)
                     })
                     .transpose()?;
-                for row in left.rows.values() {
+                visit(&plan.inputs[0].id, &mut |row| {
                     count(&mut self.work.view_input_rows)?;
                     let mut work = state.work();
                     if let Some(window) = plan.window.as_deref() {
@@ -362,18 +406,18 @@ impl RestoreDatabase {
                         if window.geometry.phase(window.bounds(row)?, watermark)
                             == crate::window::WindowPhase::Expired
                         {
-                            continue;
+                            return Ok(());
                         }
                     }
                     if let Some((rolling, clock)) = rolling {
                         let index = view.rolling.as_mut().expect("initialized rolling index");
                         let primary = plan.inputs[0].schema.primary_key();
                         if !index.restore(row, rolling, primary, clock, &mut work, &mut state)? {
-                            continue;
+                            return Ok(());
                         }
                     }
-                    restore_output(plan, aggregate, result, row, &mut state, work)?;
-                }
+                    restore_output(plan, aggregate, result, row, &mut state, work)
+                })?;
             }
             if let Some(aggregate) = aggregate {
                 aggregate.restore_result(plan, result, &mut state)?;

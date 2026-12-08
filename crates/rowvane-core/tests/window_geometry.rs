@@ -389,7 +389,7 @@ fn durable_tumbling_watermarks_reject_closed_changes_and_expire_only_window_outp
         )])
     );
     assert_eq!(store.snapshot(ORDINARY).unwrap().result.rows().len(), 2);
-    assert_eq!(store.base_snapshot()[0].rows.len(), 2);
+    assert_eq!(store.base_snapshot().unwrap()[0].rows.len(), 2);
     assert!(matches!(store.submit_source(batch(3, vec![SourceEvent {
         revision: Some(DecimalU64::new(2)),
         change: SourceChange::Delete { key: Value::Int64(Some(1)) },
@@ -397,7 +397,7 @@ fn durable_tumbling_watermarks_reject_closed_changes_and_expire_only_window_outp
     assert_eq!(store.snapshot(LENIENT).unwrap().result.rows().len(), 2);
     let check_oracle = |store: &EngineStore| {
         let mut oracle = oracle_support::OracleClient::new().unwrap();
-        let response = oracle.exchange(&serde_json::json!({"tables": store.base_snapshot(), "queries":[{
+        let response = oracle.exchange(&serde_json::json!({"tables": store.base_snapshot().unwrap(), "queries":[{
             "id":WINDOW,"types":["timestamp_utc","int128"],
             "sql":"WITH times AS (SELECT CAST(occurred AS HUGEINT) - 3 AS shifted, amount FROM events),
              buckets AS (SELECT CAST(3 + 10 * (shifted // 10 - CASE WHEN shifted < 0 AND shifted % 10 <> 0 THEN 1 ELSE 0 END) AS BIGINT) AS bucket, amount FROM times)
