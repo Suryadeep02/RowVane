@@ -1,9 +1,16 @@
 """Independent, development-only SQL recomputation worker. Not an engine backend."""
 import json
+import os
 import sys
 import re
 from collections import Counter
 from decimal import Decimal
+
+if (__name__ == "__main__" and sys.platform.startswith("linux")
+        and os.environ.get("MALLOC_ARENA_MAX") != "1"):
+    # glibc's per-thread reservations can exhaust the worker's address-space limit.
+    os.execve(sys.executable, sys.orig_argv, {**os.environ, "MALLOC_ARENA_MAX": "1"})
+
 import duckdb
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024

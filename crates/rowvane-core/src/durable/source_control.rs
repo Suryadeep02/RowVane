@@ -2,7 +2,10 @@ use super::{
     CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt, DurableState, Id,
     SourceRetention, SourceRevision, Transition, WINDOW_RETENTION_VERSION,
     codec::canonical_request_sha256,
-    source::{RegisteredSource, RetiredInstant, RetiredRevision, retirement_bytes},
+    source::{
+        RegisteredSource, RetiredInstant, RetiredRevision, retirement_bytes,
+        revision_allocation_bytes, revision_bytes,
+    },
     state::EngineCandidate,
 };
 use crate::{Error, Result, Value};
@@ -350,8 +353,9 @@ impl DurableState {
                 Error::new("INVARIANT_VIOLATION", "new source control is not private")
             })?;
         if !candidate.changes().is_empty() {
-            budget.reserve_bytes(next.revision_bytes)?;
-            budget.charge(next.revisions.len() as u64 + candidate.changes().len() as u64)?;
+            budget.charge(candidate.changes().len() as u64)?;
+            next.revisions
+                .reserve_edits(candidate.changes().len(), 0, &mut budget)?;
             budget.reserve_bytes(192)?;
             let table = source.registration.definition.table_id.as_str();
             let mut columns = Vec::new();
@@ -363,10 +367,10 @@ impl DurableState {
             columns.sort_unstable();
             columns.dedup();
             let mut digest = retirement_digest();
-            let revisions = Arc::make_mut(&mut next.revisions);
             for change in candidate.changes() {
-                let record = revisions
-                    .get_mut(&change.key)
+                let record = next
+                    .revisions
+                    .get(&change.key)
                     .filter(|record| !record.deleted)
                     .ok_or_else(|| {
                         Error::new(
@@ -384,8 +388,9 @@ impl DurableState {
                 if let Value::Text(Some(key)) = &record.key {
                     budget.charge((key.len() as u64).div_ceil(64))?;
                 }
-                let bytes = retirement_bytes(columns.len());
-                budget.reserve_bytes(bytes)?;
+                let extra = retirement_bytes(columns.len());
+                let bytes = revision_bytes(record).saturating_add(extra);
+                budget.reserve_bytes(revision_allocation_bytes(record).saturating_add(extra))?;
                 let mut instants = Vec::with_capacity(columns.len());
                 for &column in &columns {
                     let Some(Value::TimestampUtc(Some(timestamp))) = row.get(column) else {
@@ -400,6 +405,7 @@ impl DurableState {
                     });
                 }
                 hash_retired_revision(&mut digest, record, &instants)?;
+                let mut record = record.clone();
                 record.deleted = true;
                 record.retirement = Some(Box::new(RetiredRevision {
                     commit: DecimalU64::new(commit),
@@ -407,9 +413,11 @@ impl DurableState {
                     sequence,
                     instants,
                 }));
-                next.revision_bytes += bytes;
-                next.estimated_bytes += bytes;
+                next.revisions
+                    .insert_reserved(change.key.clone(), record, bytes, &mut budget)?;
             }
+            next.estimated_bytes = next.estimated_bytes - source.revisions.entries_bytes()
+                + next.revisions.entries_bytes();
             next.retired_count += candidate.changes().len();
             payload.retirement = Some(RetirementSummary {
                 count: DecimalU64::new(candidate.changes().len() as u64),

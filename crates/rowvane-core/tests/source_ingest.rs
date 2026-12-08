@@ -278,6 +278,8 @@ fn versioned_source_preserves_offsets_revisions_and_tombstones_through_recovery(
     let first = source_write(&mut store, batch(0, 1, upsert(3, 30)));
     assert_eq!(first.commit.get(), start + 1);
     assert_eq!(first.outcomes, vec![SourceOutcome::Applied]);
+    let pinned = store.pin_read_state();
+    let pinned_snapshot = pinned.snapshot_state().unwrap();
     let stale = source_write(&mut store, batch(0, 2, upsert(2, 20)));
     assert_eq!(stale.outcomes, vec![SourceOutcome::Stale]);
     let duplicate = source_write(&mut store, batch(0, 3, upsert(3, 30)));
@@ -355,6 +357,59 @@ fn versioned_source_preserves_offsets_revisions_and_tombstones_through_recovery(
     let late = source_write(&mut recovered, batch(0, 5, upsert(3, 30)));
     assert_eq!(late.outcomes, vec![SourceOutcome::Stale]);
     assert!(recovered.snapshot(VIEW).unwrap().result.rows().is_empty());
+    assert_eq!(pinned.snapshot_state().unwrap(), pinned_snapshot);
+}
+
+#[test]
+fn checkpoint_reopens_with_existing_source_memory_caps() {
+    let root = Temp::new();
+    let data = root.0.join("bounded-source");
+    let options = StoreOptions::default();
+    let mut store = prepare(&data, SourceMode::Versioned, options.clone());
+    success(store.submit_source(batch(0, 1, upsert(1, 10))));
+    for chunk in 0..4 {
+        let mut tombstones = batch(0, chunk + 2, upsert(1, 10));
+        let first_key = 2 + (chunk as i64) * 1_000;
+        tombstones.events = (first_key..first_key + 1_000)
+            .map(|key| SourceEvent {
+                revision: Some(DecimalU64::new(1)),
+                change: SourceChange::Delete {
+                    key: Value::Int64(Some(key)),
+                },
+            })
+            .collect();
+        success(store.submit_source(tombstones));
+    }
+    let last = batch(0, 6, upsert(2, 20));
+    let receipt = success(store.submit_source(last.clone()));
+    let status = store.source_status(&id(SOURCE), 0).unwrap();
+    let result = store.snapshot(VIEW).unwrap();
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+
+    // The historical charge alone is 4,001 markers * 192 bytes. Its paged
+    // allocation upper bound is larger, while the configured logical cap holds.
+    for state_cap in [true, false] {
+        let limited = |cap| {
+            let mut bounded = options.clone();
+            if state_cap {
+                bounded.limits.max_state_bytes = cap;
+            } else {
+                bounded.limits.max_staged_bytes = cap;
+            }
+            bounded
+        };
+        let mut reopened = EngineStore::open(&data, limited(1_048_576)).unwrap();
+        assert_eq!(reopened.snapshot(VIEW).unwrap(), result);
+        assert_eq!(reopened.source_status(&id(SOURCE), 0).unwrap(), status);
+        assert_eq!(success(reopened.submit_source(last.clone())), receipt);
+        drop(reopened);
+        assert!(matches!(EngineStore::open(&data, limited(700_000)),
+            Err(error) if error.code == "RECOVERY_RESOURCE_INCOMPATIBLE"));
+    }
 }
 
 #[test]

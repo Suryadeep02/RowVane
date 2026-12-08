@@ -14,7 +14,7 @@ flowchart LR
 ## Start here
 
 - Run the revenue sample, correct an order, and export the result. [Getting started](docs/getting-started.md)
-- Run a Python example against a temporary daemon, or connect your own app through the CLI and local API. [Integration guide](docs/integrate.md)
+- Run a Python example, follow a live report, or send changes from PostgreSQL. [Integration guide](docs/integrate.md)
 - Install offline, diagnose startup, and back up or restore a workspace. [Operations guide](docs/operate.md)
 
 RowVane supports a subset of SQL with filters, projections, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN, MAX, and AVG. It also supports typed decimal and UTC timestamp values. The daemon runs as a single local process and listens on loopback.

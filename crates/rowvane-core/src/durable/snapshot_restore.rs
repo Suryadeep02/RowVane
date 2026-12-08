@@ -4,11 +4,14 @@ use super::{
     snapshot::{checkpoint_error, incompatible},
     source::{
         MAX_KEYS, MAX_SOURCES, RegisteredSource, SourceRegistry, batch_payload_bytes,
-        registry_bytes, revision_bytes,
+        registry_bytes, revision_allocation_bytes, revision_bytes,
     },
     *,
 };
-use crate::{Error, Result, Row, Value, canonical, database::RestoreDatabase, limits::Limits};
+use crate::{
+    Error, Result, Row, Value, canonical, database::RestoreDatabase, limits::Limits,
+    operators::WorkBudget,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -455,8 +458,9 @@ impl SnapshotBuilder {
             || source.revisions.len() >= MAX_KEYS
             || source
                 .revisions
-                .last_key_value()
-                .is_some_and(|(key, _)| key >= &record.key)
+                .keys()
+                .next_back()
+                .is_some_and(|key| key >= &record.key)
             || !source.positions.iter().any(Option::is_some)
             || record.sha256.len() != 64
             || !record
@@ -524,15 +528,20 @@ impl SnapshotBuilder {
             }
         }
         let bytes = revision_bytes(&record);
-        self.working(bytes)?;
+        let workspace = self.working(revision_allocation_bytes(&record))?;
         let source = Arc::get_mut(self.sources.get_mut(&id).expect("validated source"))
             .expect("private source builder");
-        source.revision_bytes += bytes;
-        source.estimated_bytes += bytes;
         source.retired_count += usize::from(record.retirement.is_some());
-        Arc::get_mut(&mut source.revisions)
-            .ok_or_else(Self::corrupt)?
-            .insert(record.key.clone(), record);
+        source
+            .revisions
+            .build_insert(
+                record.key.clone(),
+                record,
+                bytes,
+                &mut WorkBudget::new(&workspace),
+            )
+            .map_err(checkpoint_error)?;
+        source.estimated_bytes += bytes;
         self.check_memory()
     }
 

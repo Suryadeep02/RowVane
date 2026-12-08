@@ -1,0 +1,208 @@
+"""Follow the live PostgreSQL orders outbox installed by postgres_outbox.sql."""
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from uuid import UUID
+
+from revenue_integration import request
+
+
+def postgres_query(psql, statement):
+    environment = dict(os.environ)
+    environment["PGOPTIONS"] = f"{environment.get('PGOPTIONS', '')} -c search_path=pg_catalog,pg_temp".strip()
+    environment.setdefault("PGCONNECT_TIMEOUT", "5")
+    try:
+        result = subprocess.run([psql, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--command", statement],
+                                capture_output=True, text=True, timeout=30, env=environment)
+    except FileNotFoundError:
+        raise RuntimeError("PostgreSQL client psql was not found") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("PostgreSQL outbox query did not finish within 30 seconds") from None
+    if result.returncode:
+        raise RuntimeError("PostgreSQL outbox query failed. Check the connection, privileges and installed schema.")
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError("PostgreSQL returned an invalid or missing outbox record") from None
+
+
+def read_outbox(pg):
+    return pg("""
+        SELECT jsonb_build_object(
+            'feed_id', f.feed_id, 'position', f.position, 'cursor', to_jsonb(c),
+            'previous', (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM (
+                SELECT id, image FROM rowvane_orders.change_log
+                WHERE position = c.confirmed_position ORDER BY id LIMIT 1001
+            ) r),
+            'next', (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM (
+                SELECT id, image FROM rowvane_orders.change_log
+                WHERE position = c.confirmed_position + 1 ORDER BY id LIMIT 1001
+            ) r)
+        ) FROM rowvane_orders.feed f CROSS JOIN rowvane_orders.consumer c
+    """)
+
+
+def batch(source_id, position, offset, changes, limits):
+    if not changes or len(changes) > min(1000, int(limits["max_batch_ops"])):
+        raise RuntimeError("PostgreSQL outbox position is missing or exceeds the supported transaction size")
+
+    def int64(value):
+        if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
+            raise RuntimeError("PostgreSQL outbox row contains an invalid BIGINT")
+        return {"type": "int64", "value": str(value) if value is not None else None}
+
+    events = []
+    for record in changes:
+        row, key = record["image"], record["id"]
+        if key is None:
+            raise RuntimeError("PostgreSQL outbox row has an empty primary key")
+        if row is None:
+            change = {"op": "delete", "key": int64(key)}
+        else:
+            if (set(row) != {"id", "customer_id", "amount_minor"} or row["id"] != key
+                    or row["customer_id"] is None):
+                raise RuntimeError("PostgreSQL outbox row does not match the orders schema")
+            change = {"op": "upsert", "row": [int64(row[name]) for name in ("id", "customer_id", "amount_minor")]}
+        events.append({"revision": str(position), "change": change})
+
+    payload = {"source_id": source_id, "epoch": "1", "partition": 0, "offset": str(offset), "events": events}
+    if len(json.dumps(payload)) > limits["request_bytes"]:
+        raise RuntimeError("PostgreSQL outbox transaction exceeds the daemon request limit")
+    return payload
+
+
+def cursor_position(outbox, source_id, instance_id, table_id):
+    cursor = outbox["cursor"]
+    position, published, offset = cursor["confirmed_position"], outbox["position"], cursor["rowvane_offset"]
+    if (outbox["feed_id"] != source_id or cursor["feed_id"] != source_id
+            or cursor["instance_id"] != instance_id or cursor["table_id"] != table_id
+            or not 0 <= position <= published or position != offset):
+        raise RuntimeError("PostgreSQL outbox cursor does not match this feed, workspace or position")
+    return position, offset
+
+
+def drain(pg, send, table_id, progress=lambda _: None):
+    table_id = str(UUID(table_id))
+    status = send("GET", "/status")
+    instance_id = str(UUID(status["instance_id"]))
+    if (status["lifecycle"] != "ready" or "ordered_sources" not in status["capabilities"]
+            or status.get("authority_epoch") is not None):
+        raise RuntimeError("Live PostgreSQL requires a ready ordered-source workspace with original write authority")
+    catalog = send("GET", "/catalog")
+    definition = next((entry["definition"] for entry in catalog["operations"]
+                       if entry["operation"] == "create_table" and entry["catalog_id"] == table_id), {})
+    columns = [(column["name"], column["type"], column["nullable"]) for column in definition.get("columns", [])]
+    expected = [("id", "int64", False), ("customer_id", "int64", False), ("amount_minor", "int64", True)]
+    if (columns != expected or definition["primary_key_column_id"] != definition["columns"][0]["column_id"]
+            or any(item["table_id"] == table_id for item in catalog["tables"])):
+        raise RuntimeError("Choose the original RowVane orders table with id, customer_id and amount_minor")
+
+    # UUIDs above are canonical values, and every other dynamic SQL value is an integer or database UUID.
+    pg(f"""
+        INSERT INTO rowvane_orders.consumer (singleton, feed_id, instance_id, table_id)
+        SELECT true, feed_id, '{instance_id}', '{table_id}' FROM rowvane_orders.feed
+        ON CONFLICT (singleton) DO NOTHING;
+        SELECT to_json(true);
+    """)
+    outbox = read_outbox(pg)
+    source_id = str(UUID(outbox["feed_id"]))
+    position, offset = cursor_position(outbox, source_id, instance_id, table_id)
+
+    if offset == 0:
+        send("POST", "/sources", {"source_id": source_id, "definition": {
+            "table_id": table_id, "partitions": 1, "mode": "versioned",
+        }})
+    remote = send("GET", f"/sources/{source_id}/partitions/0")
+    high_water = int(remote["high_water"])
+    if (remote["instance_id"] != instance_id or remote["epoch"] != "1" or remote["partition_ended"]
+            or remote.get("schema_version") is not None
+            or not offset <= high_water <= min(offset + 1, outbox["position"])):
+        raise RuntimeError("RowVane source position does not match the PostgreSQL outbox cursor")
+
+    def submit(payload, previous):
+        reply = send("POST", "/source-batches", payload)
+        receipt = reply["receipt"]
+        if (reply["instance_id"] != instance_id or receipt["offset"] != payload["offset"]
+                or reply["replayed_receipt"] is not previous
+                or receipt["outcomes"] != ["applied"] * len(payload["events"])):
+            raise RuntimeError("RowVane did not confirm the expected PostgreSQL outbox batch")
+
+    if offset and high_water == offset:
+        submit(batch(source_id, position, offset, outbox["previous"], status["limits"]), True)
+
+    while position < outbox["position"]:
+        next_position, next_offset = position + 1, offset + 1
+        payload = batch(source_id, next_position, next_offset, outbox["next"], status["limits"])
+        submit(payload, next_offset == high_water)
+        advanced = pg(f"""
+            WITH advanced AS (
+                UPDATE rowvane_orders.consumer c
+                SET confirmed_position = {next_position}, rowvane_offset = {next_offset}
+                FROM rowvane_orders.feed f
+                WHERE f.feed_id = '{source_id}' AND f.position >= {next_position}
+                  AND c.feed_id = f.feed_id AND c.instance_id = '{instance_id}' AND c.table_id = '{table_id}'
+                  AND c.confirmed_position = {position} AND c.rowvane_offset = {offset}
+                RETURNING 1
+            ) SELECT to_json(count(*) = 1) FROM advanced;
+        """)
+        if advanced is not True:
+            raise RuntimeError("The PostgreSQL outbox cursor changed during delivery")
+        progress({"source_id": source_id, "confirmed_position": str(next_position), "rowvane_offset": str(next_offset)})
+        outbox = read_outbox(pg)
+        position, offset = cursor_position(outbox, source_id, instance_id, table_id)
+        if (position, offset) != (next_position, next_offset):
+            raise RuntimeError("The PostgreSQL outbox cursor changed after delivery")
+
+    return {"source_id": source_id, "confirmed_position": str(position), "rowvane_offset": str(offset)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime-dir", type=Path, required=True, help="RowVane directory containing session.json")
+    parser.add_argument("--table-id", required=True, help="Matching RowVane orders table UUID")
+    parser.add_argument("--psql", default="psql", help="Path to psql. Connection settings come from libpq.")
+    parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
+    options = parser.parse_args()
+
+    def pg(statement):
+        return postgres_query(options.psql, statement)
+
+    def emit(result):
+        print(json.dumps(result), flush=True)
+
+    while True:
+        try:
+            session = json.loads((options.runtime_dir / "session.json").read_text(encoding="utf-8"))
+
+            def send(method, path, payload=None):
+                status, document = request(session, method, path, payload)
+                if status == 401:
+                    raise ConnectionError("RowVane session changed")
+                if status != 200:
+                    code = document.get("error", {}).get("code", "UNKNOWN_ERROR")
+                    raise RuntimeError(f"RowVane {method} {path} returned {status} ({code})")
+                return document
+
+            result = drain(pg, send, options.table_id, progress=emit if not options.once else lambda _: None)
+            if options.once:
+                emit(result)
+                return
+        except (ConnectionError, TimeoutError, FileNotFoundError, http.client.HTTPException):
+            if options.once:
+                raise
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException) as error:
+        sys.exit(str(error))

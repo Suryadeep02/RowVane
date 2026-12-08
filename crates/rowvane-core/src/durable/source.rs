@@ -8,6 +8,7 @@ use crate::{
     Error, Result, Row, Schema, Value,
     database::{Batch, Database, Mutation},
     operators::WorkBudget,
+    paged_map::PagedMap,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -214,7 +215,7 @@ pub(crate) struct SourceSnapshotRef<'a> {
     positions: &'a [Option<Arc<SourceBatchPayload>>],
     controls: &'a SourceControls,
     pub(crate) rolling_clock: Option<&'a RollingClockPayload>,
-    revisions: &'a BTreeMap<Value, SourceRevision>,
+    revisions: &'a PagedMap<Value, SourceRevision>,
 }
 
 impl<'a> SourceSnapshotRef<'a> {
@@ -261,17 +262,15 @@ impl<'a> SourceSnapshotRef<'a> {
 pub(super) struct RegisteredSource {
     pub(super) registration: Arc<SourceRegistrationPayload>,
     pub(super) positions: Vec<Option<Arc<SourceBatchPayload>>>,
-    pub(super) revisions: Arc<BTreeMap<Value, SourceRevision>>,
+    pub(super) revisions: PagedMap<Value, SourceRevision>,
     pub(super) controls: Arc<SourceControls>,
     pub(super) rolling_clock: Option<Arc<RollingClockPayload>>,
-    pub(super) revision_bytes: u64,
     pub(super) retired_count: usize,
     pub(super) estimated_bytes: u64,
 }
 
 struct StagedEvents {
-    revisions: BTreeMap<Value, SourceRevision>,
-    revision_bytes: u64,
+    revisions: PagedMap<Value, SourceRevision>,
     operations: Vec<Mutation>,
     outcomes: Vec<SourceOutcome>,
 }
@@ -545,7 +544,6 @@ impl DurableState {
         let digest = request.fingerprint()?;
         let StagedEvents {
             revisions,
-            revision_bytes,
             operations,
             outcomes,
         } = source.stage_events(&request, &schema, &self.database, &additions, &mut budget)?;
@@ -590,19 +588,20 @@ impl DurableState {
         let transition = Arc::new(Transition::SourceBatch(Box::new(payload.clone())));
         let mut positions = source.positions.clone();
         positions[position] = Some(Arc::new(payload));
-        let estimated_bytes = source.estimated_bytes - latest.map_or(0, batch_payload_bytes)
+        let estimated_bytes = source.estimated_bytes
+            - latest.map_or(0, batch_payload_bytes)
+            - source.revisions.entries_bytes()
             + payload_bytes
-            + (revision_bytes - source.revision_bytes);
+            + revisions.entries_bytes();
         let mut sources = self.sources.as_ref().clone();
         sources.insert(
             id,
             Arc::new(RegisteredSource {
                 registration: source.registration.clone(),
                 positions,
-                revisions: Arc::new(revisions),
+                revisions,
                 controls: source.controls.clone(),
                 rolling_clock: source.rolling_clock.clone(),
-                revision_bytes,
                 retired_count: source.retired_count,
                 estimated_bytes,
             }),
@@ -649,10 +648,9 @@ impl RegisteredSource {
         Self {
             positions: vec![None; registration.definition.partitions as usize],
             registration,
-            revisions: Arc::default(),
+            revisions: PagedMap::default(),
             controls: Arc::default(),
             rolling_clock: None,
-            revision_bytes: 0,
             retired_count: 0,
             estimated_bytes: 640,
         }
@@ -683,9 +681,9 @@ impl RegisteredSource {
         additions: &[&super::SchemaMigrationPayload],
         budget: &mut WorkBudget,
     ) -> Result<StagedEvents> {
-        budget.charge(request.events.len() as u64 + self.revisions.len() as u64)?;
-        budget.reserve_bytes(self.revision_bytes)?;
-        let mut revisions = self.revisions.as_ref().clone();
+        budget.charge(request.events.len() as u64)?;
+        let mut revisions = self.revisions.clone();
+        let mut unreserved_edits = request.events.len();
         let mut mutations = BTreeMap::new();
         let mut outcomes = Vec::with_capacity(request.events.len());
         let table = &self.registration.definition.table_id;
@@ -703,7 +701,14 @@ impl RegisteredSource {
                         schema_version: request.schema_version(),
                         change: &event.change,
                     };
-                    apply_revision(&mut revisions, key, changed, additions, budget)?
+                    apply_revision(
+                        &mut revisions,
+                        &mut unreserved_edits,
+                        key,
+                        changed,
+                        additions,
+                        budget,
+                    )?
                 }
                 _ => {
                     return Err(Error::new(
@@ -727,16 +732,8 @@ impl RegisteredSource {
             }
             outcomes.push(outcome);
         }
-        let revision_bytes = self.revision_bytes
-            + mutations
-                .keys()
-                .filter(|key| !self.revisions.contains_key(*key))
-                .filter_map(|key| revisions.get(key))
-                .map(revision_bytes)
-                .sum::<u64>();
         Ok(StagedEvents {
             revisions,
-            revision_bytes,
             operations: mutations.into_values().collect(),
             outcomes,
         })
@@ -792,14 +789,36 @@ impl SourceChange {
 }
 
 pub(super) fn revision_bytes(record: &SourceRevision) -> u64 {
-    let text = match &record.key {
+    revision_entry_bytes(&record.key) + revision_retirement_bytes(record)
+}
+
+pub(super) fn revision_allocation_bytes(record: &SourceRevision) -> u64 {
+    revision_entry_allocation_bytes(&record.key) + revision_retirement_bytes(record)
+}
+
+fn revision_retirement_bytes(record: &SourceRevision) -> u64 {
+    record.retirement.as_ref().map_or(0, |retirement| {
+        retirement_bytes(retirement.instants.capacity())
+    })
+}
+
+// Keep the logical retained charge independent of the in-memory index so
+// existing checkpoints can reopen with the same configured state limit.
+fn revision_entry_bytes(key: &Value) -> u64 {
+    let text = match key {
         Value::Text(Some(key)) => key.len() as u64,
         _ => 0,
     };
     192 + text.saturating_mul(2)
-        + record.retirement.as_ref().map_or(0, |retirement| {
-            retirement_bytes(retirement.instants.capacity())
-        })
+}
+
+fn revision_entry_allocation_bytes(key: &Value) -> u64 {
+    // The marker and its lookup key each have an Arc header. Charge the
+    // digest and a share of leaf storage as well as both key images.
+    (std::mem::size_of::<SourceRevision>() - std::mem::size_of::<Value>()
+        + 4 * std::mem::size_of::<usize>()
+        + 128) as u64
+        + 2 * crate::memory::value(key)
 }
 
 pub(super) fn retirement_bytes(instants: usize) -> u64 {
@@ -881,13 +900,15 @@ pub(super) fn row_at_schema<'a>(
 }
 
 fn apply_revision(
-    revisions: &mut BTreeMap<Value, SourceRevision>,
+    revisions: &mut PagedMap<Value, SourceRevision>,
+    unreserved_edits: &mut usize,
     key: &Value,
     event: RevisionEvent<'_>,
     additions: &[&super::SchemaMigrationPayload],
     budget: &mut WorkBudget,
 ) -> Result<SourceOutcome> {
-    if let Some(previous) = revisions.get(key) {
+    let previous = revisions.get(key);
+    if let Some(previous) = previous {
         if event.revision < previous.revision {
             return Ok(SourceOutcome::Stale);
         }
@@ -920,6 +941,16 @@ fn apply_revision(
             "source revision and tombstone capacity is full",
         ));
     }
+    if *unreserved_edits != 0 {
+        // Each event can edit at most one marker. An all-stale or duplicate
+        // batch shares all revision pages without allocating edit workspace.
+        let growth =
+            (*unreserved_edits - usize::from(previous.is_some())).min(MAX_KEYS - revisions.len());
+        revisions.reserve_edits(*unreserved_edits, growth, budget)?;
+        *unreserved_edits = 0;
+    }
+    let entry_bytes = revision_entry_bytes(key);
+    budget.reserve_bytes(revision_entry_allocation_bytes(key))?;
     let record = SourceRevision {
         key: key.clone(),
         revision: event.revision,
@@ -928,7 +959,136 @@ fn apply_revision(
         deleted: matches!(event.change, SourceChange::Delete { .. }),
         retirement: None,
     };
-    budget.reserve_bytes(revision_bytes(&record))?;
-    revisions.insert(key.clone(), record);
+    revisions.insert_reserved(key.clone(), record, entry_bytes, budget)?;
     Ok(SourceOutcome::Applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        DataType, Identifier,
+        durable::{StoredColumn, TableDefinition},
+        limits::Limits,
+    };
+
+    #[test]
+    fn one_key_correction_fits_without_copying_retained_tombstones() {
+        let mut state = DurableState::new(Limits::default());
+        let table = Id::new("58300000-0000-4000-8000-000000000001").unwrap();
+        let view = Id::new("58300000-0000-4000-8000-000000000002").unwrap();
+        let source = Id::new("58300000-0000-4000-8000-000000000003").unwrap();
+        let column = Id::new("58300000-0000-4000-8000-000000000004").unwrap();
+        let pending = |prepared| match prepared {
+            DurablePreparation::Pending(candidate) => *candidate,
+            other => panic!("expected a staged commit, got {other:?}"),
+        };
+        let commit = |prepared: Result<_>, state: &mut DurableState| {
+            state.publish(pending(prepared.unwrap())).unwrap();
+        };
+        let facts = TableDefinition {
+            name: Identifier::new("facts", false).unwrap(),
+            primary_key_column_id: column.clone(),
+            columns: vec![StoredColumn {
+                column_id: column,
+                name: Identifier::new("id", false).unwrap(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+        };
+        commit(state.prepare_table(table.clone(), facts), &mut state);
+        commit(
+            state.prepare_view(
+                view.clone(),
+                Identifier::new("totals", false).unwrap(),
+                "SELECT COUNT(*) AS n FROM facts".into(),
+            ),
+            &mut state,
+        );
+        let definition = SourceDefinition {
+            table_id: table,
+            partitions: 1,
+            mode: SourceMode::Versioned,
+            retention: SourceRetention::KeepRows,
+        };
+        commit(
+            state.prepare_source_registration(source.clone(), definition, false),
+            &mut state,
+        );
+
+        let batch = |offset, events| SourceBatch {
+            source_id: source.clone(),
+            epoch: DecimalU64::new(1),
+            partition: 0,
+            offset: DecimalU64::new(offset),
+            schema_version: None,
+            events,
+        };
+        let change = |revision, operation| SourceEvent {
+            revision: Some(DecimalU64::new(revision)),
+            change: operation,
+        };
+        let key = Value::Int64(Some(0));
+        let insert = batch(
+            1,
+            vec![change(
+                1,
+                SourceChange::Upsert {
+                    row: vec![key.clone()],
+                },
+            )],
+        );
+        commit(state.prepare_source_batch(insert, false), &mut state);
+        let deletion = |revision, key| change(revision, SourceChange::Delete { key });
+        for offset in 0..4 {
+            let start = 1 + offset * 1_000;
+            let deletions = (start..start + 1_000)
+                .map(|id| deletion(1, Value::Int64(Some(id))))
+                .collect();
+            commit(
+                state.prepare_source_batch(batch((offset + 2) as u64, deletions), false),
+                &mut state,
+            );
+        }
+        let pinned = state.clone();
+        assert_eq!(pinned.get_source(&source).unwrap().revisions.len(), 4_001);
+        // Check admission separately from reconstruction of the entire store.
+        let correction = batch(6, vec![deletion(2, key.clone())]);
+        state.limits.max_staged_bytes = 8 * 1024;
+        assert!(
+            matches!(state.prepare_source_batch(correction.clone(), false),
+            Err(error) if error.code == "MEMORY_LIMIT")
+        );
+        assert_eq!(state.commit(), pinned.commit());
+        state.limits.max_staged_bytes = 160 * 1024;
+        let candidate = pending(
+            state
+                .prepare_source_batch(correction.clone(), false)
+                .unwrap(),
+        );
+        assert!(candidate.work_units() <= 2_000);
+        let receipt = state.publish(candidate).unwrap();
+        assert!(
+            matches!(state.prepare_source_batch(correction, false).unwrap(),
+            DurablePreparation::Existing(exact) if exact == receipt)
+        );
+        for (state, offset, revision, count) in [(&pinned, 5, 1, 1), (&state, 6, 2, 0)] {
+            assert_eq!(
+                state.source_status(&source, 0).unwrap().high_water.get(),
+                offset
+            );
+            let marker = state
+                .get_source(&source)
+                .unwrap()
+                .revisions
+                .get(&key)
+                .unwrap();
+            assert_eq!(marker.revision.get(), revision);
+            let result = state.database().snapshot_ref(view.as_str()).unwrap().result;
+            assert_eq!(
+                result.rows().keys().next().unwrap(),
+                &[Value::Int128(Some(count))]
+            );
+        }
+    }
 }

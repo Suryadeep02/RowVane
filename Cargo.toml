@@ -14,3 +14,7 @@ sha2 = "=0.10.9"
 sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
 crc32c = "=0.6.8"
 libc = "=0.2.191"
+
+# Debug daemons hash their executable before reporting readiness.
+[profile.dev.package.sha2]
+opt-level = 3

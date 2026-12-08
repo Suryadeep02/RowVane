@@ -1,4 +1,8 @@
 import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 from oracle import Oracle, decode_line, MAX_MESSAGE_BYTES
 
@@ -41,6 +45,22 @@ class OracleTests(unittest.TestCase):
         self.assertEqual(result["results"][0].get("columns"), [
             {"name": "total", "type": "int128"}, {"name": "n", "type": "int128"},
         ])
+
+    def test_subprocess_serves_a_query_under_worker_resource_limits(self):
+        request = {"request_id": "1", "payload": payload([(1, 9223372036854775807), (2, 1)],
+            "SELECT SUM(amount) AS total FROM facts", ["int128"])}
+        worker = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", Path(__file__).with_name("oracle.py")],
+            input=json.dumps(request) + "\n", text=True, capture_output=True,
+            env={"PATH": "/usr/bin:/bin"}, timeout=10,
+        )
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+        result = json.loads(worker.stdout)
+        self.assertEqual(result.get("request_id"), "1", result)
+        self.assertEqual(result.get("outcome"), "ok", result)
+        self.assertEqual(result["results"][0]["rows"], [{
+            "values": [{"type": "int128", "value": "9223372036854775808"}], "multiplicity": "1",
+        }])
 
     def test_duplicate_rows_are_a_bag_and_next_request_replaces_prior_base_state(self):
         result = self.oracle.evaluate(payload([(1, 7), (2, 7)], "SELECT amount FROM facts", ["int64"]))

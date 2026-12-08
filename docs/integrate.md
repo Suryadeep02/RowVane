@@ -6,6 +6,7 @@ Run the daemon on the same machine as your app. Your app writes changes to RowVa
 | --- | --- |
 | A script that applies explicit row changes | Use `rowvane-daemon submit` for writes and the HTTP API for reads. |
 | A changing upstream feed with a revision for each key | Use a versioned source and submit source batches. |
+| A live PostgreSQL orders table | Run the [transactional outbox example](#connect-live-postgresql). |
 | A CSV or NDJSON file of changes | Import it with the daemon stopped and retain the progress directory. |
 | A dashboard or job that reads results | Fetch a snapshot or page through a pinned result. |
 
@@ -89,6 +90,30 @@ Register a source with `POST /api/v1/sources`. Send `source_id` and a `definitio
 A versioned source batch has `source_id`, `epoch`, `partition`, `offset` and `events`. Epoch and offset are decimal strings. Start each partition's offset at `"1"` and advance it by one per batch. A versioned event has a decimal-string `revision` and a typed `change`, either a whole-row `upsert` or a `delete` by primary key. Track the upstream position separately and advance RowVane's offset by one even when the upstream position jumps.
 
 Read `GET /api/v1/sources/{source_id}/partitions/{partition}` after an uncertain response. Preserve the exact batch until its receipt is known. Older revisions do not replace newer values or undo a newer delete. In arrival-order mode, each event uses a null revision. For event-time reports, send explicit partition watermarks through `/api/v1/source-controls`, or a source clock through `/api/v1/source-clocks` for rolling views.
+
+### Connect live PostgreSQL
+
+The live example captures changes to `public.orders` in a PostgreSQL outbox. The trigger writes the outbox in the same transaction as the orders. The adapter reads it through `psql` and advances its saved position after RowVane confirms the receipt.
+
+Use a dedicated, empty PostgreSQL test database and a fresh RowVane sample workspace. Start RowVane using [the revenue sample commands](getting-started.md#build-and-start-the-sample), leave its `orders` table empty, and register `SELECT id, customer_id, amount_minor FROM orders` as a view in the console. Configure `psql` to connect to the database as its owner, using a libpq service or password file for credentials. [PostgreSQL password-file documentation](https://www.postgresql.org/docs/current/libpq-pgpass.html)
+
+```sh
+psql -X --no-password --set=ON_ERROR_STOP=1 --file=examples/postgres_outbox.sql
+python3 examples/postgres_outbox.py --runtime-dir SAMPLE_DIR/runtime \
+  --table-id 11111111-1111-4111-8111-111111111111
+```
+
+Replace `SAMPLE_DIR` with the sample directory from startup. Leave the adapter running and use `psql` in another terminal to make changes in PostgreSQL.
+
+```sql
+INSERT INTO public.orders VALUES (101, 1, 12000), (102, 1, 3000);
+UPDATE public.orders SET amount_minor = 4500 WHERE id = 102;
+DELETE FROM public.orders WHERE id = 101;
+```
+
+The console view ends with order 102 at 4,500 cents. Run one adapter per database feed. It prints one progress record per confirmed transaction. Use `--once` to process the available changes and exit. After an interruption, rerun with the same PostgreSQL database and RowVane workspace so the adapter can recover any pending receipt.
+
+The example serializes writes to `public.orders` to assign positions in commit order. Its trigger captures inserts, updates, and deletes with a stable primary key. It rejects `TRUNCATE`, primary-key changes, and transactions touching more than 1,000 distinct orders. Use RowVane's default batch limits and keep PostgreSQL's `fsync` and `synchronous_commit` settings enabled for the writers and the adapter. Keep the outbox and its cursor together. This example retains all captured transactions. [SQL setup](../examples/postgres_outbox.sql) · [Adapter source](../examples/postgres_outbox.py) · [PostgreSQL durability settings](https://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
 
 ### Replay PostgreSQL changes from a recording
 
