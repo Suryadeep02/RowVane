@@ -128,7 +128,7 @@ impl DurableState {
         budget.reserve_bytes(engine.staged_bytes)?;
         budget.charge(engine.work_units)?;
         let plan = engine.database().view_plan(id.as_str())?;
-        self.require_window_source(plan)?;
+        self.require_window_source(plan, None)?;
         let definition = bound_definition(plan, name, sql, &mut budget)?;
         let version = definition.catalog_version("1");
         let transition = Arc::new(Transition::Catalog(CatalogPayload {
@@ -159,12 +159,46 @@ impl DurableState {
         self.prepare_view_lifecycle_mode(request, false, || Ok(()))
     }
 
-    fn require_window_source(&self, plan: &crate::sql::Plan) -> Result<()> {
+    fn require_window_source(&self, plan: &crate::sql::Plan, replaced: Option<&str>) -> Result<()> {
         if plan.window.is_some() && !self.owns_source_table(&plan.inputs[0].id) {
             return Err(Error::new(
                 "WINDOW_SOURCE_REQUIRED",
                 "a durable window view requires a registered source",
             ));
+        }
+        for source in self.sources.values().filter(|source| {
+            source.registration.definition.retention == SourceRetention::WindowOnly
+        }) {
+            let table = source.registration.definition.table_id.as_str();
+            if plan.inputs.iter().any(|input| input.id == table) {
+                let Some(window) = plan.window.as_deref() else {
+                    return Err(Error::new(
+                        "WINDOW_ONLY_SOURCE",
+                        "this source only supports event-time window views",
+                    ));
+                };
+                if source.retired_count > 0
+                    && !self.database.windows_on(table).any(|previous| {
+                        window.input_column == previous.input_column
+                            && window.geometry.retains_no_more_than(previous.geometry)
+                    })
+                {
+                    return Err(Error::new(
+                        "WINDOW_RETENTION_INCOMPATIBLE",
+                        "this view would require retired source rows",
+                    ));
+                }
+            } else if source.retired_count > 0
+                && let Some(id) = replaced
+            {
+                let previous = self.database.view_plan(id)?;
+                if previous.inputs[0].id == table && self.database.windows_on(table).count() == 1 {
+                    return Err(Error::new(
+                        "WINDOW_RETENTION_INCOMPATIBLE",
+                        "a source with retired rows needs its last dependent window",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -253,7 +287,10 @@ impl DurableState {
         budget.charge(engine.work_units)?;
         budget.reserve_bytes((name.as_str().len() + sql.len()) as u64)?;
         let plan = engine.database().view_plan(id)?;
-        self.require_window_source(plan)?;
+        self.require_window_source(
+            plan,
+            matches!(request, ViewLifecycleRequest::Replace(_)).then_some(id),
+        )?;
         let definition = bound_definition(plan, name.clone(), sql.clone(), &mut budget)?;
         let receipt = ViewLifecycleReceipt {
             operation_id: operation_id.clone(),

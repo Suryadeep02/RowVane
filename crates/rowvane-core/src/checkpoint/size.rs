@@ -211,8 +211,9 @@ impl CheckpointSize {
             }
             Transition::SourceControl(payload) => {
                 let id = &payload.request.source_id;
-                let prior = find_source(previous.checkpoint_source(), id)?
-                    .control(payload.request.partition);
+                let old_source = find_source(previous.checkpoint_source(), id)?;
+                let new_source = find_source(candidate.checkpoint_source(), id)?;
+                let prior = old_source.control(payload.request.partition);
                 let (mut records, mut bytes) = *next.sources.get(id).ok_or_else(drift)?;
                 if let Some(prior) = prior {
                     let old = length(prior, budget)?;
@@ -224,6 +225,24 @@ impl CheckpointSize {
                 let new = length(payload.as_ref(), budget)?;
                 next.add(new)?;
                 bytes = bytes.checked_add(new).ok_or_else(drift)?;
+                let table = &old_source.registration.definition.table_id;
+                for change in candidate.changes() {
+                    next.apply_row_images(
+                        table,
+                        &change.key,
+                        change.before.as_ref(),
+                        change.after.as_ref(),
+                        budget,
+                    )?;
+                    let old = length(&old_source.revision(&change.key).ok_or_else(drift)?, budget)?;
+                    let new = length(&new_source.revision(&change.key).ok_or_else(drift)?, budget)?;
+                    next.subtract(old)?;
+                    next.add(new)?;
+                    bytes = bytes
+                        .checked_sub(old)
+                        .and_then(|size| size.checked_add(new))
+                        .ok_or_else(drift)?;
+                }
                 next.sources.insert(id.clone(), (records, bytes));
             }
             Transition::ViewLifecycle(_) => next.add_catalog(candidate.transition(), budget)?,
@@ -234,32 +253,50 @@ impl CheckpointSize {
 
     fn apply_changes(&mut self, changes: &[Change], budget: u64) -> Result<()> {
         for change in changes {
-            if let Some(row) = &change.before {
-                self.subtract(length(
-                    &RowRef {
-                        table_id: &change.table_id,
-                        key: &change.key,
-                        values: row,
-                    },
-                    budget,
-                )?)?;
-            }
-            if let Some(row) = &change.after {
-                self.add(length(
-                    &RowRef {
-                        table_id: &change.table_id,
-                        key: &change.key,
-                        values: row,
-                    },
-                    budget,
-                )?)?;
-            }
-            let count = self.tables.get_mut(&change.table_id).ok_or_else(drift)?;
-            *count = count
-                .checked_sub(u64::from(change.before.is_some()))
-                .and_then(|n| n.checked_add(u64::from(change.after.is_some())))
-                .ok_or_else(drift)?;
+            self.apply_row_images(
+                &change.table_id,
+                &change.key,
+                change.before.as_ref(),
+                change.after.as_ref(),
+                budget,
+            )?;
         }
+        Ok(())
+    }
+
+    fn apply_row_images(
+        &mut self,
+        table_id: &Id,
+        key: &crate::Value,
+        before: Option<&Row>,
+        after: Option<&Row>,
+        budget: u64,
+    ) -> Result<()> {
+        if let Some(values) = before {
+            self.subtract(length(
+                &RowRef {
+                    table_id,
+                    key,
+                    values,
+                },
+                budget,
+            )?)?;
+        }
+        if let Some(values) = after {
+            self.add(length(
+                &RowRef {
+                    table_id,
+                    key,
+                    values,
+                },
+                budget,
+            )?)?;
+        }
+        let count = self.tables.get_mut(table_id).ok_or_else(drift)?;
+        *count = count
+            .checked_sub(u64::from(before.is_some()))
+            .and_then(|n| n.checked_add(u64::from(after.is_some())))
+            .ok_or_else(drift)?;
         Ok(())
     }
 

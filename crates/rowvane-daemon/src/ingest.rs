@@ -10,7 +10,7 @@ use rowvane_core::{
     Error, Result,
     durable::{
         CatalogDefinition, DecimalU64, DurableReceipt, Id, SourceBatch, SourceDefinition,
-        SourceMode, SourceStatus, StoredColumn, Transition,
+        SourceMode, SourceRetention, SourceStatus, StoredColumn, Transition,
     },
     storage::{CommitOutcome, EngineStore, StoreOptions},
 };
@@ -41,6 +41,8 @@ struct Manifest {
     partitions: u32,
     partition: u32,
     mode: SourceMode,
+    #[serde(default)]
+    retention: SourceRetention,
     format: Encoding,
     file_sha256: String,
     primary_key_column_id: Id,
@@ -148,6 +150,7 @@ fn import(
         SourceDefinition {
             table_id: manifest.table_id.clone(),
             mode: manifest.mode,
+            retention: manifest.retention,
             partitions: manifest.partitions,
         },
     ))?;

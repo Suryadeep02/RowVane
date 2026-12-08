@@ -1,9 +1,13 @@
 use super::{
-    CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt, DurableState, Id, Transition,
-    codec::canonical_request_sha256, source::RegisteredSource, state::EngineCandidate,
+    CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt, DurableState, Id,
+    SourceRetention, SourceRevision, Transition, WINDOW_RETENTION_VERSION,
+    codec::canonical_request_sha256,
+    source::{RegisteredSource, RetiredInstant, RetiredRevision, retirement_bytes},
+    state::EngineCandidate,
 };
 use crate::{Error, Result, Value};
 use serde::{Deserialize, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) const VERSION: &str = "6";
@@ -58,10 +62,60 @@ pub struct SourceControlPayload {
     pub request_sha256: String,
     #[serde(deserialize_with = "super::payload::required_option")]
     pub partition_watermark: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<RetirementSummary>,
     pub receipt: CommitReceipt,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetirementSummary {
+    pub count: DecimalU64,
+    pub sha256: String,
+}
+
 pub(super) type SourceControls = BTreeMap<u32, Arc<SourceControlPayload>>;
+
+pub(super) fn payload_bytes(payload: &SourceControlPayload) -> u64 {
+    CONTROL_BYTES
+        + payload
+            .retirement
+            .as_ref()
+            .map_or(0, |summary| summary.sha256.capacity() as u64)
+}
+
+pub(super) fn retirement_digest() -> Sha256 {
+    let mut digest = Sha256::new();
+    digest.update(b"rowvane-retired-upserts-v1\0");
+    digest
+}
+
+pub(super) fn hash_retired_revision(
+    digest: &mut Sha256,
+    record: &SourceRevision,
+    instants: &[RetiredInstant],
+) -> Result<()> {
+    match &record.key {
+        Value::Int64(Some(key)) => {
+            digest.update([0]);
+            digest.update(key.to_le_bytes());
+        }
+        Value::Text(Some(key)) => {
+            digest.update([1]);
+            digest.update((key.len() as u64).to_le_bytes());
+            digest.update(key.as_bytes());
+        }
+        _ => return Err(invalid()),
+    }
+    digest.update(record.revision.get().to_le_bytes());
+    digest.update(record.sha256.as_bytes());
+    digest.update((instants.len() as u64).to_le_bytes());
+    for instant in instants {
+        digest.update((instant.column as u64).to_le_bytes());
+        digest.update(instant.timestamp.to_le_bytes());
+    }
+    Ok(())
+}
 
 impl SourceControlPayload {
     pub(super) fn ended(&self) -> bool {
@@ -76,7 +130,23 @@ impl SourceControlPayload {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        super::validate::versions(&self.payload_version, &self.semantic_version, VERSION)?;
+        let version = if self.payload_version == WINDOW_RETENTION_VERSION {
+            WINDOW_RETENTION_VERSION
+        } else {
+            VERSION
+        };
+        super::validate::versions(&self.payload_version, &self.semantic_version, version)?;
+        if let Some(summary) = &self.retirement
+            && (version == VERSION
+                || summary.count.get() == 0
+                || summary.sha256.len() != 64
+                || !summary
+                    .sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        {
+            return Err(invalid());
+        }
         if self.request.epoch.get() == 0
             || self.request.sequence.get() == 0
             || self.receipt.commit.get() == 0
@@ -236,36 +306,116 @@ impl DurableState {
         budget.reserve_bytes(fingerprint_workspace(&request, available)?)?;
         let id = request.source_id.clone();
         let partition = request.partition;
+        let sequence = request.sequence;
+        let retain = source.registration.definition.retention == SourceRetention::WindowOnly;
+        let version = if retain {
+            WINDOW_RETENTION_VERSION
+        } else {
+            VERSION
+        };
         let commit = self
             .commit()
             .checked_add(1)
             .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "commit counter exhausted"))?;
         let payload = SourceControlPayload {
-            payload_version: VERSION.into(),
-            semantic_version: VERSION.into(),
+            payload_version: version.into(),
+            semantic_version: version.into(),
             request_sha256: request.fingerprint()?,
             request,
             partition_watermark: watermark.map(|micros| Value::TimestampUtc(Some(micros))),
+            retirement: None,
             receipt: CommitReceipt {
                 commit: DecimalU64::new(commit),
             },
         };
-        let transition = Arc::new(Transition::SourceControl(Box::new(payload.clone())));
         let mut next = source.clone();
-        if Arc::make_mut(&mut next.controls)
-            .insert(partition, Arc::new(payload))
-            .is_none()
-        {
-            next.estimated_bytes = next.estimated_bytes.saturating_add(CONTROL_BYTES);
-        }
+        Arc::make_mut(&mut next.controls).insert(partition, Arc::new(payload));
         let candidate = self.database.prepare_source_watermark(
             source.registration.definition.table_id.as_str(),
             next.clock().watermark,
+            retain,
             &self.core_limits(&budget, recovery),
             recovery,
         )?;
         budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
         budget.charge(candidate.receipt().work_units)?;
+        let payload = Arc::get_mut(&mut next.controls)
+            .and_then(|controls| controls.get_mut(&partition))
+            .and_then(Arc::get_mut)
+            .ok_or_else(|| {
+                Error::new("INVARIANT_VIOLATION", "new source control is not private")
+            })?;
+        if !candidate.changes().is_empty() {
+            budget.reserve_bytes(next.revision_bytes)?;
+            budget.charge(next.revisions.len() as u64 + candidate.changes().len() as u64)?;
+            budget.reserve_bytes(192)?;
+            let table = source.registration.definition.table_id.as_str();
+            let mut columns = Vec::new();
+            for window in self.database.windows_on(table) {
+                budget.charge(1)?;
+                budget.reserve_bytes(2 * std::mem::size_of::<usize>() as u64)?;
+                columns.push(window.input_column);
+            }
+            columns.sort_unstable();
+            columns.dedup();
+            let mut digest = retirement_digest();
+            let revisions = Arc::make_mut(&mut next.revisions);
+            for change in candidate.changes() {
+                let record = revisions
+                    .get_mut(&change.key)
+                    .filter(|record| !record.deleted)
+                    .ok_or_else(|| {
+                        Error::new(
+                            "INVARIANT_VIOLATION",
+                            "retired source row has no live revision",
+                        )
+                    })?;
+                let row = change.before.as_ref().ok_or_else(|| {
+                    Error::new(
+                        "INVARIANT_VIOLATION",
+                        "retired source row has no before image",
+                    )
+                })?;
+                budget.charge(columns.len() as u64)?;
+                if let Value::Text(Some(key)) = &record.key {
+                    budget.charge((key.len() as u64).div_ceil(64))?;
+                }
+                let bytes = retirement_bytes(columns.len());
+                budget.reserve_bytes(bytes)?;
+                let mut instants = Vec::with_capacity(columns.len());
+                for &column in &columns {
+                    let Some(Value::TimestampUtc(Some(timestamp))) = row.get(column) else {
+                        return Err(Error::new(
+                            "INVARIANT_VIOLATION",
+                            "retired source row has no timestamp proof",
+                        ));
+                    };
+                    instants.push(RetiredInstant {
+                        column,
+                        timestamp: *timestamp,
+                    });
+                }
+                hash_retired_revision(&mut digest, record, &instants)?;
+                record.deleted = true;
+                record.retirement = Some(Box::new(RetiredRevision {
+                    commit: DecimalU64::new(commit),
+                    partition,
+                    sequence,
+                    instants,
+                }));
+                next.revision_bytes += bytes;
+                next.estimated_bytes += bytes;
+            }
+            next.retired_count += candidate.changes().len();
+            payload.retirement = Some(RetirementSummary {
+                count: DecimalU64::new(candidate.changes().len() as u64),
+                sha256: format!("{:x}", digest.finalize()),
+            });
+        }
+        next.estimated_bytes = next.estimated_bytes
+            - previous.map_or(0, |prior| payload_bytes(prior))
+            + payload_bytes(payload);
+        let transition = Arc::new(Transition::SourceControl(Box::new(payload.clone())));
         let mut sources = self.sources.as_ref().clone();
         sources.insert(id, Arc::new(next));
         self.finish_with_metadata(
@@ -320,6 +470,7 @@ mod tests {
                     table_id: table,
                     partitions: 1,
                     mode: SourceMode::Versioned,
+                    retention: Default::default(),
                 },
                 false,
             )

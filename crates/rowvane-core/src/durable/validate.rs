@@ -99,7 +99,7 @@ impl SourceRegistrationPayload {
         versions(
             &self.payload_version,
             &self.semantic_version,
-            super::source::VERSION,
+            self.definition.version(),
         )?;
         if self.epoch.get() != 1 {
             return Err(invalid());

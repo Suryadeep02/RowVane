@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) const VERSION: &str = "3";
+pub(crate) const WINDOW_RETENTION_VERSION: &str = "8";
 const MAX_PARTITIONS: u32 = 32;
 pub(super) const MAX_KEYS: usize = 100_000;
 pub(super) const MAX_SOURCES: usize = 32;
@@ -23,12 +24,28 @@ pub enum SourceMode {
     Versioned,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceRetention {
+    #[default]
+    KeepRows,
+    WindowOnly,
+}
+
+impl SourceRetention {
+    fn keeps_rows(&self) -> bool {
+        *self == Self::KeepRows
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceDefinition {
     pub table_id: Id,
     pub partitions: u32,
     pub mode: SourceMode,
+    #[serde(default, skip_serializing_if = "SourceRetention::keeps_rows")]
+    pub retention: SourceRetention,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -92,6 +109,10 @@ pub struct SourceStatus {
     pub control_sequence: DecimalU64,
     pub latest_control_sha256: Option<String>,
     pub latest_control_receipt: Option<CommitReceipt>,
+    #[serde(skip_serializing_if = "SourceRetention::keeps_rows")]
+    pub retention: SourceRetention,
+    #[serde(skip_serializing_if = "DecimalU64::is_zero")]
+    pub retired_keys: DecimalU64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -123,6 +144,24 @@ pub struct SourceRevision {
     pub(crate) revision: DecimalU64,
     pub(crate) sha256: String,
     pub(crate) deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retirement: Option<Box<RetiredRevision>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetiredRevision {
+    pub(crate) commit: DecimalU64,
+    pub(crate) partition: u32,
+    pub(crate) sequence: DecimalU64,
+    pub(crate) instants: Vec<RetiredInstant>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetiredInstant {
+    pub(crate) column: usize,
+    pub(crate) timestamp: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -202,6 +241,7 @@ pub(super) struct RegisteredSource {
     pub(super) revisions: Arc<BTreeMap<Value, SourceRevision>>,
     pub(super) controls: Arc<SourceControls>,
     pub(super) revision_bytes: u64,
+    pub(super) retired_count: usize,
     pub(super) estimated_bytes: u64,
 }
 
@@ -259,6 +299,8 @@ impl DurableState {
                 .map_or(DecimalU64::new(0), |control| control.request.sequence),
             latest_control_sha256: control.map(|control| control.request_sha256.clone()),
             latest_control_receipt: control.map(|control| control.receipt.clone()),
+            retention: source.registration.definition.retention,
+            retired_keys: DecimalU64::new(source.retired_count as u64),
         })
     }
 
@@ -317,14 +359,23 @@ impl DurableState {
                 "source needs an unclaimed empty table",
             ));
         }
+        if definition.retention == SourceRetention::WindowOnly
+            && self.database.has_view_on(definition.table_id.as_str())
+        {
+            return Err(Error::new(
+                "WINDOW_ONLY_SOURCE",
+                "declare window-only retention before attaching dependent views",
+            ));
+        }
         self.source_schema(&definition.table_id)?;
         let commit = self
             .commit()
             .checked_add(1)
             .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "commit counter exhausted"))?;
+        let version = definition.version();
         let registration = Arc::new(SourceRegistrationPayload {
-            payload_version: VERSION.into(),
-            semantic_version: VERSION.into(),
+            payload_version: version.into(),
+            semantic_version: version.into(),
             source_id: source_id.clone(),
             epoch: DecimalU64::new(1),
             definition,
@@ -500,6 +551,7 @@ impl DurableState {
                 revisions: Arc::new(revisions),
                 controls: source.controls.clone(),
                 revision_bytes,
+                retired_count: source.retired_count,
                 estimated_bytes,
             }),
         );
@@ -519,11 +571,25 @@ fn unknown_table() -> Error {
 }
 
 impl SourceDefinition {
+    pub(super) fn version(&self) -> &'static str {
+        if self.retention == SourceRetention::WindowOnly {
+            WINDOW_RETENTION_VERSION
+        } else {
+            VERSION
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if !(1..=MAX_PARTITIONS).contains(&self.partitions) {
             return Err(Error::new(
                 "SOURCE_PARTITION_LIMIT",
                 "source partitions must be between 1 and 32",
+            ));
+        }
+        if self.retention == SourceRetention::WindowOnly && self.mode != SourceMode::Versioned {
+            return Err(Error::new(
+                "SOURCE_RETENTION_MODE",
+                "window-only retention requires versioned ingestion",
             ));
         }
         Ok(())
@@ -538,6 +604,7 @@ impl RegisteredSource {
             revisions: Arc::default(),
             controls: Arc::default(),
             revision_bytes: 0,
+            retired_count: 0,
             estimated_bytes: 640,
         }
     }
@@ -672,6 +739,14 @@ pub(super) fn revision_bytes(record: &SourceRevision) -> u64 {
         _ => 0,
     };
     192 + text.saturating_mul(2)
+        + record.retirement.as_ref().map_or(0, |retirement| {
+            retirement_bytes(retirement.instants.capacity())
+        })
+}
+
+pub(super) fn retirement_bytes(instants: usize) -> u64 {
+    (std::mem::size_of::<RetiredRevision>() + instants * std::mem::size_of::<RetiredInstant>())
+        as u64
 }
 
 fn apply_revision(
@@ -696,6 +771,12 @@ fn apply_revision(
                 ))
             };
         }
+        if previous.retirement.is_some() {
+            return Err(Error::new(
+                "SOURCE_RETIRED_KEY",
+                "a new revision of a retired row requires a new dataset",
+            ));
+        }
     } else if revisions.len() == MAX_KEYS {
         return Err(Error::new(
             "SOURCE_KEY_LIMIT",
@@ -707,6 +788,7 @@ fn apply_revision(
         revision,
         sha256,
         deleted: matches!(change, SourceChange::Delete { .. }),
+        retirement: None,
     };
     budget.reserve_bytes(revision_bytes(&record))?;
     revisions.insert(key.clone(), record);

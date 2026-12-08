@@ -61,6 +61,7 @@ impl Fixture {
                 table_id: table_id.clone(),
                 partitions: 1,
                 mode: SourceMode::Versioned,
+                retention: SourceRetention::KeepRows,
             },
         ))
         .unwrap();
@@ -104,6 +105,7 @@ impl Fixture {
             partitions: 1,
             partition: 0,
             mode: SourceMode::Versioned,
+            retention: SourceRetention::KeepRows,
             format: Encoding::Ndjson,
             file_sha256: format!("{:x}", Sha256::digest(&bytes)),
             primary_key_column_id: key,

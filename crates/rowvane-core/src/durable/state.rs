@@ -82,6 +82,13 @@ pub struct PreparedTransition {
     state_bytes: u64,
 }
 impl PreparedTransition {
+    pub(crate) fn changes(&self) -> &[crate::database::NormalizedChange] {
+        match &self.engine {
+            EngineCandidate::Data(candidate) => candidate.changes(),
+            EngineCandidate::Catalog(_) => &[],
+        }
+    }
+
     pub(crate) fn checkpoint_source(&self) -> super::snapshot::CheckpointSource<'_> {
         super::snapshot::CheckpointSource {
             database: self.engine.database(),

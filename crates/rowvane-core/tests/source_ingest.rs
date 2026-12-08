@@ -101,6 +101,7 @@ fn prepare(data: &Path, mode: SourceMode, options: StoreOptions) -> EngineStore 
             table_id: id(TABLE),
             partitions: 2,
             mode,
+            retention: Default::default(),
         },
     ));
     store
@@ -569,6 +570,7 @@ fn owned_process_kills_recover_the_control_receipt_and_window_expiration_togethe
                 table_id: id(TABLE),
                 partitions: 2,
                 mode: SourceMode::Versioned,
+                retention: Default::default(),
             },
         ));
         success(store.register_view(id(VIEW), Identifier::new("buckets", false).unwrap(),

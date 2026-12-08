@@ -71,6 +71,8 @@ Use `transaction_rows` to group records into transactions, for example `[2, 3]`.
 
 A source claims an empty table for source writes. In versioned mode, older revisions leave the row unchanged, including after a delete. Each versioned source retains up to 100,000 keys and tombstones.
 
+Set `"retention":"window_only"` on a versioned source to remove base rows after all its tumbling views expire them. The source keeps each retired key's revision and refuses new revisions for that key.
+
 ## Tests
 
 The Rust tests use Python 3.12 with DuckDB as an independent reference.

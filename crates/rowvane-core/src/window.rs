@@ -35,6 +35,11 @@ pub enum WindowPhase {
 }
 
 impl TumblingWindow {
+    pub(crate) fn retains_no_more_than(self, previous: Self) -> bool {
+        self.width == previous.width
+            && self.origin == previous.origin
+            && self.retention <= previous.retention
+    }
     pub fn new(width: u64, origin: i64, lateness: u64, retention: u64) -> Result<Self> {
         if width == 0 || retention < lateness {
             return Err(Error::new(

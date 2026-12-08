@@ -286,6 +286,7 @@ fn durable_tumbling_watermarks_reject_closed_changes_and_expire_only_window_outp
             table_id: id(TABLE),
             partitions: 2,
             mode: SourceMode::Versioned,
+            retention: Default::default(),
         },
     ));
     success(store.register_view(id(WINDOW), window_name, query.clone()));

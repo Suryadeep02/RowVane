@@ -9,6 +9,7 @@ use super::{
     *,
 };
 use crate::{Error, Result, Row, Value, canonical, database::RestoreDatabase, limits::Limits};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -283,7 +284,7 @@ impl SnapshotBuilder {
     }
 
     pub(crate) fn source_control(&mut self, payload: SourceControlPayload) -> Result<()> {
-        use super::source_control::{CONTROL_BYTES, fingerprint_workspace};
+        use super::source_control::{fingerprint_workspace, payload_bytes};
         let Some((id, source)) = self.sources.last_key_value() else {
             return Err(Self::corrupt());
         };
@@ -300,11 +301,17 @@ impl SnapshotBuilder {
         {
             return Err(Self::corrupt());
         }
-        let workspace = self.working(2 * CONTROL_BYTES)?;
+        let retained = payload_bytes(&payload);
+        let staging = retained.saturating_mul(2);
+        let workspace = self.working(staging)?;
         let validation =
             fingerprint_workspace(request, workspace.max_staged_bytes).map_err(checkpoint_error)?;
-        self.working(2 * CONTROL_BYTES + validation)?;
+        self.working(staging.saturating_add(validation))?;
         payload.validate().map_err(checkpoint_error)?;
+        let window_only = source.registration.definition.retention == SourceRetention::WindowOnly;
+        if window_only != (payload.payload_version == WINDOW_RETENTION_VERSION) {
+            return Err(Self::corrupt());
+        }
         let latest = source
             .position(request.partition)
             .map_err(checkpoint_error)?;
@@ -339,7 +346,7 @@ impl SnapshotBuilder {
         Arc::get_mut(&mut source.controls)
             .ok_or_else(Self::corrupt)?
             .insert(partition, Arc::new(payload));
-        source.estimated_bytes = source.estimated_bytes.saturating_add(CONTROL_BYTES);
+        source.estimated_bytes = source.estimated_bytes.saturating_add(retained);
         self.check_memory()
     }
 
@@ -350,6 +357,10 @@ impl SnapshotBuilder {
         if self.phase != 2
             || *last != id
             || source.registration.definition.mode != SourceMode::Versioned
+            || (record.retirement.is_some()
+                && (!record.deleted
+                    || source.registration.definition.retention != SourceRetention::WindowOnly
+                    || source.controls.is_empty()))
             || source.revisions.len() >= MAX_KEYS
             || source
                 .revisions
@@ -371,12 +382,50 @@ impl SnapshotBuilder {
         {
             return Err(Self::corrupt());
         }
+        if let Some(retirement) = &record.retirement {
+            let control = source
+                .controls
+                .get(&retirement.partition)
+                .ok_or_else(Self::corrupt)?;
+            let elapsed = control
+                .receipt
+                .commit
+                .get()
+                .checked_sub(retirement.commit.get());
+            let sequences = control
+                .request
+                .sequence
+                .get()
+                .checked_sub(retirement.sequence.get());
+            let plausible = match (sequences, elapsed) {
+                (Some(0), Some(0)) => true,
+                (Some(gap), Some(elapsed)) if gap > 0 => elapsed >= gap,
+                _ => false,
+            };
+            if !plausible
+                || retirement.sequence.get() == 0
+                || retirement.commit <= source.registration.receipt.commit
+                || retirement.instants.is_empty()
+                || retirement
+                    .instants
+                    .windows(2)
+                    .any(|instants| instants[0].column >= instants[1].column)
+                || retirement.instants.iter().any(|instant| {
+                    !schema.columns().get(instant.column).is_some_and(|column| {
+                        column.data_type == crate::DataType::TimestampUtc && !column.nullable
+                    })
+                })
+            {
+                return Err(Self::corrupt());
+            }
+        }
         let bytes = revision_bytes(&record);
         self.working(bytes)?;
         let source = Arc::get_mut(self.sources.get_mut(&id).expect("validated source"))
             .expect("private source builder");
         source.revision_bytes += bytes;
         source.estimated_bytes += bytes;
+        source.retired_count += usize::from(record.retirement.is_some());
         Arc::get_mut(&mut source.revisions)
             .ok_or_else(Self::corrupt)?
             .insert(record.key.clone(), record);
@@ -921,6 +970,16 @@ impl SnapshotBuilder {
             .finish(self.cut, &limits)
             .map_err(checkpoint_error)?;
         for source in self.sources.values() {
+            let table = source.registration.definition.table_id.as_str();
+            if source.registration.definition.retention == SourceRetention::WindowOnly {
+                Self::validate_retirement(
+                    source,
+                    table,
+                    &database,
+                    &self.commits,
+                    limits.max_staged_bytes,
+                )?;
+            }
             let rows = database
                 .table_rows(source.registration.definition.table_id.as_str())
                 .map_err(checkpoint_error)?;
@@ -942,6 +1001,22 @@ impl SnapshotBuilder {
                     let key = event.change.key(&table.schema).map_err(checkpoint_error)?;
                     let marker = source.revisions.get(key).ok_or_else(Self::corrupt)?;
                     let revision = event.revision.ok_or_else(Self::corrupt)?;
+                    if marker.revision == revision
+                        && let Some(retirement) = &marker.retirement
+                    {
+                        let SourceChange::Upsert { row } = &event.change else {
+                            return Err(Self::corrupt());
+                        };
+                        if (payload.receipt.commit >= retirement.commit
+                            && *outcome == SourceOutcome::Applied)
+                            || retirement.instants.iter().any(|instant| {
+                                row.get(instant.column)
+                                    != Some(&Value::TimestampUtc(Some(instant.timestamp)))
+                            })
+                        {
+                            return Err(Self::corrupt());
+                        }
+                    }
                     if marker.revision < revision
                         || (marker.revision == revision
                             && (*outcome == SourceOutcome::Stale
@@ -964,6 +1039,7 @@ impl SnapshotBuilder {
             }
             for (key, revision) in source.revisions.iter() {
                 let change = match (revision.deleted, rows.get(key)) {
+                    (true, None) if revision.retirement.is_some() => continue,
                     (true, None) => SourceChange::Delete { key: key.clone() },
                     (false, Some(row)) => SourceChange::Upsert { row: row.clone() },
                     _ => return Err(Self::corrupt()),
@@ -987,5 +1063,75 @@ impl SnapshotBuilder {
             ),
             work,
         ))
+    }
+
+    fn validate_retirement(
+        source: &RegisteredSource,
+        table: &str,
+        database: &crate::database::Database,
+        commits: &BTreeSet<u64>,
+        available: u64,
+    ) -> Result<()> {
+        use super::source_control::{hash_retired_revision, retirement_digest};
+        use crate::window::WindowPhase;
+        let frontier = source.clock().watermark;
+        if database.has_unwindowed_view_on(table) {
+            return Err(Self::corrupt());
+        }
+        let window_count = database.windows_on(table).count();
+        if source.retired_count > 0 && (frontier.is_none() || window_count == 0) {
+            return Err(Self::corrupt());
+        }
+        let scratch = source.controls.len() * (std::mem::size_of::<Sha256>() + 144)
+            + window_count * std::mem::size_of::<&crate::sql::WindowPlan>();
+        if scratch as u64 > available {
+            return Err(incompatible());
+        }
+        let windows: Vec<_> = database.windows_on(table).collect();
+        let mut checks: BTreeMap<_, _> = source
+            .controls
+            .values()
+            .map(|control| {
+                (
+                    control.receipt.commit,
+                    (control.retirement.as_ref(), 0u64, retirement_digest()),
+                )
+            })
+            .collect();
+        for marker in source.revisions.values() {
+            let Some(retirement) = &marker.retirement else {
+                continue;
+            };
+            for window in &windows {
+                let index = retirement
+                    .instants
+                    .binary_search_by_key(&window.input_column, |instant| instant.column)
+                    .map_err(|_| Self::corrupt())?;
+                let bounds = window
+                    .geometry
+                    .bounds(retirement.instants[index].timestamp)
+                    .map_err(checkpoint_error)?;
+                if window.geometry.phase(bounds, frontier) != WindowPhase::Expired {
+                    return Err(Self::corrupt());
+                }
+            }
+            if let Some((_, count, digest)) = checks.get_mut(&retirement.commit) {
+                *count += 1;
+                hash_retired_revision(digest, marker, &retirement.instants)
+                    .map_err(checkpoint_error)?;
+            } else if commits.contains(&retirement.commit.get()) {
+                return Err(Self::corrupt());
+            }
+        }
+        for (_, (expected, count, digest)) in checks {
+            match expected {
+                None if count == 0 => {}
+                Some(expected)
+                    if expected.count.get() == count
+                        && expected.sha256 == format!("{:x}", digest.finalize()) => {}
+                _ => return Err(Self::corrupt()),
+            }
+        }
+        Ok(())
     }
 }

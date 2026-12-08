@@ -191,7 +191,16 @@ fn read_inner<R: Read>(
                 phase = 3;
                 match kind {
                     6 => {
-                        versions(&value, "3")?;
+                        let version = match value
+                            .get("payload_version")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            Some(crate::durable::WINDOW_RETENTION_VERSION) => {
+                                crate::durable::WINDOW_RETENTION_VERSION
+                            }
+                            _ => "3",
+                        };
+                        versions(&value, version)?;
                         builder.source_registration(
                             serde_json::from_value(value).map_err(|_| corrupt())?,
                         )?;
@@ -208,7 +217,16 @@ fn read_inner<R: Read>(
                         builder.source_revision(record.source_id, record.revision)?;
                     }
                     9 if version == Version::V5 => {
-                        versions(&value, "6")?;
+                        let payload = match value
+                            .get("payload_version")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            Some(crate::durable::WINDOW_RETENTION_VERSION) => {
+                                crate::durable::WINDOW_RETENTION_VERSION
+                            }
+                            _ => "6",
+                        };
+                        versions(&value, payload)?;
                         builder.source_control(
                             serde_json::from_value(value).map_err(|_| corrupt())?,
                         )?;

@@ -1055,6 +1055,7 @@ impl PublishedRead {
                     "ordered_sources",
                     "source_watermarks",
                     "tumbling_windows",
+                    "window_source_retention",
                     "left_join",
                     "relationship_completeness",
                     "counted_aggregates",
@@ -1465,6 +1466,9 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "WATERMARK_REGRESSION"
         | "WINDOW_FINAL"
         | "WINDOW_SOURCE_REQUIRED"
+        | "WINDOW_ONLY_SOURCE"
+        | "WINDOW_RETENTION_INCOMPATIBLE"
+        | "SOURCE_RETIRED_KEY"
         | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
         | "PRODUCER_CONFLICT"

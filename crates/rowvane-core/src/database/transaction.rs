@@ -1,4 +1,5 @@
 use super::recorded_trace::TraceBuilder;
+use super::window::SourceAdvance;
 use super::*;
 use crate::{bag::Delta, operators::WorkBudget};
 use std::io::{self, Write};
@@ -38,6 +39,7 @@ impl Database {
         &self,
         table: &str,
         watermark: Option<i64>,
+        retire_rows: bool,
         limits: &Limits,
         recovery: bool,
     ) -> Result<PreparedBatch> {
@@ -46,7 +48,11 @@ impl Database {
             limits,
             recovery,
             None,
-            watermark.map(|time| (table, time)),
+            watermark.map(|watermark| SourceAdvance {
+                table,
+                watermark,
+                retire_rows,
+            }),
         )
     }
 
@@ -63,7 +69,7 @@ impl Database {
         limits: &Limits,
         recovery: bool,
         mut trace: Option<&mut TraceBuilder>,
-        advance: Option<(&str, i64)>,
+        advance: Option<SourceAdvance<'_>>,
     ) -> Result<PreparedBatch> {
         self.check_expected_commit(batch.expected_commit)?;
         if batch.operations.len() > limits.max_batch_ops {
@@ -235,8 +241,18 @@ impl Database {
                 view.maintain(view_id, &deltas, &mut budget, trace.as_deref_mut())?;
             }
         }
-        if let Some((table, watermark)) = advance {
-            next.advance_window_frontier(table, watermark, &mut budget)?;
+        if let Some(advance) = advance {
+            let moved =
+                self.window_frontiers.get(advance.table).copied() != Some(advance.watermark);
+            next.advance_window_frontier(advance.table, advance.watermark, &mut budget)?;
+            if moved && advance.retire_rows {
+                next.retire_window_rows(
+                    advance.table,
+                    advance.watermark,
+                    &mut changes,
+                    &mut budget,
+                )?;
+            }
         }
         next.check_memory()?;
         next.commit = self.next_commit()?;

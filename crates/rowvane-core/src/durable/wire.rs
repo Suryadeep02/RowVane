@@ -9,6 +9,9 @@ impl DecimalU64 {
     pub fn get(self) -> u64 {
         self.0
     }
+    pub(super) fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
 }
 impl Serialize for DecimalU64 {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {

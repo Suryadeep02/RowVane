@@ -27,13 +27,16 @@ pub use producer_slot::{
     ProducerSlotPayload, ProducerSlotReceipt, ProducerSlotRequest, delivery_producer_label_matches,
 };
 pub use snapshot::{ProducerSnapshot, SnapshotTable, StateSnapshot};
+pub(crate) use source::WINDOW_RETENTION_VERSION;
 pub use source::{
     SourceBatch, SourceBatchPayload, SourceChange, SourceDefinition, SourceEvent, SourceMode,
-    SourceOutcome, SourceReceipt, SourceRegistrationPayload, SourceRevision, SourceSnapshot,
-    SourceStatus,
+    SourceOutcome, SourceReceipt, SourceRegistrationPayload, SourceRetention, SourceRevision,
+    SourceSnapshot, SourceStatus,
 };
 pub(crate) use source::{SourceRevisionRecord, SourceSnapshotRef};
-pub use source_control::{SourceClock, SourceControl, SourceControlAction, SourceControlPayload};
+pub use source_control::{
+    RetirementSummary, SourceClock, SourceControl, SourceControlAction, SourceControlPayload,
+};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use view_lifecycle::{
     BuildViewRequest, ReplaceViewRequest, ViewLifecyclePayload, ViewLifecycleReceipt,

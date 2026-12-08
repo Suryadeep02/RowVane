@@ -333,8 +333,9 @@ fn snapshot_input_bytes(snapshot: &StateSnapshot) -> u64 {
         for position in &source.positions {
             bytes = bytes.saturating_add(super::source::batch_payload_bytes(position));
         }
-        bytes = bytes
-            .saturating_add(source.controls.len() as u64 * super::source_control::CONTROL_BYTES);
+        for control in &source.controls {
+            bytes = bytes.saturating_add(super::source_control::payload_bytes(control));
+        }
         for revision in &source.revisions {
             bytes = bytes.saturating_add(super::source::revision_bytes(revision));
         }

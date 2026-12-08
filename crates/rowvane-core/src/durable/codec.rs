@@ -73,6 +73,14 @@ pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Res
     let supported_version = match value.get("kind").and_then(serde_json::Value::as_str) {
         Some("view_lifecycle") => view_lifecycle::VERSION,
         Some("producer_slot") => producer_slot::VERSION,
+        Some("source_registration" | "source_control")
+            if value
+                .get("payload_version")
+                .and_then(serde_json::Value::as_str)
+                == Some(super::WINDOW_RETENTION_VERSION) =>
+        {
+            super::WINDOW_RETENTION_VERSION
+        }
         Some("source_registration" | "source_batch") => super::source::VERSION,
         Some("source_control") => super::source_control::VERSION,
         Some("data_batch") if value.get("slot").is_some_and(|slot| !slot.is_null()) => {

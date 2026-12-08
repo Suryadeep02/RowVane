@@ -1,11 +1,38 @@
-use super::{Database, View};
+use super::{Database, NormalizedChange, View};
 use crate::{Error, Result, Row, operators::WorkBudget, window::WindowPhase};
 
 pub(super) fn frontier_bytes(table: &str) -> u64 {
     table.len() as u64 + 96
 }
 
+pub(super) struct SourceAdvance<'a> {
+    pub table: &'a str,
+    pub watermark: i64,
+    pub retire_rows: bool,
+}
+
 impl Database {
+    pub(crate) fn has_view_on(&self, table: &str) -> bool {
+        self.views
+            .values()
+            .any(|view| view.plan.inputs.iter().any(|input| input.id == table))
+    }
+
+    pub(crate) fn has_unwindowed_view_on(&self, table: &str) -> bool {
+        self.views.values().any(|view| {
+            view.plan.window.is_none() && view.plan.inputs.iter().any(|input| input.id == table)
+        })
+    }
+
+    pub(crate) fn windows_on<'a>(
+        &'a self,
+        table: &'a str,
+    ) -> impl Iterator<Item = &'a crate::sql::WindowPlan> + 'a {
+        self.views
+            .values()
+            .filter(move |view| view.plan.inputs[0].id == table)
+            .filter_map(|view| view.plan.window.as_deref())
+    }
     pub(crate) fn has_window_views(&self) -> bool {
         self.views.values().any(|view| view.plan.window.is_some())
     }
@@ -78,6 +105,77 @@ impl Database {
             *previous = watermark;
         } else {
             self.window_frontiers.insert(table.into(), watermark);
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire_window_rows(
+        &mut self,
+        table_id: &str,
+        watermark: i64,
+        changes: &mut Vec<NormalizedChange>,
+        budget: &mut WorkBudget,
+    ) -> Result<()> {
+        let mut windows = Vec::new();
+        for view in self
+            .views
+            .values()
+            .filter(|view| view.plan.inputs.iter().any(|input| input.id == table_id))
+        {
+            let window = view.plan.window.as_deref().ok_or_else(|| {
+                Error::new("INVALID_PLAN", "retained source has an incompatible view")
+            })?;
+            budget.reserve_bytes(std::mem::size_of::<&crate::sql::WindowPlan>() as u64 * 2)?;
+            windows.push(window);
+        }
+        if windows.is_empty() {
+            return Ok(());
+        }
+        let table = self
+            .tables
+            .get_mut(table_id)
+            .ok_or_else(|| Error::new("UNKNOWN_TABLE", "retained source table is missing"))?;
+        let mut retired = Vec::new();
+        for (key, row) in &table.rows {
+            budget.charge(1)?;
+            let mut expired = true;
+            for window in &windows {
+                budget.charge(1)?;
+                if window.geometry.phase(window.bounds(row)?, Some(watermark))
+                    != WindowPhase::Expired
+                {
+                    expired = false;
+                    break;
+                }
+            }
+            if expired {
+                if retired.len() == budget.limits.max_delta_rows {
+                    return Err(Error::new(
+                        "DELTA_LIMIT",
+                        "source retirement exceeds the staged row limit",
+                    ));
+                }
+                budget.reserve_bytes(
+                    crate::memory::value(key)
+                        .saturating_add(table_id.len() as u64)
+                        .saturating_add(2 * std::mem::size_of::<NormalizedChange>() as u64),
+                )?;
+                retired.push(key.clone());
+            }
+        }
+        changes.reserve_exact(retired.len());
+        for key in retired {
+            budget.charge(1)?;
+            let before = table
+                .rows
+                .remove(&key)
+                .ok_or_else(|| Error::new("INVARIANT_VIOLATION", "retired row is missing"))?;
+            changes.push(NormalizedChange {
+                table_id: table_id.into(),
+                key,
+                before: Some(before),
+                after: None,
+            });
         }
         Ok(())
     }
@@ -165,12 +263,12 @@ mod tests {
         .unwrap();
         let before = db.snapshot(view).unwrap();
         let no_expiry = db
-            .prepare_source_watermark(table, Some(0), &limits, false)
+            .prepare_source_watermark(table, Some(0), false, &limits, false)
             .unwrap()
             .receipt()
             .work_units;
         let expiry = db
-            .prepare_source_watermark(table, Some(20), &limits, false)
+            .prepare_source_watermark(table, Some(20), false, &limits, false)
             .unwrap();
         let required = expiry.receipt().work_units;
         assert!(
@@ -183,7 +281,7 @@ mod tests {
             ..limits
         };
         assert_eq!(
-            db.prepare_source_watermark(table, Some(20), &restricted, false)
+            db.prepare_source_watermark(table, Some(20), false, &restricted, false)
                 .unwrap_err()
                 .code,
             "WORK_LIMIT"
