@@ -1,0 +1,75 @@
+# Install and operate RowVane
+
+RowVane runs on the machine that holds the workspace. Use separate directories for the engine, the runtime session, and the optional delivery gateway. Keep the runtime and gateway directories private with mode 0700. The browser and CLI authenticate with the current runtime session file.
+
+The commands below assume `rowvane-daemon` is on your PATH. You can also use the path to the built or extracted executable.
+
+## Install offline on Apple Silicon macOS
+
+If you already have an archive, extract it into a new directory. Use the extracted `RowVane/rowvane-daemon` and point `--console-dir` to its `RowVane/console` directory. The archive includes the prebuilt console and third-party notices. [Sample startup commands](getting-started.md#build-and-start-the-sample)
+
+To make an archive from a source checkout, install the pinned build dependencies once, then package and verify the result.
+
+```sh
+mkdir -p output
+scripts/package-offline output/RowVane-macos-arm64.tar.gz
+scripts/check-offline-install output/RowVane-macos-arm64.tar.gz
+```
+
+## Diagnose startup
+
+With the daemon stopped, run `doctor` with the same options you pass to `serve`.
+
+```sh
+rowvane-daemon doctor --data-dir ./data --runtime-dir ./runtime \
+  --bind 127.0.0.1:0 --console-dir ./console
+```
+
+You can also run `rowvane-daemon doctor --config config.json`. It checks the bind address, assets, storage metadata, permissions, locks and available disk space. If the engine reports an occupied lock, stop its owning process before running a full preflight. A restarted daemon writes a new session capability. Reconnect with the current value from `session.json`.
+
+## Back up and restore
+
+For an engine without a gateway, stop the daemon and use new paths for the backup and restored data.
+
+```sh
+rowvane-daemon backup --data-dir ./data --package ./engine-backup
+rowvane-daemon verify-backup --package ./engine-backup
+rowvane-daemon restore --package ./engine-backup --data-dir ./restored-engine
+```
+
+For a workspace with the optional delivery gateway, stop RowVane and back up the engine and gateway together.
+
+```sh
+rowvane-daemon backup-workspace --data-dir ./data --gateway-dir ./gateway --package ./backup
+rowvane-daemon verify-workspace-backup --package ./backup
+rowvane-daemon restore-workspace --package ./backup --workspace-dir ./restored
+```
+
+Start the restored workspace with `--data-dir ./restored/engine`, `--gateway-dir ./restored/gateway`, and a separate runtime directory. Reads are available while delivery and writes are paused for reconciliation.
+
+Before enabling writes, stop the restored daemon and inspect its pending submissions. Add `--comparison-package PATH` if you have a newer verified backup of the same workspace.
+
+```sh
+rowvane-daemon inspect-workspace-recovery --workspace-dir ./restored
+```
+
+Create `decisions.json` with a new UUIDv4 `operation_id`, the report's `report_sha256`, and a `decisions` array. For each entry in `submission_evidence` marked `requires_decision`, copy `slot`, `generation`, `sequence`, `submission_id`, `request_sha256`, and `authority_epoch` when present. Choose `discard` or `reapply` for its `action`. For `reapply`, also include the reviewed `new_request_sha256`. Use an empty array if there are no decisions to make. Record the decisions with the same comparison options used for the report.
+
+```sh
+rowvane-daemon record-workspace-decisions --workspace-dir ./restored --decisions ./decisions.json
+rowvane-daemon inspect-workspace-decisions --workspace-dir ./restored
+rowvane-daemon release-workspace --workspace-dir ./restored --receipt-sha256 SHA256
+```
+
+Replace `SHA256` with the decision receipt hash. Keep the restored workspace and receipt while you verify that applications reconnect and use the current write authority.
+
+## Configure storage and delivery
+
+`serve --config config.json` accepts `data_dir`, `runtime_dir`, `bind` and optional `console_dir` and `gateway_dir` paths. The daemon also accepts the corresponding command-line options. Relative paths resolve from your current directory.
+
+- For durable browser delivery, pass `--gateway-dir` at startup. The delivery ledger can accept a request before the engine commits it. Inspect the receipt for the engine outcome. Use **Manage client slots** to retire a slot after acknowledging its last result.
+- A new workspace can use disk-backed base tables with `limits.disk_state` set to `true`. Query results and indexes stay in memory. Use the default memory mode for ordered sources, windows, relationship scans, additive schema migration, and group commit.
+- In a supported memory workspace, `limits.group_commit` can group queued direct transactions into one journal synchronization. It defaults to off.
+- For an encrypted workspace, set `key_file` to a new path outside the engine and gateway directories before `init`. Keep the wrapped key apart from the backup. With the daemon stopped, use `rotate-key`, `rewrap-key`, `retention-report`, and `compact-history` to manage keys and retained files. Keep key files that are still needed for earlier backups.
+
+Exporting from an encrypted workspace produces plaintext result rows. The console asks before preparing that export. The stopped `export-results` command requires `--confirm-plaintext yes`. Keep the completion manifest with the exported data and verify it before use.

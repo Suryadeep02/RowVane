@@ -1,0 +1,51 @@
+# Getting started with RowVane
+
+RowVane keeps the result of an SQL query current as your application changes the rows behind it. A **table** holds source rows. A **view** is the saved query and its current result. A **batch** groups changes that succeed together. A **commit** marks the state after a batch or a catalog change.
+
+## Build and start the sample
+
+The native walkthrough was tested on Apple Silicon macOS. Install Rustup and Node 24.23 or later to build from source. The repository pins the Rust toolchain. If you already have an Apple Silicon archive, use its `rowvane-daemon` and `console/` in the startup commands. [Offline installation](operate.md#install-offline-on-apple-silicon-macos)
+
+From the repository root, build the daemon and console.
+
+```sh
+scripts/dev cargo build --locked -p rowvane-daemon
+scripts/dev npm --prefix console ci
+scripts/dev npm --prefix console run build
+```
+
+Create an isolated workspace and start the daemon. Run these commands in the same shell so `sample_dir` is available for the rest of the walkthrough.
+
+```sh
+mkdir -p .tools
+sample_dir=$(mktemp -d "$PWD/.tools/revenue.XXXXXX")
+mkdir -m 700 "$sample_dir/runtime"
+target/debug/rowvane-daemon demo-init --sample revenue --data-dir "$sample_dir/data"
+target/debug/rowvane-daemon serve --data-dir "$sample_dir/data" \
+  --runtime-dir "$sample_dir/runtime" --bind 127.0.0.1:0 --console-dir console/dist
+```
+
+Open the address printed by the daemon. In a local editor, open `runtime/session.json` inside the sample directory and paste its `bearer_token` into **Session capability**. The capability is private and changes each time the daemon starts.
+
+## Correct an order
+
+1. Open **Workspace** and select **Enable writes in this tab**.
+2. Select **Use revenue query**, then **Validate SQL** and **Register view**. This query joins orders to customers and groups revenue by the customer's current segment.
+3. Under **Revenue sample batch**, choose **S0. Load sample rows**, then **Preview sample batch** and **Submit batch**.
+4. Choose **S1. Correct order 102**, then preview and submit it.
+
+The Retail total moves from **20,000** to **21,500** cents. Business stays at **20,000** cents. The correction changes one order. The result shows the new published commit and the view generation.
+
+To inspect a fixed result while newer writes arrive, choose **Open paged snapshot**. **Prepare export** offers result rows and a completion manifest for that same cut. Download both, then close the snapshot to release it.
+
+## See what changed
+
+Open **Trace** to follow the live commit list. Selecting a commit or pausing the display holds the visible timeline so you can inspect it. The engine can keep accepting writes. Resume the display to catch up.
+
+The sample also has a recorded operator trace. Run this in a second terminal from the repository root and open the file under **Open recorded revenue trace**. Pick S1 to see the old contribution removed and the corrected one added.
+
+```sh
+target/debug/rowvane-daemon demo-trace --sample revenue > .tools/revenue-trace.json
+```
+
+Stop the sample daemon with `Ctrl+C`. Use a new sample directory to repeat the walkthrough from empty tables. To create your own tables and submit data from code, follow the [integration guide](integrate.md).

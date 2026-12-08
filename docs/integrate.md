@@ -1,0 +1,98 @@
+# Integrate RowVane with your app
+
+Run the daemon on the same machine as your app. Your app writes changes to RowVane and reads the result of a saved `SELECT`. Keep the system that creates the records as your source of truth. RowVane maintains the reports and other derived results you register.
+
+| What you have | Where to start |
+| --- | --- |
+| A script that applies explicit row changes | Use `rowvane-daemon submit` for writes and the HTTP API for reads. |
+| A changing upstream feed with a revision for each key | Use a versioned source and submit source batches. |
+| A CSV or NDJSON file of changes | Import it with the daemon stopped and retain the progress directory. |
+| A dashboard or job that reads results | Fetch a snapshot or page through a pinned result. |
+
+## Run the Python example
+
+Build the daemon as shown in [Getting started](getting-started.md#build-and-start-the-sample). From the repository root, run the example with Python 3.
+
+```sh
+python3 examples/revenue_integration.py --daemon target/debug/rowvane-daemon
+```
+
+Use the extracted `RowVane/rowvane-daemon` path with an offline install. The script uses Python's standard library, starts its own temporary daemon, and removes the temporary workspace when it exits. It creates an orders table and a revenue view, submits two batches, reads each result with one row per page, verifies the pinned export, and checks the retained receipt.
+
+```json
+{
+  "initial_commit": "4",
+  "initial_totals_cents": {"east": 1300, "west": 800},
+  "corrected_commit": "5",
+  "corrected_totals_cents": {"east": 1600, "west": 800},
+  "confirmed_sequence": "2",
+  "receipt_reused": true,
+  "export_verified": true
+}
+```
+
+The order correction replaces the earlier amount for the same primary key. The second read reports the new total at commit 5. Checking the receipt leaves that commit unchanged. [Example source](../examples/revenue_integration.py)
+
+## Connect to a running daemon
+
+Use the numeric loopback address in `session.json` inside the daemon's private runtime directory. Issue an authenticated `GET /api/v1/status` and check `api_major`, `lifecycle` and `capabilities` before choosing an operation. A write client can proceed when the lifecycle is `ready`.
+
+Use `Authorization: Bearer TOKEN` on API requests. Keep the token out of command arguments, URLs, source control, and logs. Read the session file again after a daemon restart for the fresh address, run ID, and capability. Use the exact address and port printed by the daemon. Browser requests with an Origin must match that loopback origin. Supply the status response's `authority_epoch` as `X-RowVane-Write-Epoch` on direct writes to a released workspace when that field is present.
+
+### Create a table and a view
+
+1. Send `POST /api/v1/catalog/tables` with a new UUIDv4 `table_id` and a `definition` containing the table name, primary-key column ID, and typed column definitions.
+2. Send `POST /api/v1/catalog/views` with a new UUIDv4 `view_id`, name and supported SQL while the referenced tables are empty. For an existing loaded table, build a view with `POST /api/v1/catalog/view-builds`. The console also supports building over loaded data and replacing a saved view after validating its new SQL.
+3. Read `GET /api/v1/catalog` for table, view and column IDs. Keep those IDs for the operations that refer to them. The published view generation changes when its query is replaced.
+
+### Write explicit row changes
+
+Give each writer a private client directory outside the engine and runtime directories. For a guarded first write, register the client and use the returned `published_commit` as `expected_commit` in the request. For an unguarded first write, `submit` registers the client automatically. Use the path to your daemon if `rowvane-daemon` is outside your PATH.
+
+```sh
+mkdir -m 700 ./rowvane-client
+rowvane-daemon register-client --runtime-dir ./runtime --client-dir ./rowvane-client
+rowvane-daemon submit --runtime-dir ./runtime --client-dir ./rowvane-client \
+  --request batch.json
+```
+
+The batch has a `mutations` array and an optional `expected_commit`. For an `upsert`, send the complete row in catalog column order. For a `delete`, send just its typed primary key. Use strings for wide numeric values and commits. For example an INT64 key is `{"type":"int64","value":"17"}`. Typed NULL uses the same type tag with a null value. Supply `schema_versions` with the current version for tables that require a schema guard after migration.
+
+If the response disappears, run `submit` with the same client directory and omit `--request`. It checks the retained receipt or retries the original batch. Keep the client directory between invocations. Pending payloads in it are plaintext and require private local storage. A direct HTTP writer that bypasses the CLI must persist its producer, sequence and exact request until it resolves the outcome.
+
+### Consume a result
+
+- Read `GET /api/v1/views/{view_id}/snapshot` for a small complete result. It includes the instance, generation, published commit and event cursor.
+- Use `POST /api/v1/views/{view_id}/snapshot-handles` with `{"page_size":"100"}` to open a pinned result. Follow each `next_cursor` at `/api/v1/snapshot-handles/{handle}/pages/{cursor}` and release the handle with `DELETE /api/v1/snapshot-handles/{handle}`. If the handle expires, open a fresh one.
+- Export the pinned result at `GET /api/v1/snapshot-handles/{handle}/export`. Verify the final `complete` record's byte count and SHA-256 against the preceding NDJSON records, including their line endings, before using the export. Encrypted workspaces require `X-RowVane-Plaintext-Export: yes` to confirm that the result will leave the engine as plaintext.
+- Follow `/api/v1/events?run_id={run_id}&after={sequence}` from a snapshot's event cursor to trigger refreshes. The bounded stream gives commit invalidations and trace information. After restart, a cursor gap, or `resnapshot_required`, fetch a fresh snapshot and use its new cursor.
+
+Result rows include a `multiplicity` string. When a query can return duplicates, keep that count or expand the row the stated number of times. Check the instance, generation and cut before presenting data as one coherent result.
+
+### Send upstream changes with a source
+
+Register a source with `POST /api/v1/sources`. Send `source_id` and a `definition` with the ID of an empty target table, `partitions` and `mode`, such as `versioned`. The source owns writes to that table. Register your reporting view and then send changes to `POST /api/v1/source-batches`.
+
+A versioned source batch has `source_id`, `epoch`, `partition`, `offset` and `events`. Epoch and offset are decimal strings. Start each partition's offset at `"1"` and advance it by one per batch. A versioned event has a decimal-string `revision` and a typed `change`, either a whole-row `upsert` or a `delete` by primary key. Track the upstream position separately and advance RowVane's offset by one even when the upstream position jumps.
+
+Read `GET /api/v1/sources/{source_id}/partitions/{partition}` after an uncertain response. Preserve the exact batch until its receipt is known. Older revisions do not replace newer values or undo a newer delete. In arrival-order mode, each event uses a null revision. For event-time reports, send explicit partition watermarks through `/api/v1/source-controls`, or a source clock through `/api/v1/source-clocks` for rolling views.
+
+## Import a file
+
+Stop the daemon and create a mode 0700 progress directory.
+
+```sh
+mkdir -m 700 ./import-progress
+rowvane-daemon ingest-file --data-dir ./data --manifest ./source.json \
+  --input ./changes.csv --progress-dir ./import-progress
+```
+
+The manifest supplies `format_version: "1"`, a UUIDv4 `source_id`, `epoch: "1"`, `partitions: 1`, `partition: 0`, the target `table_id`, `primary_key_column_id`, and `columns` from the catalog. Set `format` to `csv` or `ndjson`, `mode` to `versioned` or `arrival_order`, and `file_sha256` to the input's hex SHA-256. An optional `transaction_rows` array groups record counts into batches.
+
+CSV starts with `op,revision` followed by the table columns in order. Use `upsert` for a whole row and `delete` with only the key filled in. Unquoted `null` means SQL NULL. For arrival order, leave the CSV revision empty. Each record stays on one line. This is an NDJSON delete in versioned mode.
+
+```json
+{"revision":"3","change":{"op":"delete","key":{"type":"int64","value":"1"}}}
+```
+
+The file limit is 16 MiB. Each transaction can contain up to 1,000 records and 1 MiB. Rerun with the same input, manifest and progress directory after an interruption.
