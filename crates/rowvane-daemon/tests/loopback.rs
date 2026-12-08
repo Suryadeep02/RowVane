@@ -85,6 +85,629 @@ async fn wait_open(address: SocketAddr, auth: &str) {
     .unwrap();
 }
 
+async fn run_submit(root: &std::path::Path, request: bool) -> std::process::Output {
+    run_client(root, "submit", request).await
+}
+
+async fn run_client(
+    root: &std::path::Path,
+    command_name: &'static str,
+    request: bool,
+) -> std::process::Output {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"));
+        command.current_dir(root).args([
+            command_name,
+            "--runtime-dir",
+            "runtime",
+            "--client-dir",
+            "client",
+        ]);
+        if request {
+            command.args(["--request", "batch.json"]);
+        }
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn native_submit_bootstraps_before_the_guarded_cut_and_recovers_from_a_rejection() {
+    use serde_json::json;
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let batch = roots.0.join("batch.json");
+    fs::write(&batch, br#"{"expected_commit":"0","mutations":[]}"#).unwrap();
+    let unregistered = run_submit(&roots.0, true).await;
+    assert!(!unregistered.status.success());
+    assert!(String::from_utf8_lossy(&unregistered.stderr).contains("CLIENT_NOT_REGISTERED"));
+    let registered = submit_receipt(run_client(&roots.0, "register-client", false).await);
+    assert_eq!(registered["published_commit"], "1");
+    let stale = run_submit(&roots.0, true).await;
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("CONFLICT"));
+    fs::write(
+        &batch,
+        json!({"expected_commit":registered["published_commit"],"mutations":[]}).to_string(),
+    )
+    .unwrap();
+    let confirmed = submit_receipt(run_submit(&roots.0, true).await);
+    assert_eq!(confirmed["producer_id"], registered["producer_id"]);
+    assert_eq!(confirmed["sequence"], "1");
+    assert_eq!(confirmed["receipt"]["commit"], "2");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_submit_removes_its_unpublished_staging_entry() {
+    use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let retained = submit_receipt(run_submit(&roots.0, true).await);
+    let interrupted = roots.0.join("client/client-state.tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&interrupted)
+        .unwrap();
+    file.write_all(b"synthetic payload from an unpublished intermediate state")
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(submit_receipt(run_submit(&roots.0, false).await), retained);
+    assert!(!interrupted.exists());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+async fn start_client_server(
+    roots: &Roots,
+) -> (
+    SocketAddr,
+    String,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    start_submit_server(server, &roots.0).await
+}
+
+async fn start_submit_server(
+    server: Server,
+    root: &std::path::Path,
+) -> (
+    SocketAddr,
+    String,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let address = server.local_addr();
+    let session: Value =
+        serde_json::from_slice(&fs::read(root.join("runtime/session.json")).unwrap()).unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    let (stop, shutdown) = oneshot::channel();
+    let task = tokio::spawn(server.run(async move {
+        let _ = shutdown.await;
+    }));
+    wait_open(address, &auth).await;
+    (address, auth, stop, task)
+}
+
+#[tokio::test]
+async fn native_submit_uses_the_released_workspace_authority() {
+    use serde_json::json;
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(roots.0.join("gateway"))
+        .unwrap();
+    let server = Server::bind_gateway(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+        &roots.0.join("gateway"),
+    )
+    .await
+    .unwrap();
+    let (_, _, stop, task) = start_submit_server(server, &roots.0).await;
+    let prior = submit_receipt(run_submit(&roots.0, true).await);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let stopped = |args: &[&str]| {
+        submit_receipt(
+            std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+                .current_dir(&roots.0)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    stopped(&[
+        "backup-workspace",
+        "--data-dir",
+        "data",
+        "--gateway-dir",
+        "gateway",
+        "--package",
+        "backup",
+    ]);
+    stopped(&[
+        "restore-workspace",
+        "--package",
+        "backup",
+        "--workspace-dir",
+        "restored",
+    ]);
+    let report = stopped(&["inspect-workspace-recovery", "--workspace-dir", "restored"]);
+    fs::write(
+        roots.0.join("decisions.json"),
+        json!({
+            "operation_id":"d21544b9-32e1-4422-aa01-000000000009",
+            "report_sha256":report["report_sha256"],
+            "decisions":[],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let decision = stopped(&[
+        "record-workspace-decisions",
+        "--workspace-dir",
+        "restored",
+        "--decisions",
+        "decisions.json",
+    ]);
+    let release = stopped(&[
+        "release-workspace",
+        "--workspace-dir",
+        "restored",
+        "--receipt-sha256",
+        decision["receipt_sha256"].as_str().unwrap(),
+    ]);
+    assert!(release["authority_epoch"].is_string());
+
+    let server = Server::bind_gateway(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("restored/engine"),
+        &roots.0.join("runtime"),
+        &roots.0.join("restored/gateway"),
+    )
+    .await
+    .unwrap();
+    let (_, _, stop, task) = start_submit_server(server, &roots.0).await;
+    let stale = run_submit(&roots.0, false).await;
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("CLIENT_RECONCILE"));
+    fs::rename(roots.0.join("client"), roots.0.join("prior-client")).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(roots.0.join("client"))
+        .unwrap();
+    let fresh = submit_receipt(run_submit(&roots.0, true).await);
+    assert_eq!(fresh["instance_id"], prior["instance_id"]);
+    assert_ne!(fresh["producer_id"], prior["producer_id"]);
+    assert_eq!(fresh["sequence"], "1");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+fn submit_receipt(output: std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn prepare_batch(roots: &Roots) {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(roots.0.join("client"))
+        .unwrap();
+    fs::write(roots.0.join("batch.json"), br#"{"mutations":[]}"#).unwrap();
+}
+
+#[tokio::test]
+async fn native_submit_reuses_its_producer_after_daemon_restart() {
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let first = submit_receipt(run_submit(&roots.0, true).await);
+    assert_eq!(first["sequence"], "1");
+    assert_eq!(first["receipt"]["commit"], "2");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    assert_eq!(submit_receipt(run_submit(&roots.0, false).await), first);
+    let second = submit_receipt(run_submit(&roots.0, true).await);
+    assert_eq!(second["producer_id"], first["producer_id"]);
+    assert_eq!(second["sequence"], "2");
+    assert_eq!(second["receipt"]["commit"], "3");
+    let status = format!(
+        "GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\n\r\n"
+    );
+    let (code, status) = exchange(address, &status).await;
+    assert_eq!(code, 200);
+    assert_eq!(status["usage"]["registered_producers"], 1);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_submit_preserves_identity_when_producer_slots_are_full() {
+    use rowvane_core::{
+        durable::{MAX_PRODUCERS, RegistrationDefinition},
+        storage::CommitOutcome,
+    };
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let mut engine = EngineStore::open(roots.0.join("data"), StoreOptions::default()).unwrap();
+    for index in 0..MAX_PRODUCERS {
+        let producer = Id::new(&format!("2fcd3883-9998-4377-a3e3-0ea3{index:08x}")).unwrap();
+        assert!(matches!(
+            engine.register_producer(
+                producer,
+                RegistrationDefinition {
+                    label: "full fixture".into()
+                }
+            ),
+            CommitOutcome::Committed(_)
+        ));
+    }
+    drop(engine);
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let client_file = roots.0.join("client/client-state.json");
+    let first = run_submit(&roots.0, true).await;
+    assert!(!first.status.success());
+    assert!(String::from_utf8_lossy(&first.stderr).contains("PRODUCER_LIMIT"));
+    let retained = fs::read(&client_file).unwrap();
+    let repeat = run_submit(&roots.0, true).await;
+    assert!(!repeat.status.success());
+    assert!(String::from_utf8_lossy(&repeat.stderr).contains("PRODUCER_LIMIT"));
+    assert_eq!(fs::read(&client_file).unwrap(), retained);
+    let status = format!(
+        "GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\n\r\n"
+    );
+    let (code, status) = exchange(address, &status).await;
+    assert_eq!(code, 200);
+    assert_eq!(status["usage"]["registered_producers"], MAX_PRODUCERS);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_submit_refuses_another_engine_without_replacing_client_state() {
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    submit_receipt(run_submit(&roots.0, true).await);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let client_file = roots.0.join("client/client-state.json");
+    let prior = fs::read(&client_file).unwrap();
+    fs::rename(roots.0.join("data"), roots.0.join("old-engine")).unwrap();
+    drop(
+        EngineStore::initialize(
+            roots.0.join("data"),
+            Id::new("31c632c8-5e92-4d78-a5e6-4629ac093e83").unwrap(),
+            StoreOptions::default(),
+        )
+        .unwrap(),
+    );
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let attempt = run_submit(&roots.0, true).await;
+    assert!(!attempt.status.success());
+    assert!(String::from_utf8_lossy(&attempt.stderr).contains("CLIENT_RECONCILE"));
+    assert_eq!(fs::read(&client_file).unwrap(), prior);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_submit_refuses_a_regressed_cut_for_the_same_instance() {
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let receipt = submit_receipt(run_submit(&roots.0, true).await);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let client_file = roots.0.join("client/client-state.json");
+    let prior = fs::read(&client_file).unwrap();
+    fs::rename(roots.0.join("data"), roots.0.join("later-engine")).unwrap();
+    // A controlled old cut with the same identity leaves the client-side regression check
+    // responsible for refusal. Normal paired restores also have a server-side write guard.
+    drop(
+        EngineStore::initialize(
+            roots.0.join("data"),
+            Id::new(receipt["instance_id"].as_str().unwrap()).unwrap(),
+            StoreOptions::default(),
+        )
+        .unwrap(),
+    );
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let attempt = run_submit(&roots.0, false).await;
+    assert!(!attempt.status.success());
+    assert!(String::from_utf8_lossy(&attempt.stderr).contains("CLIENT_RECONCILE"));
+    assert_eq!(fs::read(&client_file).unwrap(), prior);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_submit_rejects_nonprivate_files_and_concurrent_use() {
+    use std::{fs::OpenOptions, os::unix::fs::PermissionsExt};
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let session = roots.0.join("runtime/session.json");
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o644)).unwrap();
+    let exposed = run_submit(&roots.0, true).await;
+    assert!(!exposed.status.success());
+    assert!(String::from_utf8_lossy(&exposed.stderr).contains("CLIENT_SESSION"));
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(roots.0.join("client/client.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let busy = run_submit(&roots.0, true).await;
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("CLIENT_IN_USE"));
+    drop(lock);
+
+    let protected = roots.0.join("client/client-state.json");
+    let sentinel = roots.0.join("unrelated");
+    fs::write(&sentinel, b"fixture sentinel").unwrap();
+    std::os::unix::fs::symlink(&sentinel, &protected).unwrap();
+    let linked = run_submit(&roots.0, true).await;
+    assert!(!linked.status.success());
+    assert!(String::from_utf8_lossy(&linked.stderr).contains("CLIENT_STORAGE"));
+    assert_eq!(fs::read(&sentinel).unwrap(), b"fixture sentinel");
+    assert!(fs::symlink_metadata(&protected).unwrap().is_symlink());
+    let request = format!(
+        "GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\n\r\n"
+    );
+    let (code, status) = exchange(address, &request).await;
+    assert_eq!(code, 200);
+    assert_eq!(status["usage"]["registered_producers"], 0);
+    fs::remove_file(&protected).unwrap();
+    submit_receipt(run_submit(&roots.0, true).await);
+    assert_eq!(
+        fs::metadata(&protected).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let session: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+    assert!(
+        !fs::read_to_string(&protected)
+            .unwrap()
+            .contains(session["bearer_token"].as_str().unwrap())
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+// Forward the actual authenticated requests to the daemon. Drop exactly the first submit
+// before admission or after reading its genuine committed response, depending on the test cut.
+async fn drop_first_submit(listener: tokio::net::TcpListener, target: SocketAddr, admitted: bool) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut request = BufReader::new(stream);
+            let mut first = String::new();
+            request.read_line(&mut first).await.unwrap();
+            let is_submit = first.starts_with("POST /api/v1/transactions ");
+            let mut forwarded = first;
+            let mut body_size = 0;
+            loop {
+                let mut line = String::new();
+                assert!(request.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    forwarded.push_str(&line);
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("host") {
+                    forwarded.push_str(&format!("Host: {target}\r\n"));
+                } else {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        body_size = value.trim().parse::<usize>().unwrap();
+                    }
+                    forwarded.push_str(&line);
+                }
+            }
+            let mut body = vec![0; body_size];
+            request.read_exact(&mut body).await.unwrap();
+            if is_submit && !admitted {
+                return;
+            }
+            forwarded.push_str(std::str::from_utf8(&body).unwrap());
+            let (code, response) = exchange_text(target, &forwarded).await;
+            if is_submit {
+                let receipt: Value = serde_json::from_str(&response).unwrap();
+                assert_eq!(code, 200);
+                assert_eq!(receipt["outcome"], "committed");
+                assert_eq!(receipt["receipt"]["changed_key_count"], "1");
+                return;
+            }
+            let reply = format!("HTTP/1.1 {code} Relay\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len());
+            request.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn native_submit_keeps_a_rejected_retry_pending_until_the_run_changes() {
+    use serde_json::json;
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let registration = submit_receipt(run_client(&roots.0, "register-client", false).await);
+    let batch = roots.0.join("batch.json");
+    fs::write(
+        &batch,
+        json!({"expected_commit":registration["published_commit"],"mutations":[]}).to_string(),
+    )
+    .unwrap();
+    let runtime = roots.0.join("runtime/session.json");
+    let session = fs::read(&runtime).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed_session: Value = serde_json::from_slice(&session).unwrap();
+    relayed_session["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&runtime, relayed_session.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_submit(listener, address, false));
+    assert!(!run_submit(&roots.0, true).await.status.success());
+    relay.await.unwrap();
+    fs::write(&runtime, session).unwrap();
+    let other = json!({"producer_id":"d21544b9-32e1-4422-aa01-000000000042","definition":{"label":"another writer"}}).to_string();
+    let request = format!(
+        "POST /api/v1/producers HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{other}",
+        other.len()
+    );
+    assert_eq!(exchange(address, &request).await.0, 200);
+    let before = fs::read(roots.0.join("client/client-state.json")).unwrap();
+    let rejected = run_submit(&roots.0, false).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("CONFLICT"));
+    assert_eq!(
+        fs::read(roots.0.join("client/client-state.json")).unwrap(),
+        before
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let rejected = run_submit(&roots.0, false).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("CONFLICT"));
+    fs::write(&batch, br#"{"expected_commit":"2","mutations":[]}"#).unwrap();
+    let corrected = submit_receipt(run_submit(&roots.0, true).await);
+    assert_eq!(corrected["receipt"]["commit"], "3");
+    assert_eq!(corrected["sequence"], "1");
+    assert_eq!(corrected["producer_id"], registration["producer_id"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_submit_resumes_the_exact_payload_on_either_side_of_admission() {
+    use serde_json::json;
+    let table = "d21544b9-32e1-4422-aa01-000000000001";
+    let column = "d21544b9-32e1-4422-aa01-000000000002";
+    let mutation = json!({"op":"insert","table_id":table,"row":[{"type":"int64","value":"17"}]});
+    for (admitted, conflicting) in [(false, false), (true, false), (false, true)] {
+        let roots = Roots::new();
+        prepare_batch(&roots);
+        let batch_path = roots.0.join("batch.json");
+        fs::write(&batch_path, json!({"mutations":[mutation]}).to_string()).unwrap();
+        let (address, auth, stop, task) = start_client_server(&roots).await;
+        let schema =
+            json!({"table_id":table,"definition":{"name":"facts","primary_key_column_id":column,
+            "columns":[{"column_id":column,"name":"id","type":"int64","nullable":false}]}})
+            .to_string();
+        let schema_request = format!(
+            "POST /api/v1/catalog/tables HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{schema}",
+            schema.len()
+        );
+        assert_eq!(exchange(address, &schema_request).await.0, 200);
+
+        let runtime = roots.0.join("runtime/session.json");
+        let session = fs::read(&runtime).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut relayed_session: Value = serde_json::from_slice(&session).unwrap();
+        relayed_session["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&runtime, relayed_session.to_string()).unwrap();
+        let drop_reply = tokio::spawn(drop_first_submit(listener, address, admitted));
+        let lost = run_submit(&roots.0, true).await;
+        assert!(!lost.status.success());
+        assert!(lost.stdout.is_empty());
+        drop_reply.await.unwrap();
+        fs::write(&runtime, session).unwrap();
+
+        let client_file = roots.0.join("client/client-state.json");
+        let retained_bytes = fs::read(&client_file).unwrap();
+        let retained: Value = serde_json::from_slice(&retained_bytes).unwrap();
+        assert_eq!(retained["pending"]["sequence"], "1");
+        assert_eq!(retained["pending"]["request"]["operations"][0], mutation);
+        let producer = retained["producer_id"].as_str().unwrap();
+        let producer_request = format!(
+            "GET /api/v1/producers/{producer}/status HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\n\r\n"
+        );
+        let (_, before) = exchange(address, &producer_request).await;
+        assert_eq!(
+            before["high_water_sequence"],
+            if admitted { "1" } else { "0" }
+        );
+        fs::write(&batch_path, br#"{"mutations":[]}"#).unwrap();
+        let replacement = run_submit(&roots.0, true).await;
+        assert!(!replacement.status.success());
+        assert!(String::from_utf8_lossy(&replacement.stderr).contains("PENDING_REQUEST"));
+        assert_eq!(fs::read(&client_file).unwrap(), retained_bytes);
+
+        if !admitted && !conflicting {
+            let mut incomplete = retained.clone();
+            incomplete.as_object_mut().unwrap().remove("pending");
+            fs::write(&client_file, incomplete.to_string()).unwrap();
+            let lost_field = run_submit(&roots.0, true).await;
+            assert!(!lost_field.status.success());
+            assert!(String::from_utf8_lossy(&lost_field.stderr).contains("CLIENT_RECONCILE"));
+            fs::write(&client_file, &retained_bytes).unwrap();
+        }
+
+        if conflicting {
+            let other = json!({"producer_id":producer,"sequence":"1","mutations":[]}).to_string();
+            let request = format!(
+                "POST /api/v1/transactions HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{other}",
+                other.len()
+            );
+            assert_eq!(exchange(address, &request).await.0, 200);
+            let conflict = run_submit(&roots.0, false).await;
+            assert!(!conflict.status.success());
+            assert!(String::from_utf8_lossy(&conflict.stderr).contains("CLIENT_RECONCILE"));
+            assert_eq!(fs::read(&client_file).unwrap(), retained_bytes);
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+            continue;
+        }
+
+        let receipt = submit_receipt(run_submit(&roots.0, false).await);
+        assert_eq!(receipt["producer_id"], producer);
+        assert_eq!(receipt["sequence"], "1");
+        assert_eq!(receipt["receipt"]["commit"], "3");
+        assert_eq!(receipt["receipt"]["changed_key_count"], "1");
+        assert_eq!(receipt["request_sha256"], retained["pending"]["sha256"]);
+        if admitted {
+            assert_eq!(receipt["receipt"], before["latest_receipt"]);
+        }
+        let (_, after) = exchange(address, &producer_request).await;
+        assert_eq!(after["published_commit"], "3");
+        assert_eq!(after["high_water_sequence"], "1");
+        assert_eq!(submit_receipt(run_submit(&roots.0, false).await), receipt);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn relationship_completeness_reads_one_authenticated_cut_and_counts_each_fact_once() {
     use serde_json::json;

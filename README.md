@@ -24,6 +24,18 @@ Open the address printed by the daemon. Use the capability in `.tools/demo/runti
 
 Open a paged snapshot in Workspace to inspect a larger result or export all rows at that commit.
 
+Use the same running daemon to submit a batch from the command line. Create a private directory beside the runtime directory and keep it for later submissions.
+
+```sh
+mkdir -m 700 .tools/demo/client
+target/debug/rowvane-daemon submit --runtime-dir .tools/demo/runtime \
+  --client-dir .tools/demo/client --request batch.json
+```
+
+The JSON file contains `mutations`, an optional `expected_commit`, and optional `schema_versions`. Use the same typed values as the HTTP transaction API. Before the first guarded batch, run `register-client` with the same directory arguments and use its `published_commit` for the guard.
+
+If the reply is lost, run `submit` without `--request` to resolve or retry the saved batch. If an uncertain request is rejected on retry, restart the same daemon and run `submit` without `--request` again so it can check the recovered cut. Keep the private client directory out of engine backups and source control. Pending rows there are plaintext, including for encrypted engine workspaces. Use a separate directory for each writer.
+
 Use **Relationship completeness** in Workspace to count facts with a matching dimension and sample missing keys. The check reports its commit and scans up to 100,000 combined input rows within the configured work limit.
 
 The query editor has revenue templates for the current customer segment and the segment captured at purchase. For the purchase report, define a TEXT `segment_at_purchase` column on `orders` and include the captured value in every order upsert. A deliberate correction to that order can change its captured segment.

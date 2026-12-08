@@ -1,7 +1,7 @@
 use crate::{
     Server,
     api::CHECKPOINT_UNKNOWN,
-    demo, doctor,
+    client_submit, demo, doctor,
     gateway::{
         ComparisonPackage, backup_workspace, gateway_retention, inspect_reconciliation,
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
@@ -51,6 +51,8 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
+rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
+rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -78,6 +80,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let allowed: &[&str] = match command {
         "demo-init" => &["--data-dir", "--sample"],
         "demo-trace" => &["--sample"],
+        "submit" => &["--runtime-dir", "--client-dir", "--request"],
+        "register-client" => &["--runtime-dir", "--client-dir"],
         "serve" | "doctor" => &[
             "--data-dir",
             "--runtime-dir",
@@ -150,6 +154,20 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if matches!(command, "submit" | "register-client") {
+        let action = if command == "register-client" {
+            client_submit::Action::Register
+        } else {
+            client_submit::Action::Submit(flags.get("--request").map(Path::new))
+        };
+        let receipt = server_runtime()?.block_on(client_submit::run(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--client-dir")?),
+            action,
+        ))?;
+        output(receipt)?;
+        return Ok(());
+    }
     if matches!(command, "serve" | "doctor") && flags.contains_key("--config") && flags.len() != 1 {
         return Err("use --config alone or supply explicit server options".into());
     }

@@ -39,7 +39,7 @@ use tokio::{
     time::timeout,
 };
 
-const BODY_LIMIT: usize = 1_048_576;
+pub(crate) const BODY_LIMIT: usize = 1_048_576;
 const BODY_TIME: Duration = Duration::from_secs(5);
 const REQUEST_TIME: Duration = Duration::from_secs(45);
 

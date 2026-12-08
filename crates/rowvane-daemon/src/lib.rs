@@ -2,6 +2,7 @@
 
 mod api;
 mod boundary;
+mod client_submit;
 mod console;
 mod demo;
 mod doctor;

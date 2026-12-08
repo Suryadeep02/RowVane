@@ -15,7 +15,7 @@ sha2.workspace = true
 libc.workspace = true
 getrandom = "=0.4.3"
 http-body-util = "=0.1.5"
-hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper = { version = "=1.12.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "limits"] }
 subtle = "=2.6.1"

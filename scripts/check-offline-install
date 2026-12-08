@@ -49,6 +49,18 @@ serve_and_check() {
   printf 'header = "Authorization: Bearer %s"\n' "$bearer" |
     /usr/bin/curl -q -fsS --max-time 5 --config - "$base/api/v1/catalog" -o "$runtime/catalog.json"
   /usr/bin/grep -Fq '"customers"' "$runtime/catalog.json"
+  if [[ "$expected" == false ]]; then
+    /bin/mkdir -m 700 client
+    local client_options=(--runtime-dir "$runtime" --client-dir client)
+    "$daemon" register-client "${client_options[@]}" > client/registration.json
+    printf '{"expected_commit":"%s","mutations":[]}\n' "$(field published_commit client/registration.json)" > client/batch.json
+    "$daemon" submit "${client_options[@]}" --request client/batch.json > client/receipt.json
+    [[ $(field producer_id client/receipt.json) == "$(field producer_id client/registration.json)" ]]
+    [[ $(field sequence client/receipt.json) == 1 ]]
+    "$daemon" submit "${client_options[@]}" > client/recovered.json
+    /usr/bin/cmp client/receipt.json client/recovered.json
+    printf '%s\n' 'Installed CLI registration, guarded submit and retained receipt passed.'
+  fi
   kill -TERM "$server"
   wait "$server"
   server=

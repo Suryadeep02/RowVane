@@ -1,0 +1,201 @@
+use super::{State, http::Session, reconcile};
+use crate::{
+    gateway::{GatewayDirectory, contains_directory},
+    session::{private, require_no_extended_acl},
+    transport::BODY_LIMIT,
+};
+use rowvane_core::{Error, Result};
+use std::{
+    ffi::CStr,
+    fs::{File, OpenOptions, TryLockError},
+    io::{self, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+};
+
+const STATE: &CStr = c"client-state.json";
+const STAGE: &CStr = c"client-state.tmp";
+const STATE_LIMIT: usize = BODY_LIMIT + 4096;
+
+pub(super) struct ClientFiles {
+    directory: GatewayDirectory,
+    _lock: File,
+}
+
+impl ClientFiles {
+    pub(super) fn open(path: &Path, runtime: &Path) -> Result<(Self, Session)> {
+        let directory = private_directory(path)?;
+        let runtime = private_directory(runtime)?;
+        if contains_directory(&directory.path, &runtime.path).map_err(|_| storage())?
+            || contains_directory(&runtime.path, &directory.path).map_err(|_| storage())?
+        {
+            return Err(Error::new(
+                "CLIENT_DIRECTORY",
+                "client and runtime directories must be separate",
+            ));
+        }
+        let lock = entry(
+            &directory.folder,
+            c"client.lock",
+            libc::O_CREAT | libc::O_RDWR,
+        )
+        .map_err(|_| storage())?;
+        lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                Error::new("CLIENT_IN_USE", "the client directory is in use")
+            }
+            TryLockError::Error(_) => storage(),
+        })?;
+        match entry(&directory.folder, STAGE, libc::O_RDONLY) {
+            Ok(_) => {
+                remove_stage(&directory.folder).map_err(|_| storage())?;
+                directory.folder.sync_all().map_err(|_| storage())?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(storage()),
+        }
+        let session = entry(&runtime.folder, c"session.json", libc::O_RDONLY)
+            .and_then(|file| bounded(file, 4096))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .ok_or_else(|| {
+                Error::new(
+                    "CLIENT_SESSION",
+                    "read the running daemon's private session file",
+                )
+            })?;
+        runtime.verify().map_err(|_| storage())?;
+        Ok((
+            Self {
+                directory,
+                _lock: lock,
+            },
+            session,
+        ))
+    }
+
+    pub(super) fn load(&self) -> Result<Option<State>> {
+        self.directory.verify().map_err(|_| storage())?;
+        let file = match entry(&self.directory.folder, STATE, libc::O_RDONLY) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(storage()),
+        };
+        let bytes = bounded(file, STATE_LIMIT).map_err(|_| storage())?;
+        let state = serde_json::from_slice(&bytes).map_err(|_| reconcile())?;
+        // A prior process may have installed the state just before the directory sync.
+        self.directory.folder.sync_all().map_err(|_| storage())?;
+        self.directory.verify().map_err(|_| storage())?;
+        Ok(Some(state))
+    }
+
+    pub(super) fn save(&self, state: &State) -> Result<()> {
+        self.directory.verify().map_err(|_| storage())?;
+        let directory = &self.directory.folder;
+        let mut file = entry(
+            directory,
+            STAGE,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        )
+        .map_err(|_| storage())?;
+        let fd = directory.as_raw_fd();
+        let write = (|| {
+            serde_json::to_writer(&mut file, state).map_err(|_| storage())?;
+            file.sync_all().map_err(|_| storage())?;
+            // SAFETY: the directory descriptor is live and both entry names are NUL-terminated.
+            if unsafe { libc::renameat(fd, STAGE.as_ptr(), fd, STATE.as_ptr()) } != 0 {
+                return Err(storage());
+            }
+            Ok(())
+        })();
+        if write.is_err() {
+            let _ = remove_stage(directory);
+        }
+        write?;
+        directory.sync_all().map_err(|_| storage())?;
+        self.directory.verify().map_err(|_| storage())
+    }
+}
+
+fn remove_stage(directory: &File) -> io::Result<()> {
+    // SAFETY: the directory descriptor is live and the fixed entry name is NUL-terminated.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), STAGE.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn private_directory(path: &Path) -> Result<GatewayDirectory> {
+    let directory = GatewayDirectory::open(path).map_err(|_| storage())?;
+    if !private(&directory.folder.metadata().map_err(|_| storage())?, 0o700) {
+        return Err(storage());
+    }
+    require_no_extended_acl(&directory.folder).map_err(|_| storage())?;
+    Ok(directory)
+}
+
+fn entry(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    // SAFETY: the descriptor is live and the name is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful openat transfers ownership of a new file descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || !private(&metadata, 0o600) || metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a private regular file",
+        ));
+    }
+    require_no_extended_acl(&file)?;
+    Ok(file)
+}
+
+fn bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds its limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn input_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let problem = || {
+        Error::new(
+            "CLIENT_INPUT",
+            "provide a regular JSON request file within the request limit",
+        )
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| problem())?;
+    if !file.metadata().map_err(|_| problem())?.is_file() {
+        return Err(problem());
+    }
+    bounded(file, limit).map_err(|_| problem())
+}
+
+pub(super) fn storage() -> Error {
+    Error::new(
+        "CLIENT_STORAGE",
+        "use private directories (0700) and owner-only client and session files (0600)",
+    )
+}
