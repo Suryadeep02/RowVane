@@ -269,22 +269,39 @@ impl RestoreDatabase {
         limits: &Limits,
     ) -> Result<(Database, ReconstructionWork)> {
         let mut state = RebuildBudget::new(self.bytes, limits)?;
-        for view in self.database.views.values_mut() {
+        let mut pending = std::mem::take(&mut self.database.views);
+        while let Some((id, mut view)) = pending.pop_first() {
             // Initial global-aggregate output is replaced once, never per row.
             view.result = Relation::default();
+            let shared = self.database.reusable_arrangements(&view.plan, None);
             if let Some((left, right)) = &mut view.indexes {
-                for row in self.database.tables[&view.plan.inputs[0].id].rows.values() {
-                    left.restore_row(row, &mut state)?;
-                    if !row[view.plan.join.as_ref().expect("join").left].is_null() {
-                        count(&mut self.work.arrangement_rows)?;
-                    }
-                }
-                for row in self.database.tables[&view.plan.inputs[1].id].rows.values() {
-                    right.restore_row(row, &mut state)?;
-                    let local = view.plan.join.as_ref().expect("join").right
-                        - view.plan.inputs[0].schema.columns().len();
-                    if !row[local].is_null() {
-                        count(&mut self.work.arrangement_rows)?;
+                for (side, (index, existing)) in [left, right].into_iter().zip(shared).enumerate() {
+                    if let Some(existing) = existing {
+                        // Retain the per-consumer state estimate used for admission.
+                        state.reserve(
+                            existing
+                                .estimated_bytes()
+                                .saturating_sub(index.estimated_bytes()),
+                        )?;
+                        *index = existing;
+                    } else {
+                        let key = super::arrangements::ArrangementKey::for_input(
+                            &view.plan,
+                            side,
+                            &self.database.tables,
+                        )
+                        .ok_or_else(|| {
+                            Error::new("INVALID_PLAN", "rebuild arrangement key is missing")
+                        })?;
+                        for row in self.database.tables[&view.plan.inputs[side].id]
+                            .rows
+                            .values()
+                        {
+                            index.restore_row(row, &mut state)?;
+                            if !row[key.column()].is_null() {
+                                count(&mut self.work.arrangement_rows)?;
+                            }
+                        }
                     }
                 }
             }
@@ -368,6 +385,7 @@ impl RestoreDatabase {
                 .ok_or_else(|| {
                     Error::new("COUNTER_OVERFLOW", "reconstruction result count overflow")
                 })?;
+            self.database.views.insert(id, view);
         }
         // One final cross-check guards the incremental accounting. No row path
         // traverses or copies the already reconstructed complete state.

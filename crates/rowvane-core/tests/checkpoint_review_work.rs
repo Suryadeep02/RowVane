@@ -183,3 +183,94 @@ fn private_rebuild_allocation_volume_is_bounded_and_rebuilt_indexes_retract_exac
         )])
     );
 }
+
+#[test]
+fn checkpoint_rebuilds_shared_join_arrangements_once_and_both_views_retract() {
+    let _guard = SERIAL.lock().unwrap_or_else(|poison| poison.into_inner());
+    let temp = Temp::new();
+    let path = temp.0.join("db");
+    let mut store = EngineStore::initialize(&path, id(INSTANCE), StoreOptions::default()).unwrap();
+    let filtered = "47800000-0000-4000-8000-000000000005";
+    let filtered_sql = "SELECT f.amount FROM facts f LEFT JOIN labels l ON f.id = l.id WHERE l.id IS NULL OR f.amount IS NULL";
+    populate(&mut store);
+    success(
+        store.apply_view_lifecycle(ViewLifecycleRequest::Build(BuildViewRequest {
+            operation_id: id("47800000-0000-4000-8000-000000000006"),
+            view_id: id(filtered),
+            name: rowvane_core::Identifier::new("filtered_unmatched", false).unwrap(),
+            sql: filtered_sql.into(),
+            expected_commit: None,
+        })),
+    );
+    let total = store.snapshot(VIEW).unwrap();
+    let projected = store.snapshot(filtered).unwrap();
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+    let mut reopened = EngineStore::open(&path, StoreOptions::default()).unwrap();
+    assert_eq!(reopened.snapshot(VIEW).unwrap(), total);
+    assert_eq!(reopened.snapshot(filtered).unwrap(), projected);
+    assert_eq!(
+        reopened.recovery_report().checkpoint_work.arrangement_rows,
+        4
+    );
+    success(reopened.submit(
+        &id(PRODUCER),
+        2,
+        Request {
+            expected_commit: None,
+            schema_versions: Default::default(),
+            operations: vec![Mutation::Delete {
+                table_id: LABELS.into(),
+                key: Value::Int64(Some(1)),
+            }],
+        },
+    ));
+    let total = reopened.snapshot(VIEW).unwrap();
+    let projected = reopened.snapshot(filtered).unwrap();
+    assert_eq!(
+        total.result.rows(),
+        &std::collections::BTreeMap::from([(vec![Value::Int128(Some(1)), Value::Int128(None)], 1)])
+    );
+    assert_eq!(
+        projected.result.rows(),
+        &std::collections::BTreeMap::from([
+            (vec![Value::Int64(None)], 1),
+            (vec![Value::Int64(Some(10))], 1)
+        ])
+    );
+    drop(reopened);
+    let reopened = EngineStore::open(&path, StoreOptions::default()).unwrap();
+    assert_eq!(reopened.snapshot(VIEW).unwrap(), total);
+    assert_eq!(reopened.snapshot(filtered).unwrap(), projected);
+
+    let mut oracle = oracle_support::OracleClient::new().unwrap();
+    let expected_tables = reopened.base_snapshot();
+    assert_eq!(expected_tables[0].rows, [row(1, Some(10)), row(2, None)]);
+    assert_eq!(expected_tables[1].rows, [vec![Value::Int64(Some(2))]]);
+    let response = oracle
+        .exchange(&serde_json::json!({"tables":expected_tables,"queries":[
+            {"id":VIEW,"sql":JOIN_SQL,"types":["int128","int128"]},
+            {"id":filtered,"sql":filtered_sql,"types":["int64"]},
+        ]}))
+        .unwrap();
+    assert_eq!(response["outcome"], "ok");
+    assert_eq!(response["results"].as_array().unwrap().len(), 2);
+    for result in response["results"].as_array().unwrap() {
+        let snapshot = reopened.snapshot(result["id"].as_str().unwrap()).unwrap();
+        let expected: std::collections::BTreeMap<rowvane_core::Row, i128> = result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    serde_json::from_value(row["values"].clone()).unwrap(),
+                    row["multiplicity"].as_str().unwrap().parse().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(snapshot.result.rows(), &expected);
+    }
+}

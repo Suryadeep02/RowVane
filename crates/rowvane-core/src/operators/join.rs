@@ -36,6 +36,16 @@ fn bucket_overflow() -> Error {
     Error::new("NUMERIC_OVERFLOW", "join bucket count overflow")
 }
 
+fn check_bucket_weight(weight: i128, limit: usize) -> Result<()> {
+    if weight > limit as i128 {
+        return Err(Error::new(
+            "JOIN_BUCKET_LIMIT",
+            "candidate join bucket exceeds limit",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Arrangement {
     key_column: usize,
@@ -73,6 +83,14 @@ impl Arrangement {
     }
     pub(crate) fn estimated_bytes(&self) -> u64 {
         (std::mem::size_of::<Self>() as u64).saturating_add(self.buckets.entries_bytes())
+    }
+
+    pub(crate) fn check_bucket_limit(&self, budget: &mut WorkBudget) -> Result<()> {
+        budget.charge(self.buckets.len() as u64)?;
+        for (_, bucket) in self.buckets.iter() {
+            check_bucket_weight(bucket.weight, budget.limits.max_join_bucket)?;
+        }
+        Ok(())
     }
     pub fn new(key_column: usize, width: usize) -> Result<Self> {
         if key_column >= width {
@@ -120,12 +138,7 @@ impl Arrangement {
                 }
             }
             let weight = retained.checked_add(added).ok_or_else(bucket_overflow)?;
-            if weight > budget.limits.max_join_bucket as i128 {
-                return Err(Error::new(
-                    "JOIN_BUCKET_LIMIT",
-                    "candidate join bucket exceeds limit",
-                ));
-            }
+            check_bucket_weight(weight, budget.limits.max_join_bucket)?;
             if rows.rows().is_empty() {
                 next.buckets.remove_reserved(&key, budget)?;
             } else {

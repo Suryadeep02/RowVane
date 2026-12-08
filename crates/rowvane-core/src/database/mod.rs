@@ -1,3 +1,4 @@
+mod arrangements;
 mod catalog;
 mod memory;
 mod migration;

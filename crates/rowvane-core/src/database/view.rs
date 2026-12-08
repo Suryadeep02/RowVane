@@ -20,6 +20,7 @@ impl View {
         rolling_clock: Option<i64>,
         budget: &mut WorkBudget,
         mut trace: Option<&mut TraceBuilder>,
+        mut update: impl FnMut(usize, &Arrangement, &Delta, &mut WorkBudget) -> Result<Arrangement>,
     ) -> Result<()> {
         let empty = Delta::default();
         let dl = deltas.get(&self.plan.inputs[0].id).unwrap_or(&empty);
@@ -52,12 +53,12 @@ impl View {
             let left_new = if dl.is_empty() {
                 None
             } else {
-                Some(left.apply(dl, budget)?)
+                Some(update(0, left, dl, budget)?)
             };
             let right_new = if dr.is_empty() {
                 None
             } else {
-                Some(right.apply(dr, budget)?)
+                Some(update(1, right, dr, budget)?)
             };
             let joined = if let Some(inner) = joined {
                 inner

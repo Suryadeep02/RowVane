@@ -400,7 +400,21 @@ impl Database {
                 let active = &inputs[&view.plan.inputs[0].id];
                 view.apply_view_input(id, active, budget, None)?;
             } else {
-                view.maintain(id, &inputs, None, budget, None)?;
+                let mut reusable = self.reusable_arrangements(&view.plan, None);
+                view.maintain(
+                    id,
+                    &inputs,
+                    None,
+                    budget,
+                    None,
+                    |side, old, delta, budget| match reusable[side].take() {
+                        Some(index) => {
+                            index.check_bucket_limit(budget)?;
+                            Ok(index)
+                        }
+                        None => old.apply(delta, budget),
+                    },
+                )?;
             }
         }
         Ok(())
@@ -480,6 +494,224 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_join_views_do_not_charge_the_affected_arrangement() {
+        let id = |n| format!("c2468ace-0246-4ace-8ace-{n:012x}");
+        let name = |value| Identifier::new(value, false).unwrap();
+        let schema = Schema::new(
+            vec![Column {
+                name: name("id"),
+                data_type: crate::DataType::Int64,
+                nullable: false,
+            }],
+            0,
+        )
+        .unwrap();
+        let mut db = Database::new(Limits {
+            max_work: 10,
+            ..Limits::default()
+        });
+        for (index, label) in ["lhs", "rhs", "other_left", "other_right"]
+            .into_iter()
+            .enumerate()
+        {
+            db.create_table(&id(index), name(label), schema.clone())
+                .unwrap();
+        }
+        db.register_view(
+            &id(10),
+            name("unrelated"),
+            "SELECT l.id FROM other_left l JOIN other_right r ON l.id = r.id",
+        )
+        .unwrap();
+        let mut loaded = db.clone();
+        let insert = Batch {
+            expected_commit: None,
+            operations: vec![Mutation::Insert {
+                table_id: id(0),
+                row: vec![Value::Int64(Some(1))],
+            }],
+        };
+        loaded.apply_batch(&insert).unwrap();
+        let sql = "SELECT l.id FROM lhs l JOIN rhs r ON l.id = r.id";
+        let limits = Limits {
+            max_work: 11,
+            ..Limits::default()
+        };
+        assert_eq!(
+            loaded
+                .prepare_loaded_view(&id(11), name("backfill"), sql, None, &limits)
+                .unwrap()
+                .work_units,
+            11
+        );
+        db.register_view(&id(11), name("affected"), sql).unwrap();
+        let receipt = db.apply_batch(&insert).unwrap();
+        assert_eq!((receipt.commit, receipt.work_units), (7, 10));
+    }
+
+    #[test]
+    fn equal_join_keys_share_physical_rows_across_build_write_migration_and_replace() {
+        use crate::DataType::{Int64, Text};
+
+        let facts = "88000000-0000-4000-8000-000000000090";
+        let lookup = "88000000-0000-4000-8000-000000000091";
+        let inner = "88000000-0000-4000-8000-000000000092";
+        let outer = "88000000-0000-4000-8000-000000000093";
+        let other = "88000000-0000-4000-8000-000000000094";
+        let reverse = "88000000-0000-4000-8000-000000000096";
+        let name = |value| Identifier::new(value, false).unwrap();
+        let column = |value, data_type, nullable| Column {
+            name: name(value),
+            data_type,
+            nullable,
+        };
+        let limits = Limits::default();
+        let mut db = Database::new(limits.clone());
+        let schema = vec![column("id", Int64, false), column("ref_id", Int64, true)];
+        db.create_table(
+            facts,
+            name("facts"),
+            Schema::new(schema.clone(), 0).unwrap(),
+        )
+        .unwrap();
+        let mut schema = schema;
+        schema.push(column("label", Text, false));
+        db.create_table(lookup, name("lookup"), Schema::new(schema, 0).unwrap())
+            .unwrap();
+        let int = |value| Value::Int64(Some(value));
+        let text = |value: &str| Value::Text(Some(value.into()));
+        let fact = |key, link| Mutation::Upsert {
+            table_id: facts.into(),
+            row: vec![int(key), Value::Int64(link)],
+        };
+        let label = |key, link, value| Mutation::Upsert {
+            table_id: lookup.into(),
+            row: vec![int(key), Value::Int64(link), text(value)],
+        };
+        db.apply_batch(&Batch {
+            expected_commit: None,
+            operations: vec![
+                fact(1, Some(7)),
+                fact(2, None),
+                label(1, Some(7), "A"),
+                label(3, Some(7), "B"),
+                label(2, None, "X"),
+            ],
+        })
+        .unwrap();
+
+        let inner_sql =
+            "SELECT r.label FROM facts l JOIN lookup r ON l.ref_id = r.ref_id WHERE l.id > 0";
+        let outer_sql = "SELECT r.label FROM facts l LEFT JOIN lookup r ON l.ref_id = r.ref_id";
+        let other_sql = "SELECT r.label FROM facts l JOIN lookup r ON l.id = r.id";
+        db.build_view(inner, name("inner_report"), inner_sql, None)
+            .unwrap();
+        db.build_view(outer, name("outer_report"), outer_sql, None)
+            .unwrap();
+        db.build_view(other, name("by_primary_key"), other_sql, None)
+            .unwrap();
+        db.build_view(
+            reverse,
+            name("reversed_join"),
+            "SELECT r.label FROM lookup r JOIN facts l ON l.ref_id = r.ref_id",
+            None,
+        )
+        .unwrap();
+        let tight = Limits {
+            max_join_bucket: 1,
+            ..limits.clone()
+        };
+        let extra = "88000000-0000-4000-8000-000000000095";
+        assert_eq!(
+            db.prepare_loaded_view(extra, name("too_large"), inner_sql, None, &tight)
+                .unwrap_err()
+                .code,
+            "JOIN_BUCKET_LIMIT"
+        );
+        fn bucket<'a>(db: &'a Database, view: &str, key: &Value) -> &'a Relation {
+            db.views[view]
+                .indexes
+                .as_ref()
+                .unwrap()
+                .1
+                .bucket(key)
+                .unwrap()
+        }
+        let shared = |db: &Database, first, second, key| {
+            assert!(
+                std::ptr::eq(bucket(db, first, &int(key)), bucket(db, second, &int(key))),
+                "equivalent bound index is shared"
+            );
+        };
+        shared(&db, inner, outer, 7);
+        assert!(!std::ptr::eq(
+            bucket(&db, inner, &int(7)),
+            bucket(&db, other, &int(1))
+        ));
+        let pinned = db.clone();
+        let rows = |db: &Database, id| db.snapshot(id).unwrap().result;
+        assert_eq!(
+            rows(&db, outer).rows(),
+            &BTreeMap::from([
+                (vec![text("A")], 1),
+                (vec![text("B")], 1),
+                (vec![Value::Text(None)], 1)
+            ])
+        );
+        db.apply_batch(&Batch {
+            expected_commit: None,
+            operations: vec![
+                fact(1, Some(8)),
+                fact(4, Some(8)),
+                Mutation::Delete {
+                    table_id: lookup.into(),
+                    key: int(1),
+                },
+                label(3, Some(8), "B"),
+                label(4, Some(8), "B"),
+            ],
+        })
+        .unwrap();
+        shared(&db, inner, outer, 8);
+        shared(&pinned, inner, outer, 7);
+        assert!(std::ptr::eq(
+            bucket(&db, inner, &int(8)),
+            db.views[reverse]
+                .indexes
+                .as_ref()
+                .unwrap()
+                .0
+                .bucket(&int(8))
+                .unwrap(),
+        ));
+        let after = BTreeMap::from([(vec![text("B")], 4), (vec![Value::Text(None)], 1)]);
+        assert_eq!(
+            rows(&db, inner).rows(),
+            &BTreeMap::from([(vec![text("B")], 4)])
+        );
+        assert_eq!(rows(&db, outer).rows(), &after);
+        let before_migration = db.clone();
+        let migration = db
+            .prepare_add_column(lookup, 1, column("note", Text, true), None, &limits)
+            .unwrap();
+        db.publish_catalog(migration).unwrap();
+        assert_eq!(rows(&db, outer).rows(), &after);
+        shared(&db, inner, outer, 8);
+        assert!(!std::ptr::eq(
+            bucket(&db, inner, &int(8)),
+            bucket(&before_migration, inner, &int(8))
+        ));
+        db.replace_view(outer, 1, other_sql, None).unwrap();
+        shared(&db, other, outer, 4);
+        assert_eq!(rows(&db, outer), rows(&db, other));
+        let last_reference = db.clone();
+        db.replace_view(inner, 1, other_sql, None).unwrap();
+        db.replace_view(reverse, 1, other_sql, None).unwrap();
+        shared(&db, inner, outer, 4);
+        assert_eq!(bucket(&last_reference, inner, &int(8)).rows().len(), 2);
+    }
 
     #[test]
     fn empty_batch_and_table_creation_share_untouched_counted_groups() {

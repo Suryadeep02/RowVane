@@ -238,7 +238,7 @@ impl Database {
                 "candidate total row limit exceeded",
             ));
         }
-        for (view_id, view) in &mut next.views {
+        for (view_id, view) in &self.views {
             if view
                 .plan
                 .inputs
@@ -246,7 +246,21 @@ impl Database {
                 .any(|input| deltas.contains_key(&input.id))
             {
                 let clock = self.rolling_clock_for(&view.plan.inputs[0].id);
-                view.maintain(view_id, &deltas, clock, &mut budget, trace.as_deref_mut())?;
+                // Only earlier consumers hold indexes for the new base cut.
+                let mut reusable = next.reusable_arrangements(&view.plan, Some(view_id));
+                let candidate = next.views.get_mut(view_id).expect("cloned candidate view");
+                candidate.maintain(
+                    view_id,
+                    &deltas,
+                    clock,
+                    &mut budget,
+                    trace.as_deref_mut(),
+                    |side, old, delta, budget| {
+                        reusable[side]
+                            .take()
+                            .map_or_else(|| old.apply(delta, budget), Ok)
+                    },
+                )?;
             }
         }
         match advance {
