@@ -38,6 +38,8 @@ To append a column, send `operation_id`, `table_id`, `expected_schema_version`, 
 
 For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
 
+To let queued direct transactions share a journal sync, set `limits.group_commit` to `true` in the JSON file passed to `serve --config PATH`. It is off by default.
+
 Use **Manage client slots** in Workspace to retire a client after acknowledging its last result. You can then activate the slot’s next generation.
 
 Stop RowVane before backing up the engine and gateway together. Run `rowvane-daemon backup-workspace --data-dir DATA --gateway-dir GATEWAY --package NEW_PATH`, then check it with `rowvane-daemon verify-workspace-backup --package NEW_PATH`.

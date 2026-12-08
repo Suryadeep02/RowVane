@@ -2,6 +2,10 @@ use super::{Frame, FrameContext, encode_frame, frame::header_total};
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+
+pub const MAX_GROUP_FRAMES: usize = 16;
+pub const MAX_GROUP_PAYLOAD_BYTES: usize = 1_048_576;
+
 pub trait JournalIo: Read + Write + Seek {
     fn sync_all(&mut self) -> io::Result<()>;
     fn set_len(&mut self, length: u64) -> io::Result<()>;
@@ -90,45 +94,105 @@ impl<T: JournalIo> JournalWriter<T> {
         frame: &Frame,
         after_write: impl FnOnce(),
     ) -> Result<()> {
+        let commit = self.ready_commit()?;
+        let (bytes, position) = self.encode_at(frame, commit, self.position)?;
+        let mut after_write = Some(after_write);
+        self.sync_frames(
+            std::iter::once((commit, bytes.as_slice())),
+            position,
+            commit.checked_add(1),
+            |_| after_write.take().expect("one frame observer")(),
+        )
+    }
+
+    /// Validate every frame before appending any of them. Each observed
+    /// frame is complete at the write boundary, with one sync for the group.
+    pub fn append_group_sync_observed(
+        &mut self,
+        frames: &[Frame],
+        after_write: impl FnMut(u64),
+    ) -> Result<()> {
+        let mut next = Some(self.ready_commit()?);
+        if frames.is_empty() || frames.len() > MAX_GROUP_FRAMES {
+            return Err(Error::new(
+                "GROUP_LIMIT",
+                "journal groups require between 1 and 16 frames",
+            ));
+        }
+        let payload_bytes = frames
+            .iter()
+            .map(|frame| frame.payload.len())
+            .fold(0, usize::saturating_add);
+        if payload_bytes > MAX_GROUP_PAYLOAD_BYTES {
+            return Err(Error::new(
+                "GROUP_LIMIT",
+                "group canonical payload exceeds 1 MiB",
+            ));
+        }
+        let mut position = self.position;
+        let mut encoded = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let commit = next.ok_or_else(exhausted)?;
+            let (bytes, end) = self.encode_at(frame, commit, position)?;
+            position = end;
+            next = commit.checked_add(1);
+            encoded.push((commit, bytes));
+        }
+        self.sync_frames(
+            encoded
+                .iter()
+                .map(|(commit, bytes)| (*commit, bytes.as_slice())),
+            position,
+            next,
+            after_write,
+        )
+    }
+
+    fn ready_commit(&self) -> Result<u64> {
         if self.faulted {
             return Err(Error::new(
                 "WRITER_FAULTED",
                 "recovery is required before further writes",
             ));
         }
-        let next = self
-            .next_commit
-            .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "commit counter exhausted"))?;
+        self.next_commit.ok_or_else(exhausted)
+    }
+
+    fn encode_at(&self, frame: &Frame, commit: u64, position: u64) -> Result<(Vec<u8>, u64)> {
         let bytes = encode_frame(frame, self.max_payload)?;
         header_total(
             &bytes[..72],
             FrameContext {
-                next_commit: next,
+                next_commit: commit,
                 ..self.context
             },
         )?;
-        let position = self
-            .position
+        let end = position
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "journal byte counter exhausted"))?;
-        // Once append starts even an error from its first syscall is uncertain.
-        // Keep the writer faulted; never infer rollback from write/sync failure.
+        Ok((bytes, end))
+    }
+
+    fn sync_frames<'a>(
+        &mut self,
+        encoded: impl Iterator<Item = (u64, &'a [u8])>,
+        position: u64,
+        next_commit: Option<u64>,
+        mut after_write: impl FnMut(u64),
+    ) -> Result<()> {
+        // An error or unwind after the first append leaves an uncertain
+        // prefix. Verified positions stay unavailable until recovery.
         self.faulted = true;
-        if self.io.write_all(&bytes).is_err() {
-            return Err(unknown());
+        for (commit, bytes) in encoded {
+            self.io.write_all(bytes).map_err(|_| unknown())?;
+            after_write(commit);
+            if let Some(hash) = &mut self.verified_hash {
+                hash.update(bytes);
+            }
         }
-        after_write();
-        if self.io.sync_all().is_err() {
-            return Err(Error::new(
-                "OUTCOME_UNKNOWN",
-                "journal append or synchronization failed; recover and resolve the same request identity",
-            ));
-        }
-        if let Some(hash) = &mut self.verified_hash {
-            hash.update(&bytes);
-        }
+        self.io.sync_all().map_err(|_| unknown())?;
         self.position = position;
-        self.next_commit = next.checked_add(1);
+        self.next_commit = next_commit;
         self.faulted = false;
         Ok(())
     }
@@ -147,6 +211,9 @@ impl<T: JournalIo> JournalWriter<T> {
     pub fn into_inner(self) -> T {
         self.io
     }
+}
+fn exhausted() -> Error {
+    Error::new("COUNTER_OVERFLOW", "commit counter exhausted")
 }
 fn unknown() -> Error {
     Error::new(

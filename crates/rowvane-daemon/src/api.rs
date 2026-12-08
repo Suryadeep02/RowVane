@@ -15,15 +15,17 @@ use rowvane_core::{
         RollingClock, SourceBatch, SourceControl, SourceDefinition, TableDefinition, Transition,
         ViewLifecycleReceipt, ViewLifecycleRequest,
     },
+    journal::{MAX_GROUP_FRAMES, MAX_GROUP_PAYLOAD_BYTES},
     sql,
     storage::{
-        CheckpointOutcome, CommitOutcome, EngineStore, LifecycleCheck, RecoveryReport,
-        StoreLifecycle, StoreOptions,
+        CheckpointOutcome, CommitOutcome, EngineStore, GroupOrigin, GroupSubmission,
+        LifecycleCheck, RecoveryReport, StoreLifecycle, StoreOptions,
     },
 };
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     io,
     sync::{Arc, Mutex, RwLock},
     thread,
@@ -34,6 +36,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_LEASE_BYTES: u64 = 64 * 1024 * 1024;
 const VIEW_BUILD_TIME: Duration = Duration::from_secs(30);
+const GROUP_COLLECTION_TIME: Duration = Duration::from_millis(2);
 pub(crate) const CHECKPOINT_UNKNOWN: &str =
     "recover the engine before checking checkpoint publication";
 
@@ -351,6 +354,19 @@ pub(crate) struct Envelope {
     pub(crate) reply: oneshot::Sender<(Reply, Option<OwnedSemaphorePermit>)>,
 }
 
+impl Envelope {
+    fn groupable(&self) -> bool {
+        matches!(self.route, Route::Submit | Route::ProducerSlotSubmit)
+            && self.body.len() <= MAX_GROUP_PAYLOAD_BYTES
+    }
+
+    fn respond(self, result: Reply) {
+        drop(self.body);
+        drop(self.body_budget);
+        let _ = self.reply.send((result, self.reply_budget));
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct BuildProgress {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -482,11 +498,26 @@ impl EngineAccess {
         gateway: Option<&Gateway>,
         announce: impl FnOnce(),
     ) {
+        self.install(
+            PublishedRead::capture(store, gateway),
+            events,
+            build_finished,
+            announce,
+        );
+    }
+
+    fn install(
+        &self,
+        root: PublishedRead,
+        events: &Arc<Events>,
+        build_finished: bool,
+        announce: impl FnOnce(),
+    ) {
         let mut published = self.published.write().expect("published read root");
         // A reader reacting to an event can only take the lock after its root
         // is installed. An older reader cannot receive a future cursor.
         announce();
-        *published = Some((PublishedRead::capture(store, gateway), events.clone()));
+        *published = Some((root, events.clone()));
         if build_finished {
             self.active.lock().expect("writer admission").take();
         }
@@ -637,16 +668,35 @@ pub(crate) fn start(
             ));
             writer.refresh(&store, &events, false, gateway.as_ref(), || {});
             startup.send_replace(Startup::Open(Arc::clone(&events)));
-            while let Some(Envelope {
-                id,
-                route,
-                lifecycle,
-                body,
-                body_budget,
-                reply_budget,
-                reply,
-            }) = rx.blocking_recv()
-            {
+            let mut deferred = None;
+            while let Some(command) = deferred.take().or_else(|| rx.blocking_recv()) {
+                let command = if store.options().group_commit
+                    && store.lifecycle() == StoreLifecycle::Ready
+                    && command.groupable()
+                    && !rx.is_empty()
+                    && gateway
+                        .as_ref()
+                        .is_none_or(|gateway| matches!(gateway.has_pending_work(), Ok(false)))
+                {
+                    let deadline = Instant::now() + GROUP_COLLECTION_TIME;
+                    let mut group = collect_group(command, &mut rx, &mut deferred, deadline);
+                    if group.len() > 1 {
+                        execute_group(&writer, &mut store, &events, gateway.as_ref(), group);
+                        continue;
+                    }
+                    group.pop().expect("group includes the first command")
+                } else {
+                    command
+                };
+                let Envelope {
+                    id,
+                    route,
+                    lifecycle,
+                    body,
+                    body_budget,
+                    reply_budget,
+                    reply,
+                } = command;
                 // A waiter can disappear after admission. The engine still resolves the command.
                 let build_finished = lifecycle.is_some();
                 if build_finished {
@@ -712,7 +762,7 @@ pub(crate) fn start(
                         }
                         let progress =
                             drive_gateway_once(&writer, &mut store, gateway, &events, Some(id));
-                        if !progress || !rx.is_empty() {
+                        if !progress || deferred.is_some() || !rx.is_empty() {
                             break;
                         }
                     }
@@ -725,6 +775,90 @@ pub(crate) fn start(
         startup: watcher,
         thread: owner,
     })
+}
+
+fn collect_group(
+    first: Envelope,
+    rx: &mut mpsc::Receiver<Envelope>,
+    deferred: &mut Option<Envelope>,
+    deadline: Instant,
+) -> Vec<Envelope> {
+    let mut bytes = first.body.len();
+    let mut group = vec![first];
+    while group.len() < MAX_GROUP_FRAMES && Instant::now() < deadline {
+        let Ok(next) = rx.try_recv() else { break };
+        if !next.groupable() || next.body.len() > MAX_GROUP_PAYLOAD_BYTES - bytes {
+            *deferred = Some(next);
+            break;
+        }
+        bytes += next.body.len();
+        group.push(next);
+    }
+    group
+}
+
+fn execute_group(
+    writer: &EngineAccess,
+    store: &mut EngineStore,
+    events: &Arc<Events>,
+    gateway: Option<&Gateway>,
+    commands: Vec<Envelope>,
+) {
+    let replies: Vec<_> = commands
+        .into_iter()
+        .map(|command| RefCell::new(Some((command, Value::Null))))
+        .collect();
+    let reserved = gateway.map(Gateway::producer);
+    let outcomes = store.submit_group(
+        replies.len(),
+        |store, index| {
+            let mut reply = replies[index].borrow_mut();
+            let (command, fields) = reply.as_mut().expect("queued group command");
+            let (submission, response_fields) =
+                data_submission(store, &command.route, &command.body, reserved)?;
+            *fields = response_fields;
+            Ok(submission)
+        },
+        |store, index, receipt, trace| {
+            let (command, fields) = replies[index].take().expect("new group commit has a reply");
+            let cut = receipt.commit();
+            // The group owns the fault guard until the last synchronized root is installed.
+            let root = PublishedRead::capture_lifecycle(store, gateway, StoreLifecycle::Ready);
+            writer.install(root, events, false, || {
+                events.publish(
+                    cut,
+                    command.route.event_kind(),
+                    trace.map(|summary| (command.id, summary)),
+                    None,
+                );
+            });
+            let reply = committed(
+                store,
+                events.run_id(),
+                command.id,
+                cut - 1,
+                CommitOutcome::Committed(receipt.clone()),
+                fields,
+            );
+            command.respond(reply);
+        },
+    );
+    store.take_commit_summary();
+    // A fallback append can rotate the checkpoint and still refuse the write.
+    writer.refresh(store, events, false, gateway, || {});
+    for (reply, outcome) in replies.into_iter().zip(outcomes) {
+        if let Some((command, fields)) = reply.into_inner() {
+            let reply = committed(
+                store,
+                events.run_id(),
+                command.id,
+                store.published_commit(),
+                outcome,
+                fields,
+            );
+            command.respond(reply);
+        }
+    }
 }
 
 fn drive_gateway_once(
@@ -950,40 +1084,11 @@ fn execute_inner(
             let result = store.apply_producer_slot(request);
             committed(store, run, id, before, result, json!({}))
         }
-        Route::ProducerSlotSubmit => {
-            let input: SlotTransactionInput = decode(body)?;
+        Route::ProducerSlotSubmit | Route::Submit => {
+            let (submission, fields) = data_submission(store, &route, body, reserved_producer)?;
             let before = store.published_commit();
-            let result = store.submit_in_slot(
-                input.key,
-                input.sequence.get(),
-                Request {
-                    schema_versions: input.schema_versions,
-                    expected_commit: input.expected_commit,
-                    operations: input.mutations,
-                },
-            );
-            committed(
-                store,
-                run,
-                id,
-                before,
-                result,
-                json!({"key": input.key, "sequence": input.sequence}),
-            )
-        }
-        Route::Submit => {
-            let (producer_id, sequence, request) = transaction_request(body)?;
-            reject_reserved_producer(store, &producer_id, reserved_producer, None)?;
-            let before = store.published_commit();
-            let result = store.submit(&producer_id, sequence.get(), request);
-            committed(
-                store,
-                run,
-                id,
-                before,
-                result,
-                json!({"producer_id":producer_id,"sequence":sequence}),
-            )
+            let result = store.submit_data(submission);
+            committed(store, run, id, before, result, fields)
         }
         Route::Checkpoint => {
             if !body.is_empty() {
@@ -1043,6 +1148,51 @@ fn transaction_request(body: &[u8]) -> Result<(Id, DecimalU64, Request), Error> 
     Ok((producer_id, sequence, request))
 }
 
+fn data_submission(
+    store: &EngineStore,
+    route: &Route,
+    body: &[u8],
+    reserved: Option<&Id>,
+) -> Result<(GroupSubmission, Value), Error> {
+    let (origin, sequence, request, fields) = match route {
+        Route::Submit => {
+            let (producer_id, sequence, request) = transaction_request(body)?;
+            reject_reserved_producer(store, &producer_id, reserved, None)?;
+            let fields = json!({"producer_id":producer_id,"sequence":sequence});
+            (
+                GroupOrigin::Producer(producer_id),
+                sequence,
+                request,
+                fields,
+            )
+        }
+        Route::ProducerSlotSubmit => {
+            let input: SlotTransactionInput = decode(body)?;
+            let request = Request {
+                schema_versions: input.schema_versions,
+                expected_commit: input.expected_commit,
+                operations: input.mutations,
+            };
+            let fields = json!({"key":input.key,"sequence":input.sequence});
+            (
+                GroupOrigin::Slot(input.key),
+                input.sequence,
+                request,
+                fields,
+            )
+        }
+        _ => unreachable!("only data transactions are groupable"),
+    };
+    Ok((
+        GroupSubmission {
+            origin,
+            sequence: sequence.get(),
+            request,
+        },
+        fields,
+    ))
+}
+
 fn execute_lifecycle(
     store: &mut EngineStore,
     events: &Events,
@@ -1097,11 +1247,19 @@ struct PublishedRead {
 
 impl PublishedRead {
     fn capture(store: &EngineStore, gateway: Option<&Gateway>) -> Self {
+        Self::capture_lifecycle(store, gateway, store.lifecycle())
+    }
+
+    fn capture_lifecycle(
+        store: &EngineStore,
+        gateway: Option<&Gateway>,
+        lifecycle: StoreLifecycle,
+    ) -> Self {
         let checkpoint = store.checkpoint_generation();
         Self {
             state: store.pin_read_state(),
             instance_id: store.instance_id().clone(),
-            lifecycle: store.lifecycle(),
+            lifecycle,
             options: store.options().clone(),
             recovery: store.recovery_report().clone(),
             producer_count: store.producer_count(),
@@ -1113,7 +1271,7 @@ impl PublishedRead {
             authority_epoch: store
                 .write_authority()
                 .map(|authority| authority.epoch.clone()),
-            gateway: gateway.map(|gateway| gateway.status(store.lifecycle())),
+            gateway: gateway.map(|gateway| gateway.status(lifecycle)),
         }
     }
 
@@ -1164,6 +1322,9 @@ impl PublishedRead {
                     "fixed_decimal",
                     "timestamp_utc",
                 ];
+                if options.group_commit {
+                    capabilities.push("group_commit");
+                }
                 if self.gateway.is_some() {
                     capabilities.push("delivery_gateway");
                     capabilities.push("client_slots");
@@ -2070,6 +2231,246 @@ mod tests {
                 .high_water_sequence,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn enabled_group_commit_shares_sync_and_publishes_each_transaction_cut() {
+        use http_body_util::BodyExt;
+        use rowvane_core::durable::ProducerSlotAction;
+        use tokio::sync::Semaphore;
+
+        let root = Root::new();
+        let data = root.0.join("data");
+        let instance = Id::new("35bb9d51-0a1f-4762-a3ea-43c11a2b525c").unwrap();
+        let first = Id::new("22222222-2222-4222-8222-222222222222").unwrap();
+        let second = Id::new("22222222-2222-4222-8222-222222222223").unwrap();
+        let key = ProducerSlotKey {
+            slot: 1,
+            generation: DecimalU64::new(1),
+        };
+        let options = StoreOptions {
+            group_commit: true,
+            ..StoreOptions::default()
+        };
+        let mut store = EngineStore::initialize(&data, instance, options.clone()).unwrap();
+        assert!(matches!(
+            store.register_producer(
+                first.clone(),
+                RegistrationDefinition {
+                    label: "first".into()
+                }
+            ),
+            CommitOutcome::Committed(_)
+        ));
+        assert!(matches!(
+            store.apply_producer_slot(ProducerSlotRequest {
+                key,
+                operation_id: Id::new("22222222-2222-4222-8222-222222222224").unwrap(),
+                expected_commit: DecimalU64::new(1),
+                action: ProducerSlotAction::Activate {
+                    producer_id: second,
+                    definition: RegistrationDefinition {
+                        label: "second".into()
+                    }
+                },
+            }),
+            CommitOutcome::Committed(_)
+        ));
+
+        let (release, staged) = channel::channel();
+        let (at_next_cut, next_cut) = channel::channel();
+        let (finish, finish_wait) = channel::channel();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let capture = observed.clone();
+        store.set_observer(move |point, state| {
+            if matches!(point, CommitPoint::Synchronized | CommitPoint::Published) {
+                capture.lock().unwrap().push((point, state.commit()));
+            }
+            if point == CommitPoint::Published && state.commit() == 4 {
+                at_next_cut.send(()).unwrap();
+                finish_wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let task = start(
+            move || {
+                staged.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(store)
+            },
+            "run".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        let submit = |id, route, body: Value| {
+            let (reply, response) = oneshot::channel();
+            assert!(
+                task.commands
+                    .try_send(Envelope {
+                        id,
+                        route,
+                        lifecycle: None,
+                        body: Bytes::from(body.to_string()),
+                        body_budget: None,
+                        reply_budget: None,
+                        reply,
+                    })
+                    .is_ok()
+            );
+            response
+        };
+        let request = json!({"key":key,"sequence":"1","expected_commit":"3","mutations":[]});
+        let disconnected = submit(
+            1,
+            Route::Submit,
+            json!({"producer_id":first,"sequence":"1","expected_commit":"2","mutations":[]}),
+        );
+        drop(disconnected);
+        let invalid = submit(2, Route::Submit, json!({}));
+        let second = submit(3, Route::ProducerSlotSubmit, request.clone());
+        release.send(()).unwrap();
+        next_cut.recv_timeout(Duration::from_secs(5)).unwrap();
+        let events = {
+            let published = task.access.published.read().unwrap();
+            let (root, events) = published.as_ref().unwrap();
+            assert_eq!(root.state.commit(), 3);
+            assert_eq!(root.lifecycle, StoreLifecycle::Ready);
+            events.clone()
+        };
+        let mut stream = events
+            .subscribe(
+                "run_id=run&after=0",
+                Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            )
+            .unwrap();
+        let next_event = |bytes: Bytes| serde_json::from_slice::<Value>(&bytes).unwrap();
+        let first_event = next_event(
+            tokio::time::timeout(Duration::from_secs(2), stream.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+        );
+        assert_eq!(first_event["commit_id"], "3");
+        assert_eq!(first_event["trace"]["request_id"], "1");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stream.frame())
+                .await
+                .is_err()
+        );
+        finish.send(()).unwrap();
+        let (reply, _) = second.await.unwrap();
+        let (status, bytes) = reply.into_parts(3);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["published_commit"], "4");
+        assert_eq!(body["commit_id"], "4");
+        assert_eq!(body["replayed_receipt"], false);
+        let (reply, _) = invalid.await.unwrap();
+        assert_eq!(reply.into_parts(2).0, StatusCode::BAD_REQUEST);
+        let second_event = next_event(
+            tokio::time::timeout(Duration::from_secs(2), stream.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+        );
+        assert_eq!(second_event["commit_id"], "4");
+        assert_eq!(second_event["trace"]["request_id"], "3");
+        assert_eq!(
+            first_event["trace"]["synchronized_elapsed_us"],
+            second_event["trace"]["synchronized_elapsed_us"]
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [
+                (CommitPoint::Synchronized, 2),
+                (CommitPoint::Published, 3),
+                (CommitPoint::Published, 4)
+            ]
+        );
+        drop(task.commands);
+        task.thread.join().unwrap();
+
+        let reopened = EngineStore::open(&data, options).unwrap();
+        assert_eq!(reopened.published_commit(), 4);
+        assert_eq!(
+            reopened
+                .producer_status(&first)
+                .unwrap()
+                .high_water_sequence,
+            1
+        );
+        assert_eq!(
+            reopened
+                .producer_status_in_slot(key)
+                .unwrap()
+                .latest_receipt
+                .unwrap()
+                .commit
+                .get(),
+            4
+        );
+    }
+
+    #[test]
+    fn group_collection_preserves_the_first_command_past_each_bound() {
+        let command = |id, route, len| Envelope {
+            id,
+            route,
+            lifecycle: None,
+            body: Bytes::from(vec![0; len]),
+            body_budget: None,
+            reply_budget: None,
+            reply: oneshot::channel().0,
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut deferred = None;
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        for id in 1..=16 {
+            assert!(tx.try_send(command(id, Route::Submit, 0)).is_ok());
+        }
+        let group = collect_group(
+            command(0, Route::Submit, 0),
+            &mut rx,
+            &mut deferred,
+            deadline(),
+        );
+        assert_eq!(
+            group.iter().map(|cmd| cmd.id).collect::<Vec<_>>(),
+            (0..16).collect::<Vec<_>>()
+        );
+        assert!(deferred.is_none());
+        assert_eq!(rx.try_recv().unwrap().id, 16);
+
+        assert!(tx.try_send(command(1, Route::Submit, 1)).is_ok());
+        assert!(tx.try_send(command(2, Route::Submit, 1)).is_ok());
+        let exact = command(0, Route::Submit, MAX_GROUP_PAYLOAD_BYTES - 1);
+        let group = collect_group(exact, &mut rx, &mut deferred, deadline());
+        assert_eq!(group.len(), 2);
+        assert_eq!(deferred.take().unwrap().id, 2);
+
+        assert!(tx.try_send(command(1, Route::Checkpoint, 0)).is_ok());
+        assert!(tx.try_send(command(2, Route::Submit, 0)).is_ok());
+        let group = collect_group(
+            command(0, Route::Submit, 0),
+            &mut rx,
+            &mut deferred,
+            deadline(),
+        );
+        assert_eq!(group.len(), 1);
+        assert_eq!(deferred.take().unwrap().id, 1);
+        let group = collect_group(
+            command(0, Route::Submit, 0),
+            &mut rx,
+            &mut deferred,
+            Instant::now(),
+        );
+        assert_eq!(group.len(), 1);
+        assert_eq!(rx.try_recv().unwrap().id, 2);
     }
     #[test]
     fn whole_snapshot_rejects_an_oversized_result_without_a_partial_bag() {

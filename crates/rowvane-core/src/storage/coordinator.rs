@@ -16,6 +16,7 @@ pub struct StoreOptions {
     pub minimum_free_bytes: u64,
     pub checkpoint_wal_bytes: u64,
     pub checkpoint_commits: u64,
+    pub group_commit: bool,
 }
 impl Default for StoreOptions {
     fn default() -> Self {
@@ -26,6 +27,7 @@ impl Default for StoreOptions {
             minimum_free_bytes: 128 * 1_048_576,
             checkpoint_wal_bytes: 64 * 1_048_576,
             checkpoint_commits: 10_000,
+            group_commit: false,
         }
     }
 }
@@ -98,9 +100,9 @@ pub struct EngineStore<F: StorageFs = NativeFs> {
     pub(super) checkpoint_observer: Option<CheckpointObserver>,
     pub(super) checkpoint_size: crate::checkpoint::CheckpointSize,
     pub(super) checkpoint_summary: Option<crate::checkpoint::CheckpointSummary>,
-    observer: Option<Observer>,
-    capture_commit_summaries: bool,
-    commit_summary: Option<CommitSummary>,
+    pub(super) observer: Option<Observer>,
+    pub(super) capture_commit_summaries: bool,
+    pub(super) commit_summary: Option<CommitSummary>,
     pub(super) directory: OwnedDirectory<F>,
 }
 impl EngineStore<NativeFs> {
@@ -318,12 +320,16 @@ impl<F: StorageFs> EngineStore<F> {
         let prepared = self.state.prepare_submit_in_slot(key, sequence, request);
         self.commit(prepared)
     }
-    fn observe(&mut self, point: CommitPoint) {
+    pub(super) fn observe(&mut self, point: CommitPoint) {
         if let Some(observer) = &mut self.observer {
             observer(point, &self.state);
         }
     }
-    fn frame(&mut self, candidate: &PreparedTransition) -> Result<Frame> {
+    pub(super) fn frame(
+        &self,
+        candidate: &PreparedTransition,
+        previous_commit: u64,
+    ) -> Result<Frame> {
         let available = self
             .options
             .limits
@@ -359,7 +365,7 @@ impl<F: StorageFs> EngineStore<F> {
             instance: super::recover::instance_bytes(self.directory.instance_id()),
             generation: manifest.wal.generation.get(),
             commit: candidate.receipt().commit(),
-            previous_commit: self.state.commit(),
+            previous_commit,
             payload,
         })
     }
@@ -384,7 +390,7 @@ impl<F: StorageFs> EngineStore<F> {
             )
         });
         self.observe(CommitPoint::Prepared);
-        let mut frame = match self.frame(&candidate) {
+        let mut frame = match self.frame(&candidate, self.state.commit()) {
             Ok(frame) => frame,
             Err(error) => return CommitOutcome::Rejected(error),
         };
@@ -547,11 +553,11 @@ impl<F: StorageFs> EngineStore<F> {
     }
 }
 
-fn elapsed_us(start: Instant) -> u64 {
+pub(super) fn elapsed_us(start: Instant) -> u64 {
     start.elapsed().as_micros().try_into().unwrap_or(u64::MAX)
 }
 
-fn faulted() -> CommitOutcome {
+pub(super) fn faulted() -> CommitOutcome {
     CommitOutcome::Rejected(Error::new(
         "WRITER_FAULTED",
         "recovery is required before further writes",

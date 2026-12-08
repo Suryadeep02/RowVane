@@ -7,4 +7,6 @@ pub use frame::{
 };
 pub(crate) use scan::scan_journal_limited_observed;
 pub use scan::{ScanReport, scan_journal};
-pub use writer::{JournalIo, JournalWriter, WriterStatus};
+pub use writer::{
+    JournalIo, JournalWriter, MAX_GROUP_FRAMES, MAX_GROUP_PAYLOAD_BYTES, WriterStatus,
+};

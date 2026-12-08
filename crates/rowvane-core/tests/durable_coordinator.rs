@@ -48,6 +48,24 @@ fn request(amount: i64) -> Request {
         }],
     }
 }
+fn submission(producer: Id, request: Request) -> GroupSubmission {
+    GroupSubmission {
+        origin: GroupOrigin::Producer(producer),
+        sequence: 1,
+        request,
+    }
+}
+fn submit_group(
+    store: &mut EngineStore<ModelFs>,
+    requests: Vec<GroupSubmission>,
+    published: impl FnMut(&EngineStore<ModelFs>, usize, &DurableReceipt, Option<CommitSummary>),
+) -> Vec<CommitOutcome> {
+    store.submit_group(
+        requests.len(),
+        |_, index| Ok(requests[index].clone()),
+        published,
+    )
+}
 fn success(outcome: CommitOutcome) -> DurableReceipt {
     match outcome {
         CommitOutcome::Committed(receipt) => receipt,
@@ -1100,4 +1118,310 @@ fn native_restart_and_simultaneous_same_producer_requests_have_one_accepted_orde
         1
     );
     assert_eq!(store.snapshot(VIEW).unwrap().result.rows().len(), 1);
+}
+
+#[test]
+fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    let invalid_writer = id("22222222-2222-4222-8222-222222222223");
+    let last_writer = id("22222222-2222-4222-8222-222222222224");
+    for writer in [&invalid_writer, &last_writer] {
+        success(store.register_producer(
+            writer.clone(),
+            RegistrationDefinition {
+                label: "group-writer".into(),
+            },
+        ));
+    }
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let capture = observations.clone();
+    store.set_observer(move |point, state| capture.lock().unwrap().push((point, state.commit())));
+    let mut first = request(10);
+    first.expected_commit = Some(DecimalU64::new(5));
+    let mut invalid = request(999);
+    invalid.expected_commit = Some(DecimalU64::new(6));
+    invalid.operations.push(Mutation::Insert {
+        table_id: TABLE.into(),
+        row: vec![Value::Int64(Some(2)), Value::Text(Some("invalid".into()))],
+    });
+    let mut last = request(20);
+    last.expected_commit = Some(DecimalU64::new(6));
+
+    let before = disk.trace().len();
+    let mut outcomes = submit_group(
+        &mut store,
+        vec![
+            submission(id(PRODUCER), first.clone()),
+            submission(invalid_writer, invalid),
+            submission(last_writer.clone(), last.clone()),
+            submission(id(PRODUCER), first.clone()),
+        ],
+        |store, index, receipt, _| {
+            assert_eq!(store.published_commit(), receipt.commit());
+            assert_eq!(index, if receipt.commit() == 6 { 0 } else { 2 });
+        },
+    )
+    .into_iter();
+    let first_receipt = success(outcomes.next().unwrap());
+    assert_eq!(first_receipt.commit(), 6);
+    assert_eq!(rejection(outcomes.next().unwrap()), "TYPE_MISMATCH");
+    let last_receipt = success(outcomes.next().unwrap());
+    assert_eq!(last_receipt.commit(), 7);
+    assert_eq!(success(outcomes.next().unwrap()), first_receipt);
+    assert!(outcomes.next().is_none());
+    let trace = disk.trace();
+    assert_eq!(
+        trace[before..]
+            .iter()
+            .filter(|op| op.starts_with("before:sync:wal/"))
+            .count(),
+        1
+    );
+
+    let events = observations.lock().unwrap();
+    let sync = events
+        .iter()
+        .position(|(point, _)| *point == CommitPoint::Synchronized)
+        .unwrap();
+    let published: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (point, cut))| {
+            (*point == CommitPoint::Published).then_some((index, *cut))
+        })
+        .collect();
+    assert_eq!(
+        published.iter().map(|(_, cut)| *cut).collect::<Vec<_>>(),
+        [6, 7]
+    );
+    assert!(published.iter().all(|(index, _)| *index > sync));
+    drop(events);
+    drop(store);
+    disk.crash();
+
+    let mut recovered = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+    assert_eq!(
+        success(recovered.submit(&id(PRODUCER), 1, first)),
+        first_receipt
+    );
+    assert_eq!(
+        success(recovered.submit(&last_writer, 1, last)),
+        last_receipt
+    );
+    assert_eq!(
+        recovered
+            .snapshot(VIEW)
+            .unwrap()
+            .result
+            .rows()
+            .iter()
+            .next()
+            .unwrap()
+            .0,
+        &vec![Value::Int128(Some(1)), Value::Int128(Some(20))]
+    );
+}
+
+#[test]
+fn an_uncertain_group_sync_acknowledges_none_and_reconciles_exact_retries() {
+    let other = id("22222222-2222-4222-8222-222222222223");
+    let seed = |disk: ModelFs| {
+        let mut store = ready(disk);
+        assert_eq!(
+            success(store.register_producer(
+                other.clone(),
+                RegistrationDefinition {
+                    label: "other".into()
+                },
+            ))
+            .commit(),
+            4
+        );
+        store
+    };
+    let mut first = request(10);
+    first.expected_commit = Some(DecimalU64::new(4));
+    let mut last = request(20);
+    last.expected_commit = Some(DecimalU64::new(5));
+    let group = || {
+        vec![
+            submission(id(PRODUCER), first.clone()),
+            submission(other.clone(), last.clone()),
+            submission(id(PRODUCER), first.clone()),
+        ]
+    };
+    let baseline = ModelFs::new();
+    let mut store = seed(baseline.clone());
+    let start = baseline.trace().len();
+    let receipts = submit_group(&mut store, group(), |_, _, _, _| {})
+        .into_iter()
+        .map(success)
+        .collect::<Vec<_>>();
+    let phases = baseline.trace()[start..].to_vec();
+    drop(store);
+
+    for prefix in ["before", "after"] {
+        let operation = format!("{prefix}:sync:wal/wal-00000000000000000001.log");
+        let offset = phases.iter().position(|step| step == &operation).unwrap();
+        let disk = ModelFs::new();
+        let mut writer = seed(disk.clone());
+        disk.fail_at(disk.trace().len() + offset);
+        let outcomes = submit_group(&mut writer, group(), |_, _, _, _| {
+            panic!("uncertain group published")
+        });
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| matches!(outcome, CommitOutcome::Unknown(_)))
+        );
+        assert_eq!(writer.lifecycle(), StoreLifecycle::Faulted);
+        assert_eq!(writer.published_commit(), 4);
+        drop(writer);
+        disk.crash();
+        let mut recovered = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+        assert_eq!(
+            recovered.published_commit(),
+            if prefix == "before" { 4 } else { 6 }
+        );
+        let actual = submit_group(&mut recovered, group(), |_, _, _, _| {})
+            .into_iter()
+            .map(success)
+            .collect::<Vec<_>>();
+        assert_eq!(actual, receipts);
+        assert_eq!(recovered.published_commit(), 6);
+    }
+}
+
+#[test]
+fn group_sync_failure_withholds_refusals_that_depend_on_the_private_prefix() {
+    let other = id("22222222-2222-4222-8222-222222222223");
+    let seed = |disk: ModelFs| {
+        let mut store = ready(disk);
+        success(store.register_producer(
+            other.clone(),
+            RegistrationDefinition {
+                label: "other".into(),
+            },
+        ));
+        store
+    };
+    let first = Request {
+        expected_commit: Some(DecimalU64::new(4)),
+        ..request(10)
+    };
+    let second = Request {
+        expected_commit: Some(DecimalU64::new(4)),
+        ..request(20)
+    };
+    let requests = || {
+        vec![
+            submission(id(PRODUCER), first.clone()),
+            submission(other.clone(), second.clone()),
+        ]
+    };
+    let baseline = ModelFs::new();
+    let mut store = seed(baseline.clone());
+    let before = baseline.trace().len();
+    submit_group(&mut store, requests(), |_, _, _, _| {});
+    let offset = baseline.trace()[before..]
+        .iter()
+        .position(|point| point.starts_with("before:write:wal/"))
+        .unwrap();
+    let disk = ModelFs::new();
+    let mut store = seed(disk.clone());
+    disk.fail_at(disk.trace().len() + offset);
+    let mut outcomes = submit_group(&mut store, requests(), |_, _, _, _| {
+        panic!("failed write published")
+    })
+    .into_iter();
+    assert!(matches!(outcomes.next(), Some(CommitOutcome::Unknown(_))));
+    assert_eq!(rejection(outcomes.next().unwrap()), "WRITER_FAULTED");
+    assert_eq!(store.published_commit(), 4);
+    drop(store);
+    disk.crash();
+    let mut recovered = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+    assert_eq!(success(recovered.submit(&other, 1, second)).commit(), 5);
+}
+
+#[test]
+fn group_boundary_preserves_checkpoint_rotation_and_same_producer_retries() {
+    let disk = ModelFs::new();
+    let mut store = ready(disk.clone());
+    let other = id("22222222-2222-4222-8222-222222222223");
+    success(store.register_producer(
+        other.clone(),
+        RegistrationDefinition {
+            label: "group writer".into(),
+        },
+    ));
+    let third = id("22222222-2222-4222-8222-222222222224");
+    success(store.register_producer(
+        third.clone(),
+        RegistrationDefinition {
+            label: "third writer".into(),
+        },
+    ));
+    drop(store);
+    let options = StoreOptions {
+        checkpoint_commits: 7,
+        ..StoreOptions::default()
+    };
+    let mut store = EngineStore::open_with_fs(disk.clone(), options.clone()).unwrap();
+    let with_cut = |amount, cut| Request {
+        expected_commit: Some(DecimalU64::new(cut)),
+        ..request(amount)
+    };
+    let mut cuts = Vec::new();
+    let start = disk.trace().len();
+    let mut outcomes = submit_group(
+        &mut store,
+        vec![
+            submission(id(PRODUCER), with_cut(10, 5)),
+            submission(other.clone(), with_cut(20, 6)),
+            submission(third, with_cut(30, 7)),
+        ],
+        |store, _, receipt, _| {
+            cuts.push((
+                receipt.commit(),
+                store.checkpoint_generation().checkpoint.commit.get(),
+            ));
+        },
+    )
+    .into_iter();
+    assert_eq!(success(outcomes.next().unwrap()).commit(), 6);
+    let committed = success(outcomes.next().unwrap());
+    assert_eq!(committed.commit(), 7);
+    assert_eq!(success(outcomes.next().unwrap()).commit(), 8);
+    assert_eq!(cuts, [(6, 0), (7, 0), (8, 7)]);
+    assert_eq!(
+        disk.trace()[start..]
+            .iter()
+            .filter(|step| *step == "before:sync:wal/wal-00000000000000000001.log")
+            .count(),
+        1
+    );
+
+    let outcome = submit_group(
+        &mut store,
+        vec![
+            submission(other.clone(), with_cut(20, 6)),
+            submission(other.clone(), with_cut(30, 8)),
+            GroupSubmission {
+                sequence: 2,
+                ..submission(other, with_cut(40, 8))
+            },
+        ],
+        |_, index, _, _| assert_eq!(index, 2),
+    );
+    let mut outcome = outcome.into_iter();
+    assert_eq!(success(outcome.next().unwrap()), committed);
+    assert_eq!(rejection(outcome.next().unwrap()), "IDEMPOTENCY_CONFLICT");
+    assert_eq!(success(outcome.next().unwrap()).commit(), 9);
+    let snapshot = store.snapshot(VIEW).unwrap();
+    drop(store);
+    disk.crash();
+    let recovered = EngineStore::open_with_fs(disk, options).unwrap();
+    assert_eq!(recovered.published_commit(), 9);
+    assert_eq!(recovered.snapshot(VIEW).unwrap().result, snapshot.result);
 }

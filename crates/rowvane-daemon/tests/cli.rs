@@ -512,7 +512,7 @@ async fn binary_serves_from_strict_config_with_private_runtime() {
         .mode(0o700)
         .create(root.0.join("runtime"))
         .unwrap();
-    fs::write(root.0.join("config.json"),br#"{"bind":"127.0.0.1:0","data_dir":"source","runtime_dir":"runtime","limits":{"checkpoint_commits":"1000"}}"#).unwrap();
+    fs::write(root.0.join("config.json"),br#"{"bind":"127.0.0.1:0","data_dir":"source","runtime_dir":"runtime","limits":{"checkpoint_commits":"1000","group_commit":true}}"#).unwrap();
     let mut child = OwnedChild(
         Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
             .current_dir(&root.0)
@@ -540,13 +540,13 @@ async fn binary_serves_from_strict_config_with_private_runtime() {
     tokio::time::timeout(Duration::from_secs(5),async {
         loop {
             let mut conn=tokio::net::TcpStream::connect(address).await.unwrap();
-            conn.write_all(format!("GET /api/v1/ready HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {bearer}\r\n\r\n").as_bytes()).await.unwrap();
+            conn.write_all(format!("GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {bearer}\r\n\r\n").as_bytes()).await.unwrap();
             let mut response=String::new();
             conn.read_to_string(&mut response).await.unwrap();
             let (head,body)=response.split_once("\r\n\r\n").unwrap();
             let body: Value = serde_json::from_str(body).unwrap();
             if head.starts_with("HTTP/1.1 200 ") {
-                assert_eq!(body["ready"], true);
+                assert!(body["capabilities"].as_array().unwrap().contains(&Value::from("group_commit")));
                 break;
             }
             assert!(head.starts_with("HTTP/1.1 503 "));

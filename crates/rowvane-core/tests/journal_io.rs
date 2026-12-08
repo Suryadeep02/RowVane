@@ -304,6 +304,125 @@ fn writer_handles_interrupted_short_writes_then_syncs_complete_frames_once() {
 }
 
 #[test]
+fn grouped_append_writes_normal_frames_in_order_before_its_single_sync() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut disk = Disk::new(Fault::None);
+    disk.sync_marker = Some(syncs.clone());
+    disk.write_marker = Some(writes.clone());
+    let mut writer = JournalWriter::new(disk, context(1), 1024).unwrap();
+    let expected = [bytes(1), bytes(2), bytes(3)].concat();
+
+    let mut observed = vec![];
+    writer
+        .append_group_sync_observed(&[frame(1), frame(2), frame(3)], |commit| {
+            observed.push(commit);
+            assert_eq!(
+                writes.load(Ordering::SeqCst),
+                bytes(1).len() * observed.len()
+            );
+            assert_eq!(syncs.load(Ordering::SeqCst), 0);
+        })
+        .unwrap();
+    assert_eq!(observed, [1, 2, 3]);
+    assert_eq!(writer.position(), expected.len() as u64);
+    let disk = writer.into_inner();
+    assert_eq!(disk.syncs, 1);
+    assert_eq!(disk.durable, expected);
+    assert_eq!(scan(&disk.durable, 1).last_commit, 3);
+}
+
+#[test]
+fn grouped_preflight_rejects_a_gap_before_writing_the_first_frame() {
+    let mut writer = JournalWriter::new(Disk::new(Fault::None), context(1), 1024).unwrap();
+    assert!(
+        writer
+            .append_group_sync_observed(&[frame(1), frame(3)], |_| {
+                panic!("validation must precede the first append");
+            })
+            .is_err()
+    );
+    assert_eq!(writer.status(), WriterStatus::Ready);
+    assert_eq!(writer.position(), 0);
+    let disk = writer.into_inner();
+    assert!(disk.visible.get_ref().is_empty());
+    assert_eq!(disk.syncs, 0);
+}
+
+#[test]
+fn group_count_and_payload_caps_refuse_before_append() {
+    let mut writer = JournalWriter::new(Disk::new(Fault::None), context(1), 1_048_576).unwrap();
+    let mut excessive_payload = [frame(1), frame(2)];
+    excessive_payload[0].payload = vec![b'x'; 524_288];
+    excessive_payload[1].payload = vec![b'x'; 524_289];
+    for frames in [
+        (1..=17).map(frame).collect::<Vec<_>>(),
+        excessive_payload.to_vec(),
+    ] {
+        let error = writer
+            .append_group_sync_observed(&frames, |_| {
+                panic!("group limits precede every append");
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "GROUP_LIMIT");
+        assert_eq!(writer.status(), WriterStatus::Ready);
+    }
+    let disk = writer.into_inner();
+    assert!(disk.visible.get_ref().is_empty());
+    assert_eq!(disk.syncs, 0);
+}
+
+#[test]
+fn a_failed_group_sync_can_leave_multiple_complete_frames() {
+    let mut writer =
+        JournalWriter::new(Disk::new(Fault::Sync { retain: true }), context(1), 1024).unwrap();
+    let error = writer
+        .append_group_sync_observed(&[frame(1), frame(2)], |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "OUTCOME_UNKNOWN");
+    assert_eq!(writer.status(), WriterStatus::Faulted);
+    let disk = writer.into_inner();
+    assert_eq!(disk.syncs, 1);
+    assert_eq!(scan(&disk.durable, 1).last_commit, 2);
+}
+
+#[test]
+fn incomplete_group_preserves_only_the_possible_ordered_prefix() {
+    let prefix = bytes(1);
+    let width = prefix.len();
+    let expected = [prefix.clone(), bytes(2), bytes(3), bytes(4)].concat();
+    for end in width..expected.len() {
+        let fault = Fault::Write {
+            after: end,
+            kind: io::ErrorKind::StorageFull,
+        };
+        let mut writer = JournalWriter::new(Disk::new(fault), context(1), 1024).unwrap();
+        writer.append_sync(&frame(1)).unwrap();
+        let mut observed = vec![];
+        let error = writer
+            .append_group_sync_observed(&[frame(2), frame(3), frame(4)], |commit| {
+                observed.push(commit);
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "OUTCOME_UNKNOWN", "cut {end}");
+        assert_eq!(writer.status(), WriterStatus::Faulted);
+        let complete = (end / width) as u64;
+        assert_eq!(observed, (2..=complete).collect::<Vec<_>>());
+        let disk = writer.into_inner();
+        assert_eq!(disk.syncs, 1);
+        assert_eq!(disk.durable, prefix);
+        assert_eq!(disk.visible.get_ref(), &expected[..end]);
+        let visible = scan(disk.visible.get_ref(), 1);
+        assert_eq!(visible.last_commit, complete);
+        assert_eq!(visible.incomplete_tail.len(), end % width);
+    }
+}
+
+#[test]
 fn append_or_sync_failure_is_unknown_and_faults_all_further_writes() {
     for (fault, recovered) in [
         (Fault::Zero, 0),

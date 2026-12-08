@@ -72,6 +72,29 @@ impl DurableState {
         request: Request,
         recovery: bool,
     ) -> Result<DurablePreparation> {
+        self.prepare_submit_bounded(id, slot, sequence, request, recovery, 0)
+    }
+
+    pub(crate) fn prepare_group_submit(
+        &self,
+        id: &Id,
+        slot: Option<ProducerSlotKey>,
+        sequence: u64,
+        request: Request,
+        retained: u64,
+    ) -> Result<DurablePreparation> {
+        self.prepare_submit_bounded(id, slot, sequence, request, false, retained)
+    }
+
+    fn prepare_submit_bounded(
+        &self,
+        id: &Id,
+        slot: Option<ProducerSlotKey>,
+        sequence: u64,
+        request: Request,
+        recovery: bool,
+        retained: u64,
+    ) -> Result<DurablePreparation> {
         match slot {
             Some(key) if self.slot_producer(key)? != id => {
                 return Err(Error::new(
@@ -102,7 +125,7 @@ impl DurableState {
                 crate::canonical::metrics::serialized(
                     &request,
                     crate::journal::MAX_FRAME_BYTES - 96,
-                    self.limits.max_staged_bytes,
+                    self.limits.max_staged_bytes.saturating_sub(retained),
                 )?;
                 let bytes = request_bytes(&request)?;
                 if bytes.as_slice() == latest.bytes.as_ref()
@@ -153,6 +176,7 @@ impl DurableState {
             },
         )?;
         let mut budget = self.budget(recovery)?;
+        budget.reserve_bytes(retained)?;
         if !request.schema_versions.is_empty()
             || self
                 .catalog
@@ -169,7 +193,7 @@ impl DurableState {
         let json = crate::canonical::metrics::serialized(
             &request,
             crate::journal::MAX_FRAME_BYTES - 96,
-            self.limits.max_staged_bytes,
+            self.limits.max_staged_bytes.saturating_sub(retained),
         )?;
         budget.reserve_bytes(
             memory::request(&request)

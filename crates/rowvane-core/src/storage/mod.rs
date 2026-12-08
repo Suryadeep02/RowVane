@@ -3,6 +3,8 @@ mod checkpoint;
 mod coordinator;
 mod directory;
 mod fs;
+mod group;
+pub use group::{GroupOrigin, GroupSubmission};
 mod maintenance;
 mod metadata;
 mod native;
