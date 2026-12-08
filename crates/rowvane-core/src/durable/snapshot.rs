@@ -185,8 +185,7 @@ impl<'a> CheckpointSource<'a> {
     }
     pub(crate) fn checkpoint_tables(
         self,
-    ) -> impl Iterator<Item = (&'a str, &'a std::collections::BTreeMap<crate::Value, Row>)> + 'a
-    {
+    ) -> impl Iterator<Item = (&'a str, &'a crate::database::TableRows)> + 'a {
         self.database.checkpoint_tables()
     }
 }
@@ -210,7 +209,7 @@ impl DurableState {
     }
     pub(crate) fn checkpoint_tables(
         &self,
-    ) -> impl Iterator<Item = (&str, &BTreeMap<crate::Value, Row>)> {
+    ) -> impl Iterator<Item = (&str, &crate::database::TableRows)> {
         self.checkpoint_source().checkpoint_tables()
     }
     /// Owned convenience for bounded callers. Storage uses borrowed records so

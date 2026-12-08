@@ -93,9 +93,8 @@ pub fn fixture() -> DurableState {
 pub fn verify(state: &DurableState) {
     use std::collections::BTreeMap;
     assert_eq!(state.commit(), 4);
-    assert_eq!(
-        state.database().table_rows(TABLE).unwrap(),
-        &BTreeMap::from([
+    assert!(
+        state.database().table_rows(TABLE).unwrap().iter().eq([
             (
                 Value::Int64(Some(i64::MIN)),
                 vec![
@@ -107,7 +106,9 @@ pub fn verify(state: &DurableState) {
                 Value::Int64(Some(i64::MAX)),
                 vec![Value::Text(None), Value::Int64(Some(i64::MAX))]
             )
-        ])
+        ]
+        .iter()
+        .map(|(key, row)| (key, row)))
     );
     assert_eq!(
         state.database().snapshot(VIEW).unwrap().result.rows(),

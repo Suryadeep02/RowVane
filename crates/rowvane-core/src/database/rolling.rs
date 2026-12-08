@@ -1,4 +1,4 @@
-use super::{Database, window::frontier_bytes};
+use super::{Database, TableRows, window::frontier_bytes};
 use crate::{
     Error, Result, Row, Value,
     bag::Delta,
@@ -147,7 +147,7 @@ impl RollingRows {
         previous: i64,
         clock: i64,
         plan: RollingPlan,
-        rows: &BTreeMap<Value, Row>,
+        rows: &TableRows,
         budget: &mut WorkBudget,
     ) -> Result<Delta> {
         let mut active = Delta::default();
@@ -328,10 +328,11 @@ mod tests {
         let skipped = row(2, 11, None);
         let live = row(3, 20, None);
         let future = row(4, 22, Some(5));
-        let mut base = BTreeMap::new();
+        let mut base = TableRows::default();
         for value in [&before, &skipped, &live, &future] {
             index.insert(value, plan, 0, 10, &mut budget).unwrap();
-            base.insert(value[0].clone(), value.clone());
+            base.insert(value[0].clone(), value.clone(), &mut budget)
+                .unwrap();
         }
         let mut correction = Delta::default();
         correction.add(before, -1).unwrap();
@@ -340,7 +341,8 @@ mod tests {
             index.apply(&correction, plan, 0, 10, &mut budget).unwrap(),
             correction
         );
-        base.insert(after[0].clone(), after.clone());
+        base.insert(after[0].clone(), after.clone(), &mut budget)
+            .unwrap();
         let mut expected = Delta::default();
         expected.add(after, -1).unwrap();
         expected.add(live, 1).unwrap();
@@ -446,7 +448,7 @@ mod tests {
             &BTreeMap::from([(vec![Value::Int128(Some(1))], 20)])
         );
         let restricted = Limits {
-            max_work: 43,
+            max_work: 42,
             ..limits
         };
         assert_eq!(

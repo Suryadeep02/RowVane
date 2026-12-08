@@ -87,7 +87,7 @@ impl CheckpointSize {
         }
         for (table, rows) in source.checkpoint_tables() {
             let id = Id::new(table)?;
-            for (key, row) in rows {
+            for (key, row) in rows.iter() {
                 result.add(length(
                     &RowRef {
                         table_id: &id,
@@ -182,7 +182,7 @@ impl CheckpointSize {
                 if old.len() != new.len() {
                     return Err(drift());
                 }
-                for (key, row) in old {
+                for (key, row) in old.iter() {
                     next.apply_row_images(
                         id,
                         key,

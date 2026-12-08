@@ -8,10 +8,9 @@ impl Database {
     ) -> Result<crate::operators::WorkBudget> {
         let mut budget = crate::operators::WorkBudget::new(limits);
         let rows = self
-            .tables
+            .views
             .values()
-            .map(|t| t.rows.len() as u64)
-            .chain(self.views.values().map(|v| v.result.rows().len() as u64))
+            .map(|v| v.result.rows().len() as u64)
             .fold(1u64, u64::saturating_add);
         budget.charge(rows)?;
         for view in self.views.values() {
@@ -30,10 +29,16 @@ impl Database {
                 budget.charge(rolling.copy_work())?;
             }
         }
-        budget.reserve_bytes(self.estimated_bytes())?;
+        budget.reserve_bytes(self.estimated_clone_bytes())?;
         Ok(budget)
     }
     pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.estimate_bytes(true)
+    }
+    pub(super) fn estimated_clone_bytes(&self) -> u64 {
+        self.estimate_bytes(false)
+    }
+    fn estimate_bytes(&self, include_base_pages: bool) -> u64 {
         let mut bytes = std::mem::size_of::<Self>() as u64;
         for table_id in self
             .window_frontiers
@@ -52,11 +57,8 @@ impl Database {
                         + std::mem::size_of::<Table>()
                         + 64) as u64,
                 );
-            for (key, row) in &table.rows {
-                bytes = bytes
-                    .saturating_add(crate::memory::value(key))
-                    .saturating_add(crate::memory::row(row))
-                    .saturating_add(64);
+            if include_base_pages {
+                bytes = bytes.saturating_add(table.rows.estimated_bytes());
             }
         }
         for (name, table) in &self.catalog.tables {

@@ -7,6 +7,36 @@ use rowvane_core::{
 };
 
 #[test]
+fn point_writes_copy_one_base_page_and_keep_the_pinned_cut() {
+    let mut db = orders(Limits::default());
+    db.apply_batch(&batch(
+        (0..1_000)
+            .map(|id| insert(ORDERS, order(id, 7, Some(1))))
+            .collect(),
+    ))
+    .unwrap();
+    let pinned = db.clone();
+    let change = batch(vec![upsert(ORDERS, order(517, 7, Some(2)))]);
+    let receipt = db.apply_batch(&change).unwrap();
+    assert!(receipt.staged_base_rows_copied > 0);
+    assert!(receipt.staged_base_rows_copied <= 64, "{receipt:?}");
+    assert!(std::ptr::eq(
+        pinned.table_rows(ORDERS).unwrap().get(&i(518)).unwrap(),
+        db.table_rows(ORDERS).unwrap().get(&i(518)).unwrap(),
+    ));
+    assert_eq!(
+        pinned.table_rows(ORDERS).unwrap().get(&i(517)),
+        Some(&order(517, 7, Some(1)))
+    );
+    assert_eq!(
+        db.table_rows(ORDERS).unwrap().get(&i(517)),
+        Some(&order(517, 7, Some(2)))
+    );
+    let noop = db.apply_batch(&change).unwrap();
+    assert_eq!(noop.staged_base_rows_copied, 0);
+}
+
+#[test]
 fn insert_upsert_delete_and_late_duplicate_are_ordered_and_atomic() {
     let mut db = orders(Limits::default());
     db.apply_batch(&batch(vec![insert(ORDERS, order(1, 7, Some(10)))]))

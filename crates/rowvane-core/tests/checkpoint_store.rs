@@ -17,6 +17,82 @@ fn completed(outcome: CheckpointOutcome) -> CheckpointReport {
         other => panic!("checkpoint did not complete: {other:?}"),
     }
 }
+
+#[test]
+fn checkpoint_repacking_keeps_a_narrow_wal_tail_within_its_staging_budget() {
+    use rowvane_core::{DataType, Value, database::Mutation};
+
+    let temp = Temp::new();
+    let mut options = StoreOptions::default();
+    options.limits.max_staged_bytes = 950_000;
+    let mut store = EngineStore::initialize(&temp.0, id(INSTANCE), options.clone()).unwrap();
+    let mut schema = definition();
+    schema.columns[1].data_type = DataType::Text;
+    success(store.create_table(id(TABLE), schema));
+    success(store.register_producer(
+        id(PRODUCER),
+        RegistrationDefinition {
+            label: "writer".into(),
+        },
+    ));
+    let mut sequence = 0;
+    let upsert = |key, text: &str| Mutation::Upsert {
+        table_id: TABLE.into(),
+        row: vec![Value::Int64(Some(key)), Value::Text(Some(text.into()))],
+    };
+    let mut submit = |store: &mut EngineStore, operation| {
+        sequence += 1;
+        success(store.submit(
+            &id(PRODUCER),
+            sequence,
+            Request {
+                schema_versions: Default::default(),
+                expected_commit: None,
+                operations: vec![operation],
+            },
+        ))
+    };
+    for key in 0..=96 {
+        submit(&mut store, upsert(key, "light"));
+    }
+    // Leave three nonempty leaves that the checkpoint repacks as one.
+    for key in (21..32).chain(53..64).chain(86..97) {
+        submit(
+            &mut store,
+            Mutation::Delete {
+                table_id: TABLE.into(),
+                key: Value::Int64(Some(key)),
+            },
+        );
+    }
+    let payload = "x".repeat(16_384);
+    for key in (0..21).chain(32..53).chain(64..85) {
+        submit(&mut store, upsert(key, &payload));
+    }
+    let checkpoint = completed(store.checkpoint());
+    let operation = upsert(85, "changed light");
+    let receipt = submit(&mut store, operation.clone());
+    assert_eq!(receipt.commit(), checkpoint.cut + 1);
+    let snapshot = store.base_snapshot();
+    drop(store);
+
+    let mut store = EngineStore::open(&temp.0, options).unwrap();
+    assert_eq!(store.base_snapshot(), snapshot);
+    assert_eq!(store.recovery_report().replayed_frames, 1);
+    assert_eq!(
+        success(store.submit(
+            &id(PRODUCER),
+            sequence,
+            Request {
+                schema_versions: Default::default(),
+                expected_commit: None,
+                operations: vec![operation],
+            }
+        )),
+        receipt
+    );
+}
+
 #[test]
 fn checkpoint_then_tail_restart_preserves_bases_results_original_receipts_and_retry() {
     let disk = ModelFs::new();

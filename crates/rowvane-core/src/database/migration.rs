@@ -1,4 +1,4 @@
-use super::{CatalogReceipt, Database, PreparedCatalog, View};
+use super::{CatalogReceipt, Database, PreparedCatalog, TableRows, View};
 use crate::{Column, Error, Result, Schema, Value, limits::Limits, operators::WorkBudget, sql};
 use std::sync::Arc;
 
@@ -73,13 +73,21 @@ impl Database {
         let schema = Schema::new(columns, table.schema.primary_key())?;
         let mut next = self.clone();
         let next_table = next.tables.get_mut(id).expect("cloned migration table");
-        for row in next_table.rows.values_mut() {
+        let mut widened = TableRows::default();
+        for (key, row) in table.rows.iter() {
             budget.charge(schema.columns().len() as u64)?;
-            budget.reserve_bytes(crate::memory::value(&default))?;
-            row.reserve_exact(1);
-            row.push(default.clone());
-            schema.validate(row)?;
+            budget.reserve_bytes(
+                crate::memory::row(row)
+                    .saturating_add(crate::memory::value(key))
+                    .saturating_add(crate::memory::value(&default)),
+            )?;
+            let mut next_row = Vec::with_capacity(row.len() + 1);
+            next_row.extend_from_slice(row);
+            next_row.push(default.clone());
+            schema.validate(&next_row)?;
+            widened.build_insert(key.clone(), next_row, &mut budget)?;
         }
+        next_table.rows = widened;
         next_table.schema = schema.clone();
         next_table.schema_version = version;
         next.catalog

@@ -1114,7 +1114,7 @@ impl SnapshotBuilder {
             }
             if check_base {
                 for (key, after) in &images {
-                    match (rows.get(*key), after) {
+                    match (rows.get(key), after) {
                         (None, None) => {}
                         (Some(current), Some(recorded))
                             if super::source::row_at_schema(

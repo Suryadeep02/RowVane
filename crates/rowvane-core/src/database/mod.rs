@@ -7,6 +7,8 @@ mod restore;
 pub use restore::ReconstructionWork;
 pub(crate) use restore::RestoreDatabase;
 mod rolling;
+mod row_pages;
+pub use row_pages::TableRows;
 mod transaction;
 mod view;
 mod window;
@@ -140,7 +142,7 @@ struct Table {
     name: Identifier,
     schema: Schema,
     schema_version: u64,
-    rows: BTreeMap<Value, Row>,
+    rows: TableRows,
     receipt: CatalogReceipt,
 }
 #[derive(Clone, Debug)]
@@ -193,7 +195,7 @@ impl Database {
             .map(|view| &view.plan)
             .ok_or_else(|| Error::new("UNKNOWN_VIEW", "view not found"))
     }
-    pub fn table_rows(&self, id: &str) -> Result<&BTreeMap<Value, Row>> {
+    pub fn table_rows(&self, id: &str) -> Result<&TableRows> {
         self.tables
             .get(id)
             .map(|t| &t.rows)

@@ -140,7 +140,7 @@ fn write_source<W: Write>(
     let mut table_rows = Vec::with_capacity(tables);
     for (table, values) in state.checkpoint_tables() {
         let table_id = Id::new(table)?;
-        for (key, row) in values {
+        for (key, row) in values.iter() {
             records.append(
                 3,
                 &RowRef {

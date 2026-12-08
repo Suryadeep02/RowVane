@@ -189,10 +189,10 @@ impl Database {
                 after,
             });
         }
-        let staged_base_rows_copied: usize = self.tables.values().map(|t| t.rows.len()).sum();
+        let mut staged_base_rows_copied = 0;
         let mut staged_result_rows_copied: usize =
             self.views.values().map(|v| v.result.rows().len()).sum();
-        budget.charge((staged_base_rows_copied + staged_result_rows_copied) as u64)?;
+        budget.charge(staged_result_rows_copied as u64)?;
         let clock_advance = matches!(&advance, Some(SourceAdvance::Rolling { .. }));
         for view in self.views.values() {
             if let Some(aggregate) = &view.aggregate {
@@ -210,7 +210,7 @@ impl Database {
                 budget.charge(right.copy_work())?;
             }
         }
-        budget.reserve_bytes(self.estimated_bytes())?;
+        budget.reserve_bytes(self.estimated_clone_bytes())?;
         let mut next = self.clone();
         for change in &changes {
             if let Some(trace) = trace.as_deref_mut() {
@@ -232,9 +232,12 @@ impl Database {
                         .saturating_add(crate::memory::value(&change.key))
                         .saturating_add(80),
                 )?;
-                table.rows.insert(change.key.clone(), after.clone());
+                staged_base_rows_copied +=
+                    table
+                        .rows
+                        .insert(change.key.clone(), after.clone(), &mut budget)?;
             } else {
-                table.rows.remove(&change.key);
+                staged_base_rows_copied += table.rows.remove(&change.key, &mut budget)?.1;
             }
         }
         let mut total = 0_usize;
@@ -276,7 +279,8 @@ impl Database {
                 let moved = self.window_frontiers.get(table).copied() != Some(watermark);
                 next.advance_window_frontier(table, watermark, &mut budget)?;
                 if moved && retire_rows {
-                    next.retire_window_rows(table, watermark, &mut changes, &mut budget)?;
+                    staged_base_rows_copied +=
+                        next.retire_window_rows(table, watermark, &mut changes, &mut budget)?;
                 }
             }
             Some(SourceAdvance::Rolling { table, time }) => {

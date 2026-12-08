@@ -119,7 +119,7 @@ impl Database {
                 name,
                 schema,
                 schema_version: 1,
-                rows: BTreeMap::new(),
+                rows: TableRows::default(),
                 receipt: receipt.clone(),
             },
         );
@@ -543,13 +543,13 @@ mod tests {
         );
         assert_eq!(
             db.prepare(&Batch::default()).unwrap().receipt().work_units,
-            13
+            10
         );
         assert_eq!(
             db.prepare_table(next_table, name("empty"), schema, &limits)
                 .unwrap()
                 .work_units,
-            16
+            13
         );
         assert_eq!(db.commit(), 4);
     }

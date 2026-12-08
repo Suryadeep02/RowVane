@@ -129,7 +129,7 @@ impl Database {
         watermark: i64,
         changes: &mut Vec<NormalizedChange>,
         budget: &mut WorkBudget,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut windows = Vec::new();
         for view in self
             .views
@@ -143,14 +143,14 @@ impl Database {
             windows.push(window);
         }
         if windows.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let table = self
             .tables
             .get_mut(table_id)
             .ok_or_else(|| Error::new("UNKNOWN_TABLE", "retained source table is missing"))?;
         let mut retired = Vec::new();
-        for (key, row) in &table.rows {
+        for (key, row) in table.rows.iter() {
             budget.charge(1)?;
             let mut expired = true;
             for window in &windows {
@@ -177,21 +177,24 @@ impl Database {
                 retired.push(key.clone());
             }
         }
+        table.rows.reserve_deletions(retired.len(), budget)?;
         changes.reserve_exact(retired.len());
+        let mut copied = 0;
         for key in retired {
             budget.charge(1)?;
-            let before = table
-                .rows
-                .remove(&key)
+            let (before, page_rows) = table.rows.remove_reserved(&key, budget)?;
+            copied += page_rows;
+            let before = before
                 .ok_or_else(|| Error::new("INVARIANT_VIOLATION", "retired row is missing"))?;
+            budget.reserve_bytes(crate::memory::row(&before))?;
             changes.push(NormalizedChange {
                 table_id: table_id.into(),
                 key,
-                before: Some(before),
+                before: Some(std::sync::Arc::unwrap_or_clone(before)),
                 after: None,
             });
         }
-        Ok(())
+        Ok(copied)
     }
 }
 

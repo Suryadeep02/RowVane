@@ -8,7 +8,7 @@ use rowvane_core::{
     durable::{
         BuildViewRequest, DecimalU64, DurableReceipt, DurableState, ReplaceViewRequest,
         SourceBatch, SourceChange, SourceControl, SourceControlAction, SourceDefinition,
-        SourceEvent, SourceOutcome, ViewLifecycleRequest,
+        SourceEvent, SourceMode, SourceOutcome, SourceRetention, ViewLifecycleRequest,
     },
     limits::Limits,
     storage::{
@@ -62,6 +62,65 @@ fn batch(offset: u64, events: Vec<SourceEvent>) -> SourceBatch {
         offset: DecimalU64::new(offset),
         events,
     }
+}
+
+#[test]
+fn large_narrow_cohort_retires_after_a_checkpoint_with_the_default_budget() {
+    let root = Temp::new();
+    let data = root.0.join("large-retirement");
+    let options = StoreOptions::default();
+    let mut store = EngineStore::initialize(&data, id(INSTANCE), options.clone()).unwrap();
+    let mut table = definition();
+    table.columns[1].name = Identifier::new("occurred", false).unwrap();
+    table.columns[1].data_type = DataType::TimestampUtc;
+    table.columns[1].nullable = false;
+    success(store.create_table(id(TABLE), table));
+    success(store.register_source(
+        id(SOURCE),
+        SourceDefinition {
+            table_id: id(TABLE),
+            partitions: 1,
+            mode: SourceMode::Versioned,
+            retention: SourceRetention::WindowOnly,
+        },
+    ));
+    success(store.register_view(
+        id(VIEW),
+        Identifier::new("buckets", false).unwrap(),
+        window(20),
+    ));
+    for offset in 1..=32 {
+        let events = (0..1_000)
+            .map(|key| upsert(key * 32 + offset as i64 - 1, 1, 0))
+            .collect();
+        success(store.submit_source(batch(offset, events)));
+    }
+    assert_eq!(store.database().table_rows(TABLE).unwrap().len(), 32_000);
+    let checkpoint = store.checkpoint();
+    assert!(
+        matches!(checkpoint, CheckpointOutcome::Completed(_)),
+        "{checkpoint:?}"
+    );
+    let retirement = SourceControl {
+        expected_offset: DecimalU64::new(32),
+        ..report(1, 23)
+    };
+    let receipt = success(store.apply_source_control(retirement.clone()));
+    assert!(store.database().table_rows(TABLE).unwrap().is_empty());
+    drop(store);
+
+    let mut store = EngineStore::open(&data, options).unwrap();
+    assert_eq!(store.recovery_report().replayed_frames, 1);
+    assert!(store.database().table_rows(TABLE).unwrap().is_empty());
+    assert_eq!(
+        store
+            .source_status(&id(SOURCE), 0)
+            .unwrap()
+            .retired_keys
+            .get(),
+        32_000
+    );
+    assert_eq!(success(store.apply_source_control(retirement)), receipt);
 }
 
 #[test]

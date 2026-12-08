@@ -73,6 +73,87 @@ fn latest_a() -> Request {
         ],
     }
 }
+
+#[test]
+fn checkpoint_repacking_respects_the_published_state_budget() {
+    fn load(limits: Limits) -> (DurableState, u64) {
+        let mut state = DurableState::new(limits);
+        let table = state
+            .prepare_table(
+                id(1),
+                TableDefinition {
+                    name: name("facts"),
+                    primary_key_column_id: id(2),
+                    columns: vec![StoredColumn {
+                        column_id: id(2),
+                        name: name("id"),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    }],
+                },
+            )
+            .unwrap();
+        done(&mut state, table);
+        let producer = state
+            .prepare_producer(
+                id(3),
+                RegistrationDefinition {
+                    label: "writer".into(),
+                },
+            )
+            .unwrap();
+        done(&mut state, producer);
+        let mut bytes = 0;
+        // Live insertion fills two pages. Sorted checkpoint rows fill three.
+        for (sequence, n) in (0..=128).step_by(2).chain((1..=63).step_by(2)).enumerate() {
+            let suffix = if n == 32 || n == 64 {
+                "x".repeat(256)
+            } else {
+                String::new()
+            };
+            let key = Value::Text(Some(format!("{n:03}{suffix}")));
+            let prepared = state
+                .prepare_submit(
+                    &id(3),
+                    (sequence + 1) as u64,
+                    request(vec![insert(1, vec![key])]),
+                )
+                .unwrap();
+            let DurablePreparation::Pending(candidate) = prepared else {
+                panic!("each new sequence prepares a candidate");
+            };
+            bytes = bytes.max(candidate.state_bytes_estimate());
+            state.publish(*candidate).unwrap();
+        }
+        (state, bytes)
+    }
+
+    let (_, max_state_bytes) = load(Limits::default());
+    let limits = Limits {
+        max_state_bytes,
+        ..Limits::default()
+    };
+    let (state, _) = load(limits.clone());
+    let mut bytes = Vec::new();
+    write_checkpoint(&mut bytes, &id(4), &state, CheckpointBudget::default()).unwrap();
+    let (recovered, _) = read_checkpoint(
+        &mut bytes.as_slice(),
+        &id(4),
+        state.commit(),
+        limits.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        recovered.database().base_snapshot(),
+        state.database().base_snapshot()
+    );
+    let recovered = DurableState::from_snapshot(state.snapshot_state().unwrap(), limits).unwrap();
+    assert_eq!(
+        recovered.database().base_snapshot(),
+        state.database().base_snapshot()
+    );
+}
+
 fn populated() -> DurableState {
     let mut state = DurableState::new(Limits::default());
     for (table, table_name, columns) in [

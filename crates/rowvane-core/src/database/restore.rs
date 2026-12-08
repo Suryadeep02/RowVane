@@ -43,7 +43,7 @@ impl RestoreDatabase {
     pub(crate) fn view_plan(&self, id: &str) -> Result<&Plan> {
         self.database.view_plan(id)
     }
-    pub(crate) fn table_rows(&self, id: &str) -> Result<&BTreeMap<Value, Row>> {
+    pub(crate) fn table_rows(&self, id: &str) -> Result<&TableRows> {
         self.database.table_rows(id)
     }
     pub(crate) fn table_schema(&self, id: &str) -> Result<&Schema> {
@@ -245,21 +245,21 @@ impl RestoreDatabase {
                 "duplicate checkpoint primary key",
             ));
         }
-        let extra = crate::memory::row(&row)
-            .saturating_add(crate::memory::value(primary))
-            .saturating_add(64);
+        let before = table.rows.estimated_bytes();
+        let extra = table.rows.additional_insert_bytes(primary, &row);
         let mut state = RebuildBudget::new(self.bytes, limits)?;
         state.reserve(extra)?;
         let mut work = state.work();
         work.reserve_bytes(crate::memory::value(primary).saturating_add(64))?;
         let key = primary.clone();
-        self.database
+        let rows = &mut self
+            .database
             .tables
             .get_mut(table_id.as_str())
             .expect("validated table")
-            .rows
-            .insert(key, row);
-        self.bytes = state.bytes;
+            .rows;
+        rows.build_insert(key, row, &mut work)?;
+        self.bytes = (self.bytes - before).saturating_add(rows.estimated_bytes());
         count(&mut self.work.base_rows)?;
         Ok(())
     }
@@ -417,7 +417,7 @@ impl Database {
             )
         })
     }
-    pub(crate) fn checkpoint_tables(&self) -> impl Iterator<Item = (&str, &BTreeMap<Value, Row>)> {
+    pub(crate) fn checkpoint_tables(&self) -> impl Iterator<Item = (&str, &TableRows)> {
         self.tables
             .iter()
             .map(|(id, table)| (id.as_str(), &table.rows))
