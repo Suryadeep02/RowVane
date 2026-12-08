@@ -171,7 +171,7 @@ fn invalid() -> Error {
     Error::new("INVALID_DURABLE_PAYLOAD", "invalid source control record")
 }
 
-pub(super) fn fingerprint_workspace(request: &SourceControl, staged_limit: u64) -> Result<u64> {
+pub(super) fn fingerprint_workspace(request: &impl Serialize, staged_limit: u64) -> Result<u64> {
     crate::canonical::metrics::serialized(
         request,
         crate::journal::MAX_FRAME_BYTES - 96,

@@ -9,7 +9,7 @@ use rowvane_core::{
     DataType, Identifier, Value,
     database::Mutation,
     durable::{
-        DecimalU64, DurableReceipt, DurableState, Request, SourceBatch, SourceChange,
+        DecimalU64, DurableReceipt, DurableState, Request, RollingClock, SourceBatch, SourceChange,
         SourceControl, SourceControlAction, SourceDefinition, SourceEvent, SourceMode,
         SourceOutcome, StoredColumn, TableDefinition,
     },
@@ -25,6 +25,15 @@ use supervisor::{Phase, Supervisor};
 const SOURCE: &str = "1484a103-40ac-4c15-af46-fbe0ffef40da";
 const KEY: &str = "febd1c1c-22dd-4acf-bbee-be5012aeaaba";
 const CONTENT: &str = "f7a1d09d-851c-42b9-830c-ccb72cb152f8";
+
+fn rolling_clock(sequence: u64, time: i64) -> RollingClock {
+    RollingClock {
+        source_id: id(SOURCE),
+        epoch: DecimalU64::new(1),
+        sequence: DecimalU64::new(sequence),
+        time: Value::TimestampUtc(Some(time)),
+    }
+}
 
 fn upsert(revision: u64, value: i64) -> SourceEvent {
     SourceEvent {
@@ -460,6 +469,7 @@ fn source_crash_child() {
     );
     let phase = Phase::parse(&std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap()).unwrap();
     let control_case = root.parent().unwrap().join("source-control-test").is_file();
+    let rolling_case = root.parent().unwrap().join("rolling-clock-test").is_file();
     let pause = move |commit| {
         println!(
             "ROWVANE_PHASE {}",
@@ -483,7 +493,9 @@ fn source_crash_child() {
             pause(state.commit());
         }
     });
-    let receipt = if control_case {
+    let receipt = if rolling_case {
+        success(store.apply_rolling_clock(rolling_clock(2, 11)))
+    } else if control_case {
         success(store.apply_source_control(control(1, 1, 0, Some(10))))
     } else {
         success(store.submit_source(batch(0, 1, upsert(3, 30))))
@@ -649,6 +661,143 @@ fn check_source_predecessor(data: &Path, variable: &str, expected: Option<&str>)
             assert!(error.contains(expected), "{error}");
         }
         assert_eq!(files(data), before);
+    }
+}
+
+#[test]
+fn owned_process_kills_recover_the_rolling_clock_and_crossing_rows_together() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let executable = std::env::current_exe().unwrap();
+    let source = id(SOURCE);
+    let view = Identifier::new("rolling", false).unwrap();
+    for phase in Phase::ALL {
+        let root = Temp::new();
+        fs::write(
+            root.0.join("OWNED_TEST_DIRECTORY"),
+            b"rowvane disposable native crash test",
+        )
+        .unwrap();
+        fs::write(root.0.join("rolling-clock-test"), b"").unwrap();
+        let data = root.0.join("db");
+        let options = StoreOptions::default();
+        let mut store = EngineStore::initialize(&data, id(INSTANCE), options.clone()).unwrap();
+        let mut table = definition();
+        table.columns[1].name = Identifier::new("occurred", false).unwrap();
+        table.columns[1].data_type = DataType::TimestampUtc;
+        table.columns[1].nullable = false;
+        success(store.create_table(id(TABLE), table));
+        success(store.register_source(
+            source.clone(),
+            SourceDefinition {
+                table_id: id(TABLE),
+                partitions: 1,
+                mode: SourceMode::ArrivalOrder,
+                retention: Default::default(),
+            },
+        ));
+        success(store.apply_rolling_clock(rolling_clock(1, 10)));
+        if phase == Phase::Prepared {
+            drop(store);
+            check_source_predecessor(
+                &data,
+                "ROWVANE_ROLLING_PREDECESSOR",
+                Some("UNSUPPORTED_PAYLOAD_VERSION"),
+            );
+            store = EngineStore::open(&data, options.clone()).unwrap();
+        }
+        success(store.register_view(
+            id(VIEW),
+            view.clone(),
+            "SELECT id FROM facts WHERE ROLLING_LAST(occurred, 10, 2)".into(),
+        ));
+        let event = |key, instant| SourceEvent {
+            revision: None,
+            change: SourceChange::Upsert {
+                row: vec![Value::Int64(Some(key)), Value::TimestampUtc(Some(instant))],
+            },
+        };
+        success(store.submit_source(batch(0, 1, event(1, 1))));
+        let before = success(store.submit_source(batch(0, 2, event(2, 11)))).commit();
+        let snapshot = |store: &EngineStore, key| {
+            assert_eq!(
+                store.snapshot(VIEW).unwrap().result.rows(),
+                &std::collections::BTreeMap::from([(vec![Value::Int64(Some(key))], 1)])
+            );
+            assert_eq!(store.base_snapshot()[0].rows.len(), 2);
+        };
+        snapshot(&store, 1);
+        drop(store);
+        let observed = before + u64::from(matches!(phase, Phase::Published | Phase::Response));
+        let mut child = Supervisor::launch_controlled(
+            &executable,
+            &data,
+            "source_crash_child",
+            phase.name(),
+            observed,
+            &root.0.join("child-stderr.log"),
+        );
+        assert_eq!(child.kill_and_wait().signal(), Some(9));
+        let mut store = EngineStore::open(&data, options.clone()).unwrap();
+        let status = store
+            .source_status(&source, 0)
+            .unwrap()
+            .rolling_clock
+            .unwrap();
+        let sequence = status.sequence.get();
+        match phase {
+            Phase::Prepared | Phase::BeforeAppend => assert_eq!(sequence, 1),
+            Phase::Written => assert!((1..=2).contains(&sequence)),
+            _ => assert_eq!(sequence, 2),
+        }
+        assert_eq!(store.published_commit(), before + sequence - 1);
+        assert_eq!(status.time, Value::TimestampUtc(Some(9 + sequence as i64)));
+        snapshot(&store, sequence as i64);
+        let request = rolling_clock(2, 11);
+        let receipt = success(store.apply_rolling_clock(request.clone()));
+        assert_eq!(receipt.commit(), before + 1);
+        assert_eq!(success(store.apply_rolling_clock(request)), receipt);
+        snapshot(&store, 2);
+
+        if phase == Phase::Response {
+            let checkpoint = store.checkpoint();
+            assert!(
+                matches!(checkpoint, CheckpointOutcome::Completed(_)),
+                "{checkpoint:?}"
+            );
+            drop(store);
+            check_source_predecessor(
+                &data,
+                "ROWVANE_ROLLING_PREDECESSOR",
+                Some("UNSUPPORTED_CHECKPOINT_FORMAT"),
+            );
+            let package = root.0.join("rolling-package");
+            ColdSource::open(&data, Limits::default())
+                .unwrap()
+                .backup_to(&package, BackupLimits::default())
+                .unwrap();
+            let restored = root.0.join("restored");
+            restore_backup(
+                &package,
+                &restored,
+                options.clone(),
+                BackupLimits::default(),
+            )
+            .unwrap();
+            let store = EngineStore::open(&restored, options).unwrap();
+            snapshot(&store, 2);
+            assert_eq!(
+                store
+                    .source_status(&source, 0)
+                    .unwrap()
+                    .rolling_clock
+                    .unwrap()
+                    .latest_receipt
+                    .commit
+                    .get(),
+                receipt.commit()
+            );
+        }
     }
 }
 

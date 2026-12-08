@@ -17,6 +17,7 @@ impl View {
         &mut self,
         view_id: &str,
         deltas: &BTreeMap<String, Delta>,
+        rolling_clock: Option<i64>,
         budget: &mut WorkBudget,
         mut trace: Option<&mut TraceBuilder>,
     ) -> Result<()> {
@@ -87,12 +88,35 @@ impl View {
                 indexes.1 = right;
             }
             joined
+        } else if let Some(plan) = self.plan.rolling.as_deref().copied() {
+            let index = self
+                .rolling
+                .as_mut()
+                .ok_or_else(|| Error::new("INVALID_PLAN", "rolling index missing"))?;
+            let clock = rolling_clock.ok_or_else(super::rolling::clock_required)?;
+            index.apply(
+                dl,
+                plan,
+                self.plan.inputs[0].schema.primary_key(),
+                clock,
+                budget,
+            )?
         } else {
             budget.reserve_delta(dl)?;
             dl.clone()
         };
+        self.apply_view_input(view_id, &input, budget, trace)
+    }
+
+    pub(super) fn apply_view_input(
+        &mut self,
+        view_id: &str,
+        input: &Delta,
+        budget: &mut WorkBudget,
+        mut trace: Option<&mut TraceBuilder>,
+    ) -> Result<()> {
         let output = if let Some(state) = &self.aggregate {
-            let filtered = filter(&input, &self.plan, budget)?;
+            let filtered = filter(input, &self.plan, budget)?;
             if let Some(trace) = trace.as_deref_mut() {
                 trace.delta(view_id, "filter", &filtered);
             }
@@ -100,7 +124,7 @@ impl View {
             self.aggregate = Some(next);
             output
         } else {
-            project(&input, &self.plan, budget)?
+            project(input, &self.plan, budget)?
         };
         if let Some(trace) = trace {
             trace.delta(

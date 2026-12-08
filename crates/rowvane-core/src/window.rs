@@ -34,6 +34,51 @@ pub enum WindowPhase {
     Expired,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct RollingWindow {
+    #[serde(serialize_with = "string")]
+    horizon: u64,
+    #[serde(serialize_with = "string")]
+    future: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RollingPhase {
+    Expired,
+    Active,
+    Future,
+    TooFarAhead,
+}
+
+impl RollingWindow {
+    pub fn new(horizon: u64, future: u64) -> Result<Self> {
+        if horizon == 0 {
+            return Err(Error::new(
+                "INVALID_WINDOW",
+                "rolling horizon must be positive",
+            ));
+        }
+        Ok(Self { horizon, future })
+    }
+
+    pub fn phase(self, instant: i64, clock: i64) -> RollingPhase {
+        let instant = i128::from(instant);
+        if instant <= self.lower_boundary(clock) {
+            RollingPhase::Expired
+        } else if instant <= i128::from(clock) {
+            RollingPhase::Active
+        } else if instant <= i128::from(clock) + i128::from(self.future) {
+            RollingPhase::Future
+        } else {
+            RollingPhase::TooFarAhead
+        }
+    }
+
+    pub(crate) fn lower_boundary(self, clock: i64) -> i128 {
+        i128::from(clock) - i128::from(self.horizon)
+    }
+}
+
 impl TumblingWindow {
     pub(crate) fn retains_no_more_than(self, previous: Self) -> bool {
         self.width == previous.width

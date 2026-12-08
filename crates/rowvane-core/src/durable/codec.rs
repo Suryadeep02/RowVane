@@ -58,6 +58,7 @@ pub(crate) fn catalog_payload_version(
             Some(DECIMAL_CATALOG_VERSION) => DECIMAL_CATALOG_VERSION,
             Some(TIMESTAMP_CATALOG_VERSION) => TIMESTAMP_CATALOG_VERSION,
             Some(WINDOW_CATALOG_VERSION) => WINDOW_CATALOG_VERSION,
+            Some(super::rolling_clock::VERSION) => super::rolling_clock::VERSION,
             _ => legacy,
         }
     } else {
@@ -83,6 +84,7 @@ pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Res
         }
         Some("source_registration" | "source_batch") => super::source::VERSION,
         Some("source_control") => super::source_control::VERSION,
+        Some("rolling_clock") => super::rolling_clock::VERSION,
         Some("data_batch") if value.get("slot").is_some_and(|slot| !slot.is_null()) => {
             producer_slot::VERSION
         }

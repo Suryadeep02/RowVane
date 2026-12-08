@@ -16,7 +16,7 @@ impl Database {
         budget.charge(rows)?;
         for view in self.views.values() {
             if let Some(aggregate) = &view.aggregate {
-                budget.charge(if copy_derived_state {
+                budget.charge(if copy_derived_state || view.rolling.is_some() {
                     aggregate.copy_work()
                 } else {
                     aggregate.counted_copy_work()
@@ -26,13 +26,20 @@ impl Database {
                 budget.charge(left.copy_work())?;
                 budget.charge(right.copy_work())?;
             }
+            if let Some(rolling) = &view.rolling {
+                budget.charge(rolling.copy_work())?;
+            }
         }
         budget.reserve_bytes(self.estimated_bytes())?;
         Ok(budget)
     }
     pub(crate) fn estimated_bytes(&self) -> u64 {
         let mut bytes = std::mem::size_of::<Self>() as u64;
-        for table_id in self.window_frontiers.keys() {
+        for table_id in self
+            .window_frontiers
+            .keys()
+            .chain(self.rolling_clocks.keys())
+        {
             bytes = bytes.saturating_add(super::window::frontier_bytes(table_id));
         }
         for (id, table) in &self.tables {
@@ -79,6 +86,9 @@ impl Database {
                 bytes = bytes
                     .saturating_add(l.estimated_bytes())
                     .saturating_add(r.estimated_bytes());
+            }
+            if let Some(rolling) = &view.rolling {
+                bytes = bytes.saturating_add(rolling.estimated_bytes());
             }
         }
         bytes

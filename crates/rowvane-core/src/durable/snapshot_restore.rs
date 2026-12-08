@@ -20,6 +20,7 @@ pub(crate) struct SnapshotBuilder {
     database: RestoreDatabase,
     catalog: BTreeMap<Id, Arc<Transition>>,
     replacements: BTreeMap<Id, Arc<Transition>>,
+    rolling_catalog: BTreeMap<u64, crate::sql::RollingPlan>,
     producers: BTreeMap<Id, Arc<Producer>>,
     slots: ProducerSlots,
     sources: SourceRegistry,
@@ -30,6 +31,13 @@ pub(crate) struct SnapshotBuilder {
     phase: u8,
     reserved_input: u64,
 }
+
+struct RollingProof {
+    start: u64,
+    end: Option<u64>,
+    plan: crate::sql::RollingPlan,
+}
+
 impl SnapshotBuilder {
     pub(crate) fn keyed_row(&mut self, table_id: Id, key: Value, row: Row) -> Result<()> {
         let Some(Transition::Catalog(CatalogPayload {
@@ -112,6 +120,7 @@ impl SnapshotBuilder {
             database,
             catalog: BTreeMap::new(),
             replacements: BTreeMap::new(),
+            rolling_catalog: BTreeMap::new(),
             producers: BTreeMap::new(),
             slots: BTreeMap::new(),
             sources: BTreeMap::new(),
@@ -141,8 +150,9 @@ impl SnapshotBuilder {
         .saturating_add(registry_bytes(&self.sources))
     }
     fn workspace_bytes(&self) -> u64 {
-        ((self.commits.len() + self.table_sections.len()) * 160 + std::mem::size_of::<Self>() + 256)
-            as u64
+        ((self.commits.len() + self.table_sections.len() + self.rolling_catalog.len()) * 160
+            + std::mem::size_of::<Self>()
+            + 256) as u64
             + self
                 .last_row
                 .as_ref()
@@ -228,6 +238,7 @@ impl SnapshotBuilder {
             || payload.receipt.commit <= source.registration.receipt.commit
             || !source.revisions.is_empty()
             || !source.controls.is_empty()
+            || source.rolling_clock.is_some()
             || payload.request.partition >= source.registration.definition.partitions
             || source.positions[payload.request.partition as usize..]
                 .iter()
@@ -294,6 +305,7 @@ impl SnapshotBuilder {
             || request.epoch != source.registration.epoch
             || payload.receipt.commit <= source.registration.receipt.commit
             || !source.revisions.is_empty()
+            || source.rolling_clock.is_some()
             || source
                 .controls
                 .last_key_value()
@@ -347,6 +359,44 @@ impl SnapshotBuilder {
             .ok_or_else(Self::corrupt)?
             .insert(partition, Arc::new(payload));
         source.estimated_bytes = source.estimated_bytes.saturating_add(retained);
+        self.check_memory()
+    }
+
+    pub(crate) fn rolling_clock(&mut self, payload: RollingClockPayload) -> Result<()> {
+        use super::{rolling_clock::CLOCK_BYTES, source_control::fingerprint_workspace};
+        let Some((id, source)) = self.sources.last_key_value() else {
+            return Err(Self::corrupt());
+        };
+        if self.phase != 2
+            || id != &payload.request.source_id
+            || payload.request.epoch != source.registration.epoch
+            || source.registration.definition.retention != SourceRetention::KeepRows
+            || source.rolling_clock.is_some()
+            || !source.revisions.is_empty()
+            || payload
+                .receipt
+                .commit
+                .get()
+                .checked_sub(source.registration.receipt.commit.get())
+                .is_none_or(|elapsed| elapsed < payload.request.sequence.get())
+        {
+            return Err(Self::corrupt());
+        }
+        let staged = CLOCK_BYTES * 2;
+        let workspace = self.working(staged)?;
+        let hash = fingerprint_workspace(&payload.request, workspace.max_staged_bytes)
+            .map_err(checkpoint_error)?;
+        self.working(staged.saturating_add(hash))?;
+        payload.validate().map_err(checkpoint_error)?;
+        let id = id.clone();
+        self.receipt(payload.receipt.commit.get())?;
+        let source = self
+            .sources
+            .get_mut(&id)
+            .and_then(Arc::get_mut)
+            .ok_or_else(Self::corrupt)?;
+        source.rolling_clock = Some(Arc::new(payload));
+        source.estimated_bytes = source.estimated_bytes.saturating_add(CLOCK_BYTES);
         self.check_memory()
     }
 
@@ -497,6 +547,20 @@ impl SnapshotBuilder {
         self.database
             .catalog(&record, &limits)
             .map_err(checkpoint_error)?;
+        if record
+            .view_definition()
+            .is_some_and(|view| view.plan_semantic_version == "9")
+        {
+            self.working(160)?;
+            let plan = self
+                .database
+                .view_plan(id.as_str())
+                .map_err(checkpoint_error)?;
+            self.rolling_catalog.insert(
+                record.commit(),
+                *plan.rolling.as_deref().ok_or_else(Self::corrupt)?,
+            );
+        }
         let retained = if replacement {
             &mut self.replacements
         } else {
@@ -709,7 +773,11 @@ impl SnapshotBuilder {
                 + self
                     .sources
                     .values()
-                    .map(|source| source.positions.len() + 2 * source.controls.len())
+                    .map(|source| {
+                        source.positions.len()
+                            + 2 * source.controls.len()
+                            + 2 * usize::from(source.rolling_clock.is_some())
+                    })
                     .sum::<usize>()) as u64)
                 .saturating_mul(96),
         )?;
@@ -801,6 +869,32 @@ impl SnapshotBuilder {
                         *required = required.checked_add(omitted).ok_or_else(Self::corrupt)?;
                     }
                 }
+                if let Some(clock) = &source.rolling_clock {
+                    let latest = clock.receipt.commit.get();
+                    let mut omitted = clock.request.sequence.get() - 1;
+                    let table = &source.registration.definition.table_id;
+                    let first_use = self
+                        .catalog
+                        .values()
+                        .chain(self.replacements.values())
+                        .filter(|record| {
+                            record.view_definition().is_some_and(|view| {
+                                view.plan_semantic_version == "9"
+                                    && view.bound_table_ids.as_slice()
+                                        == std::slice::from_ref(table)
+                            })
+                        })
+                        .map(|record| record.commit())
+                        .min();
+                    if let Some(first_use) = first_use.filter(|use_at| *use_at < latest) {
+                        omitted = omitted.checked_sub(1).ok_or_else(Self::corrupt)?;
+                        let required = active.entry(first_use).or_default();
+                        *required = required.checked_add(1).ok_or_else(Self::corrupt)?;
+                    }
+                    if omitted > 0 && active.insert(latest, omitted).is_some() {
+                        return Err(Self::corrupt());
+                    }
+                }
             }
             for (id, record) in &self.replacements {
                 if self.catalog[id].commit() == position {
@@ -808,8 +902,9 @@ impl SnapshotBuilder {
                         return Err(Self::corrupt());
                     };
                     let omitted = payload.receipt.generation.get() - 2;
-                    if omitted > 0 && active.insert(record.commit(), omitted).is_some() {
-                        return Err(Self::corrupt());
+                    if omitted > 0 {
+                        let required = active.entry(record.commit()).or_default();
+                        *required = required.checked_add(omitted).ok_or_else(Self::corrupt)?;
                     }
                 }
             }
@@ -825,6 +920,120 @@ impl SnapshotBuilder {
         }
         Ok(())
     }
+
+    fn validate_retained_rolling_events(&self, source: &RegisteredSource) -> Result<()> {
+        let Some(clock) = &source.rolling_clock else {
+            return Ok(());
+        };
+        let table = &source.registration.definition.table_id;
+        if self.rolling_catalog.is_empty() {
+            return Ok(());
+        }
+        let max_plans = self.rolling_catalog.len();
+        let view_bytes = (max_plans * std::mem::size_of::<RollingProof>()) as u64;
+        self.working(view_bytes)?;
+        let mut proofs = Vec::with_capacity(max_plans);
+        let mut add = |record: &Transition, end| {
+            if let Some(&plan) = self.rolling_catalog.get(&record.commit())
+                && record.view_definition().is_some_and(|view| {
+                    view.bound_table_ids.as_slice() == std::slice::from_ref(table)
+                })
+            {
+                proofs.push(RollingProof {
+                    start: record.commit(),
+                    end,
+                    plan,
+                });
+            }
+        };
+        for (id, created) in &self.catalog {
+            if let Some(current) = self.replacements.get(id) {
+                if matches!(current.as_ref(), Transition::ViewLifecycle(payload) if payload.receipt.generation.get() == 2)
+                {
+                    add(created, Some(current.commit()));
+                }
+                add(current, None);
+            } else {
+                add(created, None);
+            }
+        }
+        if proofs.is_empty() {
+            return Ok(());
+        }
+        let (_, schema) = self.source_table(table)?;
+        let schema_bytes = crate::memory::schema(&schema);
+        let rows = self
+            .database
+            .table_rows(table.as_str())
+            .map_err(checkpoint_error)?;
+        let time = clock.request.instant().map_err(checkpoint_error)?;
+        let latest = source
+            .positions
+            .iter()
+            .flatten()
+            .map(|batch| batch.receipt.commit)
+            .max();
+        for payload in source.positions.iter().flatten() {
+            let cut = payload.receipt.commit.get();
+            let active_proofs = || {
+                proofs
+                    .iter()
+                    .filter(|proof| proof.start < cut && proof.end.is_none_or(|end| cut < end))
+            };
+            let check_base = Some(payload.receipt.commit) == latest;
+            if active_proofs().next().is_none() && !check_base {
+                continue;
+            }
+            let limits = self.working(
+                view_bytes
+                    .saturating_add(schema_bytes)
+                    .saturating_add(payload.request.events.len() as u64 * 96),
+            )?;
+            let mut budget = crate::operators::WorkBudget::new(&limits);
+            let applied = || {
+                payload
+                    .request
+                    .events
+                    .iter()
+                    .zip(&payload.receipt.outcomes)
+                    .filter_map(|(event, outcome)| {
+                        (*outcome == SourceOutcome::Applied).then_some(&event.change)
+                    })
+            };
+            let mut images = BTreeMap::new();
+            // Keys omitted from the normalized changes ended where they started.
+            for change in applied() {
+                images.insert(change.key(&schema).map_err(checkpoint_error)?, change.row());
+            }
+            if check_base && images.iter().any(|(key, after)| rows.get(*key) != *after) {
+                return Err(Self::corrupt());
+            }
+            for change in &payload.changes {
+                images.insert(&change.key, change.before.as_ref());
+            }
+            for change in applied() {
+                let after = change.row();
+                let before = images
+                    .insert(change.key(&schema).map_err(checkpoint_error)?, after)
+                    .flatten();
+                for proof in active_proofs() {
+                    // A later retained clock only supplies an upper bound on the old clock.
+                    proof
+                        .plan
+                        .validate_change(
+                            before,
+                            after,
+                            time,
+                            payload.receipt.commit > clock.receipt.commit,
+                            &mut budget,
+                        )
+                        .map_err(checkpoint_error)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish(self) -> Result<DurableState> {
         self.finish_with_work().map(|(state, _)| state)
     }
@@ -882,6 +1091,15 @@ impl SnapshotBuilder {
                 .checked_add(control.request.sequence.get() - 1)
                 .ok_or_else(Self::corrupt)?;
         }
+        for clock in self
+            .sources
+            .values()
+            .filter_map(|source| source.rolling_clock.as_deref())
+        {
+            count = count
+                .checked_add(clock.request.sequence.get() - 1)
+                .ok_or_else(Self::corrupt)?;
+        }
         for record in self.replacements.values() {
             let Transition::ViewLifecycle(payload) = record.as_ref() else {
                 return Err(Self::corrupt());
@@ -936,7 +1154,7 @@ impl SnapshotBuilder {
         }
         for record in self.catalog.values().chain(self.replacements.values()) {
             if let Some(view) = record.view_definition()
-                && view.plan_semantic_version == "7"
+                && matches!(view.plan_semantic_version.as_str(), "7" | "9")
             {
                 let [table] = view.bound_table_ids.as_slice() else {
                     return Err(Self::corrupt());
@@ -944,12 +1162,26 @@ impl SnapshotBuilder {
                 if !self.sources.values().any(|source| {
                     &source.registration.definition.table_id == table
                         && source.registration.receipt.commit.get() < record.commit()
+                        && (view.plan_semantic_version != "9" || source.rolling_clock.is_some())
                 }) {
                     return Err(Self::corrupt());
                 }
             }
         }
         for source in self.sources.values() {
+            if let Some(clock) = &source.rolling_clock {
+                self.validate_retained_rolling_events(source)?;
+                let mut limits = self.working(256)?;
+                limits.max_state_bytes =
+                    limits.max_state_bytes.saturating_sub(self.metadata_bytes());
+                self.database
+                    .rolling_clock(
+                        source.registration.definition.table_id.as_str(),
+                        clock.request.instant().map_err(checkpoint_error)?,
+                        &limits,
+                    )
+                    .map_err(checkpoint_error)?;
+            }
             if let Some(watermark) = source.clock().watermark {
                 let mut limits = self.working(256)?;
                 limits.max_state_bytes =

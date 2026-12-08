@@ -83,6 +83,9 @@ impl DurableState {
                 Transition::SourceControl(p) => {
                     self.prepare_source_control(p.request.clone(), true)?
                 }
+                Transition::RollingClock(p) => {
+                    self.prepare_rolling_clock(p.request.clone(), true)?
+                }
             };
             let DurablePreparation::Pending(candidate) = preparation else {
                 return Err(Error::new(

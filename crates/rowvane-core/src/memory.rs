@@ -71,6 +71,9 @@ pub(crate) fn plan(p: &Plan) -> u64 {
     if let Some(window) = &p.window {
         bytes = bytes.saturating_add(size_of_val(window.as_ref()) as u64);
     }
+    if let Some(rolling) = &p.rolling {
+        bytes = bytes.saturating_add(size_of_val(rolling.as_ref()) as u64);
+    }
     for output in &p.outputs {
         if let crate::sql::Output::Expression(e) = output {
             bytes = bytes.saturating_add(expr(e));

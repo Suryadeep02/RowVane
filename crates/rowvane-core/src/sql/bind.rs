@@ -493,6 +493,86 @@ impl Binder<'_> {
             geometry,
         }))
     }
+
+    fn rolling_predicate(
+        &mut self,
+        expr: &a::Expr,
+        rolling: &mut Option<RollingPlan>,
+        depth: usize,
+    ) -> Result<Option<Expr>> {
+        match expr {
+            a::Expr::Nested(inner) => {
+                self.tick(depth)?;
+                self.rolling_predicate(inner, rolling, depth + 1)
+            }
+            a::Expr::BinaryOp {
+                left,
+                op: a::BinaryOperator::And,
+                right,
+            } => {
+                self.tick(depth)?;
+                let left = self.rolling_predicate(left, rolling, depth + 1)?;
+                let right = self.rolling_predicate(right, rolling, depth + 1)?;
+                Ok(match (left, right) {
+                    (Some(left), Some(right)) => Some(Expr {
+                        data_type: DataType::Bool,
+                        nullable: left.nullable || right.nullable,
+                        kind: ExprKind::Binary {
+                            op: BinaryOp::And,
+                            left: Box::new(left),
+                            right: Box::new(right),
+                        },
+                    }),
+                    (left, right) => left.or(right),
+                })
+            }
+            a::Expr::Function(function)
+                if object(&function.name).is_ok_and(|name| name.as_str() == "rolling_last") =>
+            {
+                self.tick(depth)?;
+                if rolling.is_some() || self.inputs.len() != 1 {
+                    return Err(self.at(expr, unsupported()));
+                }
+                *rolling = Some(
+                    self.rolling(function)
+                        .map_err(|error| self.at(expr, error))?,
+                );
+                Ok(None)
+            }
+            _ => self.predicate(expr, depth).map(Some),
+        }
+    }
+
+    fn rolling(&self, function: &a::Function) -> Result<RollingPlan> {
+        let a::FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            ..
+        } = function_arguments(function)?
+        else {
+            return Err(unsupported());
+        };
+        let [
+            a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(timestamp)),
+            a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(horizon)),
+            a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(future)),
+        ] = args.as_slice()
+        else {
+            return Err(unsupported());
+        };
+        let (input_column, column) = self.column(timestamp)?;
+        if column.data_type != DataType::TimestampUtc || column.nullable {
+            return Err(Error::new(
+                "INVALID_WINDOW",
+                "rolling windows require a non-null UTC timestamp column",
+            ));
+        }
+        let geometry = crate::window::RollingWindow::new(duration(horizon)?, duration(future)?)?;
+        Ok(RollingPlan {
+            input_column,
+            geometry,
+        })
+    }
 }
 
 fn function_arguments(function: &a::Function) -> Result<&a::FunctionArgumentList> {
@@ -670,11 +750,12 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
     } else {
         None
     };
-    let predicate = select
-        .selection
-        .as_ref()
-        .map(|e| b.predicate(e, 0))
-        .transpose()?;
+    let mut rolling = None;
+    let predicate = if let Some(expr) = &select.selection {
+        b.rolling_predicate(expr, &mut rolling, 0)?
+    } else {
+        None
+    };
     let a::GroupByExpr::Expressions(groups, modifiers) = &select.group_by else {
         return Err(unsupported());
     };
@@ -696,6 +777,9 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
         if !group_by.contains(&index) {
             group_by.push(index);
         }
+    }
+    if window.is_some() && rolling.is_some() {
+        return Err(unsupported());
     }
     let mut outputs = Vec::new();
     let mut output_schema = Vec::new();
@@ -817,6 +901,7 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
         predicate,
         group_by,
         window: window.map(Box::new),
+        rolling: rolling.map(Box::new),
         distinct,
         outputs,
         output_schema,

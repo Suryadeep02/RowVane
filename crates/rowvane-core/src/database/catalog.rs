@@ -153,6 +153,7 @@ impl Database {
             ));
         }
         let candidate = self.prepare_view(id, name, sql, &self.limits)?;
+        self.require_rolling_clock(candidate.database().view_plan(id)?)?;
         self.publish_catalog(candidate)
     }
     pub(crate) fn prepare_view(
@@ -241,7 +242,9 @@ impl Database {
     }
 
     fn publish_view_change(&mut self, candidate: PreparedCatalog) -> Result<ViewChangeReceipt> {
-        let generation = candidate.next.views[&candidate.receipt.id].generation;
+        let view = &candidate.next.views[&candidate.receipt.id];
+        self.require_rolling_clock(&view.plan)?;
+        let generation = view.generation;
         let receipt = self.publish_catalog(candidate)?;
         Ok(ViewChangeReceipt {
             view_id: receipt.id,
@@ -359,6 +362,13 @@ impl Database {
             ViewAdmission::Build => None,
             ViewAdmission::Replace(view) => view.registration_receipt.clone(),
         };
+        let rolling = if plan.rolling.is_some() {
+            let index = super::rolling::RollingRows::default();
+            budget.reserve_bytes(index.estimated_bytes())?;
+            Some(Box::new(index))
+        } else {
+            None
+        };
         let mut view = View {
             name,
             sql: sql.into(),
@@ -368,6 +378,7 @@ impl Database {
             result,
             aggregate,
             indexes,
+            rolling,
             registration_receipt,
         };
         if loaded {
@@ -378,6 +389,7 @@ impl Database {
                     .get(&input.id)
                     .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
                 let mut additions = Delta::default();
+                let clock = self.rolling_clock_for(&input.id);
                 for row in table.rows.values() {
                     if let Some(window) = view.plan.window.as_deref() {
                         budget.charge(1)?;
@@ -385,6 +397,19 @@ impl Database {
                         if window.geometry.phase(window.bounds(row)?, watermark)
                             == crate::window::WindowPhase::Expired
                         {
+                            continue;
+                        }
+                    }
+                    if let Some(plan) = view.plan.rolling.as_deref().copied() {
+                        let clock = clock.ok_or_else(super::rolling::clock_required)?;
+                        let index = view.rolling.as_mut().expect("initialized rolling index");
+                        if !index.insert(
+                            row,
+                            plan,
+                            input.schema.primary_key(),
+                            clock,
+                            &mut budget,
+                        )? {
                             continue;
                         }
                     }
@@ -396,7 +421,12 @@ impl Database {
                 }
             }
             if !inputs.is_empty() {
-                view.maintain(id, &inputs, &mut budget, None)?;
+                if view.rolling.is_some() {
+                    let active = &inputs[&view.plan.inputs[0].id];
+                    view.apply_view_input(id, active, &mut budget, None)?;
+                } else {
+                    view.maintain(id, &inputs, None, &mut budget, None)?;
+                }
             }
         }
         let mut next = self.clone();

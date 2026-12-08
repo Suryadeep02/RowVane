@@ -48,11 +48,26 @@ impl Database {
             limits,
             recovery,
             None,
-            watermark.map(|watermark| SourceAdvance {
+            watermark.map(|watermark| SourceAdvance::Watermark {
                 table,
                 watermark,
                 retire_rows,
             }),
+        )
+    }
+    pub(crate) fn prepare_source_clock(
+        &self,
+        table: &str,
+        time: i64,
+        limits: &Limits,
+        recovery: bool,
+    ) -> Result<PreparedBatch> {
+        self.prepare_internal(
+            &Batch::default(),
+            limits,
+            recovery,
+            None,
+            Some(SourceAdvance::Rolling { table, time }),
         )
     }
 
@@ -178,12 +193,22 @@ impl Database {
         let mut staged_result_rows_copied: usize =
             self.views.values().map(|v| v.result.rows().len()).sum();
         budget.charge((staged_base_rows_copied + staged_result_rows_copied) as u64)?;
-        for aggregate in self
-            .views
-            .values()
-            .filter_map(|view| view.aggregate.as_ref())
-        {
-            budget.charge(aggregate.counted_copy_work())?;
+        let clock_advance = matches!(&advance, Some(SourceAdvance::Rolling { .. }));
+        for view in self.views.values() {
+            if let Some(aggregate) = &view.aggregate {
+                budget.charge(if clock_advance || view.rolling.is_some() {
+                    aggregate.copy_work()
+                } else {
+                    aggregate.counted_copy_work()
+                })?;
+            }
+            if let Some(index) = &view.rolling {
+                budget.charge(index.copy_work())?;
+            }
+            if clock_advance && let Some((left, right)) = &view.indexes {
+                budget.charge(left.copy_work())?;
+                budget.charge(right.copy_work())?;
+            }
         }
         budget.reserve_bytes(self.estimated_bytes())?;
         let mut next = self.clone();
@@ -238,21 +263,26 @@ impl Database {
                 .any(|input| deltas.contains_key(&input.id))
             {
                 staged_result_rows_copied += view.result.rows().len();
-                view.maintain(view_id, &deltas, &mut budget, trace.as_deref_mut())?;
+                let clock = self.rolling_clock_for(&view.plan.inputs[0].id);
+                view.maintain(view_id, &deltas, clock, &mut budget, trace.as_deref_mut())?;
             }
         }
-        if let Some(advance) = advance {
-            let moved =
-                self.window_frontiers.get(advance.table).copied() != Some(advance.watermark);
-            next.advance_window_frontier(advance.table, advance.watermark, &mut budget)?;
-            if moved && advance.retire_rows {
-                next.retire_window_rows(
-                    advance.table,
-                    advance.watermark,
-                    &mut changes,
-                    &mut budget,
-                )?;
+        match advance {
+            Some(SourceAdvance::Watermark {
+                table,
+                watermark,
+                retire_rows,
+            }) => {
+                let moved = self.window_frontiers.get(table).copied() != Some(watermark);
+                next.advance_window_frontier(table, watermark, &mut budget)?;
+                if moved && retire_rows {
+                    next.retire_window_rows(table, watermark, &mut changes, &mut budget)?;
+                }
             }
+            Some(SourceAdvance::Rolling { table, time }) => {
+                next.advance_rolling_clock(table, time, &mut budget)?
+            }
+            None => {}
         }
         next.check_memory()?;
         next.commit = self.next_commit()?;

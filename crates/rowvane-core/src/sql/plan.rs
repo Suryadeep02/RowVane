@@ -1,6 +1,6 @@
 use crate::{
     Column, DataType, Error, Identifier, Result, Row, Schema, Value,
-    window::{TumblingWindow, WindowBounds},
+    window::{RollingWindow, TumblingWindow, WindowBounds},
 };
 use serde::Serialize;
 
@@ -95,6 +95,8 @@ pub struct Plan {
     pub group_by: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<Box<WindowPlan>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rolling: Option<Box<RollingPlan>>,
     #[serde(skip_serializing_if = "is_false")]
     pub distinct: bool,
     pub outputs: Vec<Output>,
@@ -106,6 +108,12 @@ pub struct WindowPlan {
     pub input_column: usize,
     pub group_column: usize,
     pub geometry: TumblingWindow,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct RollingPlan {
+    pub input_column: usize,
+    pub geometry: RollingWindow,
 }
 
 impl WindowPlan {
@@ -162,7 +170,9 @@ impl Plan {
     }
 
     pub(crate) fn semantic_version(&self) -> &'static str {
-        if self.window.is_some() {
+        if self.rolling.is_some() {
+            "9"
+        } else if self.window.is_some() {
             "7"
         } else if self
             .inputs

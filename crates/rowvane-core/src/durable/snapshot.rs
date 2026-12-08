@@ -109,6 +109,11 @@ impl<'a> CheckpointSource<'a> {
             .values()
             .any(|source| !source.controls.is_empty())
     }
+    pub(crate) fn has_rolling_clocks(self) -> bool {
+        self.sources
+            .values()
+            .any(|source| source.rolling_clock.is_some())
+    }
     pub(crate) fn replacement_count(self) -> usize {
         self.replacements.len()
     }
@@ -274,6 +279,9 @@ impl DurableState {
                 for control in source.controls {
                     builder.source_control(control)?;
                 }
+                if let Some(clock) = source.rolling_clock {
+                    builder.rolling_clock(clock)?;
+                }
                 for revision in source.revisions {
                     builder.source_revision(id.clone(), revision)?;
                 }
@@ -335,6 +343,9 @@ fn snapshot_input_bytes(snapshot: &StateSnapshot) -> u64 {
         }
         for control in &source.controls {
             bytes = bytes.saturating_add(super::source_control::payload_bytes(control));
+        }
+        if source.rolling_clock.is_some() {
+            bytes = bytes.saturating_add(super::rolling_clock::CLOCK_BYTES);
         }
         for revision in &source.revisions {
             bytes = bytes.saturating_add(super::source::revision_bytes(revision));

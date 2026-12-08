@@ -5,10 +5,16 @@ pub(super) fn frontier_bytes(table: &str) -> u64 {
     table.len() as u64 + 96
 }
 
-pub(super) struct SourceAdvance<'a> {
-    pub table: &'a str,
-    pub watermark: i64,
-    pub retire_rows: bool,
+pub(super) enum SourceAdvance<'a> {
+    Watermark {
+        table: &'a str,
+        watermark: i64,
+        retire_rows: bool,
+    },
+    Rolling {
+        table: &'a str,
+        time: i64,
+    },
 }
 
 impl Database {
@@ -34,13 +40,16 @@ impl Database {
             .filter_map(|view| view.plan.window.as_deref())
     }
     pub(crate) fn has_window_views(&self) -> bool {
-        self.views.values().any(|view| view.plan.window.is_some())
+        self.views
+            .values()
+            .any(|view| view.plan.window.is_some() || view.plan.rolling.is_some())
     }
 
     pub(crate) fn has_window_on(&self, table: &str) -> bool {
-        self.views
-            .values()
-            .any(|view| view.plan.window.is_some() && view.plan.inputs[0].id == table)
+        self.views.values().any(|view| {
+            (view.plan.window.is_some() || view.plan.rolling.is_some())
+                && view.plan.inputs[0].id == table
+        })
     }
 
     pub(crate) fn validate_window_change(
@@ -60,17 +69,22 @@ impl Database {
             .values()
             .filter(|view| view.plan.inputs[0].id == table)
         {
-            let Some(window) = view.plan.window.as_deref() else {
-                continue;
-            };
-            for row in before.into_iter().chain(after) {
-                budget.charge(1)?;
-                if window.geometry.phase(window.bounds(row)?, watermark) != WindowPhase::Open {
-                    return Err(Error::new(
-                        "WINDOW_FINAL",
-                        "change touches a finalized event-time window",
-                    ));
+            if let Some(window) = view.plan.window.as_deref() {
+                for row in before.into_iter().chain(after) {
+                    budget.charge(1)?;
+                    if window.geometry.phase(window.bounds(row)?, watermark) != WindowPhase::Open {
+                        return Err(Error::new(
+                            "WINDOW_FINAL",
+                            "change touches a finalized event-time window",
+                        ));
+                    }
                 }
+            }
+            if let Some(rolling) = view.plan.rolling.as_deref() {
+                let clock = self
+                    .rolling_clock_for(table)
+                    .ok_or_else(super::rolling::clock_required)?;
+                rolling.validate_change(before, after, clock, true, budget)?;
             }
         }
         Ok(())

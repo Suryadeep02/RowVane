@@ -170,7 +170,7 @@ impl ViewDefinition {
         name(&self.name)?;
         if !matches!(
             self.plan_semantic_version.as_str(),
-            "1" | "2" | "3" | "4" | "5" | "7"
+            "1" | "2" | "3" | "4" | "5" | "7" | "9"
         ) {
             return Err(Error::new(
                 "UNSUPPORTED_SEMANTICS",
@@ -279,6 +279,7 @@ impl Transition {
             Self::SourceRegistration(payload) => payload.validate()?,
             Self::SourceBatch(payload) => payload.validate()?,
             Self::SourceControl(payload) => payload.validate()?,
+            Self::RollingClock(payload) => payload.validate()?,
             Self::DataBatch(payload) => {
                 let version = if let Some(slot) = payload.slot {
                     slot.validate()?;

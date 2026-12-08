@@ -1,7 +1,8 @@
 use super::{
     CatalogDefinition, Change, CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt,
-    DurableState, Id, SourceClock, Transition, codec::canonical_request_sha256, memory,
-    source_control::SourceControls, state::EngineCandidate,
+    DurableState, Id, RollingClockPayload, RollingClockStatus, SourceClock, Transition,
+    codec::canonical_request_sha256, memory, source_control::SourceControls,
+    state::EngineCandidate,
 };
 use crate::{
     Error, Result, Row, Schema, Value,
@@ -113,6 +114,8 @@ pub struct SourceStatus {
     pub retention: SourceRetention,
     #[serde(skip_serializing_if = "DecimalU64::is_zero")]
     pub retired_keys: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rolling_clock: Option<RollingClockStatus>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -171,6 +174,8 @@ pub struct SourceSnapshot {
     pub positions: Vec<SourceBatchPayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<super::SourceControlPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_clock: Option<RollingClockPayload>,
     pub revisions: Vec<SourceRevision>,
 }
 
@@ -192,6 +197,7 @@ pub(crate) struct SourceSnapshotRef<'a> {
     pub(crate) registration: &'a SourceRegistrationPayload,
     positions: &'a [Option<Arc<SourceBatchPayload>>],
     controls: &'a SourceControls,
+    pub(crate) rolling_clock: Option<&'a RollingClockPayload>,
     revisions: &'a BTreeMap<Value, SourceRevision>,
 }
 
@@ -227,6 +233,7 @@ impl<'a> SourceSnapshotRef<'a> {
             registration: self.registration.clone(),
             positions: self.positions().cloned().collect(),
             controls: self.controls().cloned().collect(),
+            rolling_clock: self.rolling_clock.cloned(),
             revisions: self
                 .revisions()
                 .map(|entry| entry.revision.clone())
@@ -240,6 +247,7 @@ pub(super) struct RegisteredSource {
     pub(super) positions: Vec<Option<Arc<SourceBatchPayload>>>,
     pub(super) revisions: Arc<BTreeMap<Value, SourceRevision>>,
     pub(super) controls: Arc<SourceControls>,
+    pub(super) rolling_clock: Option<Arc<RollingClockPayload>>,
     pub(super) revision_bytes: u64,
     pub(super) retired_count: usize,
     pub(super) estimated_bytes: u64,
@@ -301,6 +309,10 @@ impl DurableState {
             latest_control_receipt: control.map(|control| control.receipt.clone()),
             retention: source.registration.definition.retention,
             retired_keys: DecimalU64::new(source.retired_count as u64),
+            rolling_clock: source
+                .rolling_clock
+                .as_deref()
+                .map(RollingClockPayload::status),
         })
     }
 
@@ -550,6 +562,7 @@ impl DurableState {
                 positions,
                 revisions: Arc::new(revisions),
                 controls: source.controls.clone(),
+                rolling_clock: source.rolling_clock.clone(),
                 revision_bytes,
                 retired_count: source.retired_count,
                 estimated_bytes,
@@ -603,6 +616,7 @@ impl RegisteredSource {
             registration,
             revisions: Arc::default(),
             controls: Arc::default(),
+            rolling_clock: None,
             revision_bytes: 0,
             retired_count: 0,
             estimated_bytes: 640,
@@ -621,6 +635,7 @@ impl RegisteredSource {
             registration: &self.registration,
             positions: &self.positions,
             controls: &self.controls,
+            rolling_clock: self.rolling_clock.as_deref(),
             revisions: &self.revisions,
         }
     }
@@ -665,10 +680,7 @@ impl RegisteredSource {
                         Some(_) => None,
                         None => rows.get(key),
                     };
-                    let after = match &event.change {
-                        SourceChange::Upsert { row } => Some(row),
-                        SourceChange::Delete { .. } => None,
-                    };
+                    let after = event.change.row();
                     database.validate_window_change(table.as_str(), before, after, budget)?;
                 }
                 mutations.insert(key.clone(), event.change.mutation(table));
@@ -692,6 +704,12 @@ impl RegisteredSource {
 }
 
 impl SourceChange {
+    pub(super) fn row(&self) -> Option<&Row> {
+        match self {
+            Self::Upsert { row } => Some(row),
+            Self::Delete { .. } => None,
+        }
+    }
     fn estimated_bytes(&self) -> u64 {
         128 + match self {
             Self::Upsert { row } => crate::memory::row(row),

@@ -160,7 +160,9 @@ impl DurableState {
     }
 
     fn require_window_source(&self, plan: &crate::sql::Plan, replaced: Option<&str>) -> Result<()> {
-        if plan.window.is_some() && !self.owns_source_table(&plan.inputs[0].id) {
+        if (plan.window.is_some() || plan.rolling.is_some())
+            && !self.owns_source_table(&plan.inputs[0].id)
+        {
             return Err(Error::new(
                 "WINDOW_SOURCE_REQUIRED",
                 "a durable window view requires a registered source",
@@ -200,7 +202,7 @@ impl DurableState {
                 }
             }
         }
-        Ok(())
+        self.database.require_rolling_clock(plan)
     }
 
     pub(crate) fn prepare_view_lifecycle_mode(

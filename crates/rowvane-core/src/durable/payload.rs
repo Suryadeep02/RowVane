@@ -1,6 +1,6 @@
 use super::{
-    DecimalU64, Id, ProducerSlotKey, ProducerSlotPayload, SourceBatchPayload, SourceControlPayload,
-    SourceRegistrationPayload, ViewLifecyclePayload,
+    DecimalU64, Id, ProducerSlotKey, ProducerSlotPayload, RollingClockPayload, SourceBatchPayload,
+    SourceControlPayload, SourceRegistrationPayload, ViewLifecyclePayload,
 };
 use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::RecordKind};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -70,6 +70,7 @@ impl ViewDefinition {
             "4" => DECIMAL_CATALOG_VERSION,
             "5" => TIMESTAMP_CATALOG_VERSION,
             "7" => WINDOW_CATALOG_VERSION,
+            "9" => super::rolling_clock::VERSION,
             _ => legacy,
         }
     }
@@ -169,6 +170,7 @@ pub enum Transition {
     SourceRegistration(Box<SourceRegistrationPayload>),
     SourceBatch(Box<SourceBatchPayload>),
     SourceControl(Box<SourceControlPayload>),
+    RollingClock(Box<RollingClockPayload>),
 }
 impl Transition {
     pub(crate) fn view_definition(&self) -> Option<&ViewDefinition> {
@@ -187,9 +189,10 @@ impl Transition {
             Self::Catalog(_) | Self::ViewLifecycle(_) | Self::SourceRegistration(_) => {
                 RecordKind::Catalog
             }
-            Self::DataBatch(_) | Self::SourceBatch(_) | Self::SourceControl(_) => {
-                RecordKind::DataBatch
-            }
+            Self::DataBatch(_)
+            | Self::SourceBatch(_)
+            | Self::SourceControl(_)
+            | Self::RollingClock(_) => RecordKind::DataBatch,
             Self::ProducerRegistration(_) | Self::ProducerSlot(_) => {
                 RecordKind::ProducerRegistration
             }
@@ -205,6 +208,7 @@ impl Transition {
             Self::SourceRegistration(p) => p.receipt.commit.get(),
             Self::SourceBatch(p) => p.receipt.commit.get(),
             Self::SourceControl(p) => p.receipt.commit.get(),
+            Self::RollingClock(p) => p.receipt.commit.get(),
         }
     }
 }

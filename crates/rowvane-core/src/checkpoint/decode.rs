@@ -81,6 +81,7 @@ fn read_inner<R: Read>(
     let mut slots = 0u64;
     let mut sources = 0u64;
     let mut controls = 0u64;
+    let mut rolling_clocks = 0u64;
     let mut rows = 0u64;
     let mut phase = 0;
     let end = loop {
@@ -176,7 +177,12 @@ fn read_inner<R: Read>(
                 producers = producers.checked_add(1).ok_or_else(corrupt)?;
             }
             5 => {
-                if phase > 2 || !matches!(version, Version::V3 | Version::V4 | Version::V5) {
+                if phase > 2
+                    || !matches!(
+                        version,
+                        Version::V3 | Version::V4 | Version::V5 | Version::V6
+                    )
+                {
                     return Err(corrupt());
                 }
                 phase = 2;
@@ -184,8 +190,8 @@ fn read_inner<R: Read>(
                 builder.producer_slot(serde_json::from_value(value).map_err(|_| corrupt())?)?;
                 slots = slots.checked_add(1).ok_or_else(corrupt)?;
             }
-            6..=9 => {
-                if phase > 3 || !matches!(version, Version::V4 | Version::V5) {
+            6..=10 => {
+                if phase > 3 || !matches!(version, Version::V4 | Version::V5 | Version::V6) {
                     return Err(corrupt());
                 }
                 phase = 3;
@@ -216,7 +222,7 @@ fn read_inner<R: Read>(
                             serde_json::from_value(value).map_err(|_| corrupt())?;
                         builder.source_revision(record.source_id, record.revision)?;
                     }
-                    9 if version == Version::V5 => {
+                    9 if matches!(version, Version::V5 | Version::V6) => {
                         let payload = match value
                             .get("payload_version")
                             .and_then(serde_json::Value::as_str)
@@ -232,7 +238,13 @@ fn read_inner<R: Read>(
                         )?;
                         controls = controls.checked_add(1).ok_or_else(corrupt)?;
                     }
-                    9 => return Err(corrupt()),
+                    10 if version == Version::V6 => {
+                        versions(&value, "9")?;
+                        builder
+                            .rolling_clock(serde_json::from_value(value).map_err(|_| corrupt())?)?;
+                        rolling_clocks = rolling_clocks.checked_add(1).ok_or_else(corrupt)?;
+                    }
+                    9 | 10 => return Err(corrupt()),
                     _ => unreachable!("bound source record kind"),
                 }
                 sources = sources.checked_add(1).ok_or_else(corrupt)?;
@@ -266,6 +278,7 @@ fn read_inner<R: Read>(
         || end.slot_records != (slots > 0).then_some(DecimalU64::new(slots))
         || (version == Version::V4 && sources == 0)
         || (version == Version::V5 && controls == 0)
+        || (version == Version::V6 && rolling_clocks == 0)
         || end.source_records != (sources > 0).then_some(DecimalU64::new(sources))
         || end.row_records.get() != rows
         || end.records.get() != ordinal

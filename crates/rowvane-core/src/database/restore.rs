@@ -40,6 +40,12 @@ impl RestoreDatabase {
     pub(crate) fn estimated_bytes(&self) -> u64 {
         self.bytes
     }
+    pub(crate) fn view_plan(&self, id: &str) -> Result<&Plan> {
+        self.database.view_plan(id)
+    }
+    pub(crate) fn table_rows(&self, id: &str) -> Result<&BTreeMap<Value, Row>> {
+        self.database.table_rows(id)
+    }
 
     pub(crate) fn source_watermark(
         &mut self,
@@ -68,6 +74,15 @@ impl RestoreDatabase {
             ));
         }
         self.bytes = bytes;
+        Ok(())
+    }
+
+    pub(crate) fn rolling_clock(&mut self, table: &str, time: i64, limits: &Limits) -> Result<()> {
+        let mut state = RebuildBudget::new(self.bytes, limits)?;
+        state.reserve(super::window::frontier_bytes(table))?;
+        self.database
+            .advance_rolling_clock(table, time, &mut state.work())?;
+        self.bytes = state.bytes;
         Ok(())
     }
     pub(crate) fn catalog(&mut self, record: &Transition, limits: &Limits) -> Result<()> {
@@ -258,6 +273,18 @@ impl RestoreDatabase {
                     }
                 }
             } else {
+                let rolling = plan
+                    .rolling
+                    .as_deref()
+                    .map(|plan| {
+                        self.database
+                            .rolling_clocks
+                            .get(&view.plan.inputs[0].id)
+                            .copied()
+                            .map(|clock| (*plan, clock))
+                            .ok_or_else(super::rolling::clock_required)
+                    })
+                    .transpose()?;
                 for row in left.rows.values() {
                     count(&mut self.work.view_input_rows)?;
                     let mut work = state.work();
@@ -271,6 +298,13 @@ impl RestoreDatabase {
                         if window.geometry.phase(window.bounds(row)?, watermark)
                             == crate::window::WindowPhase::Expired
                         {
+                            continue;
+                        }
+                    }
+                    if let Some((rolling, clock)) = rolling {
+                        let index = view.rolling.as_mut().expect("initialized rolling index");
+                        let primary = plan.inputs[0].schema.primary_key();
+                        if !index.restore(row, rolling, primary, clock, &mut work, &mut state)? {
                             continue;
                         }
                     }

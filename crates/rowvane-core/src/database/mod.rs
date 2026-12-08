@@ -5,6 +5,7 @@ pub use recorded_trace::{RecordedTrace, TraceRecord};
 mod restore;
 pub use restore::ReconstructionWork;
 pub(crate) use restore::RestoreDatabase;
+mod rolling;
 mod transaction;
 mod view;
 mod window;
@@ -141,6 +142,7 @@ struct View {
     result: Relation,
     aggregate: Option<AggregateState>,
     indexes: Option<(Arrangement, Arrangement)>,
+    rolling: Option<Box<rolling::RollingRows>>,
     registration_receipt: Option<CatalogReceipt>,
 }
 #[derive(Clone, Debug)]
@@ -151,6 +153,7 @@ pub struct Database {
     tables: BTreeMap<String, Table>,
     views: BTreeMap<String, View>,
     window_frontiers: BTreeMap<String, i64>,
+    rolling_clocks: BTreeMap<String, i64>,
     root: Arc<()>,
 }
 
@@ -163,6 +166,7 @@ impl Database {
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
             window_frontiers: BTreeMap::new(),
+            rolling_clocks: BTreeMap::new(),
             root: Arc::new(()),
         }
     }

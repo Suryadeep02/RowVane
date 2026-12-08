@@ -248,6 +248,7 @@ async fn source_endpoints_authenticate_and_recover_lost_replies() {
     drop(store);
     let mut first_receipt = Value::Null;
     let mut control_receipt = Value::Null;
+    let mut rolling_receipt = Value::Null;
     for restart in [false, true] {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), &data, &runtime)
             .await
@@ -343,6 +344,32 @@ async fn source_endpoints_authenticate_and_recover_lost_replies() {
         let (code, failure) = request("POST", "source-controls", true, Some(regression)).await;
         assert_eq!(code, 409, "{failure}");
         assert_eq!(failure["error"]["code"], "WATERMARK_REGRESSION");
+        let mut evaluation = json!({"source_id":source,"epoch":"1","sequence":"1",
+            "time":{"type":"timestamp_utc","value":"5"}});
+        assert_eq!(
+            request("POST", "source-clocks", false, Some(evaluation.clone()))
+                .await
+                .0,
+            401
+        );
+        let (code, evaluated) =
+            request("POST", "source-clocks", true, Some(evaluation.clone())).await;
+        assert_eq!(code, 200, "{evaluated}");
+        assert_eq!(evaluated["replayed_receipt"], restart);
+        if restart {
+            assert_eq!(evaluated["receipt"], rolling_receipt);
+        } else {
+            rolling_receipt = evaluated["receipt"].clone();
+        }
+        let (_, status) = request("GET", &status_route, true, None).await;
+        assert_eq!(status["rolling_clock"]["sequence"], "1");
+        assert_eq!(status["rolling_clock"]["latest_receipt"], rolling_receipt);
+        assert_eq!(status["rolling_clock"]["time"], evaluation["time"]);
+        assert_eq!(status["clock"]["watermark"]["value"], "-1");
+        evaluation["time"]["value"] = json!("6");
+        let (code, conflict) = request("POST", "source-clocks", true, Some(evaluation)).await;
+        assert_eq!(code, 409, "{conflict}");
+        assert_eq!(conflict["error"]["code"], "ROLLING_CLOCK_CONFLICT");
         let mut changed = batch;
         changed["events"][0]["revision"] = json!("4");
         let (code, conflict) = request("POST", "source-batches", true, Some(changed)).await;

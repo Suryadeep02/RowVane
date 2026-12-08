@@ -264,6 +264,16 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn source_clock(&self, id: &Id) -> Result<SourceClock> {
         self.state.source_clock(id)
     }
+    pub fn apply_rolling_clock(&mut self, request: RollingClock) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_rolling_clock(request, false);
+        self.commit(prepared)
+    }
     pub fn apply_producer_slot(&mut self, request: ProducerSlotRequest) -> CommitOutcome {
         if self.restore_status.is_some() {
             return CommitOutcome::Rejected(super::restoration::required());

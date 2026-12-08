@@ -32,6 +32,8 @@ UTC timestamp columns use signed microseconds since the Unix epoch. CSV imports 
 
 To group events from a registered source, use `TUMBLE_START(timestamp, width_us, origin_us, lateness_us, retention_us)` in SELECT and GROUP BY. Source watermarks close windows and expire their result rows.
 
+Use `WHERE ROLLING_LAST(timestamp, horizon_us, future_us)` to keep rows from a source in the interval `(clock - horizon, clock]`. Set the clock before creating the view. Send `source_id`, `epoch`, `sequence`, and a typed UTC `time` to the authenticated `POST /api/v1/source-clocks` route. Start at sequence `"1"` and advance it for each new clock request.
+
 For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
 
 Use **Manage client slots** in Workspace to retire a client after acknowledging its last result. You can then activate the slot’s next generation.

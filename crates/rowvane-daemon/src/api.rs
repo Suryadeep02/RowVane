@@ -11,8 +11,9 @@ use rowvane_core::{
     database::Mutation,
     durable::{
         DecimalU64, DurableReceipt, DurableState, Id, MAX_PRODUCERS, ProducerSlotKey,
-        ProducerSlotRequest, RegistrationDefinition, Request, SourceBatch, SourceControl,
-        SourceDefinition, TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
+        ProducerSlotRequest, RegistrationDefinition, Request, RollingClock, SourceBatch,
+        SourceControl, SourceDefinition, TableDefinition, Transition, ViewLifecycleReceipt,
+        ViewLifecycleRequest,
     },
     sql,
     storage::{
@@ -50,6 +51,7 @@ pub(crate) enum Route {
     RegisterSource,
     SubmitSource,
     ApplySourceControl,
+    ApplyRollingClock,
     SourceStatus { source_id: Id, partition: u32 },
     ProducerSlots,
     ProducerSlotLifecycle,
@@ -101,6 +103,7 @@ impl Route {
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
             (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
+            (&Method::POST, "/api/v1/source-clocks") => Self::ApplyRollingClock,
             (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
             (&Method::POST, "/api/v1/producer-slots") => Self::ProducerSlotLifecycle,
             (&Method::POST, "/api/v1/producer-slots/transactions") => Self::ProducerSlotSubmit,
@@ -182,6 +185,7 @@ impl Route {
             | Self::RegisterSource
             | Self::SubmitSource
             | Self::ApplySourceControl
+            | Self::ApplyRollingClock
             | Self::Submit
             | Self::ProducerSlotLifecycle
             | Self::ProducerSlotSubmit => Some(outcome_unknown),
@@ -858,6 +862,13 @@ fn execute_inner(
             let result = store.apply_source_control(input);
             committed(store, run, id, before, result, fields)
         }
+        Route::ApplyRollingClock => {
+            let input: RollingClock = decode(body)?;
+            let before = store.published_commit();
+            let fields = json!({"source_id":input.source_id,"sequence":input.sequence});
+            let result = store.apply_rolling_clock(input);
+            committed(store, run, id, before, result, fields)
+        }
         Route::ProducerSlotLifecycle => {
             let request: ProducerSlotRequest = decode(body)?;
             let before = store.published_commit();
@@ -1056,6 +1067,7 @@ impl PublishedRead {
                     "source_watermarks",
                     "tumbling_windows",
                     "window_source_retention",
+                    "rolling_windows",
                     "left_join",
                     "relationship_completeness",
                     "counted_aggregates",
@@ -1318,7 +1330,9 @@ fn committed(
                 DurableReceipt::Data(data) => fields["receipt"] = json!(data),
                 DurableReceipt::ProducerSlot(slot) => fields["receipt"] = json!(slot),
                 DurableReceipt::Source(source) => fields["receipt"] = json!(source),
-                DurableReceipt::SourceControl(control) => fields["receipt"] = json!(control),
+                DurableReceipt::SourceControl(control) | DurableReceipt::RollingClock(control) => {
+                    fields["receipt"] = json!(control);
+                }
                 _ => {}
             }
             published(store, run, id, fields)
@@ -1468,6 +1482,12 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "WINDOW_SOURCE_REQUIRED"
         | "WINDOW_ONLY_SOURCE"
         | "WINDOW_RETENTION_INCOMPATIBLE"
+        | "ROLLING_CLOCK_REQUIRED"
+        | "ROLLING_CLOCK_CONFLICT"
+        | "ROLLING_CLOCK_SEQUENCE"
+        | "ROLLING_CLOCK_REGRESSION"
+        | "WINDOW_EXPIRED"
+        | "WINDOW_FUTURE_LIMIT"
         | "SOURCE_RETIRED_KEY"
         | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
