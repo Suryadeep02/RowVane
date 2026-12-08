@@ -73,3 +73,12 @@ Replace `SHA256` with the decision receipt hash. Keep the restored workspace and
 - For an encrypted workspace, set `key_file` to a new path outside the engine and gateway directories before `init`. Keep the wrapped key apart from the backup. With the daemon stopped, use `rotate-key`, `rewrap-key`, `retention-report`, and `compact-history` to manage keys and retained files. Keep key files that are still needed for earlier backups.
 
 Exporting from an encrypted workspace produces plaintext result rows. The console asks before preparing that export. The stopped `export-results` command requires `--confirm-plaintext yes`. Keep the completion manifest with the exported data and verify it before use.
+
+## Measure source correction cost
+
+From a source checkout, run the release benchmark for one-key corrections with 1,000, 10,000, and 99,000 retained source revisions. It reports elapsed time, charged work and estimated staged bytes for live-only and delete-heavy histories. Each timed correction includes WAL synchronization. Compare runs on the same filesystem and hardware.
+
+```sh
+scripts/dev cargo test --locked --release -p rowvane-core --test source_benchmark \
+  measure_source_correction_release -- --ignored --exact --nocapture
+```

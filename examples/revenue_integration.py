@@ -13,6 +13,10 @@ import time
 from uuid import uuid4
 
 
+class ExportLimit(RuntimeError):
+    """RowVane cannot export this result within its byte limit."""
+
+
 def daemon_command(daemon, *args):
     result = subprocess.run(
         [daemon, *args], check=True, stdout=subprocess.PIPE, text=True, timeout=20
@@ -21,7 +25,7 @@ def daemon_command(daemon, *args):
 
 
 @contextmanager
-def open_response(session, method, path, payload=None):
+def open_response(session, method, path, payload=None, *, timeout=5):
     host, port = session["address"].rsplit(":", 1)
     if host != "127.0.0.1" or session["api_major"] != 1:
         raise RuntimeError("Expected an API v1 session on 127.0.0.1")
@@ -30,7 +34,7 @@ def open_response(session, method, path, payload=None):
         "X-RowVane-API-Major": "1",
         "Content-Type": "application/json",
     }
-    connection = http.client.HTTPConnection(host, int(port), timeout=5)
+    connection = http.client.HTTPConnection(host, int(port), timeout=timeout)
     try:
         body = json.dumps(payload) if payload is not None else None
         connection.request(method, "/api/v1" + path, body, headers)
@@ -50,19 +54,23 @@ def wait_for_session(runtime, process):
     while time.monotonic() < deadline and process.poll() is None:
         if credential.exists():
             session = json.loads(credential.read_text(encoding="utf-8"))
-            status, info = request(session, "GET", "/status")
-            if status == 200 and info["lifecycle"] == "ready":
-                return session
+            try:
+                status, info = request(session, "GET", "/status")
+                if status == 200 and info["lifecycle"] == "ready":
+                    return session
+            except (ConnectionError, http.client.HTTPException):
+                pass
         time.sleep(0.05)
     raise RuntimeError("The local daemon did not become ready")
 
 
-def verify_export(lines, cut):
+def verify_export(lines, cut, expected_rows=None, expected_columns=None):
     lines = iter(lines)
     header_line = next(lines, b"")
     header = json.loads(header_line) if header_line.endswith(b"\n") else {}
     if (header.get("kind") != "header" or header.get("format") != "rowvane-results-v1"
-            or any(header.get(key) != value for key, value in cut.items())):
+            or any(header.get(key) != value for key, value in cut.items())
+            or (expected_columns is not None and header.get("columns") != expected_columns)):
         raise RuntimeError("Export header does not match the pinned snapshot")
 
     digest = sha256(header_line)
@@ -71,17 +79,24 @@ def verify_export(lines, cut):
         if not line.endswith(b"\n"):
             break
         record = json.loads(line)
+        if record.get("kind") == "incomplete" and record.get("code") == "EXPORT_LIMIT":
+            raise ExportLimit("The pinned result exceeds RowVane's export limit")
         if record["kind"] == "complete":
             if (record.get("sha256") != digest.hexdigest() or record.get("bytes") != str(size)
                     or header.get("total_rows") != str(rows) or record.get("total_rows") != str(rows)
                     or header.get("total_multiplicity") != str(multiplicity)
                     or record.get("total_multiplicity") != str(multiplicity)
                     or any(record.get(key) != value for key, value in cut.items())
+                    or (expected_rows is not None and rows != len(expected_rows))
                     or next(lines, None) is not None):
                 raise RuntimeError("Export completion does not match its data")
             return
         if record["kind"] != "row":
             break
+        if expected_rows is not None:
+            row = {key: record[key] for key in ("values", "multiplicity")}
+            if rows >= len(expected_rows) or row != expected_rows[rows]:
+                raise RuntimeError("Export rows do not match the snapshot pages")
         digest.update(line)
         size += len(line)
         rows += 1

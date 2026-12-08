@@ -69,6 +69,19 @@ If the response disappears, run `submit` with the same client directory and omit
 
 Result rows include a `multiplicity` string. When a query can return duplicates, keep that count or expand the row the stated number of times. Check the instance, generation and cut before presenting data as one coherent result.
 
+### Follow a view in a live dashboard
+
+Open a second terminal after registering the revenue view in the [console walkthrough](getting-started.md#correct-an-order). From the repository root, use the sample directory from startup in place of `SAMPLE_DIR`.
+
+```sh
+python3 examples/live_dashboard.py --runtime-dir SAMPLE_DIR/runtime \
+  --view 33333333-3333-4333-8333-333333333333
+```
+
+Load the sample rows and correct order 102 in the console. The dashboard displays the view at the new commit, including its generation and row multiplicities. For your own workspace, use the view ID from `/api/v1/catalog`. Add `--json` to emit one complete result per line for your app to consume.
+
+The example opens a pinned read and checks the export against its pages before displaying the result. It keeps the last displayed result while it fetches a new snapshot after a connection loss, cursor gap, or daemon restart. Use an unencrypted workspace on `127.0.0.1` and a view whose result fits the snapshot export limit. [Dashboard source](../examples/live_dashboard.py)
+
 ### Send upstream changes with a source
 
 Register a source with `POST /api/v1/sources`. Send `source_id` and a `definition` with the ID of an empty target table, `partitions` and `mode`, such as `versioned`. The source owns writes to that table. Register your reporting view and then send changes to `POST /api/v1/source-batches`.
@@ -76,6 +89,25 @@ Register a source with `POST /api/v1/sources`. Send `source_id` and a `definitio
 A versioned source batch has `source_id`, `epoch`, `partition`, `offset` and `events`. Epoch and offset are decimal strings. Start each partition's offset at `"1"` and advance it by one per batch. A versioned event has a decimal-string `revision` and a typed `change`, either a whole-row `upsert` or a `delete` by primary key. Track the upstream position separately and advance RowVane's offset by one even when the upstream position jumps.
 
 Read `GET /api/v1/sources/{source_id}/partitions/{partition}` after an uncertain response. Preserve the exact batch until its receipt is known. Older revisions do not replace newer values or undo a newer delete. In arrival-order mode, each event uses a null revision. For event-time reports, send explicit partition watermarks through `/api/v1/source-controls`, or a source clock through `/api/v1/source-clocks` for rolling views.
+
+### Replay PostgreSQL changes from a recording
+
+Start a fresh workspace using [the revenue sample startup commands](getting-started.md#build-and-start-the-sample). Keep its `orders` table empty for the replay. In the console, enable writes, set the view name to `orders_capture`, and validate and register `SELECT id, customer_id, amount_minor FROM orders`.
+
+In a second terminal, use the sample directory in place of `SAMPLE_DIR`. Create the replay state directory and generate a source ID once.
+
+```sh
+mkdir -m 700 SAMPLE_DIR/replay-state
+source_id=$(uuidgen | tr '[:upper:]' '[:lower:]')
+python3 examples/debezium_replay.py --runtime-dir SAMPLE_DIR/runtime \
+  --state-dir SAMPLE_DIR/replay-state --source-id "$source_id" \
+  --table-id 11111111-1111-4111-8111-111111111111 \
+  --collection public.orders --capture examples/debezium_orders.ndjson
+```
+
+The replay finishes at RowVane offset `3` and upstream log position `910`. The view shows order 101 at 4,700 cents and order 103 with a NULL amount. The capture deletes order 102. Refresh the console view if it is already open. Rerun the replay command with the same source ID, state directory, and unchanged file to recover an interrupted replay or check its completion.
+
+The adapter reads an immutable NDJSON file of complete, ordered transactions for one table from one PostgreSQL connector and database. Each line contains Debezium's schema-less `END` metadata in `end` and its ordered change messages in `changes` as `key` and `value` pairs. Enable transaction metadata and preserve the full set of emitted changes. The adapter can detect multiple tables only when the recording and metadata include them. It validates the capture before writing, applies deletes from their change records, and skips the following Kafka tombstones. Use a capture up to 16 MiB and a fresh target with a single-column primary key and matching INT64, TEXT, or BOOL columns. For TEXT, keep Debezium's default unavailable-value placeholder so the adapter can detect omitted values. [Adapter source](../examples/debezium_replay.py) · [Recording](../examples/debezium_orders.ndjson) · [Debezium PostgreSQL format](https://debezium.io/documentation/reference/stable/connectors/postgresql.html)
 
 ## Import a file
 
