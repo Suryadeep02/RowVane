@@ -1046,6 +1046,7 @@ impl PublishedRead {
                     "left_join",
                     "relationship_completeness",
                     "counted_aggregates",
+                    "fixed_decimal",
                 ];
                 if self.gateway.is_some() {
                     capabilities.push("delivery_gateway");

@@ -188,6 +188,8 @@ fn scalar(field: &(String, bool), data_type: DataType) -> Option<Value> {
         DataType::Text => Value::Text(Some(text.clone())),
         DataType::Bool if is_null => Value::Bool(None),
         DataType::Bool => Value::Bool(Some(text.parse().ok()?)),
+        DataType::Decimal(kind) if is_null => Value::Decimal(kind, None),
+        DataType::Decimal(kind) => Value::parse_decimal(kind, text).ok()?,
         DataType::Int128 => return None,
     })
 }

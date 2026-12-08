@@ -41,31 +41,37 @@ pub fn project(delta: &Delta, plan: &Plan, budget: &mut WorkBudget) -> Result<De
     let filtered = filter(delta, plan, budget)?;
     let mut result = Delta::default();
     for (row, weight) in filtered.iter() {
-        let bytes =
-            plan.outputs
-                .iter()
-                .try_fold(std::mem::size_of::<Row>() as u64, |bytes, item| {
-                    let Output::Column(index) = item else {
-                        unreachable!()
-                    };
-                    row.get(*index)
-                        .map(|v| bytes.saturating_add(crate::memory::value(v)))
-                        .ok_or_else(|| Error::new("ROW_SHAPE", "projection column missing"))
-                })?;
-        budget.reserve_bytes(bytes.saturating_add(80))?;
-        let mut output = Vec::with_capacity(plan.outputs.len());
-        for item in &plan.outputs {
-            budget.charge(1)?;
-            let Output::Column(index) = item else {
-                unreachable!()
-            };
-            output.push(
-                row.get(*index)
-                    .cloned()
-                    .ok_or_else(|| Error::new("ROW_SHAPE", "projection column missing"))?,
-            );
-        }
+        let output = project_row(row, plan, budget)?;
         budget.emit_reserved(&mut result, output, *weight)?;
     }
     Ok(result)
+}
+
+pub(crate) fn project_row(row: &Row, plan: &Plan, budget: &mut WorkBudget) -> Result<Row> {
+    let column = |index: usize| {
+        row.get(index)
+            .ok_or_else(|| Error::new("ROW_SHAPE", "projection column missing"))
+    };
+    let mut bytes = std::mem::size_of::<Row>() as u64;
+    for output in &plan.outputs {
+        bytes = bytes.saturating_add(match output {
+            Output::Column(index) => crate::memory::value(column(*index)?),
+            Output::Expression(_) => std::mem::size_of::<Value>() as u64,
+            Output::Aggregate { .. } => {
+                return Err(Error::new("INVALID_PLAN", "projection contains aggregate"));
+            }
+        });
+    }
+    budget.reserve_bytes(bytes.saturating_add(80))?;
+    plan.outputs
+        .iter()
+        .map(|output| {
+            budget.charge(1)?;
+            match output {
+                Output::Column(index) => Ok(column(*index)?.clone()),
+                Output::Expression(expr) => super::predicate::counted(expr, row, budget),
+                Output::Aggregate { .. } => unreachable!("validated above"),
+            }
+        })
+        .collect()
 }

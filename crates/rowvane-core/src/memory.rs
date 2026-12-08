@@ -68,5 +68,10 @@ pub(crate) fn plan(p: &Plan) -> u64 {
     if let Some(e) = &p.predicate {
         bytes = bytes.saturating_add(expr(e));
     }
+    for output in &p.outputs {
+        if let crate::sql::Output::Expression(e) = output {
+            bytes = bytes.saturating_add(expr(e));
+        }
+    }
     bytes
 }

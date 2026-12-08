@@ -30,7 +30,8 @@ export type Status = Cut & {
   };
 };
 
-export type DataType = "bool" | "int64" | "int128" | "text";
+type DecimalType = `decimal(${number},${number})`;
+export type DataType = "bool" | "int64" | "int128" | "text" | DecimalType;
 
 export type Cell = { type: DataType; value: boolean | string | null };
 
@@ -140,6 +141,29 @@ const MAX_U64 = (1n << 64n) - 1n;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool"];
 
+function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
+  if (typeof kind !== "string" || kind.length > 14) return;
+  const match = /^decimal\(([1-9][0-9]?),([0-9])\)$/.exec(kind);
+  if (!match || match[0] !== kind) return;
+  const precision = Number(match[1]);
+  const scale = Number(match[2]);
+  if (precision <= maxPrecision && scale <= precision) return { precision, scale };
+}
+
+function inputType(kind: unknown): kind is InputColumn["type"] {
+  return typeof kind === "string" && (INPUT_TYPES.includes(kind) || !!decimalType(kind, 28));
+}
+
+export function validDecimal(value: unknown, kind: DecimalType): value is string {
+  const type = decimalType(kind);
+  if (!type || typeof value !== "string" || value.length > 40) return false;
+  const match = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?$/.exec(value);
+  if (!match || match[0] !== value) return false;
+  const [, sign, whole, fraction = ""] = match;
+  const digits = (whole + fraction).replace(/^0+/, "");
+  return fraction.length === type.scale && digits.length <= type.precision && (!sign || digits.length > 0);
+}
+
 function object(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new ApiFailure("PROTOCOL_ERROR");
@@ -237,11 +261,11 @@ function cut(value: unknown, expected?: Cut): Record<string, unknown> {
 function materializedResult(value: Record<string, unknown>, maxRows: number): MaterializedResult {
   if (!integer(value.generation, 1n, MAX_U64) || !Array.isArray(value.columns) ||
       !Array.isArray(value.rows) || value.rows.length > maxRows) throw new ApiFailure("PROTOCOL_ERROR");
-  const kinds = [...INPUT_TYPES, "int128"];
   const columns = value.columns.map((raw) => {
     const column = object(raw);
     if (typeof column.name !== "string" || typeof column.nullable !== "boolean" ||
-        typeof column.data_type !== "string" || !kinds.includes(column.data_type)) {
+        !(typeof column.data_type === "string" && (INPUT_TYPES.includes(column.data_type) ||
+          column.data_type === "int128" || decimalType(column.data_type)))) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
     return { name: column.name, data_type: column.data_type as DataType, nullable: column.nullable };
@@ -291,6 +315,8 @@ function cellMatches(value: unknown, kind: DataType, nullable: boolean): boolean
       return integer(cell.value, -(1n << 63n), (1n << 63n) - 1n);
     case "int128":
       return integer(cell.value, -(1n << 127n), MAX_MULTIPLICITY);
+    default:
+      return validDecimal(cell.value, kind);
   }
 }
 
@@ -479,7 +505,7 @@ export class LocalClient {
           const column = object(raw);
           if (
             !id(column.column_id) || typeof column.name !== "string" ||
-            typeof column.type !== "string" || !INPUT_TYPES.includes(column.type) ||
+            !inputType(column.type) ||
             typeof column.nullable !== "boolean"
           ) {
             throw new ApiFailure("PROTOCOL_ERROR");
@@ -515,10 +541,10 @@ export class LocalClient {
     if (!integer(total_facts, 0n, 100_000n) || !integer(matched_facts, 0n, BigInt(total_facts)) ||
         !integer(unmatched_facts, 0n, BigInt(total_facts)) ||
         BigInt(matched_facts) + BigInt(unmatched_facts) !== BigInt(total_facts) ||
-        typeof key_type !== "string" || !INPUT_TYPES.includes(key_type) ||
+        !inputType(key_type) ||
         !Array.isArray(missing_keys) || missing_keys.length > 8 || BigInt(missing_keys.length) > BigInt(unmatched_facts) ||
         (missing_keys.length === 0) !== (unmatched_facts === "0") ||
-        missing_keys.some((cell) => !cellMatches(cell, key_type as InputColumn["type"], true)) ||
+        missing_keys.some((cell) => !cellMatches(cell, key_type, true)) ||
         (key_type === "text" && missing_keys.some((cell) => cell.value !== null && !validText(cell.value))) ||
         new Set(missing_keys.map((cell: Cell) => cell.value)).size !== missing_keys.length) {
       throw new ApiFailure("PROTOCOL_ERROR");

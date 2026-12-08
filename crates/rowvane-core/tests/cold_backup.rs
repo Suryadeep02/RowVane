@@ -74,6 +74,149 @@ fn source(root: &Path) {
 }
 
 #[test]
+fn decimal_catalog_fences_old_readers_before_interpreting_typed_history() {
+    use rowvane_core::{
+        Value,
+        database::Mutation,
+        durable::{Request, TableDefinition},
+    };
+
+    let temp = Temp::new();
+    let root = temp.0.join("engine");
+    let options = StoreOptions::default();
+    let mut store = EngineStore::initialize(&root, id(INSTANCE), options.clone()).unwrap();
+    populate(&mut store);
+    drop(store);
+    decimal_predecessor(&root, true);
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    let decimal_table = id("948e8fee-d3f1-43de-89f3-b0279d41a801");
+    let primary = "948e8fee-d3f1-43de-89f3-b0279d41a802";
+    let definition: TableDefinition = serde_json::from_value(serde_json::json!({
+        "name":"payments", "primary_key_column_id":primary,
+        "columns":[
+            {"column_id":primary,"name":"id","type":"int64","nullable":false},
+            {"column_id":"948e8fee-d3f1-43de-89f3-b0279d41a803","name":"amount","type":"decimal(6,2)","nullable":false}
+        ]
+    })).unwrap();
+    success(store.create_table(decimal_table.clone(), definition));
+    let view = id("948e8fee-d3f1-43de-89f3-b0279d41a804");
+    success(store.register_view(
+        view.clone(),
+        rowvane_core::Identifier::new("doubled_payments", false).unwrap(),
+        "SELECT amount + amount AS doubled, amount - amount AS difference FROM payments WHERE amount + amount < amount".into(),
+    ));
+    let amount: Value =
+        serde_json::from_str(r#"{"type":"decimal(6,2)","value":"-1650.75"}"#).unwrap();
+    let request = Request {
+        expected_commit: Some(DecimalU64::new(store.published_commit())),
+        operations: vec![Mutation::Insert {
+            table_id: decimal_table.as_str().into(),
+            row: vec![Value::Int64(Some(1)), amount.clone()],
+        }],
+    };
+    let receipt = success(store.submit(&id(PRODUCER), 2, request.clone()));
+    let expected = store.snapshot(view.as_str()).unwrap();
+    let exact: Value =
+        serde_json::from_str(r#"{"type":"decimal(6,2)","value":"-3301.50"}"#).unwrap();
+    let zero: Value = serde_json::from_str(r#"{"type":"decimal(6,2)","value":"0.00"}"#).unwrap();
+    assert_eq!(
+        expected.result.rows(),
+        &BTreeMap::from([(vec![exact, zero], 1)])
+    );
+    let overflow: Value =
+        serde_json::from_str(r#"{"type":"decimal(6,2)","value":"-9000.00"}"#).unwrap();
+    assert!(matches!(store.submit(
+        &id(PRODUCER), 3, Request {
+            expected_commit: Some(DecimalU64::new(receipt.commit())),
+            operations: vec![Mutation::Insert { table_id: decimal_table.as_str().into(), row: vec![Value::Int64(Some(2)), overflow] }],
+        },
+    ), CommitOutcome::Rejected(error) if error.code == "NUMERIC_OVERFLOW"));
+    assert_eq!(store.snapshot(view.as_str()).unwrap(), expected);
+    drop(store);
+    decimal_predecessor(&root, false);
+    let mut reopened = EngineStore::open(&root, options.clone()).unwrap();
+    assert_eq!(
+        success(reopened.submit(&id(PRODUCER), 2, request.clone())),
+        receipt
+    );
+    assert!(matches!(
+        reopened.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(reopened);
+    decimal_predecessor(&root, false);
+    let mut reopened = EngineStore::open(&root, options).unwrap();
+    assert_eq!(success(reopened.submit(&id(PRODUCER), 2, request)), receipt);
+    assert_eq!(reopened.snapshot(view.as_str()).unwrap(), expected);
+    assert_eq!(
+        reopened
+            .database()
+            .table_rows(decimal_table.as_str())
+            .unwrap()[&Value::Int64(Some(1))][1],
+        amount
+    );
+}
+
+fn decimal_predecessor(root: &Path, compatible: bool) {
+    if let Some(binary) = std::env::var_os("ROWVANE_DECIMAL_PREDECESSOR") {
+        let before = tree(root);
+        let output = std::process::Command::new(binary)
+            .args(["status", "--data-dir"])
+            .arg(root)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.success(), compatible, "{stderr}");
+        if !compatible {
+            assert!(stderr.contains("UNSUPPORTED_PAYLOAD_VERSION"), "{stderr}");
+        }
+        assert_eq!(before, tree(root));
+    }
+}
+
+#[test]
+fn integer_average_on_loaded_history_requires_the_decimal_reader() {
+    use rowvane_core::{Value, durable::ViewLifecycleRequest, types::DecimalType};
+
+    let temp = Temp::new();
+    let root = temp.0.join("engine");
+    let options = StoreOptions::default();
+    let mut store = EngineStore::initialize(&root, id(INSTANCE), options.clone()).unwrap();
+    populate(&mut store);
+    drop(store);
+    decimal_predecessor(&root, true);
+    let ViewLifecycleRequest::Build(mut build) = lifecycle_build() else {
+        unreachable!();
+    };
+    build.sql = "SELECT AVG(amount) AS average FROM facts".into();
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    let request = ViewLifecycleRequest::Build(build);
+    let receipt = success(store.apply_view_lifecycle(request.clone()));
+    let expected = store.snapshot(LIFECYCLE_VIEW).unwrap();
+    let kind = DecimalType::new(38, 6).unwrap();
+    assert_eq!(
+        expected.result.rows(),
+        &BTreeMap::from([(vec![Value::Decimal(kind, Some(10_000_000))], 1)])
+    );
+    drop(store);
+    decimal_predecessor(&root, false);
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    assert_eq!(
+        success(store.apply_view_lifecycle(request.clone())),
+        receipt
+    );
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+    decimal_predecessor(&root, false);
+    let mut store = EngineStore::open(&root, options).unwrap();
+    assert_eq!(success(store.apply_view_lifecycle(request)), receipt);
+    assert_eq!(store.snapshot(LIFECYCLE_VIEW).unwrap(), expected);
+}
+
+#[test]
 fn reconciled_authority_survives_checkpoint_restart_and_a_new_restore() {
     use rowvane_core::durable::RegistrationDefinition;
     let temp = Temp::new();

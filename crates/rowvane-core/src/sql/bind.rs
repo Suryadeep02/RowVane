@@ -176,9 +176,12 @@ impl Binder<'_> {
         }
     }
     fn infer(&self, expr: &a::Expr) -> Result<Option<DataType>> {
-        self.infer_scalar(expr).map_err(|err| self.at(expr, err))
+        self.infer_scalar(expr, 0).map_err(|err| self.at(expr, err))
     }
-    fn infer_scalar(&self, expr: &a::Expr) -> Result<Option<DataType>> {
+    fn infer_scalar(&self, expr: &a::Expr, depth: usize) -> Result<Option<DataType>> {
+        if depth > 32 {
+            return Err(unsupported());
+        }
         match expr {
             a::Expr::Identifier(_) | a::Expr::CompoundIdentifier(_) => {
                 Ok(Some(self.column(expr)?.1.data_type))
@@ -198,7 +201,22 @@ impl Binder<'_> {
             } if matches!(expr.as_ref(),a::Expr::Value(v) if matches!(&v.value,a::Value::Number(n,false) if n.bytes().all(|b|b.is_ascii_digit()))) => {
                 Ok(Some(DataType::Int64))
             }
-            a::Expr::Nested(expr) => self.infer(expr),
+            a::Expr::Nested(expr) => self.infer_scalar(expr, depth + 1),
+            a::Expr::BinaryOp { left, op, right } if decimal_operator(op).is_some() => {
+                let left = self.infer_scalar(left, depth + 1)?;
+                let right = self.infer_scalar(right, depth + 1)?;
+                let kind = left.or(right);
+                if !matches!(kind, Some(DataType::Decimal(_))) {
+                    return Err(unsupported());
+                }
+                if left.zip(right).is_some_and(|(l, r)| l != r) {
+                    return Err(Error::new(
+                        "TYPE_MISMATCH",
+                        "decimal operands must have the same precision and scale",
+                    ));
+                }
+                Ok(kind)
+            }
             _ => Err(unsupported()),
         }
     }
@@ -219,6 +237,21 @@ impl Binder<'_> {
                 (ExprKind::Column(i), c.data_type, c.nullable)
             }
             a::Expr::Nested(inner) => return self.scalar(inner, hint, depth + 1),
+            a::Expr::BinaryOp { left, op, right } if decimal_operator(op).is_some() => {
+                let ty = self.infer(expr)?.ok_or_else(unsupported)?;
+                let left = self.scalar(left, Some(ty), depth + 1)?;
+                let right = self.scalar(right, Some(ty), depth + 1)?;
+                let nullable = left.nullable || right.nullable;
+                (
+                    ExprKind::Binary {
+                        op: decimal_operator(op).expect("checked decimal operator"),
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                    ty,
+                    nullable,
+                )
+            }
             _ => {
                 self.infer(expr)?;
                 let value = match expr {
@@ -305,7 +338,11 @@ impl Binder<'_> {
                         self.predicate(right, depth + 1)?,
                     )
                 } else {
-                    if !column_operand(left) && !column_operand(right) {
+                    if !column_operand(left)
+                        && !column_operand(right)
+                        && !arithmetic_operand(left)
+                        && !arithmetic_operand(right)
+                    {
                         return Err(unsupported());
                     }
                     let lt = self.infer(left)?;
@@ -380,6 +417,7 @@ impl Binder<'_> {
         }
         let kind = match (name.as_str(), duplicate_treatment) {
             ("sum", None) => AggregateKind::Sum,
+            ("avg", None) => AggregateKind::Avg,
             ("count", None) => AggregateKind::Count,
             ("count", Some(a::DuplicateTreatment::Distinct)) => AggregateKind::CountDistinct,
             ("min", None) => AggregateKind::Min,
@@ -394,8 +432,13 @@ impl Binder<'_> {
             a::FunctionArgExpr::Expr(expr) => {
                 self.tick(1)?;
                 let (index, col) = self.column(expr)?;
-                if kind == AggregateKind::Sum && col.data_type != DataType::Int64 {
-                    return Err(Error::new("TYPE_MISMATCH", "SUM requires INT64"));
+                if matches!(kind, AggregateKind::Sum | AggregateKind::Avg)
+                    && !matches!(col.data_type, DataType::Int64 | DataType::Decimal(_))
+                {
+                    return Err(Error::new(
+                        "TYPE_MISMATCH",
+                        "SUM and AVG require INT64 or DECIMAL",
+                    ));
                 }
                 (Some(index), col.data_type)
             }
@@ -403,7 +446,20 @@ impl Binder<'_> {
         };
         let (data_type, nullable) = match kind {
             AggregateKind::Count | AggregateKind::CountDistinct => (DataType::Int128, false),
-            AggregateKind::Sum => (DataType::Int128, true),
+            AggregateKind::Sum | AggregateKind::Avg => {
+                use crate::types::DecimalType;
+                let scale = match input_type {
+                    DataType::Decimal(kind) => kind.scale(),
+                    _ => 0,
+                };
+                let data_type = match kind {
+                    AggregateKind::Sum if input_type == DataType::Int64 => DataType::Int128,
+                    AggregateKind::Sum => DataType::Decimal(DecimalType::new(38, scale)?),
+                    AggregateKind::Avg => DataType::Decimal(DecimalType::new(38, scale.max(6))?),
+                    _ => unreachable!(),
+                };
+                (data_type, true)
+            }
             AggregateKind::Min | AggregateKind::Max => (input_type, true),
         };
         Ok((Output::Aggregate { kind, column }, data_type, nullable))
@@ -456,6 +512,25 @@ fn column_operand(mut expr: &a::Expr) -> bool {
         match expr {
             a::Expr::Nested(e) => expr = e,
             a::Expr::Identifier(_) | a::Expr::CompoundIdentifier(_) => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn decimal_operator(op: &a::BinaryOperator) -> Option<BinaryOp> {
+    match op {
+        a::BinaryOperator::Plus => Some(BinaryOp::Add),
+        a::BinaryOperator::Minus => Some(BinaryOp::Subtract),
+        _ => None,
+    }
+}
+
+fn arithmetic_operand(mut expr: &a::Expr) -> bool {
+    for _ in 0..=32 {
+        match expr {
+            a::Expr::Nested(inner) => expr = inner,
+            a::Expr::BinaryOp { op, .. } => return decimal_operator(op).is_some(),
             _ => return false,
         }
     }
@@ -573,6 +648,20 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
                     nullable,
                 },
             )
+        } else if arithmetic_operand(expr) {
+            let value = b.scalar(expr, None, 1)?;
+            let name = alias.ok_or_else(|| {
+                Error::new(
+                    "EXPRESSION_ALIAS_REQUIRED",
+                    "give the decimal expression a unique output alias",
+                )
+            })?;
+            let column = Column {
+                name,
+                data_type: value.data_type,
+                nullable: value.nullable,
+            };
+            (Output::Expression(Box::new(value)), column)
         } else {
             let (index, mut col) = b.column(expr)?;
             if let Some(alias) = alias {
@@ -593,6 +682,13 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
         .iter()
         .any(|o| matches!(o, Output::Aggregate { .. }));
     let distinct = select.distinct.is_some();
+    if (distinct || has_aggregate || !group_by.is_empty())
+        && outputs
+            .iter()
+            .any(|output| matches!(output, Output::Expression(_)))
+    {
+        return Err(unsupported());
+    }
     if distinct {
         if has_aggregate || !group_by.is_empty() {
             return Err(unsupported());

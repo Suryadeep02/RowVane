@@ -15,8 +15,10 @@ mod submit;
 mod validate;
 mod view_lifecycle;
 mod wire;
+pub(crate) use codec::{
+    catalog_payload_version, decode_transition_limited, encode_transition_limited,
+};
 pub use codec::{decode_transition, encode_transition, request_bytes, request_sha256};
-pub(crate) use codec::{decode_transition_limited, encode_transition_limited};
 pub use payload::*;
 pub use producer::{MAX_PRODUCERS, ProducerStatus};
 pub use producer_slot::{

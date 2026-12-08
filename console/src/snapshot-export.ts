@@ -30,7 +30,10 @@ function compareTuple(left: Cell[], right: Cell[], encoder: TextEncoder): number
     if (a === null) return -1;
     if (b === null) return 1;
     if (typeof a === "boolean") return a ? 1 : -1;
-    if (cell.type !== "text") return BigInt(a) < BigInt(b as string) ? -1 : 1;
+    if (cell.type !== "text") {
+      // Both cells have the column's validated scale, so compare unscaled integers.
+      return BigInt(a.replace(".", "")) < BigInt((b as string).replace(".", "")) ? -1 : 1;
+    }
     const aBytes = encoder.encode(a);
     const bBytes = encoder.encode(b as string);
     const difference = aBytes.findIndex((byte, i) => i < bBytes.length && byte !== bBytes[i]);

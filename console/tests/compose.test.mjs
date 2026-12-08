@@ -41,3 +41,15 @@ test("draft refuses coercions, overflow, undefined booleans and key NULL", () =>
   assert.throws(() => composeMutation(table, "delete", { [id]: "2" }, [id]), /id/);
   assert.throws(() => composeMutation(table, "insert", { [id]: "2" }, [amount]), /paid/);
 });
+
+test("decimal drafts preserve exact digits and require the declared scale", () => {
+  const decimals = structuredClone(table);
+  decimals.definition.columns[0].type = "decimal(28,4)";
+  const draft = (value) => composeMutation(decimals, "upsert", { [id]: "1", [paid]: "true", [amount]: value }, []);
+  assert.deepEqual(draft("-999999999999999999999999.9999").row[0], {
+    type: "decimal(28,4)", value: "-999999999999999999999999.9999",
+  });
+  for (const input of ["-0.0000", "001.0000", "1e-4", "1.0000\n", "1.000", "1000000000000000000000000.0000"]) {
+    assert.throws(() => draft(input), /amount/);
+  }
+});

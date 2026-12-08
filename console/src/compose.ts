@@ -1,4 +1,4 @@
-import { validText } from "./client.ts";
+import { validDecimal, validText } from "./client.ts";
 import type { CatalogTable, Cell, InputColumn, Mutation } from "./client.ts";
 
 function value(column: InputColumn, fields: Record<string, string>, nulls: readonly string[]): Cell {
@@ -16,8 +16,10 @@ function value(column: InputColumn, fields: Record<string, string>, nulls: reado
     if (!/^(?:0|-?[1-9][0-9]{0,18})$/.test(input) || BigInt(input) < -(1n << 63n) || BigInt(input) >= 1n << 63n) {
       throw new Error("Enter an exact INT64 for " + column.name + ".");
     }
-  } else if (!validText(input)) {
-    throw new Error("Enter valid TEXT within 16,384 UTF-8 bytes for " + column.name + ".");
+  } else if (kind === "text") {
+    if (!validText(input)) throw new Error("Enter valid TEXT within 16,384 UTF-8 bytes for " + column.name + ".");
+  } else if (!validDecimal(input, kind)) {
+    throw new Error("Enter an exact " + kind.toUpperCase() + " for " + column.name + ".");
   }
   return { type: kind, value: input };
 }

@@ -202,3 +202,32 @@ fn deserialized_schema_cannot_bypass_primary_key_validation() {
     let wire = r#"{"columns":[{"name":"id","data_type":"bool","nullable":false}],"primary_key":0}"#;
     assert!(serde_json::from_str::<Schema>(wire).is_err());
 }
+#[test]
+fn decimals_round_trip_canonically_at_the_declared_scale() {
+    use rowvane_core::Value;
+    let cases = [
+        r#"{"type":"decimal(5,2)","value":"-0.01"}"#,
+        r#"{"type":"decimal(5,2)","value":"999.99"}"#,
+        r#"{"type":"decimal(2,2)","value":"0.99"}"#,
+        r#"{"type":"decimal(38,0)","value":"99999999999999999999999999999999999999"}"#,
+        r#"{"type":"decimal(5,2)","value":null}"#,
+    ];
+    for body in cases {
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(serde_json::to_string(&value).unwrap(), body);
+    }
+    for body in [
+        r#"{"type":"decimal(5,2)","value":1.25}"#,
+        r#"{"type":"decimal(5,2)","value":"1.250"}"#,
+        r#"{"type":"decimal(5,2)","value":"1000.00"}"#,
+        r#"{"type":"decimal(5,2)","value":"-0.00"}"#,
+        r#"{"type":"decimal(5,2)","value":"01.25"}"#,
+        r#"{"type":"decimal(5,2)","value":"+1.25"}"#,
+        r#"{"type":"decimal(5,2)","value":"1e2"}"#,
+        r#"{"type":"decimal(2,3)","value":null}"#,
+        r#"{"type":"decimal(38,10)","value":null}"#,
+        r#"{"type":"decimal(05,2)","value":null}"#,
+    ] {
+        assert!(serde_json::from_str::<Value>(body).is_err(), "{body}");
+    }
+}

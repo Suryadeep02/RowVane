@@ -165,7 +165,7 @@ impl TableDefinition {
 impl ViewDefinition {
     fn validate(&self) -> Result<()> {
         name(&self.name)?;
-        if !matches!(self.plan_semantic_version.as_str(), "1" | "2" | "3") {
+        if !matches!(self.plan_semantic_version.as_str(), "1" | "2" | "3" | "4") {
             return Err(Error::new(
                 "UNSUPPORTED_SEMANTICS",
                 "unsupported stored plan semantic version",
@@ -201,7 +201,7 @@ impl ViewLifecyclePayload {
         versions(
             &self.payload_version,
             &self.semantic_version,
-            view_lifecycle::VERSION,
+            self.definition.catalog_version(view_lifecycle::VERSION),
         )?;
         self.definition.validate()?;
         let (operation_id, view_id, sql, expected_commit, generation) = match &self.request {
@@ -239,18 +239,25 @@ impl Transition {
             return Err(invalid());
         }
         match self {
-            Self::Catalog(payload) => {
-                versions(&payload.payload_version, &payload.semantic_version, "1")?;
-                match (&payload.operation, &payload.definition) {
-                    (CatalogOperation::CreateTable, CatalogDefinition::Table(table)) => {
-                        table.schema()?;
-                    }
-                    (CatalogOperation::RegisterView, CatalogDefinition::View(view)) => {
-                        view.validate()?
-                    }
-                    _ => return Err(invalid()),
+            Self::Catalog(payload) => match (&payload.operation, &payload.definition) {
+                (CatalogOperation::CreateTable, CatalogDefinition::Table(table)) => {
+                    versions(
+                        &payload.payload_version,
+                        &payload.semantic_version,
+                        table.catalog_version(),
+                    )?;
+                    table.schema()?;
                 }
-            }
+                (CatalogOperation::RegisterView, CatalogDefinition::View(view)) => {
+                    versions(
+                        &payload.payload_version,
+                        &payload.semantic_version,
+                        view.catalog_version("1"),
+                    )?;
+                    view.validate()?
+                }
+                _ => return Err(invalid()),
+            },
             Self::ProducerRegistration(payload) => {
                 versions(&payload.payload_version, &payload.semantic_version, "1")?;
                 producer::validate_registration(&payload.definition)?;

@@ -30,9 +30,10 @@ impl DurableState {
             .commit()
             .checked_add(1)
             .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "commit counter exhausted"))?;
+        let version = definition.catalog_version();
         let transition = Transition::Catalog(CatalogPayload {
-            payload_version: "1".into(),
-            semantic_version: "1".into(),
+            payload_version: version.into(),
+            semantic_version: version.into(),
             operation: CatalogOperation::CreateTable,
             catalog_id: id.clone(),
             definition: CatalogDefinition::Table(definition),
@@ -128,9 +129,10 @@ impl DurableState {
         budget.charge(engine.work_units)?;
         let plan = engine.database().view_plan(id.as_str())?;
         let definition = bound_definition(plan, name, sql, &mut budget)?;
+        let version = definition.catalog_version("1");
         let transition = Arc::new(Transition::Catalog(CatalogPayload {
-            payload_version: "1".into(),
-            semantic_version: "1".into(),
+            payload_version: version.into(),
+            semantic_version: version.into(),
             operation: CatalogOperation::RegisterView,
             catalog_id: id.clone(),
             definition: CatalogDefinition::View(definition),
@@ -253,9 +255,10 @@ impl DurableState {
         };
         let mut catalog = self.catalog.clone();
         let create = matches!(request, ViewLifecycleRequest::Build(_));
+        let version = definition.catalog_version(view_lifecycle::VERSION);
         let transition = Arc::new(Transition::ViewLifecycle(Box::new(ViewLifecyclePayload {
-            payload_version: view_lifecycle::VERSION.into(),
-            semantic_version: view_lifecycle::VERSION.into(),
+            payload_version: version.into(),
+            semantic_version: version.into(),
             request,
             request_sha256,
             definition,

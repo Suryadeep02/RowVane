@@ -184,3 +184,18 @@ test("pages stay at the opened cut, generation and schema and require consecutiv
   const expired = new LocalClient(token, async () => reply({ error: { code: "SNAPSHOT_EXPIRED" } }, { status: 410 }));
   await assert.rejects(expired.snapshotPage(first), (error) => error instanceof ApiFailure && error.code === "SNAPSHOT_EXPIRED");
 });
+
+test("fixed-scale snapshots accept precise values and reject malformed decimal cells", async () => {
+  const type = "decimal(38,6)";
+  const exact = "99999999999999999999999999999999.123456";
+  const result = {
+    ...snapshot,
+    columns: [{ name: "avg", data_type: type, nullable: true }],
+    rows: [{ values: [{ type, value: exact }], multiplicity: "1" }],
+  };
+  assert.deepEqual(await new LocalClient(token, async () => reply(result)).snapshot(view, cut), result);
+  for (const value of [1.234567, "-0.000000", "1.2345678", "1.234567\n", "1e0", "0.0"]) {
+    const response = { ...result, rows: [{ values: [{ type, value }], multiplicity: "1" }] };
+    await assert.rejects(new LocalClient(token, async () => reply(response)).snapshot(view, cut), /PROTOCOL_ERROR/);
+  }
+});

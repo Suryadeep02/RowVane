@@ -3,6 +3,7 @@ import { ApiFailure } from "./client.ts";
 import type { BuildPreview, CatalogView, Cut, LocalClient, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
 import { revenueSample } from "./sample.ts";
 import revenueTemplates from "../../fixtures/revenue-templates.json" with { type: "json" };
+import currencyTotals from "../../fixtures/currency-totals.json" with { type: "json" };
 
 function sqlProblem(error: unknown, sql: string) {
   if (!(error instanceof ApiFailure)) return "The SQL request is unavailable.";
@@ -11,6 +12,7 @@ function sqlProblem(error: unknown, sql: string) {
     UNKNOWN_COLUMN: "A referenced column does not exist in this catalog.",
     UNKNOWN_TABLE: "A referenced table does not exist in this catalog.",
     AGGREGATE_ALIAS_REQUIRED: "Give each aggregate a unique output alias.",
+    EXPRESSION_ALIAS_REQUIRED: "Give the decimal expression a unique output alias.",
     VIEW_REQUIRES_EMPTY_INPUT: "Register this query in a fresh workspace with empty source tables.",
     CATALOG_CONFLICT: "This view ID or name conflicts with the durable catalog.",
     OUTCOME_UNKNOWN: "Registration outcome is unknown. Retry the same definition.",
@@ -32,7 +34,7 @@ function sqlProblem(error: unknown, sql: string) {
   return message;
 }
 
-export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, selected, onLifecyclePending }: {
+export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, selected, onLifecyclePending }: {
   client: LocalClient;
   cut: Cut;
   canWrite: boolean;
@@ -45,6 +47,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   lifecycle: boolean;
   leftJoin: boolean;
   countedAggregates: boolean;
+  fixedDecimal: boolean;
   selected?: CatalogView;
   onLifecyclePending: (pending: boolean) => void;
 }) {
@@ -233,11 +236,12 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
       {sample && <button type="button" disabled={pending !== null || operation !== null || validating || registering} onClick={loadSample}>
         Use revenue query
       </button>}
-      {leftJoin && <details>
+      {(leftJoin || fixedDecimal) && <details>
         <summary>Revenue templates</summary>
-        <p>The current report uses each customer’s latest segment. The purchase report uses the segment captured in <code>orders.segment_at_purchase</code>.</p>
+        {leftJoin && <p>The current report uses each customer’s latest segment. The purchase report uses the segment captured in <code>orders.segment_at_purchase</code>.</p>}
+        {fixedDecimal && <p>Currency revenue uses <code>orders.currency</code> and a decimal <code>orders.amount</code>.</p>}
         <div className="editor-actions">
-          {revenueTemplates.map((template) => (
+          {[...(leftJoin ? revenueTemplates : []), ...(fixedDecimal ? [currencyTotals] : [])].map((template) => (
             <button type="button" key={template.name}
               disabled={pending !== null || operation !== null || validating || registering}
               onClick={() => loadTemplate(template)}>{template.label}</button>
@@ -254,6 +258,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
         <summary>Supported SELECT syntax</summary>
         <p>Start with a projection, optional WHERE, {leftJoin ? "INNER or LEFT JOIN" : "INNER JOIN"} on matching columns and GROUP BY with {countedAggregates ? "SUM, COUNT, COUNT(DISTINCT column), MIN or MAX" : "SUM or COUNT"}. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
         {countedAggregates && <p>Use SELECT DISTINCT to return one row per projected tuple.</p>}
+        {fixedDecimal && <p>Use AVG on an integer or decimal column. Decimal addition and subtraction require operands with the same precision and scale.</p>}
       </details>
       <div className="editor-actions">
         <button type="button" onClick={() => void validate()} disabled={pending !== null || operation !== null || validating || registering || !sql.trim()}>

@@ -1,4 +1,4 @@
-use super::WorkBudget;
+use super::{WorkBudget, wide_sum::WideSum};
 use crate::{
     DataType, Error, Result, Row, Value,
     bag::{Delta, Relation},
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 struct Cell {
     count: i128,
     sum: i128,
+    wide: Option<Box<WideSum>>,
     values: Option<BTreeMap<Value, i128>>,
 }
 impl Cell {
@@ -17,12 +18,18 @@ impl Cell {
         self.values.as_ref().map_or(0, BTreeMap::len)
     }
 
-    fn estimated_values(&self) -> u64 {
-        self.values
+    fn estimated_payload(&self) -> u64 {
+        let entries: u64 = self
+            .values
             .iter()
             .flat_map(|values| values.keys())
             .map(value_bytes)
-            .sum()
+            .sum();
+        entries.saturating_add(
+            self.wide
+                .as_ref()
+                .map_or(0, |sum| std::mem::size_of_val(sum.as_ref()) as u64),
+        )
     }
 
     fn comparison_work(&self, value: &Value) -> u64 {
@@ -56,7 +63,28 @@ impl Cell {
                 .checked_add(weight)
                 .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "non-null count overflow"))?;
         }
-        if kind == AggregateKind::Sum {
+        if kind == AggregateKind::Avg
+            || (kind == AggregateKind::Sum && matches!(value, Some(Value::Decimal(..))))
+        {
+            let unscaled = match value {
+                Some(Value::Decimal(_, unscaled)) => *unscaled,
+                Some(Value::Int64(value)) => value.map(i128::from),
+                _ => {
+                    return Err(Error::new(
+                        "TYPE_MISMATCH",
+                        "AVG requires a numeric argument",
+                    ));
+                }
+            };
+            if let Some(unscaled) = unscaled.filter(|&value| value != 0) {
+                if self.wide.is_none() {
+                    reserve(std::mem::size_of::<WideSum>() as u64)?;
+                }
+                // Keep the reserved allocation for this group across cancellation.
+                let wide = self.wide.get_or_insert_with(Box::default);
+                wide.add_product(unscaled, weight)?;
+            }
+        } else if kind == AggregateKind::Sum {
             let Some(Value::Int64(value)) = value else {
                 return Err(Error::new("TYPE_MISMATCH", "SUM requires INT64"));
             };
@@ -109,6 +137,80 @@ fn excess_retraction() -> Error {
         "aggregate retracts more occurrences than it retains",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Column, Identifier, Schema,
+        limits::Limits,
+        operators::RebuildBudget,
+        sql::{Catalog, CatalogTable, bind},
+        types::DecimalType,
+    };
+
+    #[test]
+    fn reconstruction_retains_one_accumulator_through_repeated_cancellation() {
+        let kind = DecimalType::new(12, 2).unwrap();
+        let identifier = |name| Identifier::new(name, false).unwrap();
+        let column = |name, data_type| Column {
+            name: identifier(name),
+            data_type,
+            nullable: false,
+        };
+        let name = identifier("payments");
+        let catalog = Catalog {
+            tables: BTreeMap::from([(
+                name.clone(),
+                CatalogTable {
+                    id: "payments".into(),
+                    name,
+                    schema: Schema::new(
+                        vec![
+                            column("id", DataType::Int64),
+                            column("amount", DataType::Decimal(kind)),
+                        ],
+                        0,
+                    )
+                    .unwrap(),
+                },
+            )]),
+        };
+        let plan = bind(
+            "SELECT SUM(amount) AS total, AVG(amount) AS mean FROM payments",
+            &catalog,
+        )
+        .unwrap();
+        let initial = AggregateState::initial_estimated_bytes(&plan);
+        let expected = vec![
+            Value::Decimal(DecimalType::new(38, 2).unwrap(), Some(0)),
+            Value::Decimal(DecimalType::new(38, 6).unwrap(), Some(0)),
+        ];
+        let limits = Limits {
+            max_state_bytes: initial
+                + 2 * std::mem::size_of::<WideSum>() as u64
+                + crate::memory::row(&expected)
+                + 80,
+            ..Limits::default()
+        };
+        let mut aggregate = AggregateState::new(&plan).unwrap();
+        let mut rebuild = RebuildBudget::new(initial, &limits).unwrap();
+        for key in 0..30 {
+            let amount = [1, -1, 0][key as usize % 3];
+            let row = vec![Value::Int64(Some(key)), Value::Decimal(kind, Some(amount))];
+            let mut work = rebuild.work();
+            aggregate
+                .restore_row(&row, &plan, &mut rebuild, &mut work)
+                .unwrap();
+        }
+        let mut result = Relation::default();
+        aggregate
+            .restore_result(&plan, &mut result, &mut rebuild)
+            .unwrap();
+        assert_eq!(result.rows(), &BTreeMap::from([(expected, 1)]));
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Group {
     rows: i128,
@@ -127,7 +229,8 @@ impl Group {
                 c.count < 0
                     || c.count > self.rows
                     || c.value_count() as i128 > c.count
-                    || (c.count == 0 && c.sum != 0)
+                    || (c.count == 0
+                        && (c.sum != 0 || c.wide.as_deref().is_some_and(|sum| !sum.is_zero())))
             })
         {
             return Err(Error::new(
@@ -156,7 +259,7 @@ impl Group {
                         .cloned()
                         .ok_or_else(|| Error::new("INVALID_PLAN", "missing group key"))?
                 }
-                Output::Aggregate { kind, .. } => {
+                Output::Aggregate { kind, column } => {
                     let cell = self
                         .cells
                         .get(i)
@@ -166,17 +269,55 @@ impl Group {
                         AggregateKind::CountDistinct => {
                             Value::Int128(Some(cell.value_count() as i128))
                         }
-                        AggregateKind::Sum => Value::Int128(if cell.count == 0 {
-                            None
-                        } else {
-                            Some(cell.sum)
-                        }),
+                        AggregateKind::Sum | AggregateKind::Avg => {
+                            let data_type = plan.output_schema[i].data_type;
+                            if cell.count == 0 {
+                                Value::typed_null(data_type)
+                            } else if let DataType::Decimal(decimal) = data_type {
+                                let sum = cell.wide.as_deref().copied().unwrap_or_default();
+                                let unscaled = if *kind == AggregateKind::Sum {
+                                    sum.as_signed()?
+                                } else {
+                                    let source = column
+                                        .and_then(|index| plan.input_type(index))
+                                        .ok_or_else(|| {
+                                            Error::new(
+                                                "INVALID_PLAN",
+                                                "average argument type is missing",
+                                            )
+                                        })?;
+                                    let scale = match source {
+                                        DataType::Int64 => 0,
+                                        DataType::Decimal(decimal) => decimal.scale(),
+                                        _ => {
+                                            return Err(Error::new(
+                                                "INVALID_PLAN",
+                                                "average argument is not numeric",
+                                            ));
+                                        }
+                                    };
+                                    let increase =
+                                        decimal.scale().checked_sub(scale).ok_or_else(|| {
+                                            Error::new(
+                                                "INVALID_PLAN",
+                                                "average result scale is too small",
+                                            )
+                                        })?;
+                                    sum.average(cell.count, increase)?
+                                };
+                                decimal.check(unscaled)?;
+                                Value::Decimal(decimal, Some(unscaled))
+                            } else {
+                                Value::Int128(Some(cell.sum))
+                            }
+                        }
                         AggregateKind::Min | AggregateKind::Max => cell
                             .extreme(*kind)
                             .cloned()
                             .unwrap_or_else(|| Value::typed_null(plan.output_schema[i].data_type)),
                     }
                 }
+                Output::Expression(_) => unreachable!("validated grouped plan"),
             });
         }
         Ok(row)
@@ -196,9 +337,21 @@ impl Group {
                             .ok_or_else(|| Error::new("INVALID_PLAN", "missing group key"))?,
                     )
                 }
-                Output::Aggregate { kind, .. } => self.cells[index]
-                    .extreme(*kind)
-                    .map_or(std::mem::size_of::<Value>() as u64, crate::memory::value),
+                Output::Aggregate { kind, .. } => {
+                    let cell = &self.cells[index];
+                    if *kind == AggregateKind::Avg {
+                        budget.charge(
+                            cell.wide
+                                .as_deref()
+                                .copied()
+                                .unwrap_or_default()
+                                .average_work(cell.count),
+                        )?;
+                    }
+                    cell.extreme(*kind)
+                        .map_or(std::mem::size_of::<Value>() as u64, crate::memory::value)
+                }
+                Output::Expression(_) => unreachable!("validated grouped plan"),
             });
         }
         budget.reserve_bytes(bytes)
@@ -291,7 +444,7 @@ impl AggregateState {
         Ok(())
     }
     pub(crate) fn initial_estimated_bytes(plan: &Plan) -> u64 {
-        let counted_types = if plan.uses_counted_state() {
+        let counted_types = if plan.uses_counted_state() || plan.uses_decimal_semantics() {
             plan_types(plan).count()
         } else {
             0
@@ -328,7 +481,7 @@ impl AggregateState {
                             + g.cells.capacity() * std::mem::size_of::<Cell>()
                             + 64) as u64,
                     )
-                    .saturating_add(g.cells.iter().map(Cell::estimated_values).sum())
+                    .saturating_add(g.cells.iter().map(Cell::estimated_payload).sum())
             })
             .fold(metadata, u64::saturating_add)
     }
@@ -343,13 +496,15 @@ impl AggregateState {
             || plan.outputs.iter().any(|o| {
                 matches!(
                     o,
-                    Output::Aggregate {
-                        kind: AggregateKind::Sum
-                            | AggregateKind::Min
-                            | AggregateKind::Max
-                            | AggregateKind::CountDistinct,
-                        column: None
-                    }
+                    Output::Expression(_)
+                        | Output::Aggregate {
+                            kind: AggregateKind::Sum
+                                | AggregateKind::Avg
+                                | AggregateKind::Min
+                                | AggregateKind::Max
+                                | AggregateKind::CountDistinct,
+                            column: None
+                        }
                 )
             })
         {
@@ -367,8 +522,7 @@ impl AggregateState {
             group_by: plan.group_by.clone(),
             outputs: plan.outputs.clone(),
             distinct: plan.distinct,
-            bound_types: plan
-                .uses_counted_state()
+            bound_types: (plan.uses_counted_state() || plan.uses_decimal_semantics())
                 .then(|| plan_types(plan).collect()),
         })
     }
@@ -399,15 +553,23 @@ impl AggregateState {
         Relation::default().apply(&delta)
     }
     pub(crate) fn copy_work(&self) -> u64 {
-        (self.groups.len() as u64).saturating_add(self.retained_value_count() as u64)
+        (self.groups.len() as u64).saturating_add(self.payload_copy_work())
     }
 
     pub(crate) fn counted_copy_work(&self) -> u64 {
         if self.distinct {
             self.copy_work()
         } else {
-            self.retained_value_count() as u64
+            self.payload_copy_work()
         }
+    }
+
+    fn payload_copy_work(&self) -> u64 {
+        self.groups
+            .values()
+            .flat_map(|group| &group.cells)
+            .map(|cell| cell.value_count() as u64 + u64::from(cell.wide.is_some()))
+            .fold(0, u64::saturating_add)
     }
 
     fn retained_value_count(&self) -> usize {

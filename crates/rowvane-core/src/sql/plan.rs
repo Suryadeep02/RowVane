@@ -37,6 +37,8 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
+    Add,
+    Subtract,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Expr {
@@ -63,6 +65,7 @@ pub enum ExprKind {
 pub enum AggregateKind {
     Count,
     Sum,
+    Avg,
     CountDistinct,
     Min,
     Max,
@@ -75,6 +78,7 @@ impl AggregateKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum Output {
     Column(usize),
+    Expression(Box<Expr>),
     Aggregate {
         kind: AggregateKind,
         column: Option<usize>,
@@ -97,6 +101,25 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl Plan {
+    pub(crate) fn input_type(&self, index: usize) -> Option<DataType> {
+        self.inputs.iter().find_map(|input| {
+            let local = index.checked_sub(input.offset)?;
+            input
+                .schema
+                .columns()
+                .get(local)
+                .map(|column| column.data_type)
+        })
+    }
+
+    pub(crate) fn uses_decimal_semantics(&self) -> bool {
+        self.inputs
+            .iter()
+            .flat_map(|input| input.schema.columns())
+            .chain(&self.output_schema)
+            .any(|column| matches!(column.data_type, DataType::Decimal(_)))
+    }
+
     pub(crate) fn uses_group_state(&self) -> bool {
         self.distinct
             || self
@@ -115,7 +138,9 @@ impl Plan {
     }
 
     pub(crate) fn semantic_version(&self) -> &'static str {
-        if self.uses_counted_state() {
+        if self.uses_decimal_semantics() {
+            "4"
+        } else if self.uses_counted_state() {
             "3"
         } else if self
             .join

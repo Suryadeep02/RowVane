@@ -6,6 +6,7 @@ use rowvane_core::{
     DataType, Row, Value,
     database::{BaseSnapshot, Database, Mutation},
     limits::Limits,
+    types::DecimalType,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -76,15 +77,6 @@ struct Check<'a> {
     types: &'static [&'static str],
     nullable: &'static [bool],
 }
-fn type_name(ty: DataType) -> &'static str {
-    match ty {
-        DataType::Int64 => "int64",
-        DataType::Int128 => "int128",
-        DataType::Text => "text",
-        DataType::Bool => "bool",
-    }
-}
-
 fn verify(
     db: &Database,
     model: &Model,
@@ -124,9 +116,10 @@ fn verify(
                 return Err("SCHEMA_WIDTH_MISMATCH".into());
             }
             for (index, column) in snapshot.columns.iter().enumerate() {
+                let kind = column.data_type.to_string();
                 if columns[index]["name"] != column.name.as_str()
-                    || columns[index]["type"] != type_name(column.data_type)
-                    || check.types[index] != type_name(column.data_type)
+                    || columns[index]["type"] != kind
+                    || check.types[index] != kind
                     || check.nullable[index] != column.nullable
                 {
                     return Err(format!("SCHEMA_MISMATCH: {}", check.id));
@@ -424,6 +417,126 @@ fn counted_aggregates_and_distinct_preserve_duplicates_and_nulls_under_retractio
             &checks,
             &mut oracle,
             &format!("counted-{index}"),
+            &history[..=index],
+        );
+    }
+}
+
+#[test]
+fn oracle_matches_decimal_aggregates_after_corrections() {
+    let mut db = Database::new(Limits::default());
+    let amount = DecimalType::new(28, 2).unwrap();
+    db.create_table(
+        ORDERS,
+        id("orders"),
+        schema(&[
+            ("id", DataType::Int64, false),
+            ("currency", DataType::Text, false),
+            ("amount", DataType::Decimal(amount), true),
+        ]),
+    )
+    .unwrap();
+    let template: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/currency-totals.json")).unwrap();
+    const MEAN: &str = "44444444-4444-4444-8444-444444444445";
+    let checks = [
+        Check {
+            id: VIEW,
+            sql: "SELECT currency, SUM(amount) AS total, MIN(amount) AS low, MAX(amount) AS high, COUNT(DISTINCT amount) AS prices FROM orders GROUP BY currency",
+            types: &[
+                "text",
+                "decimal(38,2)",
+                "decimal(28,2)",
+                "decimal(28,2)",
+                "int128",
+            ],
+            nullable: &[false, true, true, true, false],
+        },
+        Check {
+            id: VIEW2,
+            sql: template["sql"].as_str().unwrap(),
+            types: &["text", "decimal(38,2)", "int128"],
+            nullable: &[false, true, false],
+        },
+        Check {
+            id: MEAN,
+            // DuckDB AVG returns DOUBLE. Compute the quotient and remainder of
+            // the exact sum scaled to six places, using DuckDB integer division.
+            sql: "WITH totals AS (
+                    SELECT currency, CAST(SUM(amount) * 100 AS HUGEINT) * 10000 AS scaled, COUNT(amount) AS n
+                    FROM orders GROUP BY currency
+                  ), parts AS (
+                    SELECT currency, SIGN(scaled) AS direction, n,
+                           ABS(scaled) // NULLIF(n, 0) AS q, ABS(scaled) % NULLIF(n, 0) AS r
+                    FROM totals
+                  ) SELECT currency, CAST(direction *
+                    (q + CASE WHEN 2*r > n OR (2*r = n AND q % 2 = 1) THEN 1 ELSE 0 END)
+                    * 0.000001 AS DECIMAL(38,6)) AS mean FROM parts",
+            types: &["text", "decimal(38,6)"],
+            nullable: &[false, true],
+        },
+    ];
+    db.register_view(VIEW, id("currency_totals"), checks[0].sql)
+        .unwrap();
+    db.register_view(VIEW2, id(template["name"].as_str().unwrap()), checks[1].sql)
+        .unwrap();
+    db.register_view(
+        MEAN,
+        id("currency_average"),
+        "SELECT currency, AVG(amount) AS mean FROM orders GROUP BY currency",
+    )
+    .unwrap();
+    let order = |key, currency: &str, value: Option<&str>| {
+        vec![
+            i(key),
+            t(currency),
+            value.map_or(Value::Decimal(amount, None), |input| {
+                Value::parse_decimal(amount, input).unwrap()
+            }),
+        ]
+    };
+    let history = [
+        vec![
+            insert(
+                ORDERS,
+                order(1, "USD", Some("99999999999999999999999999.99")),
+            ),
+            insert(
+                ORDERS,
+                order(2, "USD", Some("99999999999999999999999999.99")),
+            ),
+            insert(ORDERS, order(3, "EUR", Some("-0.01"))),
+            insert(ORDERS, order(4, "EUR", None)),
+        ],
+        vec![
+            delete(ORDERS, 2),
+            upsert(ORDERS, order(1, "EUR", Some("0.01"))),
+        ],
+        vec![delete(ORDERS, 1), delete(ORDERS, 3)],
+        vec![delete(ORDERS, 4)],
+        (10..42)
+            .map(|key| {
+                insert(
+                    ORDERS,
+                    order(key, "GBP", Some(if key == 10 { "-0.01" } else { "0.00" })),
+                )
+            })
+            .collect(),
+        vec![upsert(ORDERS, order(10, "GBP", Some("-0.03")))],
+        vec![delete(ORDERS, 10)],
+    ];
+    let mut model = Model::empty(&db);
+    let mut oracle = OracleClient::new().unwrap();
+    verify(&db, &model, &checks, &mut oracle, "decimal-empty", &[]);
+    for (index, operations) in history.iter().enumerate() {
+        db.apply_batch(&batch(operations.clone())).unwrap();
+        model.apply(operations);
+        verify(
+            &db,
+            &model,
+            &checks,
+            &mut oracle,
+            &format!("decimal-{index}"),
             &history[..=index],
         );
     }

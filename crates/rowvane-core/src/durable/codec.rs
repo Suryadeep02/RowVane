@@ -40,6 +40,23 @@ pub(crate) fn encode_transition_limited(
 pub fn decode_transition(frame: &Frame) -> Result<Transition> {
     decode_transition_limited(frame, u64::MAX)
 }
+pub(crate) fn catalog_payload_version(
+    value: &serde_json::Value,
+    legacy: &'static str,
+) -> &'static str {
+    if matches!(
+        value.get("kind").and_then(serde_json::Value::as_str),
+        Some("catalog" | "view_lifecycle")
+    ) && value
+        .get("payload_version")
+        .and_then(serde_json::Value::as_str)
+        == Some(super::payload::DECIMAL_CATALOG_VERSION)
+    {
+        super::payload::DECIMAL_CATALOG_VERSION
+    } else {
+        legacy
+    }
+}
 pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Result<Transition> {
     canonical::metrics::input(&frame.payload, memory_limit)?;
     let text = std::str::from_utf8(&frame.payload)
@@ -55,6 +72,7 @@ pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Res
         }
         _ => "1",
     };
+    let supported_version = catalog_payload_version(&value, supported_version);
     for (key, code) in [
         ("payload_version", "UNSUPPORTED_PAYLOAD_VERSION"),
         ("semantic_version", "UNSUPPORTED_SEMANTICS"),

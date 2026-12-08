@@ -47,6 +47,7 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
         DataType, Identifier, Value as Scalar,
         durable::{Id, StoredColumn, TableDefinition},
         storage::{CommitOutcome, EngineStore, StoreOptions},
+        types::DecimalType,
     };
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -57,6 +58,7 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
     let table = Id::new("2fcd3883-9998-4377-a3e3-eaa3b79b0baf").unwrap();
     let key = Id::new("10ff79e3-f3e8-440f-89a3-df9e44d3fbd4").unwrap();
     let text = Id::new("536cff18-0876-44bd-bf60-b97170964f30").unwrap();
+    let amount = DecimalType::new(28, 2).unwrap();
     let source = Id::new("dc96d8fe-99ca-4c32-9a56-a9d1fa26953b").unwrap();
     let mut store = EngineStore::initialize(&data, instance, StoreOptions::default()).unwrap();
     let columns = vec![
@@ -70,6 +72,12 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
             column_id: text.clone(),
             name: Identifier::new("note", false).unwrap(),
             data_type: DataType::Text,
+            nullable: true,
+        },
+        StoredColumn {
+            column_id: Id::new("536cff18-0876-44bd-bf60-b97170964f31").unwrap(),
+            name: Identifier::new("amount", false).unwrap(),
+            data_type: DataType::Decimal(amount),
             nullable: true,
         },
     ];
@@ -117,7 +125,7 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
         )
         .unwrap();
     };
-    let input = b"op,revision,id,note\r\nupsert,1,1,\"first, note\"\r\nupsert,1,2,null\r\nupsert,2,1,unsent\r\nupsert,2,secret,should stay private\r\n";
+    let input = b"op,revision,id,note,amount\r\nupsert,1,1,\"first, note\",99999999999999999999999999.99\r\nupsert,1,2,null,null\r\nupsert,2,1,unsent,-0.01\r\nupsert,2,3,should stay private,secret\r\n";
     set_input(input, &text, [2, 2]);
     let wrong_key = run(&root.0, &args);
     assert!(
@@ -156,13 +164,21 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
         Scalar::Text(Some("first, note".into()))
     );
     assert_eq!(rows[&Scalar::Int64(Some(2))][1], Scalar::Text(None));
+    assert_eq!(
+        rows[&Scalar::Int64(Some(1))][2],
+        Scalar::parse_decimal(amount, "99999999999999999999999999.99").unwrap()
+    );
+    assert_eq!(
+        rows[&Scalar::Int64(Some(2))][2],
+        Scalar::Decimal(amount, None)
+    );
     let cut = store.published_commit();
     drop(store);
 
     let retry = run(&root.0, &args);
     assert_eq!(String::from_utf8(retry.stderr).unwrap(), error);
     let changed =
-        b"op,revision,id,note\nupsert,1,1,changed\nupsert,1,2,null\nupsert,2,1,new\ndelete,2,2,\n";
+        b"op,revision,id,note,amount\nupsert,1,1,changed,0.01\nupsert,1,2,null,null\nupsert,2,1,new,0.00\ndelete,2,2,,\n";
     set_input(changed, &key, [2, 2]);
     let refused = run(&root.0, &args);
     assert!(!refused.status.success());

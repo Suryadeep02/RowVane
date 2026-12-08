@@ -1,0 +1,5 @@
+{
+  "label": "Decimal revenue by currency",
+  "name": "revenue_by_currency",
+  "sql": "SELECT currency, SUM(amount) AS total, COUNT(amount) AS priced_orders FROM orders GROUP BY currency"
+}

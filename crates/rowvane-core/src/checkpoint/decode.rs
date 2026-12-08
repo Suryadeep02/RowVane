@@ -128,7 +128,10 @@ fn read_inner<R: Read>(
                 } else {
                     "1"
                 };
-                versions(&value, expected)?;
+                versions(
+                    &value,
+                    crate::durable::catalog_payload_version(&value, expected),
+                )?;
                 let record: Transition = serde_json::from_value(value).map_err(|_| corrupt())?;
                 if let Transition::Catalog(catalog) = &record {
                     if matches!(&catalog.definition, CatalogDefinition::Table(_)) {

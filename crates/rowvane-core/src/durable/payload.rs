@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::RecordKind};
 use serde::{Deserialize, Deserializer, Serialize};
+pub(super) const DECIMAL_CATALOG_VERSION: &str = "4";
 pub(super) fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -25,6 +26,19 @@ pub struct TableDefinition {
     pub primary_key_column_id: Id,
     pub columns: Vec<StoredColumn>,
 }
+impl TableDefinition {
+    pub(super) fn catalog_version(&self) -> &'static str {
+        if self
+            .columns
+            .iter()
+            .any(|column| matches!(column.data_type, DataType::Decimal(_)))
+        {
+            DECIMAL_CATALOG_VERSION
+        } else {
+            "1"
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ResultColumn {
@@ -41,6 +55,15 @@ pub struct ViewDefinition {
     pub bound_table_ids: Vec<Id>,
     pub output_schema: Vec<ResultColumn>,
     pub plan_semantic_version: String,
+}
+impl ViewDefinition {
+    pub(super) fn catalog_version(&self, legacy: &'static str) -> &'static str {
+        if self.plan_semantic_version == "4" {
+            DECIMAL_CATALOG_VERSION
+        } else {
+            legacy
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(untagged)]

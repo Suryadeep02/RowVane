@@ -61,6 +61,36 @@ fn eval(expr: &Expr, row: &[Value], budget: &mut WorkBudget, depth: usize) -> Re
                     }
                     _ => unreachable!(),
                 })
+            } else if matches!(op, BinaryOp::Add | BinaryOp::Subtract) {
+                let (Value::Decimal(ty, left), Value::Decimal(other, right)) = (left, right) else {
+                    return Err(Error::new(
+                        "TYPE_MISMATCH",
+                        "arithmetic requires DECIMAL operands",
+                    ));
+                };
+                if ty != other {
+                    return Err(Error::new(
+                        "TYPE_MISMATCH",
+                        "decimal operands must have the same precision and scale",
+                    ));
+                }
+                let value = left
+                    .zip(right)
+                    .map(|(left, right)| {
+                        let computed = if *op == BinaryOp::Add {
+                            left.checked_add(right)
+                        } else {
+                            left.checked_sub(right)
+                        };
+                        computed.ok_or_else(|| {
+                            Error::new(
+                                "NUMERIC_OVERFLOW",
+                                "decimal arithmetic exceeds its numeric range",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Value::Decimal(ty, value)
             } else {
                 if left.data_type() != right.data_type() {
                     return Err(Error::new(

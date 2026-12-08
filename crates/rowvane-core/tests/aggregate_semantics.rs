@@ -13,6 +13,152 @@ fn i(v: i128) -> Value {
 fn n() -> Value {
     Value::Int128(None)
 }
+
+#[test]
+fn integer_average_rounds_half_to_even_at_six_places() {
+    let p = bind("SELECT AVG(amount) AS mean FROM orders", &common::catalog()).unwrap();
+    let limits = Limits::default();
+    let expected = |value| {
+        serde_json::from_value::<Value>(serde_json::json!({
+            "type": "decimal(38,6)", "value": value,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        entries(&AggregateState::new(&p).unwrap().initial_result(&p).unwrap()),
+        vec![(vec![expected(None)], 1)]
+    );
+    for (amount, mean) in [
+        (1, "0.007812"),
+        (3, "0.023438"),
+        (-1, "-0.007812"),
+        (-3, "-0.023438"),
+    ] {
+        let mut state = AggregateState::new(&p).unwrap();
+        let mut result = state.initial_result(&p).unwrap();
+        advance(
+            &mut state,
+            &mut result,
+            &delta(vec![
+                (row(1, None, Some(0)), 127),
+                (row(2, None, Some(amount)), 1),
+                (row(3, None, None), 1),
+            ]),
+            &p,
+        );
+        assert_eq!(entries(&result), vec![(vec![expected(Some(mean))], 1)]);
+        let (_, changes) = state
+            .apply(
+                &delta(vec![(row(2, None, Some(amount)), -1)]),
+                &p,
+                &mut WorkBudget::new(&limits),
+            )
+            .unwrap();
+        assert_eq!(
+            entries(&result.apply(&changes).unwrap()),
+            vec![(vec![expected(Some("0.000000"))], 1)]
+        );
+    }
+}
+
+#[test]
+fn decimal_average_and_sum_use_exact_weighted_arithmetic() {
+    use rowvane_core::{DataType, Schema, types::DecimalType};
+    let mut catalog = common::catalog();
+    let orders = catalog
+        .tables
+        .values_mut()
+        .find(|table| table.name.as_str() == "orders")
+        .unwrap();
+    let mut columns = orders.schema.columns().to_vec();
+    let kind = DecimalType::new(28, 0).unwrap();
+    columns[2].data_type = DataType::Decimal(kind);
+    orders.schema = Schema::new(columns, 0).unwrap();
+    let mut amount = row(1, None, None);
+    let max = 10i128.pow(28) - 1;
+    amount[2] = Value::Decimal(kind, Some(max));
+    let very_wide = delta(vec![(amount.clone(), 10i128.pow(25))]);
+    let limits = Limits::default();
+    let avg = bind("SELECT AVG(amount) AS mean FROM orders", &catalog).unwrap();
+    let mut state = AggregateState::new(&avg).unwrap();
+    let mut result = state.initial_result(&avg).unwrap();
+    advance(&mut state, &mut result, &very_wide, &avg);
+    let mean_type = DecimalType::new(38, 6).unwrap();
+    let mean = Value::Decimal(mean_type, Some(max * 1_000_000));
+    assert_eq!(entries(&result), vec![(vec![mean], 1)]);
+    let mut negative = amount.clone();
+    negative[0] = Value::Int64(Some(2));
+    negative[2] = Value::Decimal(kind, Some(-max));
+    let cancellation = delta(vec![(negative.clone(), 10i128.pow(25))]);
+    let mut budget = WorkBudget::new(&limits);
+    state.apply(&cancellation, &avg, &mut budget).unwrap();
+    for (limited, code) in [
+        (
+            Limits {
+                max_work: budget.used() - 1,
+                ..limits.clone()
+            },
+            "WORK_LIMIT",
+        ),
+        (
+            Limits {
+                max_staged_bytes: budget.staged_bytes() - 1,
+                ..limits.clone()
+            },
+            "MEMORY_LIMIT",
+        ),
+    ] {
+        let error = state
+            .apply(&cancellation, &avg, &mut WorkBudget::new(&limited))
+            .unwrap_err();
+        assert_eq!(error.code, code);
+    }
+    advance(&mut state, &mut result, &cancellation, &avg);
+    assert_eq!(
+        entries(&result),
+        vec![(vec![Value::Decimal(mean_type, Some(0))], 1)]
+    );
+    advance(
+        &mut state,
+        &mut result,
+        &delta(vec![
+            (amount.clone(), -10i128.pow(25)),
+            (negative, -10i128.pow(25)),
+        ]),
+        &avg,
+    );
+    assert_eq!(
+        entries(&result),
+        vec![(vec![Value::Decimal(mean_type, None)], 1)]
+    );
+    let sum = bind("SELECT SUM(amount) AS total FROM orders", &catalog).unwrap();
+    let state = AggregateState::new(&sum).unwrap();
+    assert_eq!(
+        state
+            .apply(&very_wide, &sum, &mut WorkBudget::new(&limits))
+            .unwrap_err()
+            .code,
+        "NUMERIC_OVERFLOW"
+    );
+    let mut result = state.initial_result(&sum).unwrap();
+    let mut state = state;
+    advance(
+        &mut state,
+        &mut result,
+        &delta(vec![(amount.clone(), 2)]),
+        &sum,
+    );
+    let total_type = DecimalType::new(38, 0).unwrap();
+    assert_eq!(
+        entries(&result),
+        vec![(vec![Value::Decimal(total_type, Some(max * 2))], 1)]
+    );
+    advance(&mut state, &mut result, &delta(vec![(amount, -2)]), &sum);
+    assert_eq!(
+        entries(&result),
+        vec![(vec![Value::Decimal(total_type, None)], 1)]
+    );
+}
 fn key(v: Option<i64>) -> Value {
     Value::Int64(v)
 }

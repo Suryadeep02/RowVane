@@ -78,6 +78,14 @@ impl Schema {
             if column.data_type == DataType::Int128 {
                 return Err(Error::new("INVALID_SCHEMA", "INT128 is result-only"));
             }
+            if let DataType::Decimal(kind) = column.data_type
+                && kind.precision() > 28
+            {
+                return Err(Error::new(
+                    "INVALID_SCHEMA",
+                    "base DECIMAL precision cannot exceed 28",
+                ));
+            }
         }
         Ok(Self {
             columns,

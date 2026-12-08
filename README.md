@@ -1,6 +1,6 @@
 # RowVane
 
-RowVane is a local SQL engine that keeps query results up to date as rows change. It supports projections, filters, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN and MAX. The console shows results at a specific commit. A journal keeps committed changes available after a restart.
+RowVane is a local SQL engine that keeps query results up to date as rows change. It supports projections, filters, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN, MAX and AVG. The console shows results at a specific commit. A journal keeps committed changes available after a restart.
 
 ## Run the sample
 
@@ -25,6 +25,8 @@ Open a paged snapshot in Workspace to inspect a larger result or export all rows
 Use **Relationship completeness** in Workspace to count facts with a matching dimension and sample missing keys. The check reports its commit and scans up to 100,000 combined input rows within the configured work limit.
 
 The query editor has revenue templates for the current customer segment and the segment captured at purchase. For the purchase report, define a TEXT `segment_at_purchase` column on `orders` and include the captured value in every order upsert. A deliberate correction to that order can change its captured segment.
+
+Use **Decimal revenue by currency** with TEXT `orders.currency` and DECIMAL `orders.amount`. Enter amounts with the declared number of places, such as `12.50` for `decimal(12,2)`. The template totals each currency separately.
 
 For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
 

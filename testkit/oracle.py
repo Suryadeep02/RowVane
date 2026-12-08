@@ -3,6 +3,7 @@ import json
 import sys
 import re
 from collections import Counter
+from decimal import Decimal
 import duckdb
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -39,6 +40,29 @@ def integer(text, bits):
     return value
 
 
+def decimal_type(kind, max_precision):
+    match = re.fullmatch(r"decimal\(([1-9][0-9]?),([0-9])\)", kind) if type(kind) is str else None
+    if match:
+        precision, scale = map(int, match.groups())
+        if scale <= precision <= max_precision:
+            return precision, scale
+    return None
+
+
+def decimal_value(raw, precision, scale):
+    if type(raw) is not str or len(raw) > 40:
+        fail()
+    match = re.fullmatch(r"(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?", raw)
+    if not match:
+        fail()
+    sign, whole, fraction = match.groups()
+    fraction = fraction or ""
+    unscaled = (whole + fraction).lstrip("0")
+    if len(fraction) != scale or len(unscaled) > precision or (sign and not unscaled):
+        fail()
+    return Decimal(raw)
+
+
 def scalar(value, column):
     fields(value, ("type", "value"))
     if value["type"] != column["data_type"]:
@@ -56,6 +80,9 @@ def scalar(value, column):
         return raw
     if value["type"] == "bool" and type(raw) is bool:
         return raw
+    kind = decimal_type(value["type"], 28)
+    if kind:
+        return decimal_value(raw, *kind)
     fail()
 
 
@@ -117,7 +144,9 @@ class Oracle:
             for column in columns:
                 fields(column, ("name", "data_type", "nullable"))
                 quote(column["name"])
-                if type(column["data_type"]) is not str or column["data_type"] not in TYPES or type(column["nullable"]) is not bool:
+                kind = column["data_type"]
+                if (type(kind) is not str or (kind not in TYPES and not decimal_type(kind, 28))
+                        or type(column["nullable"]) is not bool):
                     fail()
                 if column["name"].casefold() in column_names:
                     fail("UNSUPPORTED_COMPARISON")
@@ -145,7 +174,7 @@ class Oracle:
             self.close()
             self.connect()
             for name, schema, _ in normalized:
-                definitions = [quote(c["name"]) + " " + TYPES[c["data_type"]] +
+                definitions = [quote(c["name"]) + " " + TYPES.get(c["data_type"], c["data_type"].upper()) +
                     (" NOT NULL" if not c["nullable"] else "") for c in schema["columns"]]
                 definitions.append("PRIMARY KEY (" + quote(schema["columns"][schema["primary_key"]]["name"]) + ")")
                 self.connection.execute("CREATE TABLE " + quote(name) + " (" + ",".join(definitions) + ")")
@@ -169,8 +198,10 @@ class Oracle:
         cursor = self.connection.execute(sql)
         compatible = {"int64": {"BIGINT"}, "int128": {"BIGINT", "HUGEINT"},
                       "text": {"VARCHAR"}, "bool": {"BOOLEAN"}}
-        if len(cursor.description) != len(types) or any(str(c[1]) not in compatible.get(t, set())
-                for c, t in zip(cursor.description, types)):
+        decimals = [decimal_type(kind, 38) for kind in types]
+        if len(cursor.description) != len(types) or any(
+                str(column[1]) not in ({kind.upper()} if decimal else compatible.get(kind, set()))
+                for column, kind, decimal in zip(cursor.description, types, decimals)):
             fail("ORACLE_TYPE_MISMATCH")
         columns = [{"name": c[0], "type": t} for c, t in zip(cursor.description, types)]
         bag, rows_seen, retained_bytes = Counter(), 0, 0
@@ -183,7 +214,7 @@ class Oracle:
                 if rows_seen > MAX_ROWS:
                     fail("CHECKER_LIMIT")
                 values = []
-                for value, kind in zip(row, types):
+                for value, kind, decimal in zip(row, types, decimals):
                     if value is not None:
                         if kind in ("int64", "int128"):
                             if type(value) is not int:
@@ -194,6 +225,11 @@ class Oracle:
                             fail("ORACLE_TYPE_MISMATCH")
                         elif kind == "text" and (type(value) is not str or len(value.encode()) > 16_384):
                             fail("ORACLE_TYPE_MISMATCH")
+                        elif decimal:
+                            if type(value) is not Decimal:
+                                fail("ORACLE_TYPE_MISMATCH")
+                            value = format(value, f".{decimal[1]}f")
+                            decimal_value(value, *decimal)
                     values.append({"type": kind, "value": value})
                 key = json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                 if key not in bag:

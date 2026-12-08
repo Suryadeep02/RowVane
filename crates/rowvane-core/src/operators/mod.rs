@@ -6,8 +6,10 @@ mod predicate;
 pub use aggregate::AggregateState;
 mod projection;
 mod restore;
+mod wide_sum;
 use crate::{Error, Result, Row, bag::Delta, limits::Limits};
 pub use predicate::evaluate;
+pub(crate) use projection::project_row;
 pub use projection::{filter, project};
 pub(crate) use restore::{RebuildBudget, restore_keep};
 

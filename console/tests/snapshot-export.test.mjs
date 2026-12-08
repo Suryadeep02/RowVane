@@ -73,3 +73,19 @@ test("export row ordering follows Unicode scalar order for TEXT", async () => {
     encode({ kind: "row", values: [{ type: "text", value }], multiplicity: "2" })).join("");
   assert.equal(await (await collectSnapshotExport(stream(ordered + encode(completion(ordered))), page)).data.text(), ordered);
 });
+
+test("export row ordering compares exact decimals of the same scale", async () => {
+  const type = "decimal(38,2)";
+  const columns = [{ name: "amount", data_type: type, nullable: false }];
+  const decimalPage = { ...page, columns };
+  const document = (values) => encode({ ...header, columns }) + values.map((value) =>
+    encode({ kind: "row", values: [{ type, value }], multiplicity: "2" })).join("");
+  for (const values of [["-12.34", "-2.34"], ["2.34", "12.34"]]) {
+    const ordered = document(values);
+    const result = await collectSnapshotExport(stream(ordered + encode(completion(ordered))), decimalPage);
+    assert.equal(await result.data.text(), ordered);
+    const unordered = document(values.toReversed());
+    await assert.rejects(collectSnapshotExport(stream(unordered + encode(completion(unordered))), decimalPage),
+      { code: "EXPORT_INCOMPLETE" });
+  }
+});

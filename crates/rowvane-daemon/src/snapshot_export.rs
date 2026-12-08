@@ -256,7 +256,7 @@ impl io::Write for BoundedLine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rowvane_core::{Column, DataType, Identifier, Value};
+    use rowvane_core::{Column, DataType, Identifier, Value, types::DecimalType};
     use serde_json::{Value as Json, json};
     use sha2::{Digest, Sha256};
 
@@ -272,17 +272,37 @@ mod tests {
 
     #[test]
     fn export_completes_only_after_the_full_typed_bag_and_hashes_the_exact_bytes() {
-        let columns = [Column {
-            name: Identifier::new("amount", false).unwrap(),
-            data_type: DataType::Int128,
-            nullable: true,
-        }];
+        let decimal_type = DecimalType::new(38, 6).unwrap();
+        let decimal = "99999999999999999999999999999999.123456";
+        let columns = [
+            Column {
+                name: Identifier::new("sum_minor", false).unwrap(),
+                data_type: DataType::Int128,
+                nullable: true,
+            },
+            Column {
+                name: Identifier::new("amount", false).unwrap(),
+                data_type: DataType::Decimal(decimal_type),
+                nullable: true,
+            },
+        ];
         let (mut export, mut bytes) = ExportEncoder::start(cut(), &columns, 2, 3, 4096).unwrap();
         export
-            .write_row(&mut bytes, &[Value::Int128(None)], 2)
+            .write_row(
+                &mut bytes,
+                &[Value::Int128(None), Value::Decimal(decimal_type, None)],
+                2,
+            )
             .unwrap();
         export
-            .write_row(&mut bytes, &[Value::Int128(Some(i128::MAX))], 1)
+            .write_row(
+                &mut bytes,
+                &[
+                    Value::Int128(Some(i128::MAX)),
+                    Value::parse_decimal(decimal_type, decimal).unwrap(),
+                ],
+                1,
+            )
             .unwrap();
         let records = bytes
             .strip_suffix(b"\n")
@@ -294,11 +314,16 @@ mod tests {
         assert_eq!(records[0]["published_commit"], "7");
         assert_eq!(records[0]["generation"], "2");
         assert_eq!(records[0]["columns"][0]["data_type"], "int128");
+        assert_eq!(records[0]["columns"][1]["data_type"], "decimal(38,6)");
         assert_eq!(
             records[1],
-            json!({"kind":"row","values":[{"type":"int128","value":null}],"multiplicity":"2"})
+            json!({"kind":"row","values":[{"type":"int128","value":null},{"type":"decimal(38,6)","value":null}],"multiplicity":"2"})
         );
         assert_eq!(records[2]["values"][0]["value"], i128::MAX.to_string());
+        assert_eq!(
+            records[2]["values"][1],
+            json!({"type":"decimal(38,6)","value":decimal})
+        );
         let manifest = serde_json::to_value(export.finish().unwrap()).unwrap();
         assert_eq!(manifest["kind"], "complete");
         assert_eq!(manifest["total_rows"], "2");

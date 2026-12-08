@@ -2,8 +2,8 @@
 use super::*;
 use crate::{
     durable::{CatalogDefinition, DecimalU64, Id, Transition, ViewLifecycleRequest},
-    operators::{RebuildBudget, WorkBudget, joined_row, null_row},
-    sql::{JoinKind, Output},
+    operators::{RebuildBudget, WorkBudget, joined_row, null_row, project_row},
+    sql::JoinKind,
 };
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ReconstructionWork {
@@ -274,26 +274,7 @@ fn restore_output(
     if let Some(aggregate) = aggregate {
         return aggregate.restore_row(row, plan, state, &mut work);
     }
-    let bytes = plan
-        .outputs
-        .iter()
-        .try_fold(std::mem::size_of::<Row>() as u64, |n, output| {
-            let Output::Column(i) = output else {
-                return Err(Error::new("INVALID_PLAN", "projection contains aggregate"));
-            };
-            row.get(*i)
-                .map(|v| n.saturating_add(crate::memory::value(v)))
-                .ok_or_else(|| Error::new("ROW_SHAPE", "projection missing cell"))
-        })?;
-    work.reserve_bytes(bytes.saturating_add(80))?;
-    let output: Row = plan
-        .outputs
-        .iter()
-        .map(|o| {
-            let Output::Column(i) = o else { unreachable!() };
-            row[*i].clone()
-        })
-        .collect();
+    let output = project_row(row, plan, &mut work)?;
     if !result.rows().contains_key(&output) {
         state.reserve(crate::memory::row(&output).saturating_add(80))?;
     }
