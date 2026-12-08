@@ -10,8 +10,10 @@ use rowvane_core::{
     database::Mutation,
     durable::{
         DecimalU64, DurableReceipt, DurableState, Request, SourceBatch, SourceChange,
-        SourceDefinition, SourceEvent, SourceMode, SourceOutcome, StoredColumn, TableDefinition,
+        SourceControl, SourceControlAction, SourceDefinition, SourceEvent, SourceMode,
+        SourceOutcome, StoredColumn, TableDefinition,
     },
+    limits::Limits,
     storage::{
         BackupLimits, CheckpointOutcome, ColdSource, CommitOutcome, CommitPoint, EngineStore,
         StoreOptions, restore_backup,
@@ -40,6 +42,22 @@ fn batch(partition: u32, offset: u64, event: SourceEvent) -> SourceBatch {
         partition,
         offset: DecimalU64::new(offset),
         events: vec![event],
+    }
+}
+
+fn control(partition: u32, sequence: u64, offset: u64, watermark: Option<i64>) -> SourceControl {
+    SourceControl {
+        source_id: id(SOURCE),
+        epoch: DecimalU64::new(1),
+        partition,
+        sequence: DecimalU64::new(sequence),
+        expected_offset: DecimalU64::new(offset),
+        action: match watermark {
+            Some(micros) => SourceControlAction::AdvanceWatermark {
+                watermark: Value::TimestampUtc(Some(micros)),
+            },
+            None => SourceControlAction::EndPartition,
+        },
     }
 }
 
@@ -86,6 +104,153 @@ fn prepare(data: &Path, mode: SourceMode, options: StoreOptions) -> EngineStore 
         },
     ));
     store
+}
+
+#[test]
+fn partition_controls_preserve_the_watermark_and_receipts_through_checkpoint() {
+    let root = Temp::new();
+    let data = root.0.join("source-time");
+    let options = StoreOptions::default();
+    drop(prepare(&data, SourceMode::Versioned, options.clone()));
+    check_source_predecessor(&data, "ROWVANE_WATERMARK_PREDECESSOR", None);
+    let mut store = EngineStore::open(&data, options.clone()).unwrap();
+    let source = id(SOURCE);
+    let reject = |store: &mut EngineStore, request, expected| {
+        let cut = store.published_commit();
+        let outcome = store.apply_source_control(request);
+        assert!(
+            matches!(outcome, CommitOutcome::Rejected(ref error) if error.code == expected),
+            "{outcome:?}"
+        );
+        assert_eq!(store.published_commit(), cut);
+    };
+
+    let first = control(0, 1, 0, Some(30));
+    let first_receipt = success(store.apply_source_control(first.clone()));
+    assert_eq!(store.source_clock(&source).unwrap().watermark, None);
+    let data_request = batch(1, 1, upsert(1, 18));
+    let data_receipt = success(store.submit_source(data_request.clone()));
+    reject(
+        &mut store,
+        control(1, 1, 0, Some(10)),
+        "SOURCE_OFFSET_CONFLICT",
+    );
+    success(store.apply_source_control(control(1, 1, 1, Some(10))));
+    assert_eq!(store.source_clock(&source).unwrap().watermark, Some(10));
+    reject(
+        &mut store,
+        control(1, 2, 1, Some(9)),
+        "WATERMARK_REGRESSION",
+    );
+    reject(&mut store, control(0, 3, 0, Some(50)), "SOURCE_CONTROL_GAP");
+    let end = control(1, 2, 1, None);
+    let end_receipt = success(store.apply_source_control(end.clone()));
+    assert_eq!(store.source_clock(&source).unwrap().watermark, Some(30));
+    assert!(!store.source_clock(&source).unwrap().complete);
+    assert_eq!(success(store.submit_source(data_request)), data_receipt);
+    assert!(matches!(store.submit_source(batch(1, 2, upsert(2, 19))),
+        CommitOutcome::Rejected(error) if error.code == "SOURCE_PARTITION_ENDED"));
+    let final_control = control(0, 2, 0, None);
+    let final_receipt = success(store.apply_source_control(final_control.clone()));
+    let clock = store.source_clock(&source).unwrap();
+    assert_eq!(clock.watermark, Some(30));
+    assert!(clock.complete);
+    reject(&mut store, first, "SOURCE_CONTROL_EXPIRED");
+    assert!(first_receipt.commit() < final_receipt.commit());
+    let result = store.snapshot(VIEW).unwrap();
+    drop(store);
+    check_source_predecessor(
+        &data,
+        "ROWVANE_WATERMARK_PREDECESSOR",
+        Some("UNSUPPORTED_PAYLOAD_VERSION"),
+    );
+
+    let mut store = EngineStore::open(&data, options.clone()).unwrap();
+    assert_eq!(store.source_clock(&source).unwrap(), clock);
+    assert_eq!(success(store.apply_source_control(end)), end_receipt);
+    let checkpoint = store.checkpoint();
+    assert!(
+        matches!(checkpoint, CheckpointOutcome::Completed(_)),
+        "{checkpoint:?}"
+    );
+    drop(store);
+    check_source_predecessor(
+        &data,
+        "ROWVANE_WATERMARK_PREDECESSOR",
+        Some("UNSUPPORTED_CHECKPOINT_FORMAT"),
+    );
+    let mut store = EngineStore::open(&data, options).unwrap();
+    assert_eq!(store.source_clock(&source).unwrap(), clock);
+    assert_eq!(
+        success(store.apply_source_control(final_control)),
+        final_receipt
+    );
+    assert_eq!(store.snapshot(VIEW).unwrap(), result);
+    drop(store);
+    let package = root.0.join("package");
+    let limits = Limits::default();
+    ColdSource::open(&data, limits)
+        .unwrap()
+        .backup_to(&package, BackupLimits::default())
+        .unwrap();
+    let restored = root.0.join("restored");
+    restore_backup(
+        &package,
+        &restored,
+        StoreOptions::default(),
+        BackupLimits::default(),
+    )
+    .unwrap();
+    let restored = EngineStore::open(&restored, StoreOptions::default()).unwrap();
+    assert_eq!(restored.source_clock(&source).unwrap(), clock);
+    assert_eq!(restored.snapshot(VIEW).unwrap(), result);
+}
+
+#[test]
+fn checkpoint_accounts_for_pruned_data_on_both_sides_of_a_source_control() {
+    let root = Temp::new();
+    let data = root.0.join("sparse-control");
+    let options = StoreOptions::default();
+    let mut store = prepare(&data, SourceMode::Versioned, options.clone());
+    success(store.submit_source(batch(0, 1, upsert(1, 1))));
+    success(store.apply_source_control(control(0, 1, 1, Some(10))));
+    success(store.submit_source(batch(0, 2, upsert(2, 2))));
+    success(store.submit_source(batch(0, 3, upsert(3, 3))));
+    let advance = control(0, 2, 3, Some(20));
+    let receipt = success(store.apply_source_control(advance.clone()));
+    success(store.submit_source(batch(0, 4, upsert(4, 4))));
+    success(store.apply_source_control(control(1, 1, 0, None)));
+    success(store.submit_source(batch(0, 5, upsert(5, 5))));
+    let source = id(SOURCE);
+    let status = store.source_status(&source, 0).unwrap();
+    assert_eq!(
+        success(store.apply_source_control(advance.clone())),
+        receipt
+    );
+    assert!(matches!(store.apply_source_control(control(0, 2, 3, None)),
+        CommitOutcome::Rejected(error) if error.code == "SOURCE_CONTROL_CONFLICT"));
+    assert_eq!(status.clock.watermark, Some(20));
+    assert!(!status.clock.complete);
+    let checkpoint = store.checkpoint();
+    assert!(
+        matches!(checkpoint, CheckpointOutcome::Completed(_)),
+        "{checkpoint:?}"
+    );
+    drop(store);
+    let mut store = EngineStore::open(&data, options).unwrap();
+    assert_eq!(store.source_status(&source, 0).unwrap(), status);
+    assert!(store.source_status(&source, 1).unwrap().partition_ended);
+    assert_eq!(success(store.apply_source_control(advance)), receipt);
+    let mut snapshot = store.pin_read_state().snapshot_state().unwrap();
+    let control = &mut snapshot.sources[0].controls[0];
+    control.request.action = SourceControlAction::EndPartition;
+    control.request_sha256 = control.request.fingerprint().unwrap();
+    assert_eq!(
+        DurableState::from_snapshot(snapshot, Limits::default())
+            .unwrap_err()
+            .code,
+        "CORRUPT_CHECKPOINT"
+    );
 }
 
 #[test]
@@ -293,6 +458,7 @@ fn source_crash_child() {
         b"rowvane disposable native crash test"
     );
     let phase = Phase::parse(&std::env::var("ROWVANE_CRASH_CHILD_PHASE").unwrap()).unwrap();
+    let control_case = root.parent().unwrap().join("source-control-test").is_file();
     let pause = move |commit| {
         println!(
             "ROWVANE_PHASE {}",
@@ -316,7 +482,11 @@ fn source_crash_child() {
             pause(state.commit());
         }
     });
-    let receipt = success(store.submit_source(batch(0, 1, upsert(3, 30))));
+    let receipt = if control_case {
+        success(store.apply_source_control(control(1, 1, 0, Some(10))))
+    } else {
+        success(store.submit_source(batch(0, 1, upsert(3, 30))))
+    };
     assert_eq!(phase, Phase::Response);
     pause(receipt.commit());
 }
@@ -372,6 +542,83 @@ fn owned_process_kills_recover_source_offset_and_effect_together() {
 }
 
 #[test]
+fn owned_process_kills_recover_the_partition_control_and_its_receipt_together() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let executable = std::env::current_exe().unwrap();
+    let source = id(SOURCE);
+    for phase in Phase::ALL {
+        let root = Temp::new();
+        fs::write(
+            root.0.join("OWNED_TEST_DIRECTORY"),
+            b"rowvane disposable native crash test",
+        )
+        .unwrap();
+        fs::write(root.0.join("source-control-test"), b"").unwrap();
+        let data = root.0.join("db");
+        let mut store = prepare(&data, SourceMode::Versioned, StoreOptions::default());
+        let before = success(store.apply_source_control(control(0, 1, 0, Some(20)))).commit();
+        drop(store);
+        let observed = before + u64::from(matches!(phase, Phase::Published | Phase::Response));
+        let mut child = Supervisor::launch_controlled(
+            &executable,
+            &data,
+            "source_crash_child",
+            phase.name(),
+            observed,
+            &root.0.join("child-stderr.log"),
+        );
+        assert_eq!(child.kill_and_wait().signal(), Some(9));
+        let mut store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+        let status = store.source_status(&source, 1).unwrap();
+        let sequence = status.control_sequence.get();
+        match phase {
+            Phase::Prepared | Phase::BeforeAppend => assert_eq!(sequence, 0),
+            Phase::Written => assert!(sequence <= 1),
+            _ => assert_eq!(sequence, 1),
+        }
+        assert_eq!(store.published_commit(), before + sequence);
+        assert_eq!(status.clock.watermark, (sequence == 1).then_some(10));
+        let input = control(1, 1, 0, Some(10));
+        let receipt = success(store.apply_source_control(input.clone()));
+        assert_eq!(receipt.commit(), before + 1);
+        assert_eq!(success(store.apply_source_control(input)), receipt);
+        assert_eq!(store.source_clock(&source).unwrap().watermark, Some(10));
+        assert!(store.snapshot(VIEW).unwrap().result.rows().is_empty());
+    }
+}
+
+fn check_source_predecessor(data: &Path, variable: &str, expected: Option<&str>) {
+    fn files(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut result = Vec::new();
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                result.extend(files(&entry.path()));
+            } else {
+                result.push((entry.path(), fs::read(entry.path()).unwrap()));
+            }
+        }
+        result.sort_by(|left, right| left.0.cmp(&right.0));
+        result
+    }
+    if let Some(binary) = std::env::var_os(variable) {
+        let before = files(data);
+        let output = std::process::Command::new(binary)
+            .args(["status", "--data-dir"])
+            .arg(data)
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.success(), expected.is_none(), "{error}");
+        if let Some(expected) = expected {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(files(data), before);
+    }
+}
+
+#[test]
 fn a_cold_package_preserves_source_state_and_an_old_reader_refuses_new_formats() {
     let temp = Temp::new();
     let data = temp.0.join("source");
@@ -382,35 +629,11 @@ fn a_cold_package_preserves_source_state_and_an_old_reader_refuses_new_formats()
     let cut = store.published_commit();
     drop(store);
 
-    let predecessor = std::env::var_os("ROWVANE_SOURCE_PREDECESSOR");
-    let check_predecessor = |expected: &str| {
-        fn files(path: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-            let mut result = Vec::new();
-            for entry in fs::read_dir(path).unwrap() {
-                let entry = entry.unwrap();
-                if entry.file_type().unwrap().is_dir() {
-                    result.extend(files(&entry.path()));
-                } else {
-                    result.push((entry.path(), fs::read(entry.path()).unwrap()));
-                }
-            }
-            result.sort_by(|left, right| left.0.cmp(&right.0));
-            result
-        }
-        if let Some(binary) = &predecessor {
-            let before = files(&data);
-            let output = std::process::Command::new(binary)
-                .args(["status", "--data-dir"])
-                .arg(&data)
-                .output()
-                .unwrap();
-            assert!(!output.status.success());
-            let error = String::from_utf8(output.stderr).unwrap();
-            assert!(error.contains(expected), "{error}");
-            assert_eq!(files(&data), before);
-        }
-    };
-    check_predecessor("UNSUPPORTED_PAYLOAD_VERSION");
+    check_source_predecessor(
+        &data,
+        "ROWVANE_SOURCE_PREDECESSOR",
+        Some("UNSUPPORTED_PAYLOAD_VERSION"),
+    );
     let mut store = EngineStore::open(&data, options.clone()).unwrap();
     let position = store.source_status(&id(SOURCE), 0).unwrap();
     assert!(matches!(
@@ -418,7 +641,11 @@ fn a_cold_package_preserves_source_state_and_an_old_reader_refuses_new_formats()
         CheckpointOutcome::Completed(_)
     ));
     drop(store);
-    check_predecessor("UNSUPPORTED_CHECKPOINT_FORMAT");
+    check_source_predecessor(
+        &data,
+        "ROWVANE_SOURCE_PREDECESSOR",
+        Some("UNSUPPORTED_CHECKPOINT_FORMAT"),
+    );
 
     let package = temp.0.join("package");
     let backup = ColdSource::open(&data, options.limits.clone())

@@ -226,6 +226,7 @@ impl SnapshotBuilder {
             || payload.request.epoch != source.registration.epoch
             || payload.receipt.commit <= source.registration.receipt.commit
             || !source.revisions.is_empty()
+            || !source.controls.is_empty()
             || payload.request.partition >= source.registration.definition.partitions
             || source.positions[payload.request.partition as usize..]
                 .iter()
@@ -281,6 +282,67 @@ impl SnapshotBuilder {
         self.check_memory()
     }
 
+    pub(crate) fn source_control(&mut self, payload: SourceControlPayload) -> Result<()> {
+        use super::source_control::{CONTROL_BYTES, fingerprint_workspace};
+        let Some((id, source)) = self.sources.last_key_value() else {
+            return Err(Self::corrupt());
+        };
+        let request = &payload.request;
+        if self.phase != 2
+            || id != &request.source_id
+            || request.epoch != source.registration.epoch
+            || payload.receipt.commit <= source.registration.receipt.commit
+            || !source.revisions.is_empty()
+            || source
+                .controls
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= request.partition)
+        {
+            return Err(Self::corrupt());
+        }
+        let workspace = self.working(2 * CONTROL_BYTES)?;
+        let validation =
+            fingerprint_workspace(request, workspace.max_staged_bytes).map_err(checkpoint_error)?;
+        self.working(2 * CONTROL_BYTES + validation)?;
+        payload.validate().map_err(checkpoint_error)?;
+        let latest = source
+            .position(request.partition)
+            .map_err(checkpoint_error)?;
+        let expected = request.expected_offset.get();
+        if expected
+            .checked_add(request.sequence.get())
+            .is_none_or(|minimum| {
+                payload.receipt.commit.get() - source.registration.receipt.commit.get() < minimum
+            })
+        {
+            return Err(Self::corrupt());
+        }
+        let valid_offset = latest.map_or(expected == 0, |latest| {
+            let offset = latest.receipt.offset.get();
+            if payload.receipt.commit > latest.receipt.commit {
+                expected == offset
+            } else {
+                !payload.ended() && expected < offset
+            }
+        });
+        if !valid_offset {
+            return Err(Self::corrupt());
+        }
+        let partition = request.partition;
+        let id = id.clone();
+        self.receipt(payload.receipt.commit.get())?;
+        let source = self
+            .sources
+            .get_mut(&id)
+            .and_then(Arc::get_mut)
+            .ok_or_else(Self::corrupt)?;
+        Arc::get_mut(&mut source.controls)
+            .ok_or_else(Self::corrupt)?
+            .insert(partition, Arc::new(payload));
+        source.estimated_bytes = source.estimated_bytes.saturating_add(CONTROL_BYTES);
+        self.check_memory()
+    }
+
     pub(crate) fn source_revision(&mut self, id: Id, record: SourceRevision) -> Result<()> {
         let Some((last, source)) = self.sources.last_key_value() else {
             return Err(Self::corrupt());
@@ -315,7 +377,9 @@ impl SnapshotBuilder {
             .expect("private source builder");
         source.revision_bytes += bytes;
         source.estimated_bytes += bytes;
-        source.revisions.insert(record.key.clone(), record);
+        Arc::get_mut(&mut source.revisions)
+            .ok_or_else(Self::corrupt)?
+            .insert(record.key.clone(), record);
         self.check_memory()
     }
 
@@ -596,11 +660,28 @@ impl SnapshotBuilder {
                 + self
                     .sources
                     .values()
-                    .map(|source| source.positions.len())
+                    .map(|source| source.positions.len() + 2 * source.controls.len())
                     .sum::<usize>()) as u64)
                 .saturating_mul(96),
         )?;
         let mut active = BTreeMap::<u64, u64>::new();
+        let mut after_controls = BTreeMap::<u64, (u64, u64)>::new();
+        for source in self.sources.values() {
+            for control in source.controls.values() {
+                let control_commit = control.receipt.commit.get();
+                if let Some(latest) = source
+                    .position(control.request.partition)
+                    .map_err(checkpoint_error)?
+                    && latest.receipt.commit.get() > control_commit
+                {
+                    let after =
+                        latest.receipt.offset.get() - 1 - control.request.expected_offset.get();
+                    if after > 0 {
+                        after_controls.insert(control_commit, (latest.receipt.commit.get(), after));
+                    }
+                }
+            }
+        }
         for slot in self.slots.values() {
             let omitted = slot.omitted_commits().ok_or_else(Self::corrupt)?;
             if omitted > 0 {
@@ -653,13 +734,22 @@ impl SnapshotBuilder {
                 .filter(|source| source.registration.receipt.commit.get() == position)
             {
                 for latest in source.positions.iter().flatten() {
-                    let omitted = latest.receipt.offset.get() - 1;
-                    if omitted > 0
-                        && active
-                            .insert(latest.receipt.commit.get(), omitted)
-                            .is_some()
-                    {
+                    let (deadline, omitted) = match source.controls.get(&latest.request.partition) {
+                        Some(control) if control.receipt.commit < latest.receipt.commit => (
+                            control.receipt.commit.get(),
+                            control.request.expected_offset.get(),
+                        ),
+                        _ => (latest.receipt.commit.get(), latest.receipt.offset.get() - 1),
+                    };
+                    if omitted > 0 && active.insert(deadline, omitted).is_some() {
                         return Err(Self::corrupt());
+                    }
+                }
+                for control in source.controls.values() {
+                    let omitted = control.request.sequence.get() - 1;
+                    if omitted > 0 {
+                        let required = active.entry(control.receipt.commit.get()).or_default();
+                        *required = required.checked_add(omitted).ok_or_else(Self::corrupt)?;
                     }
                 }
             }
@@ -673,6 +763,11 @@ impl SnapshotBuilder {
                         return Err(Self::corrupt());
                     }
                 }
+            }
+            if let Some((deadline, omitted)) = after_controls.remove(&position)
+                && active.insert(deadline, omitted).is_some()
+            {
+                return Err(Self::corrupt());
             }
             previous = position;
         }
@@ -727,6 +822,15 @@ impl SnapshotBuilder {
         {
             count = count
                 .checked_add(latest.receipt.offset.get() - 1)
+                .ok_or_else(Self::corrupt)?;
+        }
+        for control in self
+            .sources
+            .values()
+            .flat_map(|source| source.controls.values())
+        {
+            count = count
+                .checked_add(control.request.sequence.get() - 1)
                 .ok_or_else(Self::corrupt)?;
         }
         for record in self.replacements.values() {
@@ -829,7 +933,7 @@ impl SnapshotBuilder {
             {
                 return Err(Self::corrupt());
             }
-            for (key, revision) in &source.revisions {
+            for (key, revision) in source.revisions.iter() {
                 let change = match (revision.deleted, rows.get(key)) {
                     (true, None) => SourceChange::Delete { key: key.clone() },
                     (false, Some(row)) => SourceChange::Upsert { row: row.clone() },

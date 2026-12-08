@@ -80,6 +80,9 @@ impl DurableState {
                     true,
                 )?,
                 Transition::SourceBatch(p) => self.prepare_source_batch(p.request.clone(), true)?,
+                Transition::SourceControl(p) => {
+                    self.prepare_source_control(p.request.clone(), true)?
+                }
             };
             let DurablePreparation::Pending(candidate) = preparation else {
                 return Err(Error::new(

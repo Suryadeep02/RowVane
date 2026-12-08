@@ -16,7 +16,7 @@ fn name(name: &Identifier) -> Result<()> {
     }
     Ok(())
 }
-fn versions(payload: &str, semantic: &str, expected: &str) -> Result<()> {
+pub(super) fn versions(payload: &str, semantic: &str, expected: &str) -> Result<()> {
     if payload != expected {
         return Err(Error::new(
             "UNSUPPORTED_PAYLOAD_VERSION",
@@ -31,7 +31,10 @@ fn versions(payload: &str, semantic: &str, expected: &str) -> Result<()> {
     }
     Ok(())
 }
-fn request_digest(recorded: &str, calculate: impl FnOnce() -> Result<String>) -> Result<()> {
+pub(super) fn request_digest(
+    recorded: &str,
+    calculate: impl FnOnce() -> Result<String>,
+) -> Result<()> {
     if recorded.len() != 64
         || !recorded
             .bytes()
@@ -275,6 +278,7 @@ impl Transition {
             }
             Self::SourceRegistration(payload) => payload.validate()?,
             Self::SourceBatch(payload) => payload.validate()?,
+            Self::SourceControl(payload) => payload.validate()?,
             Self::DataBatch(payload) => {
                 let version = if let Some(slot) = payload.slot {
                     slot.validate()?;

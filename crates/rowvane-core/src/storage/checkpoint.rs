@@ -328,7 +328,10 @@ impl<F: StorageFs> EngineStore<F> {
         budget: CheckpointBudget,
     ) -> std::result::Result<(), CheckpointPublishError> {
         let source = self.state.checkpoint_source();
-        if !source.has_lifecycle() && source.checkpoint_slots().len() == 0 {
+        if !source.has_lifecycle()
+            && source.checkpoint_slots().len() == 0
+            && !source.has_source_controls()
+        {
             let bytes =
                 super::directory::verify_file(&mut self.directory.fs, path, &expected.file_sha256)?;
             if bytes != expected.bytes {

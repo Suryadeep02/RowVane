@@ -71,6 +71,7 @@ pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Res
         Some("view_lifecycle") => view_lifecycle::VERSION,
         Some("producer_slot") => producer_slot::VERSION,
         Some("source_registration" | "source_batch") => super::source::VERSION,
+        Some("source_control") => super::source_control::VERSION,
         Some("data_batch") if value.get("slot").is_some_and(|slot| !slot.is_null()) => {
             producer_slot::VERSION
         }

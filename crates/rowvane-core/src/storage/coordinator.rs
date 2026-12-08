@@ -251,6 +251,19 @@ impl<F: StorageFs> EngineStore<F> {
     pub fn source_status(&self, id: &Id, partition: u32) -> Result<SourceStatus> {
         self.state.source_status(id, partition)
     }
+    pub fn apply_source_control(&mut self, request: SourceControl) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self.state.prepare_source_control(request, false);
+        self.commit(prepared)
+    }
+    pub fn source_clock(&self, id: &Id) -> Result<SourceClock> {
+        self.state.source_clock(id)
+    }
     pub fn apply_producer_slot(&mut self, request: ProducerSlotRequest) -> CommitOutcome {
         if self.restore_status.is_some() {
             return CommitOutcome::Rejected(super::restoration::required());

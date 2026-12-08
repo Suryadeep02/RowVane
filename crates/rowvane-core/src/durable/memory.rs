@@ -90,6 +90,7 @@ pub(super) fn transition(t: &Transition) -> u64 {
         Transition::ProducerSlot(p) => slot_record_bytes(p),
         Transition::SourceRegistration(_) => 384,
         Transition::SourceBatch(p) => super::source::batch_payload_bytes(p),
+        Transition::SourceControl(_) => super::source_control::CONTROL_BYTES,
         Transition::DataBatch(p) => {
             let mut bytes = request(&p.request).saturating_add(
                 (p.changes.capacity() * size_of::<Change>()

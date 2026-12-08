@@ -247,6 +247,7 @@ async fn source_endpoints_authenticate_and_recover_lost_replies() {
     ));
     drop(store);
     let mut first_receipt = Value::Null;
+    let mut control_receipt = Value::Null;
     for restart in [false, true] {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), &data, &runtime)
             .await
@@ -309,6 +310,39 @@ async fn source_endpoints_authenticate_and_recover_lost_replies() {
         assert_eq!(code, 200, "{status}");
         assert_eq!(status["high_water"], "1");
         assert_eq!(status["latest_receipt"], first_receipt);
+        let control = json!({"source_id":source,"epoch":"1","partition":0,"sequence":"1",
+            "expected_offset":"1","action":{"op":"advance_watermark",
+                "watermark":{"type":"timestamp_utc","value":"-1"}}});
+        assert_eq!(
+            request("POST", "source-controls", false, Some(control.clone()))
+                .await
+                .0,
+            401
+        );
+        let (code, control_reply) =
+            request("POST", "source-controls", true, Some(control.clone())).await;
+        assert_eq!(code, 200, "{control_reply}");
+        assert_eq!(control_reply["replayed_receipt"], restart);
+        if restart {
+            assert_eq!(control_reply["receipt"], control_receipt);
+        } else {
+            control_receipt = control_reply["receipt"].clone();
+        }
+        let (code, clock) = request("GET", &status_route, true, None).await;
+        assert_eq!(code, 200, "{clock}");
+        assert_eq!(clock["control_sequence"], "1");
+        assert_eq!(clock["latest_control_receipt"], control_receipt);
+        assert_eq!(
+            clock["clock"]["watermark"],
+            json!({"type":"timestamp_utc","value":"-1"})
+        );
+        assert_eq!(clock["clock"]["complete"], false);
+        let mut regression = control;
+        regression["sequence"] = json!("2");
+        regression["action"]["watermark"]["value"] = json!("-2");
+        let (code, failure) = request("POST", "source-controls", true, Some(regression)).await;
+        assert_eq!(code, 409, "{failure}");
+        assert_eq!(failure["error"]["code"], "WATERMARK_REGRESSION");
         let mut changed = batch;
         changed["events"][0]["revision"] = json!("4");
         let (code, conflict) = request("POST", "source-batches", true, Some(changed)).await;

@@ -54,7 +54,9 @@ fn write_source<W: Write>(
 ) -> Result<CheckpointSummary> {
     let slots = state.checkpoint_slots();
     let slot_count = slots.len() as u64;
-    let version = if state.checkpoint_sources().len() > 0 {
+    let version = if state.has_source_controls() {
+        Version::V5
+    } else if state.checkpoint_sources().len() > 0 {
         Version::V4
     } else if slot_count > 0 {
         Version::V3
@@ -118,6 +120,9 @@ fn write_source<W: Write>(
         records.append(6, source.registration)?;
         for position in source.positions() {
             records.append(7, position)?;
+        }
+        for control in source.controls() {
+            records.append(9, control)?;
         }
         for revision in source.revisions() {
             records.append(8, &revision)?;

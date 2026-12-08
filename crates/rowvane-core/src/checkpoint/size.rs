@@ -209,6 +209,23 @@ impl CheckpointSize {
                 next.apply_changes(&payload.changes, budget)?;
                 next.apply_source_batch(previous, candidate.checkpoint_source(), payload, budget)?;
             }
+            Transition::SourceControl(payload) => {
+                let id = &payload.request.source_id;
+                let prior = find_source(previous.checkpoint_source(), id)?
+                    .control(payload.request.partition);
+                let (mut records, mut bytes) = *next.sources.get(id).ok_or_else(drift)?;
+                if let Some(prior) = prior {
+                    let old = length(prior, budget)?;
+                    next.subtract(old)?;
+                    bytes = bytes.checked_sub(old).ok_or_else(drift)?;
+                } else {
+                    records = records.checked_add(1).ok_or_else(drift)?;
+                }
+                let new = length(payload.as_ref(), budget)?;
+                next.add(new)?;
+                bytes = bytes.checked_add(new).ok_or_else(drift)?;
+                next.sources.insert(id.clone(), (records, bytes));
+            }
             Transition::ViewLifecycle(_) => next.add_catalog(candidate.transition(), budget)?,
         }
         next.bytes(budget)?;
@@ -324,6 +341,12 @@ impl CheckpointSize {
             records = records.checked_add(1).ok_or_else(drift)?;
             bytes = bytes
                 .checked_add(length(position, budget)?)
+                .ok_or_else(drift)?;
+        }
+        for control in source.controls() {
+            records = records.checked_add(1).ok_or_else(drift)?;
+            bytes = bytes
+                .checked_add(length(control, budget)?)
                 .ok_or_else(drift)?;
         }
         for revision in source.revisions() {

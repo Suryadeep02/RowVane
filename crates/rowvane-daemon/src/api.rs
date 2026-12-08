@@ -11,8 +11,8 @@ use rowvane_core::{
     database::Mutation,
     durable::{
         DecimalU64, DurableReceipt, DurableState, Id, MAX_PRODUCERS, ProducerSlotKey,
-        ProducerSlotRequest, RegistrationDefinition, Request, SourceBatch, SourceDefinition,
-        TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
+        ProducerSlotRequest, RegistrationDefinition, Request, SourceBatch, SourceControl,
+        SourceDefinition, TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
     },
     sql,
     storage::{
@@ -49,6 +49,7 @@ pub(crate) enum Route {
     RegisterProducer,
     RegisterSource,
     SubmitSource,
+    ApplySourceControl,
     SourceStatus { source_id: Id, partition: u32 },
     ProducerSlots,
     ProducerSlotLifecycle,
@@ -99,6 +100,7 @@ impl Route {
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
+            (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
             (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
             (&Method::POST, "/api/v1/producer-slots") => Self::ProducerSlotLifecycle,
             (&Method::POST, "/api/v1/producer-slots/transactions") => Self::ProducerSlotSubmit,
@@ -179,6 +181,7 @@ impl Route {
             | Self::RegisterProducer
             | Self::RegisterSource
             | Self::SubmitSource
+            | Self::ApplySourceControl
             | Self::Submit
             | Self::ProducerSlotLifecycle
             | Self::ProducerSlotSubmit => Some(outcome_unknown),
@@ -848,6 +851,13 @@ fn execute_inner(
             let result = store.submit_source(input);
             committed(store, run, id, before, result, fields)
         }
+        Route::ApplySourceControl => {
+            let input: SourceControl = decode(body)?;
+            let before = store.published_commit();
+            let fields = json!({"source_id":input.source_id,"partition":input.partition,"sequence":input.sequence});
+            let result = store.apply_source_control(input);
+            committed(store, run, id, before, result, fields)
+        }
         Route::ProducerSlotLifecycle => {
             let request: ProducerSlotRequest = decode(body)?;
             let before = store.published_commit();
@@ -1043,6 +1053,7 @@ impl PublishedRead {
                     "snapshot_export",
                     "producer_slots",
                     "ordered_sources",
+                    "source_watermarks",
                     "left_join",
                     "relationship_completeness",
                     "counted_aggregates",
@@ -1305,6 +1316,7 @@ fn committed(
                 DurableReceipt::Data(data) => fields["receipt"] = json!(data),
                 DurableReceipt::ProducerSlot(slot) => fields["receipt"] = json!(slot),
                 DurableReceipt::Source(source) => fields["receipt"] = json!(source),
+                DurableReceipt::SourceControl(control) => fields["receipt"] = json!(control),
                 _ => {}
             }
             published(store, run, id, fields)
@@ -1445,6 +1457,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "SOURCE_OFFSET_EXPIRED"
         | "SOURCE_OFFSET_GAP"
         | "SOURCE_REVISION_CONFLICT"
+        | "SOURCE_CONTROL_CONFLICT"
+        | "SOURCE_CONTROL_EXPIRED"
+        | "SOURCE_CONTROL_GAP"
+        | "SOURCE_PARTITION_ENDED"
+        | "WATERMARK_REGRESSION"
         | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
         | "PRODUCER_CONFLICT"

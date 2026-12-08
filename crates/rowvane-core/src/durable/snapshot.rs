@@ -104,6 +104,11 @@ impl<'a> CheckpointSource<'a> {
                 .values()
                 .any(|record| matches!(record.as_ref(), Transition::ViewLifecycle(_)))
     }
+    pub(crate) fn has_source_controls(self) -> bool {
+        self.sources
+            .values()
+            .any(|source| !source.controls.is_empty())
+    }
     pub(crate) fn replacement_count(self) -> usize {
         self.replacements.len()
     }
@@ -266,6 +271,9 @@ impl DurableState {
                 for position in source.positions {
                     builder.source_position(position)?;
                 }
+                for control in source.controls {
+                    builder.source_control(control)?;
+                }
                 for revision in source.revisions {
                     builder.source_revision(id.clone(), revision)?;
                 }
@@ -325,6 +333,8 @@ fn snapshot_input_bytes(snapshot: &StateSnapshot) -> u64 {
         for position in &source.positions {
             bytes = bytes.saturating_add(super::source::batch_payload_bytes(position));
         }
+        bytes = bytes
+            .saturating_add(source.controls.len() as u64 * super::source_control::CONTROL_BYTES);
         for revision in &source.revisions {
             bytes = bytes.saturating_add(super::source::revision_bytes(revision));
         }

@@ -1,6 +1,7 @@
 use super::{
     CatalogDefinition, Change, CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt,
-    DurableState, Id, Transition, codec::canonical_request_sha256, memory, state::EngineCandidate,
+    DurableState, Id, SourceClock, Transition, codec::canonical_request_sha256, memory,
+    source_control::SourceControls, state::EngineCandidate,
 };
 use crate::{
     Error, Result, Row, Schema, Value,
@@ -85,6 +86,12 @@ pub struct SourceStatus {
     pub high_water: DecimalU64,
     pub latest_request_sha256: Option<String>,
     pub latest_receipt: Option<SourceReceipt>,
+    pub clock: SourceClock,
+    pub partition_ended: bool,
+    pub partition_watermark: Option<Value>,
+    pub control_sequence: DecimalU64,
+    pub latest_control_sha256: Option<String>,
+    pub latest_control_receipt: Option<CommitReceipt>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -123,6 +130,8 @@ pub struct SourceRevision {
 pub struct SourceSnapshot {
     pub registration: SourceRegistrationPayload,
     pub positions: Vec<SourceBatchPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<super::SourceControlPayload>,
     pub revisions: Vec<SourceRevision>,
 }
 
@@ -143,6 +152,7 @@ pub(crate) struct SourceRevisionRecord {
 pub(crate) struct SourceSnapshotRef<'a> {
     pub(crate) registration: &'a SourceRegistrationPayload,
     positions: &'a [Option<Arc<SourceBatchPayload>>],
+    controls: &'a SourceControls,
     revisions: &'a BTreeMap<Value, SourceRevision>,
 }
 
@@ -159,6 +169,12 @@ impl<'a> SourceSnapshotRef<'a> {
     pub(crate) fn positions(self) -> impl Iterator<Item = &'a SourceBatchPayload> {
         self.positions.iter().flatten().map(Arc::as_ref)
     }
+    pub(crate) fn control(self, partition: u32) -> Option<&'a super::SourceControlPayload> {
+        self.controls.get(&partition).map(Arc::as_ref)
+    }
+    pub(crate) fn controls(self) -> impl ExactSizeIterator<Item = &'a super::SourceControlPayload> {
+        self.controls.values().map(Arc::as_ref)
+    }
     pub(crate) fn revisions(self) -> impl Iterator<Item = SourceRevisionRef<'a>> {
         self.revisions
             .values()
@@ -171,6 +187,7 @@ impl<'a> SourceSnapshotRef<'a> {
         SourceSnapshot {
             registration: self.registration.clone(),
             positions: self.positions().cloned().collect(),
+            controls: self.controls().cloned().collect(),
             revisions: self
                 .revisions()
                 .map(|entry| entry.revision.clone())
@@ -182,7 +199,8 @@ impl<'a> SourceSnapshotRef<'a> {
 pub(super) struct RegisteredSource {
     pub(super) registration: Arc<SourceRegistrationPayload>,
     pub(super) positions: Vec<Option<Arc<SourceBatchPayload>>>,
-    pub(super) revisions: BTreeMap<Value, SourceRevision>,
+    pub(super) revisions: Arc<BTreeMap<Value, SourceRevision>>,
+    pub(super) controls: Arc<SourceControls>,
     pub(super) revision_bytes: u64,
     pub(super) estimated_bytes: u64,
 }
@@ -227,16 +245,24 @@ impl DurableState {
     pub fn source_status(&self, id: &Id, partition: u32) -> Result<SourceStatus> {
         let source = self.get_source(id)?;
         let last = source.position(partition)?;
+        let control = source.controls.get(&partition);
         Ok(SourceStatus {
             epoch: source.registration.epoch,
             partition,
             high_water: last.map_or(DecimalU64::new(0), |last| last.receipt.offset),
             latest_request_sha256: last.map(|last| last.request_sha256.clone()),
             latest_receipt: last.map(|last| last.receipt.clone()),
+            clock: source.clock(),
+            partition_ended: control.is_some_and(|control| control.ended()),
+            partition_watermark: control.and_then(|control| control.partition_watermark.clone()),
+            control_sequence: control
+                .map_or(DecimalU64::new(0), |control| control.request.sequence),
+            latest_control_sha256: control.map(|control| control.request_sha256.clone()),
+            latest_control_receipt: control.map(|control| control.receipt.clone()),
         })
     }
 
-    fn get_source(&self, id: &Id) -> Result<&RegisteredSource> {
+    pub(super) fn get_source(&self, id: &Id) -> Result<&RegisteredSource> {
         self.sources
             .get(id)
             .map(Arc::as_ref)
@@ -374,6 +400,16 @@ impl DurableState {
                 "partition offset must advance by exactly one",
             ));
         }
+        if source
+            .controls
+            .get(&request.partition)
+            .is_some_and(|control| control.ended())
+        {
+            return Err(Error::new(
+                "SOURCE_PARTITION_ENDED",
+                "source partition has ended",
+            ));
+        }
         let limits = if recovery {
             self.limits.recovery()
         } else {
@@ -461,7 +497,8 @@ impl DurableState {
             Arc::new(RegisteredSource {
                 registration: source.registration.clone(),
                 positions,
-                revisions,
+                revisions: Arc::new(revisions),
+                controls: source.controls.clone(),
                 revision_bytes,
                 estimated_bytes,
             }),
@@ -498,7 +535,8 @@ impl RegisteredSource {
         Self {
             positions: vec![None; registration.definition.partitions as usize],
             registration,
-            revisions: BTreeMap::new(),
+            revisions: Arc::default(),
+            controls: Arc::default(),
             revision_bytes: 0,
             estimated_bytes: 640,
         }
@@ -515,6 +553,7 @@ impl RegisteredSource {
         SourceSnapshotRef {
             registration: &self.registration,
             positions: &self.positions,
+            controls: &self.controls,
             revisions: &self.revisions,
         }
     }
@@ -527,7 +566,7 @@ impl RegisteredSource {
     ) -> Result<StagedEvents> {
         budget.charge(request.events.len() as u64 + self.revisions.len() as u64)?;
         budget.reserve_bytes(self.revision_bytes)?;
-        let mut revisions = self.revisions.clone();
+        let mut revisions = self.revisions.as_ref().clone();
         let mut mutations = BTreeMap::new();
         let mut outcomes = Vec::with_capacity(request.events.len());
         for event in &request.events {

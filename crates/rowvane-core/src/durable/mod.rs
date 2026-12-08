@@ -8,6 +8,7 @@ mod replay;
 mod snapshot;
 mod snapshot_restore;
 mod source;
+mod source_control;
 pub(crate) use snapshot::CheckpointSource;
 pub(crate) use snapshot_restore::SnapshotBuilder;
 mod state;
@@ -32,6 +33,7 @@ pub use source::{
     SourceStatus,
 };
 pub(crate) use source::{SourceRevisionRecord, SourceSnapshotRef};
+pub use source_control::{SourceClock, SourceControl, SourceControlAction, SourceControlPayload};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use view_lifecycle::{
     BuildViewRequest, ReplaceViewRequest, ViewLifecyclePayload, ViewLifecycleReceipt,

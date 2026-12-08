@@ -18,6 +18,7 @@ pub enum DurableReceipt {
     ViewLifecycle(ViewLifecycleReceipt),
     SourceRegistration(CommitReceipt),
     Source(SourceReceipt),
+    SourceControl(CommitReceipt),
 }
 impl DurableReceipt {
     pub fn commit(&self) -> u64 {
@@ -29,6 +30,7 @@ impl DurableReceipt {
             Self::ViewLifecycle(r) => r.commit.get(),
             Self::SourceRegistration(r) => r.commit.get(),
             Self::Source(r) => r.commit.get(),
+            Self::SourceControl(r) => r.commit.get(),
         }
     }
     pub(super) fn from_transition(t: &Transition) -> Self {
@@ -40,6 +42,7 @@ impl DurableReceipt {
             Transition::ViewLifecycle(p) => Self::ViewLifecycle(p.receipt.clone()),
             Transition::SourceRegistration(p) => Self::SourceRegistration(p.receipt.clone()),
             Transition::SourceBatch(p) => Self::Source(p.receipt.clone()),
+            Transition::SourceControl(p) => Self::SourceControl(p.receipt.clone()),
         }
     }
 }
