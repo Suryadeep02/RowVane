@@ -122,6 +122,87 @@ fn rolling_membership_has_an_open_left_and_closed_right_edge() {
 }
 
 #[test]
+fn a_clock_jump_over_a_future_cohort_replays_at_the_original_budget() {
+    use crash_support::{INSTANCE, TABLE, Temp, VIEW, id, success};
+    use rowvane_core::{
+        Value,
+        durable::{
+            BuildViewRequest, DecimalU64, RollingClock, SourceBatch, SourceChange, SourceEvent,
+            ViewLifecycleRequest,
+        },
+        storage::{EngineStore, StoreOptions},
+    };
+
+    let source = id("77440000-0000-4000-8000-000000000001");
+    let clock = |sequence, time| RollingClock {
+        source_id: source.clone(),
+        epoch: DecimalU64::new(1),
+        sequence: DecimalU64::new(sequence),
+        time: Value::TimestampUtc(Some(time)),
+    };
+    let sql = "SELECT id FROM facts WHERE ROLLING_LAST(occurred, 10, 3)";
+    for (rows, staged_bytes, loaded_view) in [(1_000, 180_000, true), (1_500, 280_000, false)] {
+        let temp = Temp::new();
+        let mut options = StoreOptions::default();
+        options.limits.max_staged_bytes = staged_bytes;
+        let mut store = EngineStore::initialize(&temp.0, id(INSTANCE), options.clone()).unwrap();
+        success(store.create_table(id(TABLE), timed_facts()));
+        let definition = serde_json::from_value(serde_json::json!({
+            "table_id": TABLE, "partitions": 1, "mode": "arrival_order",
+        }))
+        .unwrap();
+        success(store.register_source(source.clone(), definition));
+        success(store.apply_rolling_clock(clock(1, 10)));
+        let name = Identifier::new("rolling", false).unwrap();
+        if !loaded_view {
+            success(store.register_view(id(VIEW), name.clone(), sql.into()));
+        }
+        for offset in 1..=rows {
+            success(store.submit_source(SourceBatch {
+                schema_version: None,
+                source_id: source.clone(),
+                epoch: DecimalU64::new(1),
+                partition: 0,
+                offset: DecimalU64::new(offset),
+                events: vec![SourceEvent {
+                    revision: None,
+                    change: SourceChange::Upsert {
+                        row: vec![
+                            Value::Int64(Some(offset as i64 - 1)),
+                            Value::TimestampUtc(Some(13)),
+                        ],
+                    },
+                }],
+            }));
+        }
+        if loaded_view {
+            success(
+                store.apply_view_lifecycle(ViewLifecycleRequest::Build(BuildViewRequest {
+                    operation_id: id("77440000-0000-4000-8000-000000000008"),
+                    view_id: id(VIEW),
+                    name,
+                    sql: sql.into(),
+                    expected_commit: None,
+                })),
+            );
+        }
+        let jump = clock(2, 23);
+        let receipt = success(store.apply_rolling_clock(jump.clone()));
+        assert_eq!(receipt.commit(), rows + 5);
+        drop(store);
+
+        let mut recovered = EngineStore::open(&temp.0, options).unwrap();
+        assert_eq!(recovered.published_commit(), rows + 5);
+        assert!(recovered.snapshot(VIEW).unwrap().result.rows().is_empty());
+        assert_eq!(
+            recovered.database().table_rows(TABLE).unwrap().len(),
+            rows as usize
+        );
+        assert_eq!(success(recovered.apply_rolling_clock(jump)), receipt);
+    }
+}
+
+#[test]
 fn public_database_keeps_an_empty_catalog_when_the_rolling_clock_is_missing() {
     use crash_support::{TABLE, VIEW};
     use rowvane_core::{database::Database, limits::Limits};

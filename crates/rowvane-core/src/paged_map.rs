@@ -156,13 +156,47 @@ impl<K: Ord, V> PagedMap<K, V> {
                 .map(|(key, (value, _))| (key.as_ref(), value.as_ref()))
         })
     }
-    pub(crate) fn entries(&self) -> PageIter<'_, K, V> {
+    pub(crate) fn entries_from(&self, offset: usize) -> PageIter<'_, K, V> {
+        let remaining = self.len.saturating_sub(offset);
+        let mut offset = offset;
+        let mut pages = self.pages.values();
+        let entries = loop {
+            let Some(page) = pages.next() else { break None };
+            if offset < page.rows.len() {
+                let mut entries = page.rows.iter();
+                if offset > 0 {
+                    entries.nth(offset - 1);
+                }
+                break Some(entries);
+            }
+            offset -= page.rows.len();
+        };
         PageIter {
-            pages: self.pages.values(),
-            entries: None,
-            remaining: self.len,
+            pages,
+            entries,
+            remaining,
         }
     }
+
+    pub(crate) fn range<'a>(
+        &'a self,
+        from: &'a K,
+        until: Option<&'a K>,
+    ) -> impl Iterator<Item = (&'a K, &'a V)> + 'a {
+        let first = self
+            .page_for(from)
+            .map_or(Unbounded, |(key, _)| Included(key.as_ref()));
+        self.pages
+            .range::<K, _>((first, Unbounded))
+            .take_while(move |(fence, _)| until.is_none_or(|until| fence.as_ref() < until))
+            .flat_map(move |(_, page)| {
+                page.rows
+                    .range::<K, _>((Included(from), Unbounded))
+                    .map(|(key, (value, _))| (key.as_ref(), value.as_ref()))
+            })
+            .take_while(move |(key, _)| until.is_none_or(|until| *key < until))
+    }
+
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> {
         self.iter().map(|(_, row)| row)
     }
@@ -434,6 +468,76 @@ impl<K: Ord, V> PagedMap<K, V> {
         }
         self.len -= 1;
         Ok((Some(removed), copied))
+    }
+
+    pub(crate) fn remove_prefix(&mut self, count: usize, budget: &mut WorkBudget) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if count == self.len {
+            *self = Self::default();
+            return Ok(());
+        }
+
+        let mut remaining = count;
+        let mut whole = 0;
+        let mut pages = self.pages.values();
+        let partial = loop {
+            let page = pages.next().expect("prefix within map");
+            if remaining < page.rows.len() {
+                break Some(page);
+            }
+            remaining -= page.rows.len();
+            whole += 1;
+            if remaining == 0 {
+                break None;
+            }
+        };
+        let neighbor = partial.and_then(|left| {
+            pages
+                .next()
+                .filter(|right| left.rows.len() - remaining + right.rows.len() <= LOW_WATER)
+        });
+
+        self.reserve_copy(std::iter::empty(), budget)?;
+        budget.charge(whole as u64)?;
+        // Reserve for a retained leaf independently of the current packing.
+        // Fully removed leaves and their values are discarded by reference.
+        let retained_limit = (self.len - count).min(PAGE_ROWS) as u64;
+        budget.reserve_bytes(retained_limit * 64 + PAGE_ENTRY_BYTES)?;
+        let replacement = if let Some(partial) = partial {
+            let right = neighbor.into_iter().flat_map(|page| page.rows.iter());
+            let entries = partial.rows.iter().skip(remaining).chain(right);
+            budget.charge(
+                (partial.rows.len() - remaining + neighbor.map_or(0, |page| page.rows.len()))
+                    as u64,
+            )?;
+            Some(Page::from_rows(
+                entries
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ))
+        } else {
+            None
+        };
+        let dropping = whole + usize::from(partial.is_some()) + usize::from(neighbor.is_some());
+        let pages = Arc::make_mut(&mut self.pages);
+        for _ in 0..dropping {
+            let (_, page) = pages.pop_first().expect("expired prefix leaf");
+            self.bytes -= page.bytes;
+        }
+        if let Some(page) = replacement {
+            let fence = page
+                .rows
+                .first_key_value()
+                .expect("nonempty remainder")
+                .0
+                .clone();
+            self.bytes += page.bytes;
+            pages.insert(fence, Arc::new(page));
+        }
+        self.len -= count;
+        Ok(())
     }
 
     fn reserve_edit(&self, budget: &mut WorkBudget) -> Result<()> {

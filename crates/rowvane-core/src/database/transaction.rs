@@ -190,11 +190,6 @@ impl Database {
             });
         }
         let mut staged_base_rows_copied = 0;
-        for view in self.views.values() {
-            if let Some(index) = &view.rolling {
-                budget.charge(index.copy_work())?;
-            }
-        }
         budget.reserve_bytes(self.estimated_clone_bytes())?;
         let mut next = self.clone();
         for change in &changes {

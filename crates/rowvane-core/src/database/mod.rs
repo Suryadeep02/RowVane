@@ -82,7 +82,7 @@ pub struct SnapshotRef<'a> {
 impl SnapshotRef<'_> {
     pub fn estimated_owned_bytes(&self) -> u64 {
         crate::memory::columns(self.columns)
-            .saturating_add(crate::memory::relation(self.result))
+            .saturating_add(self.result.retained_bytes())
             .saturating_add((std::mem::size_of::<Snapshot>() + self.view_id.len()) as u64)
     }
 }

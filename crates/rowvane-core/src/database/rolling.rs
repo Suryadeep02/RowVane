@@ -3,39 +3,22 @@ use crate::{
     Error, Result, Row, Value,
     bag::Delta,
     operators::{RebuildBudget, WorkBudget},
+    paged_map::PagedMap,
     sql::RollingPlan,
     window::RollingPhase,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Bound::{Excluded, Included},
-};
-
-const BUCKET_BYTES: u64 = 96;
+// A missing primary key serves as a range boundary before every member
+// at its instant. Only keys with an actual primary key enter the index.
+type MemberKey = (i64, Option<Value>);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct RollingRows {
-    by_instant: BTreeMap<i64, BTreeSet<Value>>,
+    members: PagedMap<MemberKey, ()>,
 }
 
 impl RollingRows {
-    pub(super) fn copy_work(&self) -> u64 {
-        self.by_instant
-            .values()
-            .fold(self.by_instant.len() as u64, |sum, keys| {
-                sum.saturating_add(keys.len() as u64)
-            })
-    }
-
     pub(super) fn estimated_bytes(&self) -> u64 {
-        self.by_instant
-            .values()
-            .fold(std::mem::size_of::<Self>() as u64, |bytes, keys| {
-                keys.iter()
-                    .fold(bytes.saturating_add(BUCKET_BYTES), |bytes, key| {
-                        bytes.saturating_add(key_bytes(key))
-                    })
-            })
+        (std::mem::size_of::<Self>() as u64).saturating_add(self.members.entries_bytes())
     }
 
     pub(super) fn insert(
@@ -46,10 +29,7 @@ impl RollingRows {
         clock: i64,
         budget: &mut WorkBudget,
     ) -> Result<bool> {
-        budget.charge(1)?;
-        self.insert_row(row, plan, primary, clock, |bytes| {
-            budget.reserve_bytes(bytes)
-        })
+        self.build(row, plan, primary, clock, budget, None)
     }
 
     pub(super) fn restore(
@@ -58,47 +38,35 @@ impl RollingRows {
         plan: RollingPlan,
         primary: usize,
         clock: i64,
-        work: &mut WorkBudget,
+        budget: &mut WorkBudget,
         state: &mut RebuildBudget,
     ) -> Result<bool> {
-        work.charge(1)?;
-        self.insert_row(row, plan, primary, clock, |bytes| {
-            work.reserve_bytes(bytes)?;
-            state.reserve(bytes)
-        })
+        self.build(row, plan, primary, clock, budget, Some(state))
     }
 
-    fn insert_row(
+    fn build(
         &mut self,
         row: &Row,
         plan: RollingPlan,
         primary: usize,
         clock: i64,
-        reserve: impl FnOnce(u64) -> Result<()>,
+        budget: &mut WorkBudget,
+        state: Option<&mut RebuildBudget>,
     ) -> Result<bool> {
-        let instant = plan.instant(row)?;
-        let phase = plan.geometry.phase(instant, clock);
-        match phase {
-            RollingPhase::Expired => return Ok(false),
-            RollingPhase::TooFarAhead => return Err(future_limit()),
-            RollingPhase::Active | RollingPhase::Future => {}
-        }
-        let key = &row[primary];
-        let bucket_bytes = if self.by_instant.contains_key(&instant) {
-            0
-        } else {
-            BUCKET_BYTES
+        let Some((member, active, bytes)) = prepare_member(row, plan, primary, clock, budget)?
+        else {
+            return Ok(false);
         };
-        reserve(key_bytes(key).saturating_add(bucket_bytes))?;
-        if !self
-            .by_instant
-            .entry(instant)
-            .or_default()
-            .insert(key.clone())
-        {
+        if self.members.contains_key(&member) {
             return Err(inconsistent_index());
         }
-        Ok(phase == RollingPhase::Active)
+        if let Some(state) = state {
+            state.reserve(bytes)?;
+        }
+        // Initial materialization and reconstruction own their leaves.
+        // The entry reservation already covers building their index slots.
+        self.members.insert_reserved(member, (), bytes, budget)?;
+        Ok(active)
     }
 
     pub(super) fn apply(
@@ -110,24 +78,19 @@ impl RollingRows {
         budget: &mut WorkBudget,
     ) -> Result<Delta> {
         budget.charge((input.len() as u64).saturating_mul(2))?;
+        self.members
+            .reserve_edits(input.len(), input.len(), budget)?;
         let mut active = Delta::default();
         for (row, &weight) in input.iter().filter(|(_, weight)| **weight < 0) {
-            let instant = plan.instant(row)?;
-            let phase = plan.geometry.phase(instant, clock);
-            if weight != -1 || !matches!(phase, RollingPhase::Active | RollingPhase::Future) {
+            if weight != -1 {
                 return Err(inconsistent_index());
             }
-            let keys = self
-                .by_instant
-                .get_mut(&instant)
+            let (member, was_active, _) = prepare_member(row, plan, primary, clock, budget)?
                 .ok_or_else(inconsistent_index)?;
-            if !keys.remove(&row[primary]) {
+            if self.members.remove_reserved(&member, budget)?.0.is_none() {
                 return Err(inconsistent_index());
             }
-            if keys.is_empty() {
-                self.by_instant.remove(&instant);
-            }
-            if phase == RollingPhase::Active {
+            if was_active {
                 budget.emit_clone(&mut active, row, -1)?;
             }
         }
@@ -135,7 +98,16 @@ impl RollingRows {
             if weight != 1 {
                 return Err(inconsistent_index());
             }
-            if self.insert(row, plan, primary, clock, budget)? {
+            let Some((member, is_active, bytes)) =
+                prepare_member(row, plan, primary, clock, budget)?
+            else {
+                continue;
+            };
+            if self.members.contains_key(&member) {
+                return Err(inconsistent_index());
+            }
+            self.members.insert_reserved(member, (), bytes, budget)?;
+            if is_active {
                 budget.emit_clone(&mut active, row, 1)?;
             }
         }
@@ -151,29 +123,54 @@ impl RollingRows {
         budget: &mut WorkBudget,
     ) -> Result<Delta> {
         let mut active = Delta::default();
+        let mut expired = 0;
         let boundary = plan.geometry.lower_boundary(clock);
-        while let Some((&instant, keys)) = self.by_instant.first_key_value() {
-            if i128::from(instant) > boundary {
+        for ((instant, key), _) in self.members.iter() {
+            budget.charge(1)?;
+            if i128::from(*instant) > boundary {
                 break;
             }
-            budget.charge(1 + keys.len() as u64)?;
-            if instant <= previous {
-                for key in keys {
-                    let row = rows.get(key).ok_or_else(inconsistent_index)?;
-                    budget.emit_clone(&mut active, row, -1)?;
-                }
+            let key = key.as_ref().ok_or_else(inconsistent_index)?;
+            if *instant <= previous {
+                let row = rows.get(key).ok_or_else(inconsistent_index)?;
+                budget.emit_clone(&mut active, row, -1)?;
             }
-            self.by_instant.pop_first();
+            expired += 1;
         }
-        for (_, keys) in self.by_instant.range((Excluded(previous), Included(clock))) {
-            budget.charge(1 + keys.len() as u64)?;
-            for key in keys {
+        self.members.remove_prefix(expired, budget)?;
+        if let Some(after_previous) = previous.checked_add(1) {
+            let since = (after_previous, None);
+            let until = clock.checked_add(1).map(|until| (until, None));
+            for ((_, key), _) in self.members.range(&since, until.as_ref()) {
+                budget.charge(1)?;
+                let key = key.as_ref().ok_or_else(inconsistent_index)?;
                 let row = rows.get(key).ok_or_else(inconsistent_index)?;
                 budget.emit_clone(&mut active, row, 1)?;
             }
         }
         Ok(active)
     }
+}
+
+fn prepare_member(
+    row: &Row,
+    plan: RollingPlan,
+    primary: usize,
+    clock: i64,
+    budget: &mut WorkBudget,
+) -> Result<Option<(MemberKey, bool, u64)>> {
+    budget.charge(1)?;
+    let instant = plan.instant(row)?;
+    let is_active = match plan.geometry.phase(instant, clock) {
+        RollingPhase::Expired => return Ok(None),
+        RollingPhase::TooFarAhead => return Err(future_limit()),
+        RollingPhase::Active => true,
+        RollingPhase::Future => false,
+    };
+    let key = &row[primary];
+    let bytes = key_bytes(key);
+    budget.reserve_bytes(bytes)?;
+    Ok(Some(((instant, Some(key.clone())), is_active, bytes)))
 }
 
 impl Database {
@@ -302,6 +299,7 @@ mod tests {
         limits::Limits,
         window::RollingWindow,
     };
+    use std::collections::BTreeMap;
 
     fn plan() -> RollingPlan {
         RollingPlan {
@@ -356,7 +354,7 @@ mod tests {
             index.advance(21, 22, plan, &base, &mut budget).unwrap(),
             expected
         );
-        assert_eq!(index.by_instant.len(), 2);
+        assert_eq!(index.members.len(), 2);
     }
 
     #[test]
@@ -386,11 +384,71 @@ mod tests {
                 .code,
             "WINDOW_FUTURE_LIMIT"
         );
-        assert_eq!(index.by_instant.len(), 2);
+        assert_eq!(index.members.len(), 2);
     }
 
     #[test]
-    fn an_unchanged_rolling_interval_shares_hidden_aggregate_groups() {
+    fn activation_handles_the_last_representable_instant() {
+        let plan = plan();
+        let mut work = WorkBudget::new(&Limits::default());
+        let mut index = RollingRows::default();
+        let mut table = TableRows::default();
+        let previous = i64::MAX - 2;
+        let current = row(1, previous, Some(3));
+        let arriving = row(2, i64::MAX, None);
+        for row in [&current, &arriving] {
+            table
+                .build_insert(row[0].clone(), row.clone(), &mut work)
+                .unwrap();
+            index.insert(row, plan, 0, previous, &mut work).unwrap();
+        }
+        let expected = {
+            let mut delta = Delta::default();
+            delta.add(arriving, 1).unwrap();
+            delta
+        };
+        assert_eq!(
+            index
+                .advance(previous, i64::MAX, plan, &table, &mut work)
+                .unwrap(),
+            expected
+        );
+        assert!(
+            index
+                .advance(i64::MAX, i64::MAX, plan, &table, &mut work)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_clock_jump_can_trim_several_leaves_and_keep_the_pinned_membership() {
+        let plan = plan();
+        let mut work = WorkBudget::new(&Limits::default());
+        let mut index = RollingRows::default();
+        let mut table = TableRows::default();
+        for key in 0..291 {
+            let instant = if key < 161 { 10 } else { 12 };
+            let value = row(key, instant, None);
+            table
+                .build_insert(value[0].clone(), value.clone(), &mut work)
+                .unwrap();
+            index.insert(&value, plan, 0, 10, &mut work).unwrap();
+        }
+        let pinned = index.clone();
+        let changed = index.advance(10, 20, plan, &table, &mut work).unwrap();
+        assert_eq!(changed.len(), 291);
+        assert_eq!(
+            changed.iter().filter(|(_, weight)| **weight == -1).count(),
+            161
+        );
+        assert_eq!(pinned.members.len(), 291);
+        assert_eq!(index.members.len(), 130);
+        assert!(index.members.keys().all(|(instant, _)| *instant == 12));
+    }
+
+    #[test]
+    fn an_unchanged_rolling_interval_shares_its_index_and_hidden_groups() {
         const TABLE: &str = "77440000-0000-4000-8000-000000000008";
         const VIEW: &str = "77440000-0000-4000-8000-000000000009";
         let limits = Limits::default();
@@ -448,17 +506,22 @@ mod tests {
             &BTreeMap::from([(vec![Value::Int128(Some(1))], 20)])
         );
         let restricted = Limits {
-            max_work: 21,
+            max_work: 8,
             ..limits
         };
-        assert_eq!(
-            database
-                .prepare_source_clock(TABLE, 11, &restricted, false)
-                .unwrap_err()
-                .code,
-            "WORK_LIMIT"
-        );
+        let candidate = database
+            .prepare_source_clock(TABLE, 11, &restricted, false)
+            .unwrap();
         assert_eq!(database.rolling_clock_for(TABLE), Some(10));
         assert_eq!(database.snapshot(VIEW).unwrap(), before);
+        assert_eq!(
+            database
+                .publish(candidate)
+                .unwrap()
+                .staged_result_rows_copied,
+            0
+        );
+        assert_eq!(database.rolling_clock_for(TABLE), Some(11));
+        assert_eq!(database.snapshot(VIEW).unwrap().result, before.result);
     }
 }

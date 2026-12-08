@@ -4,11 +4,6 @@ impl Database {
     pub(super) fn catalog_budget(&self, limits: &Limits) -> Result<crate::operators::WorkBudget> {
         let mut budget = crate::operators::WorkBudget::new(limits);
         budget.charge(1)?;
-        for view in self.views.values() {
-            if let Some(rolling) = &view.rolling {
-                budget.charge(rolling.copy_work())?;
-            }
-        }
         budget.reserve_bytes(self.estimated_clone_bytes())?;
         Ok(budget)
     }
@@ -80,7 +75,11 @@ impl Database {
                 });
             }
             if let Some(rolling) = &view.rolling {
-                bytes = bytes.saturating_add(rolling.estimated_bytes());
+                bytes = bytes.saturating_add(if include_pages {
+                    rolling.estimated_bytes()
+                } else {
+                    std::mem::size_of::<super::rolling::RollingRows>() as u64
+                });
             }
         }
         bytes

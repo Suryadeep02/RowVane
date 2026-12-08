@@ -1,10 +1,11 @@
 use crate::snapshot_export::{Completion, ExportCut, ExportEncoder, MAX_EXPORT_BYTES};
 use rowvane_core::{
     Column, Error, Result, Row,
+    bag::{BagRows, Relation},
     database::SnapshotRef,
     durable::{DecimalU64, Id},
 };
-use serde::{Serialize, Serializer};
+use serde::{Serialize, Serializer, ser::SerializeSeq};
 use std::{
     collections::BTreeMap,
     io,
@@ -42,7 +43,7 @@ struct Lease {
     commit: u64,
     generation: u64,
     columns: Vec<Column>,
-    rows: Vec<SnapshotRow>,
+    result: Relation,
     total_multiplicity: u128,
     page_size: usize,
     retained_bytes: u64,
@@ -63,10 +64,39 @@ struct ServedPage {
 }
 
 #[derive(Debug, Serialize)]
-struct SnapshotRow {
-    values: Row,
+struct SnapshotRow<'a> {
+    values: &'a Row,
     #[serde(serialize_with = "decimal_weight")]
     multiplicity: i128,
+}
+
+#[derive(Debug)]
+struct SnapshotSlice<'a> {
+    rows: &'a BagRows,
+    offset: usize,
+    len: usize,
+}
+
+impl SnapshotSlice<'_> {
+    fn iter(&self) -> impl Iterator<Item = SnapshotRow<'_>> {
+        self.rows
+            .iter_from(self.offset)
+            .take(self.len)
+            .map(|(values, count)| SnapshotRow {
+                values,
+                multiplicity: *count,
+            })
+    }
+}
+
+impl Serialize for SnapshotSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(self.len))?;
+        for row in self.iter() {
+            sequence.serialize_element(&row)?;
+        }
+        sequence.end()
+    }
 }
 
 fn decimal_weight<S: Serializer>(
@@ -97,7 +127,7 @@ pub(crate) struct SnapshotPage<'a> {
     retained_bytes: DecimalU64,
     #[serde(serialize_with = "decimal_total")]
     total_multiplicity: u128,
-    rows: &'a [SnapshotRow],
+    rows: SnapshotSlice<'a>,
     pub(crate) next_cursor: Option<Id>,
 }
 
@@ -196,17 +226,11 @@ impl SnapshotLeases {
                 "could not allocate a unique snapshot identity",
             ));
         }
-        let source = snapshot.result.rows();
-        let mut rows = Vec::with_capacity(source.len());
         let mut total = 0_u128;
-        for (row, count) in source {
+        for count in snapshot.result.rows().values() {
             total = total.checked_add(*count as u128).ok_or_else(|| {
                 Error::new("NUMERIC_OVERFLOW", "snapshot total multiplicity overflow")
             })?;
-            rows.push(SnapshotRow {
-                values: row.clone(),
-                multiplicity: *count,
-            });
         }
         let mut lease = Lease {
             instance_id: instance_id.clone(),
@@ -215,7 +239,7 @@ impl SnapshotLeases {
             commit: snapshot.commit,
             generation: snapshot.generation,
             columns: snapshot.columns.to_vec(),
-            rows,
+            result: snapshot.result.clone(),
             total_multiplicity: total,
             page_size,
             retained_bytes,
@@ -303,7 +327,7 @@ impl SnapshotLeases {
         let (encoder, header) = ExportEncoder::start(
             cut,
             &lease.columns,
-            lease.rows.len(),
+            lease.result.rows().len(),
             lease.total_multiplicity,
             MAX_EXPORT_BYTES,
         )?;
@@ -325,13 +349,13 @@ impl SnapshotLeases {
         self.purge(now);
         let lease = self.leases.get_mut(&export.handle).ok_or_else(expired)?;
         let mut chunk = Vec::new();
-        for row in lease.rows[export.encoder.written_rows()..]
-            .iter()
+        for (row, weight) in lease
+            .result
+            .rows()
+            .iter_from(export.encoder.written_rows())
             .take(MAX_PAGE_ROWS)
         {
-            export
-                .encoder
-                .write_row(&mut chunk, &row.values, row.multiplicity)?;
+            export.encoder.write_row(&mut chunk, row, *weight)?;
             if chunk.len() >= 256 * 1024 {
                 break;
             }
@@ -362,25 +386,29 @@ impl Lease {
         let cursor_bytes = wire_size(handle)? - b"null".len();
         let mut end = offset;
         let mut fit = offset;
-        for row in self.rows[offset..].iter().take(self.page_size) {
-            let bytes = wire_size(row)?.saturating_add(usize::from(end > offset));
+        for (values, weight) in self.result.rows().iter_from(offset).take(self.page_size) {
+            let row = SnapshotRow {
+                values,
+                multiplicity: *weight,
+            };
+            let bytes = wire_size(&row)?.saturating_add(usize::from(end > offset));
             if bytes > remaining {
                 break;
             }
             remaining -= bytes;
             end += 1;
-            if end == self.rows.len() || remaining >= cursor_bytes {
+            if end == self.result.rows().len() || remaining >= cursor_bytes {
                 fit = end;
             }
         }
-        if fit == offset && offset != self.rows.len() {
+        if fit == offset && offset != self.result.rows().len() {
             return Err(response_limit());
         }
         Ok(fit)
     }
 
     fn position(&self, offset: usize) -> Result<Option<Position>> {
-        if offset == self.rows.len() {
+        if offset == self.result.rows().len() {
             return Ok(None);
         }
         Ok(Some(Position {
@@ -399,10 +427,14 @@ impl Lease {
             generation: DecimalU64::new(self.generation),
             columns: &self.columns,
             offset: DecimalU64::new(offset as u64),
-            total_rows: DecimalU64::new(self.rows.len() as u64),
+            total_rows: DecimalU64::new(self.result.rows().len() as u64),
             retained_bytes: DecimalU64::new(self.retained_bytes),
             total_multiplicity: self.total_multiplicity,
-            rows: &self.rows[offset..end],
+            rows: SnapshotSlice {
+                rows: self.result.rows(),
+                offset,
+                len: end - offset,
+            },
             next_cursor: self.next.as_ref().map(|next| next.cursor.clone()),
         }
     }
@@ -449,6 +481,27 @@ mod tests {
             data_type: DataType::Int64,
             nullable: true,
         }]
+    }
+
+    #[test]
+    fn a_paged_lease_borrows_the_original_row_values() {
+        let mut leases = SnapshotLeases::new(64 * 1024 * 1024, 8 * 1024 * 1024);
+        let initial = fixture(&[(Some(1), 1), (Some(2), 3)]);
+        let original = initial.rows().keys().next().unwrap();
+        let columns = schema();
+        let page = leases
+            .open(
+                &Id::new(INSTANCE).unwrap(),
+                RUN,
+                pin(&initial, &columns, 4, 1),
+                1,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            page.rows.iter().next().unwrap().values.as_ptr(),
+            original.as_ptr()
+        );
     }
 
     #[test]
@@ -533,10 +586,13 @@ mod tests {
         let first = leases
             .open(&instance, RUN, pin(&relation, &columns, 4, 1), 2, now)
             .unwrap();
-        assert_eq!(first.rows.len(), 1);
+        assert_eq!(first.rows.len, 1);
         let (handle, cursor) = (first.handle, first.next_cursor.unwrap());
         let second = leases.page(&handle, &cursor, now).unwrap();
-        assert_eq!(second.rows[0].values, vec![Value::Int64(Some(2))]);
+        assert_eq!(
+            second.rows.iter().next().unwrap().values,
+            &vec![Value::Int64(Some(2))]
+        );
         assert!(second.next_cursor.is_none());
 
         let relation = fixture(&[(Some(1), 1), (Some(i64::MAX), i128::MAX)]);

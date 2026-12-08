@@ -71,6 +71,9 @@ impl BagRows {
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Row, &i128)> {
         self.entries.iter()
     }
+    pub fn iter_from(&self, offset: usize) -> BagIter<'_> {
+        BagIter(self.entries.entries_from(offset))
+    }
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &Row> {
         self.entries.keys()
     }
@@ -128,7 +131,7 @@ impl<'a> IntoIterator for &'a BagRows {
     type IntoIter = BagIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        BagIter(self.entries.entries())
+        self.iter_from(0)
     }
 }
 
@@ -147,6 +150,10 @@ impl Relation {
         // Copied directory and leaf storage is reserved separately at staging.
         self.rows.entries.entries_bytes()
     }
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>() as u64).saturating_add(self.rows.entries.estimated_bytes())
+    }
+
     pub(crate) fn new_row_bytes(&self, row: &Row) -> u64 {
         entry_bytes(row)
     }
