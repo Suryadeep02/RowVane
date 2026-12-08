@@ -1,9 +1,11 @@
 import contextlib
+import errno
 from hashlib import sha256
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,51 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 import live_dashboard as dashboard
-from revenue_integration import daemon_command, request, verify_export, wait_for_session
+from revenue_integration import daemon_command, open_response, request, verify_export, wait_for_session
+
+
+class LoopbackEndpointTests(unittest.TestCase):
+    def test_session_connects_to_numeric_loopback(self):
+        for endpoint, host, port in (
+            ("127.0.0.1:80", "127.0.0.1", 80),
+            ("127.8.0.4:65535", "127.8.0.4", 65535),
+            ("[::1]:8080", "::1", 8080),
+            ("[0:0:0:0:0:0:0:1]:1", "::1", 1),
+        ):
+            with self.subTest(endpoint=endpoint), patch("revenue_integration.http.client.HTTPConnection") as connect:
+                session = {"address": endpoint, "api_major": 1, "bearer_token": "test-token"}
+                with open_response(session, "GET", "/status"):
+                    pass
+                connect.assert_called_once_with(host, port, timeout=5)
+                headers = connect.return_value.request.call_args.args[3]
+                self.assertEqual(headers["Authorization"], "Bearer test-token")
+
+    def test_rejects_bad_endpoints_before_reading_the_bearer_or_connecting(self):
+        class Session(dict):
+            def __getitem__(self, key):
+                if key == "bearer_token":
+                    raise AssertionError("invalid endpoint reached the bearer token")
+                return super().__getitem__(key)
+
+            def get(self, key, default=None):
+                if key == "bearer_token":
+                    raise AssertionError("invalid endpoint reached the bearer token")
+                return super().get(key, default)
+
+        endpoints = (
+            None, 8080, "localhost:8080", "127.1:8080", "192.0.2.1:8080",
+            "0.0.0.0:8080", "[::]:8080", "[::ffff:127.0.0.1]:8080",
+            "::1:8080", "[127.0.0.1]:8080", "[::1%1]:8080", "[::1:8080",
+            "http://127.0.0.1:8080", " 127.0.0.1:8080", "127.0.0.1",
+            "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:65536",
+            "127.0.0.1:+8080", "127.0.0.1: 8080", "127.0.0.1:８０８０",
+        )
+        for endpoint in endpoints:
+            with self.subTest(endpoint=endpoint), patch("revenue_integration.http.client.HTTPConnection") as connect:
+                with self.assertRaisesRegex(RuntimeError, "numeric loopback"):
+                    with open_response(Session(address=endpoint, api_major=1), "GET", "/status"):
+                        self.fail("invalid endpoint produced a response")
+                connect.assert_not_called()
 
 
 class OutputTests(unittest.TestCase):
@@ -60,9 +106,9 @@ class LiveDashboardTests(unittest.TestCase):
         self.send("/producers", {"producer_id": self.producer, "definition": {"label": "dashboard test"}})
         self.commit(1, [(1, 10), (2, 20)])
 
-    def start(self):
+    def start(self, bind="127.0.0.1:0"):
         self.process = subprocess.Popen([self.daemon, "serve", "--data-dir", self.data,
-                                         "--runtime-dir", self.runtime, "--bind", "127.0.0.1:0"],
+                                         "--runtime-dir", self.runtime, "--bind", bind],
                                         stdout=subprocess.DEVNULL)
         self.addCleanup(self.stop, self.process)
         self.session = wait_for_session(self.runtime, self.process)
@@ -91,6 +137,23 @@ class LiveDashboardTests(unittest.TestCase):
     def assert_amounts(self, frame, amounts):
         self.assertEqual([row["values"][1]["value"] for row in frame["rows"]], amounts)
         self.assertEqual([row["multiplicity"] for row in frame["rows"]], ["1", "1"])
+
+    def test_native_daemon_authenticates_on_ipv6_loopback(self):
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                probe.bind(("::1", 0))
+        except OSError as error:
+            if error.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
+                raise
+            self.skipTest("the host does not provide IPv6 loopback")
+        self.stop(self.process)
+        self.start("[::1]:0")
+        self.assertTrue(self.session["address"].startswith("[::1]:"))
+        status, result = request(self.session, "GET", "/status")
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["lifecycle"], "ready")
+        unauthorized = dict(self.session, bearer_token="x" * 64)
+        self.assertEqual(request(unauthorized, "GET", "/status")[0], 401)
 
     def test_pages_stay_pinned_through_new_commit_and_stream_refreshes(self):
         original = dashboard.json_response

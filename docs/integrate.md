@@ -36,7 +36,7 @@ The order correction replaces the earlier amount for the same primary key. The s
 
 ## Connect to a running daemon
 
-Use the numeric loopback address in `session.json` inside the daemon's private runtime directory. Issue an authenticated `GET /api/v1/status` and check `api_major`, `lifecycle` and `capabilities` before choosing an operation. A write client can proceed when the lifecycle is `ready`.
+Use the numeric loopback address in `session.json` inside the daemon's private runtime directory. The Python examples accept IPv4 loopback and bracketed IPv6 loopback such as `[::1]:8080`. Issue an authenticated `GET /api/v1/status` and check `api_major`, `lifecycle` and `capabilities` before choosing an operation. A write client can proceed when the lifecycle is `ready`.
 
 Use `Authorization: Bearer TOKEN` on API requests. Keep the token out of command arguments, URLs, source control, and logs. Read the session file again after a daemon restart for the fresh address, run ID, and capability. Use the exact address and port printed by the daemon. Browser requests with an Origin must match that loopback origin. Supply the status response's `authority_epoch` as `X-RowVane-Write-Epoch` on direct writes to a released workspace when that field is present.
 
@@ -81,7 +81,7 @@ python3 examples/live_dashboard.py --runtime-dir SAMPLE_DIR/runtime \
 
 Load the sample rows and correct order 102 in the console. The dashboard displays the view at the new commit, including its generation and row multiplicities. For your own workspace, use the view ID from `/api/v1/catalog`. Add `--json` to emit one complete result per line for your app to consume.
 
-The example opens a pinned read and checks the export against its pages before displaying the result. It keeps the last displayed result while it fetches a new snapshot after a connection loss, cursor gap, or daemon restart. Use an unencrypted workspace on `127.0.0.1` and a view whose result fits the snapshot export limit. [Dashboard source](../examples/live_dashboard.py)
+The example opens a pinned read and checks the export against its pages before displaying the result. It keeps the last displayed result while it fetches a new snapshot after a connection loss, cursor gap, or daemon restart. Use an unencrypted workspace on numeric loopback and a view whose result fits the snapshot export limit. [Dashboard source](../examples/live_dashboard.py)
 
 ### Send upstream changes with a source
 
@@ -111,7 +111,7 @@ UPDATE public.orders SET amount_minor = 4500 WHERE id = 102;
 DELETE FROM public.orders WHERE id = 101;
 ```
 
-The console view ends with order 102 at 4,500 cents. Run one adapter per database feed. It prints one progress record per confirmed transaction. Use `--once` to process the available changes and exit. After an interruption, rerun with the same PostgreSQL database and RowVane workspace so the adapter can recover any pending receipt.
+The console view ends with order 102 at 4,500 cents. Run one adapter per database feed. It prints one progress record per confirmed transaction. The live adapter reconnects after temporary RowVane errors and resolves any pending receipt from its saved cursor. Use `--once` to process the available changes and exit, or to surface a temporary error to your caller. After stopping the adapter, rerun it with the same PostgreSQL database and RowVane workspace.
 
 The example serializes writes to `public.orders` to assign positions in commit order. Its trigger captures inserts, updates, and deletes with a stable primary key. It rejects `TRUNCATE`, primary-key changes, and transactions touching more than 1,000 distinct orders. Use RowVane's default batch limits and keep PostgreSQL's `fsync` and `synchronous_commit` settings enabled for the writers and the adapter. Keep the outbox and its cursor together. This example retains all captured transactions. [SQL setup](../examples/postgres_outbox.sql) · [Adapter source](../examples/postgres_outbox.py) · [PostgreSQL durability settings](https://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
 

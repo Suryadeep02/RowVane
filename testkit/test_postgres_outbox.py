@@ -1,5 +1,7 @@
 """Test the live adapter with ROWVANE_PSQL pointed at a disposable PostgreSQL database."""
 
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import json
 import os
@@ -9,10 +11,12 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
+import postgres_outbox
 from postgres_outbox import drain, postgres_query
 from revenue_integration import daemon_command, request, wait_for_session
 
@@ -24,6 +28,45 @@ PSQL = os.environ.get("ROWVANE_PSQL")
 def sql(psql, commands, check=True):
     return subprocess.run([psql, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--file=-"],
                           input=commands, text=True, capture_output=True, check=check, timeout=15)
+
+
+class WatchRetryTest(unittest.TestCase):
+    def test_retries_until_rowvane_is_ready(self):
+        options = ["postgres_outbox", "--runtime-dir", "/unused", "--table-id", TABLE]
+        unavailable = (503, {"error": {"code": "NOT_READY", "retryable": True}})
+        ready = (200, {"lifecycle": "ready"})
+
+        def probe(_pg, send, _table_id, progress):
+            self.assertEqual(send("GET", "/status"), ready[1])
+
+        with (patch.object(sys, "argv", options),
+              patch.object(Path, "read_text", return_value="{}") as session_reads,
+              patch.object(postgres_outbox, "request", side_effect=[unavailable, ready]) as http,
+              patch.object(postgres_outbox, "drain", side_effect=probe),
+              patch.object(postgres_outbox, "time") as clock,
+              self.assertRaises(KeyboardInterrupt)):
+            clock.sleep.side_effect = [None, KeyboardInterrupt]
+            postgres_outbox.main()
+        self.assertEqual(http.call_count, 2)
+        self.assertEqual(session_reads.call_count, 2)
+        self.assertEqual(clock.sleep.call_count, 2)
+
+    def test_reports_one_shot_and_permanent_failures(self):
+        options = ["postgres_outbox", "--runtime-dir", "/unused", "--table-id", TABLE]
+        for flags, status, code, retryable in [
+            (["--once"], 503, "NOT_READY", True),
+            ([], 503, "WRITER_FAULTED", False),
+            ([], 409, "SOURCE_OFFSET_CONFLICT", False),
+        ]:
+            with (self.subTest(code=code), patch.object(sys, "argv", options + flags),
+                  patch.object(Path, "read_text", return_value="{}"),
+                  patch.object(postgres_outbox, "request", return_value=(status, {"error": {
+                      "code": code, "retryable": retryable,
+                  }})) as http, patch.object(postgres_outbox, "time") as clock):
+                with self.assertRaisesRegex(RuntimeError, f"returned {status} \\({code}\\)"):
+                    postgres_outbox.main()
+                self.assertEqual(http.call_count, 1)
+                clock.sleep.assert_not_called()
 
 
 @unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
@@ -130,11 +173,47 @@ class LivePostgresTest(unittest.TestCase):
                 watcher.wait(timeout=5)
         rows = send("GET", view_route)["rows"]
         self.assertIn(["104", "2", "9500"], [[cell["value"] for cell in row["values"]] for row in rows])
+        self.check_unknown_outcome(runtime, pg, send, source_route)
+        rows = send("GET", view_route)["rows"]
+        self.assertIn(["104", "2", "9750"], [[cell["value"] for cell in row["values"]] for row in rows])
         mismatched = "UPDATE rowvane_orders.consumer SET confirmed_position = 1, rowvane_offset = 1"
         sql(PSQL, mismatched)
         with self.assertRaisesRegex(RuntimeError, "position"):
             drain(pg, send, TABLE)
-        self.assertEqual(send("GET", source_route)["high_water"], "5")
+        self.assertEqual(send("GET", source_route)["high_water"], "6")
+
+    def check_unknown_outcome(self, runtime, pg, send, source_route):
+        sql(PSQL, "UPDATE public.orders SET amount_minor = 9750 WHERE id = 104")
+        cursor_query = "SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"
+        options = ["postgres_outbox", "--runtime-dir", str(runtime), "--table-id", TABLE, "--psql", PSQL]
+        delivered = []
+        output = io.StringIO()
+
+        def hide_first_receipt(session, method, path, payload=None):
+            status, document = request(session, method, path, payload)
+            if path == "/source-batches" and payload["offset"] == "6":
+                self.assertEqual(status, 200)
+                self.assertEqual(pg(cursor_query), 5)
+                self.assertEqual(output.getvalue(), "")
+                delivered.append((payload, document["receipt"], document["published_commit"],
+                                  document["replayed_receipt"]))
+                if len(delivered) == 1:
+                    self.assertEqual(send("GET", source_route)["high_water"], "6")
+                    return 503, {"error": {"code": "OUTCOME_UNKNOWN", "retryable": True}}
+            return status, document
+
+        with (patch.object(sys, "argv", options), patch.object(postgres_outbox, "request", hide_first_receipt),
+              patch.object(postgres_outbox, "time") as clock, redirect_stdout(output),
+              self.assertRaises(KeyboardInterrupt)):
+            clock.sleep.side_effect = [None, KeyboardInterrupt]
+            postgres_outbox.main()
+
+        self.assertEqual(len(delivered), 2)
+        first, replayed = delivered
+        self.assertEqual(first[:3], replayed[:3])
+        self.assertEqual((first[3], replayed[3]), (False, True))
+        self.assertEqual(pg(cursor_query), 6)
+        self.assertEqual([json.loads(line)["confirmed_position"] for line in output.getvalue().splitlines()], ["6"])
 
     def check_write_order(self, pg, send):
         flags = [PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--file=-"]

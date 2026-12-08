@@ -185,8 +185,13 @@ def main():
                 if status == 401:
                     raise ConnectionError("RowVane session changed")
                 if status != 200:
-                    code = document.get("error", {}).get("code", "UNKNOWN_ERROR")
-                    raise RuntimeError(f"RowVane {method} {path} returned {status} ({code})")
+                    error = document.get("error", {})
+                    code = error.get("code", "UNKNOWN_ERROR")
+                    message = f"RowVane {method} {path} returned {status} ({code})"
+                    if not options.once and error.get("retryable") is True:
+                        # Reopen from both durable positions before deciding whether to send again.
+                        raise ConnectionError(message)
+                    raise RuntimeError(message)
                 return document
 
             result = drain(pg, send, options.table_id, progress=emit if not options.once else lambda _: None)

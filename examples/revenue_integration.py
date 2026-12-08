@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 from hashlib import sha256
 import http.client
+from ipaddress import IPv4Address, IPv6Address
 import json
 from pathlib import Path
 import subprocess
@@ -24,17 +25,40 @@ def daemon_command(daemon, *args):
     return json.loads(result.stdout)
 
 
+def _loopback_endpoint(session):
+    error = RuntimeError("Expected an API v1 session on a numeric loopback address")
+    endpoint = session.get("address")
+    if session.get("api_major") != 1 or not isinstance(endpoint, str):
+        raise error
+    host, _, port = endpoint.rpartition(":")
+    if not port.isascii() or not port.isdecimal() or len(port) > 5:
+        raise error
+    number = int(port)
+    if not 1 <= number <= 65535:
+        raise error
+    try:
+        if host.startswith("[") and host.endswith("]"):
+            address = IPv6Address(host[1:-1])
+            allowed = address == IPv6Address("::1")
+        else:
+            address = IPv4Address(host)
+            allowed = address.is_loopback
+    except ValueError:
+        raise error from None
+    if not allowed:
+        raise error
+    return str(address), number
+
+
 @contextmanager
 def open_response(session, method, path, payload=None, *, timeout=5):
-    host, port = session["address"].rsplit(":", 1)
-    if host != "127.0.0.1" or session["api_major"] != 1:
-        raise RuntimeError("Expected an API v1 session on 127.0.0.1")
+    host, port = _loopback_endpoint(session)
     headers = {
         "Authorization": "Bearer " + session["bearer_token"],
         "X-RowVane-API-Major": "1",
         "Content-Type": "application/json",
     }
-    connection = http.client.HTTPConnection(host, int(port), timeout=timeout)
+    connection = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         body = json.dumps(payload) if payload is not None else None
         connection.request(method, "/api/v1" + path, body, headers)
