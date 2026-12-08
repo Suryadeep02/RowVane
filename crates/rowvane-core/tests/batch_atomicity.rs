@@ -326,3 +326,59 @@ fn estimated_state_and_staging_memory_limits_leave_the_original_state_intact() {
     assert_eq!(db.commit(), commit);
     assert!(db.table_rows(ORDERS).unwrap().is_empty());
 }
+
+#[test]
+fn projection_copies_only_the_changed_result_page() {
+    let mut db = orders(Limits::default());
+    db.register_view(VIEW, id("amounts"), "SELECT id, amount_minor FROM orders")
+        .unwrap();
+    db.apply_batch(&batch(
+        (0..1_000)
+            .map(|key| insert(ORDERS, order(key, 7, None)))
+            .collect(),
+    ))
+    .unwrap();
+    let held = db.snapshot(VIEW).unwrap();
+    let receipt = db
+        .apply_batch(&batch(vec![upsert(ORDERS, order(531, 7, Some(9)))]))
+        .unwrap();
+    assert!(receipt.staged_result_rows_copied > 0);
+    assert!(receipt.staged_result_rows_copied <= 128, "{receipt:?}");
+    assert_eq!(held.result.rows().get(&vec![i(531), i(9)]), None);
+    assert_eq!(
+        db.snapshot_ref(VIEW)
+            .unwrap()
+            .result
+            .rows()
+            .get(&vec![i(531), i(9)]),
+        Some(&1)
+    );
+    assert_eq!(db.snapshot_ref(VIEW).unwrap().result.rows().len(), 1_000);
+}
+
+#[test]
+fn loaded_join_handles_many_singleton_buckets_at_the_default_budget() {
+    use rowvane_core::{DataType, database::Database};
+
+    let mut db = Database::new(Limits::default());
+    let key = schema(&[("id", DataType::Int64, false)]);
+    db.create_table(ORDERS, id("facts"), key.clone()).unwrap();
+    db.create_table(CUSTOMERS, id("labels"), key).unwrap();
+    for start in (0..100_000).step_by(1_000) {
+        db.apply_batch(&batch(
+            (start..start + 1_000)
+                .map(|key| insert(ORDERS, vec![i(key)]))
+                .collect(),
+        ))
+        .unwrap();
+    }
+    db.build_view(
+        VIEW,
+        id("matches"),
+        "SELECT facts.id FROM facts JOIN labels ON facts.id = labels.id",
+        None,
+    )
+    .unwrap();
+    assert_eq!(db.commit(), 103);
+    assert!(db.snapshot_ref(VIEW).unwrap().result.rows().is_empty());
+}

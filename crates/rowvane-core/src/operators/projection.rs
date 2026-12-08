@@ -63,15 +63,14 @@ pub(crate) fn project_row(row: &Row, plan: &Plan, budget: &mut WorkBudget) -> Re
         });
     }
     budget.reserve_bytes(bytes.saturating_add(80))?;
-    plan.outputs
-        .iter()
-        .map(|output| {
-            budget.charge(1)?;
-            match output {
-                Output::Column(index) => Ok(column(*index)?.clone()),
-                Output::Expression(expr) => super::predicate::counted(expr, row, budget),
-                Output::Aggregate { .. } => unreachable!("validated above"),
-            }
-        })
-        .collect()
+    let mut projected = Vec::with_capacity(plan.outputs.len());
+    for output in &plan.outputs {
+        budget.charge(1)?;
+        projected.push(match output {
+            Output::Column(index) => column(*index)?.clone(),
+            Output::Expression(expr) => super::predicate::counted(expr, row, budget)?,
+            Output::Aggregate { .. } => unreachable!("validated above"),
+        });
+    }
+    Ok(projected)
 }

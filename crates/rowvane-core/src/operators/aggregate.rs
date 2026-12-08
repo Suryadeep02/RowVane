@@ -187,11 +187,11 @@ mod tests {
             Value::Decimal(DecimalType::new(38, 2).unwrap(), Some(0)),
             Value::Decimal(DecimalType::new(38, 6).unwrap(), Some(0)),
         ];
+        let mut result = Relation::default();
         let limits = Limits {
             max_state_bytes: initial
                 + 2 * std::mem::size_of::<WideSum>() as u64
-                + crate::memory::row(&expected)
-                + 80,
+                + result.new_row_bytes(&expected),
             ..Limits::default()
         };
         let mut aggregate = AggregateState::new(&plan).unwrap();
@@ -204,7 +204,6 @@ mod tests {
                 .restore_row(&row, &plan, &mut rebuild, &mut work)
                 .unwrap();
         }
-        let mut result = Relation::default();
         aggregate
             .restore_result(&plan, &mut result, &mut rebuild)
             .unwrap();
@@ -459,10 +458,7 @@ impl AggregateState {
             let mut work = state.work();
             group.reserve_output(key, plan, &mut work)?;
             let row = group.output(key, plan)?;
-            if !result.rows().contains_key(&row) {
-                state.reserve(crate::memory::row(&row).saturating_add(80))?;
-            }
-            result.restore_add(row, 1)?;
+            result.restore_add(row, 1, state, &mut work)?;
         }
         Ok(())
     }
@@ -582,13 +578,23 @@ impl AggregateState {
         Ok(())
     }
     pub fn initial_result(&self, plan: &Plan) -> Result<Relation> {
+        self.initial_result_budgeted(plan, &mut WorkBudget::unbounded())
+    }
+    pub(crate) fn initial_result_budgeted(
+        &self,
+        plan: &Plan,
+        budget: &mut WorkBudget,
+    ) -> Result<Relation> {
         self.check_plan(plan)?;
         let mut delta = Delta::default();
         for (key, group) in &self.groups {
             group.validate()?;
-            delta.add(group.output(key, plan)?, 1)?;
+            group.reserve_output(key, plan, budget)?;
+            budget.emit_reserved(&mut delta, group.output(key, plan)?, 1)?;
         }
-        Relation::default().apply(&delta)
+        Relation::default()
+            .apply_counted(&delta, budget)
+            .map(|(result, _)| result)
     }
     pub(crate) fn copy_work(&self) -> u64 {
         (self.groups.len() as u64).saturating_add(self.payload_copy_work())

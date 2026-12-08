@@ -25,13 +25,9 @@ pub(crate) fn schema(s: &Schema) -> u64 {
     (size_of::<Schema>() as u64).saturating_add(columns(s.columns()))
 }
 pub(crate) fn relation(r: &Relation) -> u64 {
-    (size_of::<Relation>() as u64).saturating_add(
-        r.rows()
-            .keys()
-            .map(|r| row(r).saturating_add(80))
-            .fold(0, u64::saturating_add),
-    )
+    (size_of::<Relation>() as u64).saturating_add(r.bytes())
 }
+
 fn expr(e: &Expr) -> u64 {
     let mut stack = vec![e];
     let mut bytes = 0_u64;

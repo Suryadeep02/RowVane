@@ -209,9 +209,9 @@ impl View {
             .ok_or_else(|| Error::new("INVALID_PLAN", "window view requires grouped state"))?;
         let output = state.expire_windows(&self.plan, watermark, budget)?;
         if !output.is_empty() {
-            budget.charge(self.result.rows().len() as u64)?;
-            budget.reserve_bytes(crate::memory::relation(&self.result))?;
-            self.result = self.result.apply(&output)?;
+            let (result, copied) = self.result.apply_counted(&output, budget)?;
+            budget.result_rows_copied += copied;
+            self.result = result;
         }
         Ok(())
     }

@@ -7,12 +7,7 @@ impl Database {
         copy_derived_state: bool,
     ) -> Result<crate::operators::WorkBudget> {
         let mut budget = crate::operators::WorkBudget::new(limits);
-        let rows = self
-            .views
-            .values()
-            .map(|v| v.result.rows().len() as u64)
-            .fold(1u64, u64::saturating_add);
-        budget.charge(rows)?;
+        budget.charge(1)?;
         for view in self.views.values() {
             if let Some(aggregate) = &view.aggregate {
                 budget.charge(if copy_derived_state || view.rolling.is_some() {
@@ -38,7 +33,7 @@ impl Database {
     pub(super) fn estimated_clone_bytes(&self) -> u64 {
         self.estimate_bytes(false)
     }
-    fn estimate_bytes(&self, include_base_pages: bool) -> u64 {
+    fn estimate_bytes(&self, include_pages: bool) -> u64 {
         let mut bytes = std::mem::size_of::<Self>() as u64;
         for table_id in self
             .window_frontiers
@@ -57,7 +52,7 @@ impl Database {
                         + std::mem::size_of::<Table>()
                         + 64) as u64,
                 );
-            if include_base_pages {
+            if include_pages {
                 bytes = bytes.saturating_add(table.rows.estimated_bytes());
             }
         }
@@ -80,7 +75,11 @@ impl Database {
                         + 64) as u64,
                 )
                 .saturating_add(crate::memory::plan(&view.plan))
-                .saturating_add(crate::memory::relation(&view.result));
+                .saturating_add(if include_pages {
+                    crate::memory::relation(&view.result)
+                } else {
+                    std::mem::size_of::<Relation>() as u64
+                });
             if let Some(a) = &view.aggregate {
                 bytes = bytes.saturating_add(a.estimated_bytes());
             }

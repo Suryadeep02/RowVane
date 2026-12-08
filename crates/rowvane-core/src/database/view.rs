@@ -137,10 +137,9 @@ impl View {
                 &output,
             );
         }
-        budget.charge(self.result.rows().len() as u64)?;
-        budget.reserve_bytes(crate::memory::relation(&self.result))?;
-        budget.reserve_delta(&output)?;
-        self.result = self.result.apply(&output)?;
+        let (result, copied) = self.result.apply_counted(&output, budget)?;
+        budget.result_rows_copied += copied;
+        self.result = result;
         Ok(())
     }
 }

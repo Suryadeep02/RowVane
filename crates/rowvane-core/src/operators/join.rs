@@ -36,17 +36,11 @@ impl Arrangement {
         } else {
             0
         };
-        state.reserve(extra.saturating_add(
-            if bucket.is_none_or(|r| !r.rows().contains_key(row)) {
-                crate::memory::row(row).saturating_add(80)
-            } else {
-                0
-            },
-        ))?;
+        state.reserve(extra)?;
         self.buckets
             .entry(key.clone())
             .or_default()
-            .restore_add(row.clone(), 1)
+            .restore_add(row.clone(), 1, state, &mut work)
     }
     pub(crate) fn estimated_bytes(&self) -> u64 {
         self.buckets
@@ -92,9 +86,7 @@ impl Arrangement {
         for (key, change) in by_key {
             let empty = Relation::default();
             let old = self.buckets.get(&key).unwrap_or(&empty);
-            budget.reserve_bytes(crate::memory::relation(old))?;
-            budget.reserve_delta(&change)?;
-            let new = old.apply(&change)?;
+            let (new, _) = old.apply_counted(&change, budget)?;
             let mut count = 0_i128;
             for weight in new.rows().values() {
                 count = count

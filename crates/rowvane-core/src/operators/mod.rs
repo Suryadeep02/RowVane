@@ -54,13 +54,22 @@ pub struct WorkBudget {
     pub(crate) limits: Limits,
     used: u64,
     staged_bytes: u64,
+    pub(crate) result_rows_copied: usize,
 }
 impl WorkBudget {
+    pub(crate) fn unbounded() -> Self {
+        Self::new(&Limits {
+            max_staged_bytes: u64::MAX,
+            ..Limits::default().recovery()
+        })
+    }
+
     pub fn new(limits: &Limits) -> Self {
         Self {
             limits: limits.clone(),
             used: 0,
             staged_bytes: 0,
+            result_rows_copied: 0,
         }
     }
     pub fn used(&self) -> u64 {

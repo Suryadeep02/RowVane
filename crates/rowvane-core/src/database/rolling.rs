@@ -448,7 +448,7 @@ mod tests {
             &BTreeMap::from([(vec![Value::Int128(Some(1))], 20)])
         );
         let restricted = Limits {
-            max_work: 42,
+            max_work: 41,
             ..limits
         };
         assert_eq!(

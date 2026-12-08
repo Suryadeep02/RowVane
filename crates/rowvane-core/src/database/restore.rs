@@ -399,10 +399,7 @@ fn restore_output(
         return aggregate.restore_row(row, plan, state, &mut work);
     }
     let output = project_row(row, plan, &mut work)?;
-    if !result.rows().contains_key(&output) {
-        state.reserve(crate::memory::row(&output).saturating_add(80))?;
-    }
-    result.restore_add(output, 1)
+    result.restore_add(output, 1, state, &mut work)
 }
 impl Database {
     pub(crate) fn checkpoint_views(

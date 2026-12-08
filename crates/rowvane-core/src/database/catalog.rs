@@ -438,15 +438,9 @@ impl View {
         } else {
             None
         };
-        if aggregate.is_some() && plan.group_by.is_empty() {
-            let singleton = (std::mem::size_of::<Row>()
-                + plan.outputs.len() * std::mem::size_of::<Value>()
-                + 80) as u64;
-            budget.reserve_bytes(singleton.saturating_mul(2))?;
-        }
         let result = aggregate
             .as_ref()
-            .map(|a| a.initial_result(plan))
+            .map(|a| a.initial_result_budgeted(plan, budget))
             .transpose()?
             .unwrap_or_default();
         if result.rows().len() > budget.limits.max_groups {
@@ -530,26 +524,26 @@ mod tests {
             ..limits.clone()
         };
         assert_eq!(
-            db.prepare_policy(&Batch::default(), &scoped(7), false)
+            db.prepare_policy(&Batch::default(), &scoped(5), false)
                 .unwrap_err()
                 .code,
             "WORK_LIMIT"
         );
         assert_eq!(
-            db.prepare_table(next_table, name("empty"), schema.clone(), &scoped(10))
+            db.prepare_table(next_table, name("empty"), schema.clone(), &scoped(8))
                 .unwrap_err()
                 .code,
             "WORK_LIMIT"
         );
         assert_eq!(
             db.prepare(&Batch::default()).unwrap().receipt().work_units,
-            10
+            6
         );
         assert_eq!(
             db.prepare_table(next_table, name("empty"), schema, &limits)
                 .unwrap()
                 .work_units,
-            13
+            9
         );
         assert_eq!(db.commit(), 4);
     }
@@ -609,12 +603,12 @@ mod tests {
             .prepare_loaded_view(projection, name("ids"), sql, None, &limits)
             .unwrap()
             .work_units;
-        let visible_rows_only = Limits {
-            max_work: work_without_copies + 1,
+        let without_state_copy = Limits {
+            max_work: work_without_copies,
             ..limits.clone()
         };
         assert_eq!(
-            db.prepare_loaded_view(projection, name("ids"), sql, None, &visible_rows_only)
+            db.prepare_loaded_view(projection, name("ids"), sql, None, &without_state_copy)
                 .unwrap_err()
                 .code,
             "WORK_LIMIT"
@@ -623,7 +617,7 @@ mod tests {
             db.prepare_loaded_view(projection, name("ids"), sql, None, &limits)
                 .unwrap()
                 .work_units,
-            work_without_copies + 1 + 8 + 4
+            work_without_copies + 8 + 4
         );
         assert_eq!(db.commit(), cut);
         assert_eq!(db.snapshot(join).unwrap(), join_snapshot);

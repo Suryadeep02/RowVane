@@ -19,6 +19,67 @@ fn completed(outcome: CheckpointOutcome) -> CheckpointReport {
 }
 
 #[test]
+fn projected_history_reopens_at_the_established_wal_and_checkpoint_budgets() {
+    use rowvane_core::{Identifier, Value, database::Mutation};
+
+    let temp = Temp::new();
+    let mut options = StoreOptions {
+        checkpoint_commits: 0,
+        checkpoint_wal_bytes: 0,
+        ..StoreOptions::default()
+    };
+    options.limits.max_state_bytes = 36_000;
+    options.limits.max_staged_bytes = 1_220_000;
+    let mut store = EngineStore::initialize(&temp.0, id(INSTANCE), options.clone()).unwrap();
+    let mut schema = definition();
+    schema.columns.truncate(1);
+    success(store.create_table(id(TABLE), schema));
+    success(store.register_view(
+        id(VIEW),
+        Identifier::new("fact_ids", false).unwrap(),
+        "SELECT id FROM facts".into(),
+    ));
+    success(store.register_producer(
+        id(PRODUCER),
+        RegistrationDefinition {
+            label: "synthetic".into(),
+        },
+    ));
+    let request = Request {
+        schema_versions: Default::default(),
+        expected_commit: None,
+        operations: (0..64)
+            .map(|key| Mutation::Insert {
+                table_id: TABLE.into(),
+                row: vec![Value::Int64(Some(key))],
+            })
+            .collect(),
+    };
+    let receipt = success(store.submit(&id(PRODUCER), 1, request.clone()));
+    let expected = store.snapshot(VIEW).unwrap();
+    drop(store);
+
+    let mut store = EngineStore::open(&temp.0, options.clone()).unwrap();
+    assert_eq!(store.snapshot(VIEW).unwrap(), expected);
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 1, request.clone())),
+        receipt
+    );
+    drop(store);
+
+    options.limits.max_state_bytes = 44_000;
+    let mut store = EngineStore::open(&temp.0, options.clone()).unwrap();
+    assert_eq!(completed(store.checkpoint()).cut, receipt.commit());
+    drop(store);
+    let mut recovered = EngineStore::open(&temp.0, options).unwrap();
+    assert_eq!(recovered.snapshot(VIEW).unwrap(), expected);
+    assert_eq!(
+        success(recovered.submit(&id(PRODUCER), 1, request)),
+        receipt
+    );
+}
+
+#[test]
 fn checkpoint_repacking_keeps_a_narrow_wal_tail_within_its_staging_budget() {
     use rowvane_core::{DataType, Value, database::Mutation};
 

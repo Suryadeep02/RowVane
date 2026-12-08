@@ -1,4 +1,8 @@
-use crate::{Error, Result, Row};
+use crate::{
+    Error, Result, Row, memory,
+    operators::{RebuildBudget, WorkBudget},
+    paged_map::{PageIter, PagedMap},
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -46,12 +50,113 @@ impl Delta {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BagRows {
+    entries: PagedMap<Row, i128>,
+}
+
+impl BagRows {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn get(&self, row: &Row) -> Option<&i128> {
+        self.entries.get(row)
+    }
+    pub fn contains_key(&self, row: &Row) -> bool {
+        self.entries.contains_key(row)
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Row, &i128)> {
+        self.entries.iter()
+    }
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &Row> {
+        self.entries.keys()
+    }
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &i128> {
+        self.entries.values()
+    }
+}
+
+impl PartialEq for BagRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for BagRows {}
+
+impl PartialEq<BTreeMap<Row, i128>> for BagRows {
+    fn eq(&self, other: &BTreeMap<Row, i128>) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl PartialEq<BagRows> for BTreeMap<Row, i128> {
+    fn eq(&self, other: &BagRows) -> bool {
+        other == self
+    }
+}
+
+impl std::ops::Index<&Row> for BagRows {
+    type Output = i128;
+
+    fn index(&self, row: &Row) -> &i128 {
+        self.get(row).expect("no entry found for row")
+    }
+}
+
+pub struct BagIter<'a>(PageIter<'a, Row, i128>);
+
+impl<'a> Iterator for BagIter<'a> {
+    type Item = (&'a Row, &'a i128);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for BagIter<'_> {}
+
+impl<'a> IntoIterator for &'a BagRows {
+    type Item = (&'a Row, &'a i128);
+    type IntoIter = BagIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        BagIter(self.entries.entries())
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Relation(BTreeMap<Row, i128>);
+pub struct Relation {
+    rows: BagRows,
+}
+
+fn entry_bytes(row: &Row) -> u64 {
+    memory::row(row).saturating_add(80)
+}
+
 impl Relation {
-    // Only for an unpublished reconstruction root. Failure discards that root;
-    // normal transactional maintenance continues to use atomic apply().
-    pub(crate) fn restore_add(&mut self, row: Row, weight: i128) -> Result<()> {
+    pub(crate) fn bytes(&self) -> u64 {
+        // The durable result estimate includes a per-row storage allowance.
+        // Copied directory and leaf storage is reserved separately at staging.
+        self.rows.entries.entries_bytes()
+    }
+    pub(crate) fn new_row_bytes(&self, row: &Row) -> u64 {
+        entry_bytes(row)
+    }
+    pub(crate) fn restore_add(
+        &mut self,
+        row: Row,
+        weight: i128,
+        state: &mut RebuildBudget,
+        work: &mut WorkBudget,
+    ) -> Result<()> {
         if weight <= 0 {
             return Err(Error::new(
                 "NEGATIVE_MULTIPLICITY",
@@ -59,20 +164,42 @@ impl Relation {
             ));
         }
         let next = self
-            .0
+            .rows
             .get(&row)
             .copied()
             .unwrap_or(0)
             .checked_add(weight)
             .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "rebuild multiplicity overflow"))?;
-        self.0.insert(row, next);
-        Ok(())
+        let bytes = entry_bytes(&row);
+        if !self.rows().contains_key(&row) {
+            state.reserve(self.new_row_bytes(&row))?;
+        }
+        self.rows.entries.build_insert(row, next, bytes, work)
     }
+
     pub fn apply(&self, delta: &Delta) -> Result<Self> {
-        let mut candidate = self.clone();
+        self.apply_counted(delta, &mut WorkBudget::unbounded())
+            .map(|(next, _)| next)
+    }
+
+    pub(crate) fn apply_counted(
+        &self,
+        delta: &Delta,
+        budget: &mut WorkBudget,
+    ) -> Result<(Self, usize)> {
+        let building = self.rows.is_empty();
+        let mut candidate = if building {
+            Self::default()
+        } else {
+            self.rows
+                .entries
+                .reserve_edits(delta.len(), delta.len(), budget)?;
+            self.clone()
+        };
+        let mut copied = 0;
         for (row, weight) in delta.iter() {
             let next = candidate
-                .0
+                .rows
                 .get(row)
                 .copied()
                 .unwrap_or(0)
@@ -85,14 +212,28 @@ impl Relation {
                 ));
             }
             if next == 0 {
-                candidate.0.remove(row);
+                copied += candidate.rows.entries.remove_reserved(row, budget)?.1;
             } else {
-                candidate.0.insert(row.clone(), next);
+                budget.reserve_bytes(entry_bytes(row))?;
+                let row = row.clone();
+                let bytes = entry_bytes(&row);
+                if building {
+                    candidate
+                        .rows
+                        .entries
+                        .push_sorted(row, next, bytes, budget)?;
+                } else {
+                    copied += candidate
+                        .rows
+                        .entries
+                        .insert_reserved(row, next, bytes, budget)?;
+                }
             }
         }
-        Ok(candidate)
+        Ok((candidate, copied))
     }
-    pub fn rows(&self) -> &BTreeMap<Row, i128> {
-        &self.0
+
+    pub fn rows(&self) -> &BagRows {
+        &self.rows
     }
 }

@@ -190,9 +190,6 @@ impl Database {
             });
         }
         let mut staged_base_rows_copied = 0;
-        let mut staged_result_rows_copied: usize =
-            self.views.values().map(|v| v.result.rows().len()).sum();
-        budget.charge(staged_result_rows_copied as u64)?;
         let clock_advance = matches!(&advance, Some(SourceAdvance::Rolling { .. }));
         for view in self.views.values() {
             if let Some(aggregate) = &view.aggregate {
@@ -265,7 +262,6 @@ impl Database {
                 .iter()
                 .any(|input| deltas.contains_key(&input.id))
             {
-                staged_result_rows_copied += view.result.rows().len();
                 let clock = self.rolling_clock_for(&view.plan.inputs[0].id);
                 view.maintain(view_id, &deltas, clock, &mut budget, trace.as_deref_mut())?;
             }
@@ -297,7 +293,7 @@ impl Database {
             changed_key_count: changes.len(),
             work_units: budget.used(),
             staged_base_rows_copied,
-            staged_result_rows_copied,
+            staged_result_rows_copied: budget.result_rows_copied,
             staged_bytes_estimate: budget.staged_bytes(),
         };
         Ok(PreparedBatch {

@@ -13,6 +13,7 @@ pub mod journal;
 pub mod limits;
 mod memory;
 pub mod operators;
+mod paged_map;
 pub mod schema;
 pub mod sql;
 pub mod storage;
