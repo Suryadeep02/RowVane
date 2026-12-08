@@ -55,6 +55,7 @@ fn add(state: &mut DurableState, start: i64, end: i64) {
             &id(PRODUCER),
             next,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: None,
                 operations,
             },

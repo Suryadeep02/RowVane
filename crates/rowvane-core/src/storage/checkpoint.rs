@@ -333,6 +333,7 @@ impl<F: StorageFs> EngineStore<F> {
             && source.checkpoint_slots().len() == 0
             && !source.has_source_controls()
             && !source.has_rolling_clocks()
+            && !source.has_versioned_schemas()
         {
             let bytes =
                 super::directory::verify_file(&mut self.directory.fs, path, &expected.file_sha256)?;

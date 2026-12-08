@@ -156,6 +156,7 @@ fn read_inner<R: Read>(
                         }
                     }
                 } else if !matches!(&record, Transition::ViewLifecycle(_) if version != Version::V1)
+                    && !matches!(&record, Transition::SchemaMigration(_) if version == Version::V7)
                 {
                     return Err(corrupt());
                 }
@@ -180,7 +181,7 @@ fn read_inner<R: Read>(
                 if phase > 2
                     || !matches!(
                         version,
-                        Version::V3 | Version::V4 | Version::V5 | Version::V6
+                        Version::V3 | Version::V4 | Version::V5 | Version::V6 | Version::V7
                     )
                 {
                     return Err(corrupt());
@@ -191,7 +192,12 @@ fn read_inner<R: Read>(
                 slots = slots.checked_add(1).ok_or_else(corrupt)?;
             }
             6..=10 => {
-                if phase > 3 || !matches!(version, Version::V4 | Version::V5 | Version::V6) {
+                if phase > 3
+                    || !matches!(
+                        version,
+                        Version::V4 | Version::V5 | Version::V6 | Version::V7
+                    )
+                {
                     return Err(corrupt());
                 }
                 phase = 3;
@@ -212,7 +218,17 @@ fn read_inner<R: Read>(
                         )?;
                     }
                     7 => {
-                        versions(&value, "3")?;
+                        let payload = if version == Version::V7
+                            && value
+                                .get("payload_version")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("10")
+                        {
+                            "10"
+                        } else {
+                            "3"
+                        };
+                        versions(&value, payload)?;
                         builder.source_position(
                             serde_json::from_value(value).map_err(|_| corrupt())?,
                         )?;
@@ -222,7 +238,7 @@ fn read_inner<R: Read>(
                             serde_json::from_value(value).map_err(|_| corrupt())?;
                         builder.source_revision(record.source_id, record.revision)?;
                     }
-                    9 if matches!(version, Version::V5 | Version::V6) => {
+                    9 if matches!(version, Version::V5 | Version::V6 | Version::V7) => {
                         let payload = match value
                             .get("payload_version")
                             .and_then(serde_json::Value::as_str)
@@ -238,7 +254,7 @@ fn read_inner<R: Read>(
                         )?;
                         controls = controls.checked_add(1).ok_or_else(corrupt)?;
                     }
-                    10 if version == Version::V6 => {
+                    10 if matches!(version, Version::V6 | Version::V7) => {
                         versions(&value, "9")?;
                         builder
                             .rolling_clock(serde_json::from_value(value).map_err(|_| corrupt())?)?;

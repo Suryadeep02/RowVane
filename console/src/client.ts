@@ -17,7 +17,7 @@ export type Status = Cut & {
   limits?: { producer_slots: number; max_batch_ops: string };
   usage?: { registered_producers: number };
   event_cursor?: { run_id: string; sequence: string };
-  view_build?: { operation_id: string; view_id: string; phase: "queued" | "building" | "committing" } | null;
+  view_build?: { operation_id: string; view_id?: string; table_id?: string; phase: "queued" | "building" | "committing" } | null;
   delivery_gateway?: {
     producer_id: string;
     health: "ready" | "faulted" | "reconciliation_required";
@@ -37,7 +37,9 @@ export type Cell = { type: DataType; value: boolean | string | null };
 
 export type InputColumn = { column_id: string; name: string; type: Exclude<DataType, "int128">; nullable: boolean };
 export type TableDefinition = { name: string; primary_key_column_id: string; columns: InputColumn[] };
-export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition };
+export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition; schema_version?: string };
+type CurrentTable = { table_id: string; definition: TableDefinition; schema_version: string };
+export type SchemaVersions = Record<string, string>;
 export type RelationshipColumn = { table_id: string; column_id: string };
 export type Relationship = { fact: RelationshipColumn; dimension: RelationshipColumn };
 export type RelationshipCompleteness = Cut & {
@@ -62,6 +64,7 @@ export type Transaction = {
   sequence: string;
   expected_commit: string | null;
   mutations: Mutation[];
+  schema_versions?: SchemaVersions;
 };
 
 export type GatewayIdentity = {
@@ -112,11 +115,39 @@ export type SnapshotPage = MaterializedResult & {
 
 export type Catalog = Cut & {
   views?: CatalogView[];
+  tables?: CurrentTable[];
   operations: (
     | CatalogTable
     | { operation: "register_view"; catalog_id: string; definition: { name: string; sql: string } }
   )[];
 };
+
+export function catalogTables(catalog?: Catalog): CatalogTable[] {
+  const current = new Map(catalog?.tables?.map(({ table_id, definition, schema_version }) =>
+    [table_id, { definition, schema_version }]));
+  return catalog?.operations.filter((entry) => entry.operation === "create_table")
+    .map((entry) => ({ ...entry, ...current.get(entry.catalog_id) })) ?? [];
+}
+
+function checkTableDefinition(raw: unknown) {
+  const definition = object(raw);
+  if (typeof definition.name !== "string" || !id(definition.primary_key_column_id) ||
+      !Array.isArray(definition.columns)) throw new ApiFailure("PROTOCOL_ERROR");
+  const seen = new Set<string>();
+  let foundKey = false;
+  for (const raw of definition.columns) {
+    const column = object(raw);
+    if (!id(column.column_id) || seen.has(column.column_id) || typeof column.name !== "string" ||
+        !inputType(column.type) || typeof column.nullable !== "boolean") {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    seen.add(column.column_id);
+    if (column.column_id === definition.primary_key_column_id) {
+      foundKey = !column.nullable && (column.type === "int64" || column.type === "text");
+    }
+  }
+  if (!foundKey) throw new ApiFailure("PROTOCOL_ERROR");
+}
 
 export function catalogViews(catalog?: Catalog): CatalogView[] {
   return catalog?.views ?? catalog?.operations.flatMap((entry) => entry.operation === "register_view"
@@ -458,7 +489,8 @@ export class LocalClient {
     }
     if (value.view_build != null) {
       const progress = object(value.view_build);
-      if (!id(progress.view_id) || !id(progress.operation_id) ||
+      if ((!id(progress.view_id) && !id(progress.table_id)) || (progress.view_id !== undefined && progress.table_id !== undefined) ||
+          !id(progress.operation_id) ||
           (progress.phase !== "queued" && progress.phase !== "building" && progress.phase !== "committing")) {
         throw new ApiFailure("PROTOCOL_ERROR");
       }
@@ -502,24 +534,18 @@ export class LocalClient {
         throw new ApiFailure("PROTOCOL_ERROR");
       }
       if (entry.operation === "create_table") {
-        if (!id(definition.primary_key_column_id) || !Array.isArray(definition.columns)) {
-          throw new ApiFailure("PROTOCOL_ERROR");
-        }
-        let foundKey = false;
-        for (const raw of definition.columns) {
-          const column = object(raw);
-          if (
-            !id(column.column_id) || typeof column.name !== "string" ||
-            !inputType(column.type) ||
-            typeof column.nullable !== "boolean"
-          ) {
-            throw new ApiFailure("PROTOCOL_ERROR");
-          }
-          if (column.column_id === definition.primary_key_column_id) {
-            foundKey = !column.nullable && (column.type === "int64" || column.type === "text");
-          }
-        }
-        if (!foundKey) throw new ApiFailure("PROTOCOL_ERROR");
+        checkTableDefinition(definition);
+      }
+    }
+    if (value.tables !== undefined) {
+      if (!Array.isArray(value.tables)) throw new ApiFailure("PROTOCOL_ERROR");
+      const seen = new Set<string>();
+      for (const raw of value.tables) {
+        const table = object(raw);
+        if (!id(table.table_id) || seen.has(table.table_id) ||
+            !integer(table.schema_version, 1n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+        seen.add(table.table_id);
+        checkTableDefinition(table.definition);
       }
     }
     if (value.views !== undefined) {
@@ -630,21 +656,21 @@ export class LocalClient {
   }
 
   async submitGateway(key: GatewayIdentity, expectedCommit: string | null, mutations: Mutation[],
-    expected: Cut, signal?: AbortSignal): Promise<GatewayDelivery> {
+    expected: Cut, signal?: AbortSignal, schemaVersions?: SchemaVersions): Promise<GatewayDelivery> {
     const { slot, ...identity } = gatewayIdentity(key);
     const value = cut(await this.#request(`/clients/${slot}/submissions`, signal,
-      JSON.stringify({ ...identity, expected_commit: expectedCommit, mutations })), expected);
+      JSON.stringify({ ...identity, expected_commit: expectedCommit, mutations, schema_versions: schemaVersions })), expected);
     const delivery = gatewayDelivery(value, String(value.published_commit), key);
     if (delivery.state === "not_found_at_read") throw new ApiFailure("PROTOCOL_ERROR");
     return delivery;
   }
 
   async reapplyGateway(review: number, key: GatewayIdentity, expectedCommit: string | null, mutations: Mutation[],
-    expected: Cut, signal?: AbortSignal): Promise<GatewayDelivery> {
+    expected: Cut, signal?: AbortSignal, schemaVersions?: SchemaVersions): Promise<GatewayDelivery> {
     if (!reviewNumber(review)) throw new ApiFailure("PROTOCOL_ERROR");
     const { slot, ...identity } = gatewayIdentity(key);
     const value = cut(await this.#request(`/clients/${slot}/reapply`, signal,
-      JSON.stringify({ review, submission: { ...identity, expected_commit: expectedCommit, mutations } })), expected);
+      JSON.stringify({ review, submission: { ...identity, expected_commit: expectedCommit, mutations, schema_versions: schemaVersions } })), expected);
     const delivery = gatewayDelivery(value, String(value.published_commit), key);
     if (delivery.state === "not_found_at_read") throw new ApiFailure("PROTOCOL_ERROR");
     return delivery;

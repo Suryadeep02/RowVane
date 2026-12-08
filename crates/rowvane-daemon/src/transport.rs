@@ -521,7 +521,7 @@ impl App {
         };
         let (reply, response) = oneshot::channel();
         let envelope = Envelope {
-            lifecycle: route.view_request(&body)?,
+            lifecycle: route.catalog_request(&body)?,
             route,
             id,
             body,

@@ -74,6 +74,7 @@ pub fn fixture() -> DurableState {
             &id(PRODUCER),
             1,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: Some(DecimalU64::new(3)),
                 operations: rows
                     .into_iter()

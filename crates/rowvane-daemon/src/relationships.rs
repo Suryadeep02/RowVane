@@ -1,6 +1,6 @@
 use rowvane_core::{
     DataType, Error, Result, Value,
-    durable::{CatalogDefinition, DecimalU64, DurableState, Id, Transition},
+    durable::{DecimalU64, DurableState, Id},
     limits::Limits,
     types::MAX_TEXT_BYTES,
 };
@@ -106,18 +106,7 @@ impl Relationship {
 
 impl ColumnSelection {
     fn resolve(&self, state: &DurableState) -> Result<(usize, DataType)> {
-        let table = state
-            .catalog_operations()
-            .find_map(|operation| {
-                if let Transition::Catalog(record) = operation
-                    && record.catalog_id == self.table_id
-                    && let CatalogDefinition::Table(table) = &record.definition
-                {
-                    return Some(table);
-                }
-                None
-            })
-            .ok_or_else(|| Error::new("UNKNOWN_TABLE", "relationship table is unavailable"))?;
+        let table = state.current_table_definition(&self.table_id)?;
         table
             .columns
             .iter()
@@ -199,6 +188,7 @@ mod tests {
                 &producer,
                 1,
                 Request {
+                    schema_versions: Default::default(),
                     expected_commit: None,
                     operations: (0..10)
                         .map(|number| Mutation::Insert {

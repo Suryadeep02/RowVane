@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiFailure, catalogViews } from "./client.ts";
-import type { GatewayClientSlot, GatewayClientStatus, GatewayDelivery, LocalClient, Mutation, ReviewedReapplication, Status } from "./client.ts";
+import { ApiFailure, catalogTables, catalogViews } from "./client.ts";
+import type { GatewayClientSlot, GatewayClientStatus, GatewayDelivery, LocalClient, ReviewedReapplication, Status } from "./client.ts";
 import { GatewayWriter, hasGatewayHistory } from "./gateway-writer.ts";
 import type { GatewayChoice } from "./gateway-writer.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
@@ -82,6 +82,8 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       const receipt = writerRef.current?.delivery?.receipt;
       if (alive.current && receipt?.outcome === "committed" &&
           (previous?.outcome !== "committed" || previous.commit !== receipt.commit)) onCommitted(receipt.commit);
+      if (alive.current && receipt?.outcome === "rejected" && receipt.code === "SCHEMA_VERSION_STALE" &&
+          (previous?.outcome !== "rejected" || previous.code !== receipt.code)) onChanged();
     } catch (problem) {
       if (problem instanceof Error && problem.name === "AbortError") {
         if (alive.current) setPaused(true);
@@ -200,7 +202,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
 
   const clientSlot = selectedSlot ?? inventory[0]?.slot;
   const ready = !!writer?.ready && status.delivery_gateway?.health === "ready" && attached.current === client;
-  const tables = catalog?.operations.filter((entry) => entry.operation === "create_table") ?? [];
+  const tables = catalogTables(catalog);
   const sample = matchesRevenueSample(tables);
   const sampleViewRegistered = catalogViews(catalog).some((entry) =>
     entry.view_id === revenueSample.view.view_id && entry.name === revenueSample.view.name && entry.sql === revenueSample.view.sql);
@@ -310,13 +312,13 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       sequence={ready ? writer?.nextSequence : undefined}
       confirmedSequence={delivery?.state === "acknowledged" && delivery.receipt?.outcome === "committed" ? delivery.sequence : undefined}
       canSubmit={ready && !viewPending && !reviewUnavailable} busy={!!busy || registering || !!pending || viewPending}
-      submit={(batch: Mutation[], expected: string | null) => {
+      submit={(batch, expected, versions) => {
         setPaused(false);
         return run("Submitting batch", async () => {
           const review = availableReviews.find((review) => String(review.review) === selectedReview);
           if (selectedReview && !review) throw new ApiFailure("REAPPLICATION_MISMATCH");
           try {
-            await writer?.submit(batch, expected, review);
+            await writer?.submit(batch, expected, review, versions);
           } catch (problem) {
             if (problem instanceof ApiFailure && problem.code === "REAPPLICATION_CONFLICT") {
               const observed = await client.gatewayReapplications(session).catch(() => undefined);

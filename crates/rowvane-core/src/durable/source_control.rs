@@ -109,6 +109,10 @@ pub(super) fn hash_retired_revision(
     }
     digest.update(record.revision.get().to_le_bytes());
     digest.update(record.sha256.as_bytes());
+    if let Some(version) = record.schema_version {
+        digest.update(b"schema\0");
+        digest.update(version.get().to_le_bytes());
+    }
     digest.update((instants.len() as u64).to_le_bytes());
     for instant in instants {
         digest.update((instant.column as u64).to_le_bytes());

@@ -185,6 +185,7 @@ fn lifecycle_store_replays_a_loaded_build_and_sizes_only_the_retained_replacemen
         &id(PRODUCER),
         1,
         Request {
+            schema_versions: Default::default(),
             expected_commit: None,
             operations: vec![
                 Mutation::Insert {
@@ -339,6 +340,7 @@ fn exact_size_tracks_escaping_nulls_latest_body_replacement_and_decimal_widths_a
             &id(PRODUCER),
             sequence as u64,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: Some(DecimalU64::new(store.published_commit())),
                 operations,
             },
@@ -360,6 +362,7 @@ fn exact_size_tracks_escaping_nulls_latest_body_replacement_and_decimal_widths_a
         &other,
         1,
         Request {
+            schema_versions: Default::default(),
             expected_commit: None,
             operations: vec![],
         },

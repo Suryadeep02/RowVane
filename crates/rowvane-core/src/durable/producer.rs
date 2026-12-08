@@ -34,6 +34,7 @@ pub struct ProducerStatus {
 }
 #[derive(Debug)]
 pub(super) struct Latest {
+    pub(super) schema_guarded: bool,
     pub bytes: Arc<[u8]>,
     pub sha256: String,
     pub receipt: StableReceipt,

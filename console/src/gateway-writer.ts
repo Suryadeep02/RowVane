@@ -1,5 +1,5 @@
 import { ApiFailure, gatewayIdentity } from "./client.ts";
-import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, ReviewedReapplication, Status } from "./client.ts";
+import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, ReviewedReapplication, SchemaVersions, Status } from "./client.ts";
 import { claimExclusiveWriter } from "./writer-storage.ts";
 
 type GatewayApi = Pick<LocalClient, "status" | "registerGatewayClient" | "gatewayClient" | "gatewayClients" | "gatewaySlots" |
@@ -291,8 +291,9 @@ export class GatewayWriter {
     });
   }
 
-  submit(mutations: Mutation[], expectedCommit: string | null, review?: ReviewedReapplication) {
+  submit(mutations: Mutation[], expectedCommit: string | null, review?: ReviewedReapplication, schemaVersions?: SchemaVersions) {
     const rows = structuredClone(mutations);
+    const guardedVersions = schemaVersions && { ...schemaVersions };
     return this.#run(async (signal) => {
       const cut = await this.#observe(signal);
       const client = this.#metadata.client;
@@ -301,7 +302,8 @@ export class GatewayWriter {
       if (!sequence) throw new ApiFailure("CLIENT_SEQUENCE_EXHAUSTED");
       if (expectedCommit !== null && expectedCommit !== cut.published_commit) throw new ApiFailure("STALE_PREVIEW");
       const preview = await this.#client.fingerprint({ producer_id: this.#metadata.producer_id, sequence,
-        expected_commit: expectedCommit, mutations: rows }, cut, signal);
+        expected_commit: expectedCommit, mutations: rows,
+        ...(guardedVersions ? { schema_versions: guardedVersions } : {}) }, cut, signal);
       if (expectedCommit !== null && preview.published_commit !== expectedCommit) throw new ApiFailure("STALE_PREVIEW");
       if (review && (review.submitted || preview.request_sha256 !== review.new_request_sha256)) {
         throw new ApiFailure("REAPPLICATION_MISMATCH");
@@ -311,8 +313,8 @@ export class GatewayWriter {
       this.#save({ ...this.#metadata, pending, published_commit: preview.published_commit });
       this.#delivery = undefined;
       const result = review
-        ? await this.#client.reapplyGateway(review.review, pending, expectedCommit, rows, preview, signal)
-        : await this.#client.submitGateway(pending, expectedCommit, rows, preview, signal);
+        ? await this.#client.reapplyGateway(review.review, pending, expectedCommit, rows, preview, signal, guardedVersions)
+        : await this.#client.submitGateway(pending, expectedCommit, rows, preview, signal, guardedVersions);
       signal.throwIfAborted();
       this.#apply(result);
     });

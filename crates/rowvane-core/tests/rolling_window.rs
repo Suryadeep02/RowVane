@@ -200,6 +200,7 @@ fn checkpoint_refuses_an_out_of_bounds_intermediate_event_under_a_known_clock() 
         },
     };
     success(store.submit_source(SourceBatch {
+        schema_version: None,
         source_id: id(SOURCE),
         epoch: DecimalU64::new(1),
         offset: DecimalU64::new(1),
@@ -316,6 +317,7 @@ fn durable_clock_retracts_and_activates_rows_and_advances_after_end() {
         },
     };
     let batch = |offset, events| SourceBatch {
+        schema_version: None,
         source_id: id(SOURCE),
         epoch: DecimalU64::new(1),
         partition: 0,

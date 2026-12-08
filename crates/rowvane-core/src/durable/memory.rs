@@ -20,7 +20,9 @@ pub(super) fn request(request: &Request) -> u64 {
             }
         })
         .fold(
-            (size_of::<Request>() + request.operations.capacity() * size_of::<Mutation>()) as u64,
+            (size_of::<Request>()
+                + request.operations.capacity() * size_of::<Mutation>()
+                + request.schema_versions.len() * 128) as u64,
             u64::saturating_add,
         )
 }
@@ -92,6 +94,7 @@ pub(super) fn transition(t: &Transition) -> u64 {
         Transition::SourceBatch(p) => super::source::batch_payload_bytes(p),
         Transition::SourceControl(payload) => super::source_control::payload_bytes(payload),
         Transition::RollingClock(_) => super::rolling_clock::CLOCK_BYTES,
+        Transition::SchemaMigration(payload) => super::migration::payload_bytes(payload),
         Transition::DataBatch(p) => {
             let mut bytes = request(&p.request).saturating_add(
                 (p.changes.capacity() * size_of::<Change>()

@@ -40,6 +40,7 @@ fn definition() -> TableDefinition {
 }
 fn request(amount: i64) -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(3)),
         operations: vec![Mutation::Upsert {
             table_id: TABLE.into(),

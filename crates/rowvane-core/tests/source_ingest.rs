@@ -46,6 +46,7 @@ fn upsert(revision: u64, value: i64) -> SourceEvent {
 
 fn batch(partition: u32, offset: u64, event: SourceEvent) -> SourceBatch {
     SourceBatch {
+        schema_version: None,
         source_id: id(SOURCE),
         epoch: DecimalU64::new(1),
         partition,
@@ -305,6 +306,7 @@ fn versioned_source_preserves_offsets_revisions_and_tombstones_through_recovery(
         &id(PRODUCER),
         1,
         Request {
+            schema_versions: Default::default(),
             expected_commit: None,
             operations: vec![Mutation::Delete {
                 table_id: TABLE.into(),

@@ -211,6 +211,27 @@ async fn relationship_completeness_reads_one_authenticated_cut_and_counts_each_f
     assert_eq!(reply["published_commit"], "5");
     assert_eq!(reply["matched_facts"], "3");
     assert_eq!(reply["missing_keys"], json!([int(None)]));
+    let extra = uuid(9);
+    let (status, migration) = exchange(
+        address,
+        &post(
+            "catalog/migrations",
+            json!({
+                "table_id":fact,"operation_id":uuid(10),"expected_schema_version":"1",
+                "column":{"column_id":extra,"name":"extra_lookup","type":"int64","nullable":false},
+                "default":int(Some("7")),
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{migration}");
+    let mut migrated_check = check;
+    migrated_check["fact"]["column_id"] = json!(extra);
+    let (status, result) = exchange(address, &post("relationships/check", migrated_check)).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["published_commit"], "6");
+    assert_eq!(result["matched_facts"], "4");
+    assert_eq!(result["missing_keys"], json!([]));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -249,6 +270,7 @@ async fn source_endpoints_authenticate_and_recover_lost_replies() {
     let mut first_receipt = Value::Null;
     let mut control_receipt = Value::Null;
     let mut rolling_receipt = Value::Null;
+    let mut migration_receipt = Value::Null;
     for restart in [false, true] {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), &data, &runtime)
             .await
@@ -375,6 +397,31 @@ async fn source_endpoints_authenticate_and_recover_lost_replies() {
         let (code, conflict) = request("POST", "source-batches", true, Some(changed)).await;
         assert_eq!(code, 409, "{conflict}");
         assert_eq!(conflict["error"]["code"], "SOURCE_OFFSET_CONFLICT");
+        let append = json!({"operation_id":"77660000-0000-4000-8000-000000000009",
+            "table_id":table,"expected_schema_version":"1",
+            "column":{"column_id":"77660000-0000-4000-8000-00000000000a","name":"paid","type":"bool","nullable":false},
+            "default":{"type":"bool","value":false}});
+        assert_eq!(
+            request("POST", "catalog/migrations", false, Some(append.clone()))
+                .await
+                .0,
+            401
+        );
+        let (code, migrated) = request("POST", "catalog/migrations", true, Some(append)).await;
+        assert_eq!(code, 200, "{migrated}");
+        assert_eq!(migrated["replayed_receipt"], restart);
+        if restart {
+            assert_eq!(migrated["receipt"], migration_receipt);
+        } else {
+            migration_receipt = migrated["receipt"].clone();
+        }
+        let (code, catalog) = request("GET", "catalog", true, None).await;
+        assert_eq!(code, 200, "{catalog}");
+        assert_eq!(catalog["tables"][0]["schema_version"], "2");
+        assert_eq!(
+            catalog["tables"][0]["definition"]["columns"][1]["name"],
+            "paid"
+        );
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
     }
@@ -592,6 +639,7 @@ async fn configured_gateway_delivers_once_and_refuses_direct_access_to_its_produ
         row: vec![Cell::Int64(Some(42))],
     };
     let typed = Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations: vec![mutation.clone()],
     };
@@ -649,6 +697,7 @@ async fn configured_gateway_delivers_once_and_refuses_direct_access_to_its_produ
         row: vec![Cell::Text(Some(sentinel.into()))],
     };
     let invalid_request = Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations: vec![invalid.clone()],
     };
@@ -812,12 +861,32 @@ async fn a_paged_lease_keeps_its_cut_and_generation_across_durable_replacement()
     let (status, limited) = request("POST", &path, Some(open.clone()), true).await;
     assert_eq!(status, 503);
     assert_eq!(limited["error"]["code"], "SNAPSHOT_LEASE_LIMIT");
+    let (status, migration) = request(
+        "POST",
+        "catalog/migrations",
+        Some(json!({"table_id":table,"operation_id":"0a2758bc-650e-4a0c-a7df-224c02089107",
+            "expected_schema_version":"1","column":{"column_id":"0a2758bc-650e-4a0c-a7df-224c02089108",
+              "name":"paid","type":"bool","nullable":true}})),
+        true,
+    ).await;
+    assert_eq!(status, 200, "{migration}");
+    assert_eq!(migration["commit_id"], "5");
+    let mut update = json!({"producer_id":producer,"sequence":"2","expected_commit":"5",
+        "mutations":[{"op":"upsert","table_id":table,"row":[{"type":"int64","value":"0"},
+            {"type":"int64","value":null},{"type":"bool","value":true}]}]});
+    let (status, stale) = request("POST", "transactions", Some(update.clone()), true).await;
+    assert_eq!(status, 409, "{stale}");
+    assert_eq!(stale["error"]["code"], "SCHEMA_VERSION_STALE");
+    update["schema_versions"] = json!({ (table):"2" });
+    let (status, committed) = request("POST", "transactions", Some(update), true).await;
+    assert_eq!(status, 200, "{committed}");
+    assert_eq!(committed["commit_id"], "6");
     let (status, receipt) = request(
         "POST",
         "catalog/view-replacements",
         Some(json!({
             "view_id":view,"operation_id":"0a2758bc-650e-4a0c-a7df-224c02089106",
-            "expected_generation":"1","expected_commit":"4","sql":"SELECT COUNT(*) AS n FROM items",
+            "expected_generation":"1","expected_commit":"6","sql":"SELECT COUNT(*) AS n FROM items",
         })),
         true,
     )
@@ -880,7 +949,7 @@ async fn a_paged_lease_keeps_its_cut_and_generation_across_durable_replacement()
     assert_eq!(expired["error"]["code"], "SNAPSHOT_EXPIRED");
     assert_eq!(exchange(address, &export_request).await.0, 410);
     let (_, current) = request("POST", &path, Some(open), true).await;
-    assert_eq!(current["published_commit"], "5");
+    assert_eq!(current["published_commit"], "7");
     assert_eq!(current["generation"], "2");
     assert_eq!(current["columns"][0]["name"], "n");
     assert_eq!(current["rows"][0]["values"][0]["value"], "5");

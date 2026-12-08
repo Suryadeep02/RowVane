@@ -114,6 +114,24 @@ impl<'a> CheckpointSource<'a> {
             .values()
             .any(|source| source.rolling_clock.is_some())
     }
+    pub(crate) fn has_versioned_schemas(self) -> bool {
+        self.catalog
+            .values()
+            .any(|record| matches!(record.as_ref(), Transition::SchemaMigration(_)))
+            || self.sources.values().any(|source| {
+                source
+                    .positions
+                    .iter()
+                    .flatten()
+                    .any(|batch| batch.request.schema_version.is_some())
+            })
+            || self.producers.values().any(|producer| {
+                producer
+                    .latest
+                    .as_ref()
+                    .is_some_and(|latest| latest.schema_guarded)
+            })
+    }
     pub(crate) fn replacement_count(self) -> usize {
         self.replacements.len()
     }

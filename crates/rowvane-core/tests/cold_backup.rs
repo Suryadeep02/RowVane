@@ -108,6 +108,7 @@ fn decimal_catalog_fences_old_readers_before_interpreting_typed_history() {
     let amount: Value =
         serde_json::from_str(r#"{"type":"decimal(6,2)","value":"-1650.75"}"#).unwrap();
     let request = Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(store.published_commit())),
         operations: vec![Mutation::Insert {
             table_id: decimal_table.as_str().into(),
@@ -127,6 +128,7 @@ fn decimal_catalog_fences_old_readers_before_interpreting_typed_history() {
         serde_json::from_str(r#"{"type":"decimal(6,2)","value":"-9000.00"}"#).unwrap();
     assert!(matches!(store.submit(
         &id(PRODUCER), 3, Request {
+            schema_versions: Default::default(),
             expected_commit: Some(DecimalU64::new(receipt.commit())),
             operations: vec![Mutation::Insert { table_id: decimal_table.as_str().into(), row: vec![Value::Int64(Some(2)), overflow] }],
         },
@@ -220,6 +222,7 @@ fn timestamp_catalog_refuses_the_previous_reader_and_recovers_exact_instants() {
         ],
     };
     let request = Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations: vec![
             insert(1, Some(i64::MIN)),
@@ -517,6 +520,7 @@ fn left_join_view_semantics_survive_replay_and_checkpoint_and_fence_the_previous
         &id(PRODUCER),
         2,
         Request {
+            schema_versions: Default::default(),
             expected_commit: Some(DecimalU64::new(OLD_COMMIT)),
             operations: vec![Mutation::Delete {
                 table_id: LABELS.into(),
@@ -545,6 +549,7 @@ fn left_join_view_semantics_survive_replay_and_checkpoint_and_fence_the_previous
         &id(PRODUCER),
         3,
         Request {
+            schema_versions: Default::default(),
             expected_commit: Some(DecimalU64::new(store.published_commit())),
             operations: vec![Mutation::Insert {
                 table_id: LABELS.into(),
@@ -558,6 +563,7 @@ fn left_join_view_semantics_survive_replay_and_checkpoint_and_fence_the_previous
         assert_eq!(snapshot.result.rows().get(&matched), Some(&1));
     }
     let unmatch = Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(store.published_commit())),
         operations: vec![Mutation::Delete {
             table_id: LABELS.into(),
@@ -676,6 +682,7 @@ fn counted_values_preserve_the_commit_on_capacity_refusal_and_recover_exactly() 
     let original = store.snapshot(LIFECYCLE_VIEW).unwrap();
     let prior = store.producer_status(&producer).unwrap();
     let mut request = Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(cut)),
         operations: vec![
             Mutation::Delete {
@@ -968,6 +975,7 @@ fn cold_copy_keeps_valid_incomplete_eof_in_both_source_and_package_without_repai
         &id(PRODUCER),
         3,
         Request {
+            schema_versions: Default::default(),
             expected_commit: None,
             operations: vec![],
         },

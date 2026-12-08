@@ -564,6 +564,7 @@ fn terminal_tail_and_exhausted_checkpoint_reopen_serve_reads_and_saved_retry_wit
     adapter.sync_dir(StorageDir::Root).unwrap();
     let mut store = EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
     let body = Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations: vec![],
     };

@@ -55,6 +55,7 @@ fn upsert(key: i64, revision: u64, time: i64) -> SourceEvent {
 
 fn batch(offset: u64, events: Vec<SourceEvent>) -> SourceBatch {
     SourceBatch {
+        schema_version: None,
         source_id: id(SOURCE),
         epoch: DecimalU64::new(1),
         partition: 0,

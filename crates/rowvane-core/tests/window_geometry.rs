@@ -311,6 +311,7 @@ fn durable_tumbling_watermarks_reject_closed_changes_and_expire_only_window_outp
         },
     };
     let batch = |offset, events| SourceBatch {
+        schema_version: None,
         source_id: id(SOURCE),
         epoch: DecimalU64::new(1),
         partition: 0,

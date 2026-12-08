@@ -40,6 +40,7 @@ fn name(text: &str) -> Identifier {
 }
 fn request() -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations: vec![
             Mutation::Upsert {

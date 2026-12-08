@@ -55,6 +55,7 @@ fn setup(root: &Path, instance: &str, model: &Model, options: &StoreOptions) -> 
     for chunk in operations.chunks(options.limits.max_batch_ops) {
         sequence += 1;
         let request = Request {
+            schema_versions: Default::default(),
             expected_commit: Some(DecimalU64::new(store.published_commit())),
             operations: chunk.to_vec(),
         };
@@ -65,6 +66,7 @@ fn setup(root: &Path, instance: &str, model: &Model, options: &StoreOptions) -> 
 
 fn submit(store: &mut EngineStore, producer: &Id, sequence: u64, change: &Batch) -> u64 {
     let request = Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(store.published_commit())),
         operations: change.operations.clone(),
     };

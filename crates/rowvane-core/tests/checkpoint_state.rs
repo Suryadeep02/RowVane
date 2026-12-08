@@ -58,12 +58,14 @@ fn submit(
 }
 fn request(operations: Vec<Mutation>) -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations,
     }
 }
 fn latest_a() -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(10)),
         operations: vec![
             upsert(1, row(1, 10, Some(9))),

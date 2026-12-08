@@ -101,6 +101,7 @@ fn id(value: u64) -> Id {
 
 fn body(commit: u64) -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: Some(rowvane_core::durable::DecimalU64::new(commit)),
         operations: vec![],
     }
@@ -497,6 +498,7 @@ fn admission_leaves_sequences_free_when_capacity_is_full() {
     let root = Root::new();
     let mut ledger = Ledger::open(&root.0, &engine()).unwrap();
     let payload = |columns| Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations: vec![Mutation::Insert {
             table_id: id(89).as_str().to_owned(),

@@ -1,5 +1,5 @@
 import { ApiFailure } from "./client.ts";
-import type { Cut, LocalClient, Mutation, Transaction } from "./client.ts";
+import type { Cut, LocalClient, Mutation, SchemaVersions, Transaction } from "./client.ts";
 import { reconcileProducer } from "./write-resolution.ts";
 import type { Receipt, WriterMetadata } from "./write-resolution.ts";
 import { claimWriter, findWriter, readWriter, saveWriter } from "./writer-storage.ts";
@@ -99,8 +99,9 @@ export class BrowserWriter {
     });
   }
 
-  submit(mutations: Mutation[], expectedCommit: string | null) {
+  submit(mutations: Mutation[], expectedCommit: string | null, schemaVersions?: SchemaVersions) {
     const operations = structuredClone(mutations);
+    const guardedVersions = schemaVersions && { ...schemaVersions };
     return this.#run(async (signal) => {
       const current = await this.#observe(signal);
       if (this.#state !== "ready" && this.#state !== "committed") {
@@ -114,6 +115,7 @@ export class BrowserWriter {
       const input: Transaction = {
         producer_id: this.#metadata.producer_id, sequence: sequence.toString(),
         expected_commit: expectedCommit, mutations: operations,
+        ...(guardedVersions ? { schema_versions: guardedVersions } : {}),
       };
       const preview = await this.#client.fingerprint(input, current, signal);
       signal.throwIfAborted();

@@ -159,6 +159,7 @@ fn cold_inspection_preserves_complete_unknown_outcome_and_valid_incomplete_eof()
         &id(PRODUCER),
         3,
         Request {
+            schema_versions: Default::default(),
             expected_commit: None,
             operations: vec![],
         },

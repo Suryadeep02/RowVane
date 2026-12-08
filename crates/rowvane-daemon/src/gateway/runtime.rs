@@ -390,6 +390,10 @@ impl Gateway {
         }
     }
 
+    pub(crate) fn has_pending_work(&self) -> Result<bool> {
+        self.ledger.pending().map(|next| next.is_some())
+    }
+
     fn deliver(&mut self, store: &mut EngineStore) -> Result<bool> {
         let Some(next) = self.ledger.pending()? else {
             return Ok(false);
@@ -565,6 +569,8 @@ struct SubmissionInput {
     sha256: String,
     expected_commit: Option<DecimalU64>,
     mutations: Vec<Mutation>,
+    #[serde(default)]
+    schema_versions: std::collections::BTreeMap<Id, DecimalU64>,
 }
 
 impl SubmissionInput {
@@ -577,6 +583,7 @@ impl SubmissionInput {
         }
         .into_submission(slot);
         let request = Request {
+            schema_versions: self.schema_versions,
             expected_commit: self.expected_commit,
             operations: self.mutations,
         };

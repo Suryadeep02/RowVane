@@ -113,9 +113,10 @@ impl SourceBatchPayload {
         versions(
             &self.payload_version,
             &self.semantic_version,
-            super::source::VERSION,
+            self.request.payload_version(),
         )?;
         if self.request.epoch.get() == 0
+            || self.request.schema_version() == 0
             || self.request.offset.get() == 0
             || self.receipt.offset != self.request.offset
             || self.receipt.outcomes.len() != self.request.events.len()
@@ -280,14 +281,20 @@ impl Transition {
             Self::SourceBatch(payload) => payload.validate()?,
             Self::SourceControl(payload) => payload.validate()?,
             Self::RollingClock(payload) => payload.validate()?,
+            Self::SchemaMigration(payload) => payload.validate()?,
             Self::DataBatch(payload) => {
-                let version = if let Some(slot) = payload.slot {
+                if let Some(slot) = payload.slot {
                     slot.validate()?;
+                }
+                let version = if !payload.request.schema_versions.is_empty() {
+                    super::migration::VERSION
+                } else if payload.slot.is_some() {
                     producer_slot::VERSION
                 } else {
                     "1"
                 };
                 versions(&payload.payload_version, &payload.semantic_version, version)?;
+                payload.request.validate_schema_version_shape()?;
                 if payload.sequence.get() == 0 {
                     return Err(Error::new(
                         "INVALID_SEQUENCE",

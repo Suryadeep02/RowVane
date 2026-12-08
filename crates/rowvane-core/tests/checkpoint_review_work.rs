@@ -75,6 +75,7 @@ fn fixture(rows: i64) -> (ModelFs, EngineStore<ModelFs>) {
             &id(PRODUCER),
             sequence,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: None,
                 operations,
             },
@@ -98,6 +99,7 @@ fn empty_commit_admission_does_not_allocate_serializations_of_unchanged_complete
             &id(PRODUCER),
             sequence,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: None,
                 operations: vec![],
             },
@@ -160,6 +162,7 @@ fn private_rebuild_allocation_volume_is_bounded_and_rebuilt_indexes_retract_exac
             &id(PRODUCER),
             sequence,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: None,
                 operations: vec![Mutation::Delete {
                     table_id: TABLE.into(),

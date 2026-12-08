@@ -44,7 +44,9 @@ pub(crate) fn catalog_payload_version(
     value: &serde_json::Value,
     legacy: &'static str,
 ) -> &'static str {
-    if matches!(
+    if value.get("kind").and_then(serde_json::Value::as_str) == Some("schema_migration") {
+        super::migration::VERSION
+    } else if matches!(
         value.get("kind").and_then(serde_json::Value::as_str),
         Some("catalog" | "view_lifecycle")
     ) {
@@ -82,9 +84,25 @@ pub(crate) fn decode_transition_limited(frame: &Frame, memory_limit: u64) -> Res
         {
             super::WINDOW_RETENTION_VERSION
         }
+        Some("source_batch")
+            if value
+                .get("payload_version")
+                .and_then(serde_json::Value::as_str)
+                == Some(super::migration::VERSION) =>
+        {
+            super::migration::VERSION
+        }
         Some("source_registration" | "source_batch") => super::source::VERSION,
         Some("source_control") => super::source_control::VERSION,
         Some("rolling_clock") => super::rolling_clock::VERSION,
+        Some("data_batch")
+            if value
+                .get("payload_version")
+                .and_then(serde_json::Value::as_str)
+                == Some(super::migration::VERSION) =>
+        {
+            super::migration::VERSION
+        }
         Some("data_batch") if value.get("slot").is_some_and(|slot| !slot.is_null()) => {
             producer_slot::VERSION
         }

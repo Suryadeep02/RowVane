@@ -65,6 +65,17 @@ impl SnapshotBuilder {
         {
             return Err(Self::corrupt());
         }
+        request
+            .validate_schema_version_shape()
+            .map_err(checkpoint_error)?;
+        let migrations = self
+            .catalog
+            .values()
+            .any(|record| matches!(record.as_ref(), Transition::SchemaMigration(_)));
+        if migrations {
+            self.working(self.metadata_bytes())?;
+        }
+        let mut historical = BTreeMap::new();
         for operation in &request.operations {
             let table_id = match operation {
                 Mutation::Insert { table_id, .. }
@@ -81,6 +92,30 @@ impl SnapshotBuilder {
                 return Err(Self::corrupt());
             };
             if payload.receipt.commit.get() >= receipt.commit.get() {
+                return Err(Self::corrupt());
+            }
+            let (version, table) = if migrations {
+                let (version, definition) = match historical.entry(table_id.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                        super::migration::table_definition_at(
+                            &self.catalog,
+                            &table_id,
+                            receipt.commit.get() - 1,
+                        )
+                        .map_err(checkpoint_error)?,
+                    ),
+                };
+                (*version, &*definition)
+            } else {
+                (1, table)
+            };
+            if request
+                .schema_versions
+                .get(&table_id)
+                .map_or(1, |version| version.get())
+                != version
+            {
                 return Err(Self::corrupt());
             }
             match operation {
@@ -257,7 +292,11 @@ impl SnapshotBuilder {
                 .saturating_add(payload.request.events.len() as u64 * 96),
         )?;
         payload.validate().map_err(checkpoint_error)?;
-        let (_, schema) = self.source_table(&source.registration.definition.table_id)?;
+        let table = &source.registration.definition.table_id;
+        let (version, schema) = self.source_schema_at(table, payload.receipt.commit.get() - 1)?;
+        if version != payload.request.schema_version() {
+            return Err(Self::corrupt());
+        }
         let mut applied = BTreeMap::new();
         for (event, outcome) in payload.request.events.iter().zip(&payload.receipt.outcomes) {
             if event.revision.is_some()
@@ -425,7 +464,20 @@ impl SnapshotBuilder {
         {
             return Err(Self::corrupt());
         }
-        let (_, schema) = self.source_table(&source.registration.definition.table_id)?;
+        let table = source.registration.definition.table_id.as_str();
+        let schema = self
+            .database
+            .table_schema(table)
+            .map_err(checkpoint_error)?;
+        let version = self
+            .database
+            .table_schema_version(table)
+            .map_err(checkpoint_error)?;
+        if record.schema_version().max(1) != record.schema_version()
+            || record.schema_version() > version
+        {
+            return Err(Self::corrupt());
+        }
         record.key.validate().map_err(checkpoint_error)?;
         if record.key.is_null()
             || record.key.data_type() != schema.columns()[schema.primary_key()].data_type
@@ -494,6 +546,22 @@ impl SnapshotBuilder {
             table.schema().map_err(checkpoint_error)?,
         ))
     }
+    fn source_schema_at(&self, table: &Id, cut: u64) -> Result<(u64, crate::Schema)> {
+        if !self
+            .catalog
+            .values()
+            .any(|record| matches!(record.as_ref(), Transition::SchemaMigration(_)))
+        {
+            let (created, schema) = self.source_table(table)?;
+            if created > cut {
+                return Err(Self::corrupt());
+            }
+            return Ok((1, schema));
+        }
+        let (version, table) = super::migration::table_definition_at(&self.catalog, table, cut)
+            .map_err(checkpoint_error)?;
+        Ok((version, table.schema().map_err(checkpoint_error)?))
+    }
     pub(crate) fn catalog(&mut self, record: Transition, wire_preflighted: bool) -> Result<()> {
         if self.phase != 0 {
             return Err(Self::corrupt());
@@ -510,6 +578,16 @@ impl SnapshotBuilder {
         record.validate().map_err(checkpoint_error)?;
         let (id, replacement) = match &record {
             Transition::Catalog(payload) => (&payload.catalog_id, false),
+            Transition::SchemaMigration(payload) => {
+                if super::migration::column_id_exists(
+                    &self.catalog,
+                    &payload.request.table_id,
+                    &payload.request.column.column_id,
+                ) {
+                    return Err(Self::corrupt());
+                }
+                (&payload.request.operation_id, false)
+            }
             Transition::ViewLifecycle(payload) => {
                 let id = &payload.receipt.view_id;
                 let replacement = matches!(payload.request, ViewLifecycleRequest::Replace(_));
@@ -619,6 +697,7 @@ impl SnapshotBuilder {
                 self.validate_latest_request(&request, &receipt)?;
                 self.receipt(receipt.commit.get())?;
                 Some(Latest {
+                    schema_guarded: !request.schema_versions.is_empty(),
                     bytes: Arc::from(json.into_bytes()),
                     sha256,
                     receipt,
@@ -696,6 +775,18 @@ impl SnapshotBuilder {
         self.check_memory()
     }
     pub(crate) fn table(&mut self, id: &Id) -> Result<()> {
+        if self.phase < 3
+            && self
+                .catalog
+                .values()
+                .any(|record| matches!(record.as_ref(), Transition::SchemaMigration(_)))
+        {
+            let mut limits = self.working(0)?;
+            limits.max_state_bytes = limits.max_state_bytes.saturating_sub(self.metadata_bytes());
+            self.database
+                .rebind_migrated_views(&limits)
+                .map_err(checkpoint_error)?;
+        }
         self.phase = 3;
         if !matches!(
             self.catalog.get(id).map(Arc::as_ref),
@@ -960,8 +1051,22 @@ impl SnapshotBuilder {
         if proofs.is_empty() {
             return Ok(());
         }
-        let (_, schema) = self.source_table(table)?;
-        let schema_bytes = crate::memory::schema(&schema);
+        let current_version = self
+            .database
+            .table_schema_version(table.as_str())
+            .map_err(checkpoint_error)?;
+        let additions_bytes = if current_version > 1 {
+            current_version
+                .saturating_mul(2 * std::mem::size_of::<&SchemaMigrationPayload>() as u64)
+        } else {
+            0
+        };
+        self.working(view_bytes.saturating_add(additions_bytes))?;
+        let additions = if current_version > 1 {
+            super::migration::schema_additions(&self.catalog, table, self.cut)
+        } else {
+            Vec::new()
+        };
         let rows = self
             .database
             .table_rows(table.as_str())
@@ -984,9 +1089,11 @@ impl SnapshotBuilder {
             if active_proofs().next().is_none() && !check_base {
                 continue;
             }
+            let (version, schema) = self.source_schema_at(table, cut - 1)?;
             let limits = self.working(
                 view_bytes
-                    .saturating_add(schema_bytes)
+                    .saturating_add(additions_bytes)
+                    .saturating_add(crate::memory::schema(&schema))
                     .saturating_add(payload.request.events.len() as u64 * 96),
             )?;
             let mut budget = crate::operators::WorkBudget::new(&limits);
@@ -1005,8 +1112,23 @@ impl SnapshotBuilder {
             for change in applied() {
                 images.insert(change.key(&schema).map_err(checkpoint_error)?, change.row());
             }
-            if check_base && images.iter().any(|(key, after)| rows.get(*key) != *after) {
-                return Err(Self::corrupt());
+            if check_base {
+                for (key, after) in &images {
+                    match (rows.get(*key), after) {
+                        (None, None) => {}
+                        (Some(current), Some(recorded))
+                            if super::source::row_at_schema(
+                                current,
+                                current_version,
+                                version,
+                                &additions,
+                                &mut budget,
+                            )
+                            .map_err(checkpoint_error)?
+                                == Some(recorded.as_slice()) => {}
+                        _ => return Err(Self::corrupt()),
+                    }
+                }
             }
             for change in &payload.changes {
                 images.insert(&change.key, change.before.as_ref());
@@ -1221,16 +1343,41 @@ impl SnapshotBuilder {
             if source.registration.definition.mode != SourceMode::Versioned {
                 continue;
             }
-            let table = database
-                .catalog()
-                .tables
-                .values()
-                .find(|table| table.id == source.registration.definition.table_id.as_str())
-                .ok_or_else(Self::corrupt)?;
+            let primary = database
+                .table_schema(table)
+                .map_err(checkpoint_error)?
+                .primary_key();
+            let current_version = database
+                .table_schema_version(table)
+                .map_err(checkpoint_error)?;
+            let mut work_limits = limits.clone();
+            if current_version > 1 {
+                let bytes = current_version
+                    .saturating_mul(2 * std::mem::size_of::<&SchemaMigrationPayload>() as u64);
+                work_limits.max_staged_bytes = work_limits
+                    .max_staged_bytes
+                    .checked_sub(bytes)
+                    .ok_or_else(incompatible)?;
+            }
+            let additions = if current_version > 1 {
+                super::migration::schema_additions(
+                    &self.catalog,
+                    &source.registration.definition.table_id,
+                    self.cut,
+                )
+            } else {
+                Vec::new()
+            };
             for payload in source.positions.iter().flatten() {
+                let event_version = payload.request.schema_version();
                 for (event, outcome) in payload.request.events.iter().zip(&payload.receipt.outcomes)
                 {
-                    let key = event.change.key(&table.schema).map_err(checkpoint_error)?;
+                    let key = match &event.change {
+                        SourceChange::Upsert { row } => {
+                            row.get(primary).ok_or_else(Self::corrupt)?
+                        }
+                        SourceChange::Delete { key } => key,
+                    };
                     let marker = source.revisions.get(key).ok_or_else(Self::corrupt)?;
                     let revision = event.revision.ok_or_else(Self::corrupt)?;
                     if marker.revision == revision
@@ -1242,21 +1389,45 @@ impl SnapshotBuilder {
                         if (payload.receipt.commit >= retirement.commit
                             && *outcome == SourceOutcome::Applied)
                             || retirement.instants.iter().any(|instant| {
-                                row.get(instant.column)
-                                    != Some(&Value::TimestampUtc(Some(instant.timestamp)))
+                                row.get(instant.column).or_else(|| {
+                                    let added = instant.column.checked_sub(row.len())?;
+                                    let version = event_version.checked_add(added as u64 + 1)?;
+                                    additions
+                                        .iter()
+                                        .find(|migration| {
+                                            migration.receipt.schema_version.get() == version
+                                        })
+                                        .and_then(|migration| migration.request.default.as_ref())
+                                }) != Some(&Value::TimestampUtc(Some(instant.timestamp)))
                             })
                         {
                             return Err(Self::corrupt());
                         }
                     }
-                    if marker.revision < revision
-                        || (marker.revision == revision
-                            && (*outcome == SourceOutcome::Stale
-                                || super::codec::canonical_request_sha256(&event.change)
-                                    .map_err(checkpoint_error)?
-                                    != marker.sha256))
-                    {
+                    if marker.revision < revision {
                         return Err(Self::corrupt());
+                    }
+                    if marker.revision == revision {
+                        let recorded_version = marker.schema_version();
+                        if *outcome == SourceOutcome::Stale
+                            || recorded_version > event_version
+                            || (*outcome == SourceOutcome::Applied
+                                && recorded_version != event_version)
+                        {
+                            return Err(Self::corrupt());
+                        }
+                        let mut budget = crate::operators::WorkBudget::new(&work_limits);
+                        let digest = super::source::revision_fingerprint(
+                            &event.change,
+                            event_version,
+                            recorded_version,
+                            &additions,
+                            &mut budget,
+                        )
+                        .map_err(checkpoint_error)?;
+                        if digest.as_deref() != Some(&marker.sha256) {
+                            return Err(Self::corrupt());
+                        }
                     }
                 }
             }
@@ -1270,10 +1441,27 @@ impl SnapshotBuilder {
                 return Err(Self::corrupt());
             }
             for (key, revision) in source.revisions.iter() {
+                let mut budget = crate::operators::WorkBudget::new(&work_limits);
                 let change = match (revision.deleted, rows.get(key)) {
                     (true, None) if revision.retirement.is_some() => continue,
                     (true, None) => SourceChange::Delete { key: key.clone() },
-                    (false, Some(row)) => SourceChange::Upsert { row: row.clone() },
+                    (false, Some(row)) => {
+                        let original = super::source::row_at_schema(
+                            row,
+                            current_version,
+                            revision.schema_version(),
+                            &additions,
+                            &mut budget,
+                        )
+                        .map_err(checkpoint_error)?
+                        .ok_or_else(Self::corrupt)?;
+                        budget
+                            .reserve_bytes(crate::memory::row(row))
+                            .map_err(checkpoint_error)?;
+                        SourceChange::Upsert {
+                            row: original.to_vec(),
+                        }
+                    }
                     _ => return Err(Self::corrupt()),
                 };
                 if super::codec::canonical_request_sha256(&change).map_err(checkpoint_error)?

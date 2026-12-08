@@ -21,6 +21,7 @@ fn name(value: &str) -> Identifier {
 }
 fn request(operations: Vec<Mutation>) -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations,
     }

@@ -86,6 +86,9 @@ impl DurableState {
                 Transition::RollingClock(p) => {
                     self.prepare_rolling_clock(p.request.clone(), true)?
                 }
+                Transition::SchemaMigration(p) => {
+                    self.prepare_schema_migration(p.request.clone(), true, || Ok(()))?
+                }
             };
             let DurablePreparation::Pending(candidate) = preparation else {
                 return Err(Error::new(

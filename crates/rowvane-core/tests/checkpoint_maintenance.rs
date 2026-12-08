@@ -106,6 +106,7 @@ fn exact_retry_and_semantic_or_payload_rejection_precede_all_maintenance_io() {
         NEW_COMMIT
     );
     let body = Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations: vec![],
     };
@@ -288,6 +289,7 @@ fn each_retirement_unlink_and_directory_sync_failure_preserves_current_and_previ
             &id(PRODUCER),
             3,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: None,
                 operations: vec![],
             },

@@ -34,6 +34,8 @@ To group events from a registered source, use `TUMBLE_START(timestamp, width_us,
 
 Use `WHERE ROLLING_LAST(timestamp, horizon_us, future_us)` to keep rows from a source in the interval `(clock - horizon, clock]`. Set the clock before creating the view. Send `source_id`, `epoch`, `sequence`, and a typed UTC `time` to the authenticated `POST /api/v1/source-clocks` route. Start at sequence `"1"` and advance it for each new clock request.
 
+To append a column, send `operation_id`, `table_id`, `expected_schema_version`, `column`, and an optional typed `default` to the authenticated `POST /api/v1/catalog/migrations` route. Start at schema version `"1"`. After migration, refresh the catalog before composing a new batch. The catalog lists the latest definitions of migrated tables under `tables`.
+
 For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
 
 Use **Manage client slots** in Workspace to retire a client after acknowledging its last result. You can then activate the slot’s next generation.

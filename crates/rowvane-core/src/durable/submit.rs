@@ -134,14 +134,11 @@ impl DurableState {
                 "producer sequence must advance by exactly one",
             ));
         }
-        if request.operations.iter().any(|operation| {
-            let table = match operation {
-                crate::database::Mutation::Insert { table_id, .. }
-                | crate::database::Mutation::Upsert { table_id, .. }
-                | crate::database::Mutation::Delete { table_id, .. } => table_id,
-            };
-            self.owns_source_table(table)
-        }) {
+        if request
+            .operations
+            .iter()
+            .any(|operation| self.owns_source_table(operation.table_id()))
+        {
             return Err(Error::new(
                 "SOURCE_OWNS_TABLE",
                 "source-owned tables use source ingestion",
@@ -156,6 +153,19 @@ impl DurableState {
             },
         )?;
         let mut budget = self.budget(recovery)?;
+        if !request.schema_versions.is_empty()
+            || self
+                .catalog
+                .values()
+                .any(|record| matches!(record.as_ref(), Transition::SchemaMigration(_)))
+        {
+            self.database
+                .check_expected_commit(request.expected_commit.map(DecimalU64::get))?;
+            budget.charge(
+                request.operations.len() as u64 * request.schema_versions.len().max(1) as u64,
+            )?;
+            request.validate_schema_versions(|table| self.database.table_schema_version(table))?;
+        }
         let json = crate::canonical::metrics::serialized(
             &request,
             crate::journal::MAX_FRAME_BYTES - 96,
@@ -194,12 +204,19 @@ impl DurableState {
             changed_key_count: DecimalU64::new(candidate.receipt().changed_key_count as u64),
         };
         let request = Request {
+            schema_versions: request.schema_versions,
             expected_commit: batch.expected_commit.map(DecimalU64::new),
             operations: batch.operations,
         };
+        let schema_guarded = !request.schema_versions.is_empty();
+        let version = if schema_guarded {
+            super::migration::VERSION
+        } else {
+            slot.map_or("1", |_| producer_slot::VERSION)
+        };
         let transition = Arc::new(Transition::DataBatch(DataPayload {
-            payload_version: slot.map_or("1", |_| producer_slot::VERSION).into(),
-            semantic_version: slot.map_or("1", |_| producer_slot::VERSION).into(),
+            payload_version: version.into(),
+            semantic_version: version.into(),
             producer_id: id.clone(),
             slot,
             sequence: DecimalU64::new(sequence),
@@ -209,6 +226,7 @@ impl DurableState {
             receipt: receipt.clone(),
         }));
         let latest = Latest {
+            schema_guarded,
             bytes: Arc::from(canonical),
             sha256: digest,
             receipt,

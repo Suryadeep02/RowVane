@@ -274,6 +274,25 @@ impl<F: StorageFs> EngineStore<F> {
         let prepared = self.state.prepare_rolling_clock(request, false);
         self.commit(prepared)
     }
+    pub fn apply_schema_migration(&mut self, request: AddColumnRequest) -> CommitOutcome {
+        self.apply_schema_migration_controlled(request, |_| Ok(()))
+    }
+    pub fn apply_schema_migration_controlled(
+        &mut self,
+        request: AddColumnRequest,
+        mut check: impl FnMut(LifecycleCheck) -> Result<()>,
+    ) -> CommitOutcome {
+        if self.restore_status.is_some() {
+            return CommitOutcome::Rejected(super::restoration::required());
+        }
+        if self.faulted {
+            return faulted();
+        }
+        let prepared = self
+            .state
+            .prepare_schema_migration(request, false, || check(LifecycleCheck::BeforeStaging));
+        self.commit_guarded(prepared, check)
+    }
     pub fn apply_producer_slot(&mut self, request: ProducerSlotRequest) -> CommitOutcome {
         if self.restore_status.is_some() {
             return CommitOutcome::Rejected(super::restoration::required());
@@ -452,6 +471,18 @@ impl<F: StorageFs> EngineStore<F> {
     }
     pub fn catalog_operations(&self) -> impl ExactSizeIterator<Item = &Transition> {
         self.state.catalog_operations()
+    }
+    pub fn current_table_definition(&self, table_id: &Id) -> Result<TableDefinition> {
+        self.state.current_table_definition(table_id)
+    }
+    pub fn table_schema_version(&self, table_id: &Id) -> Result<DecimalU64> {
+        self.state.table_schema_version(table_id)
+    }
+    pub fn schema_migration_receipt(
+        &self,
+        request: &AddColumnRequest,
+    ) -> Result<Option<&SchemaMigrationReceipt>> {
+        self.state.schema_migration_receipt(request)
     }
     pub fn producer_count(&self) -> usize {
         self.state.producer_count()

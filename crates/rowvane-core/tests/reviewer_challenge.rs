@@ -66,6 +66,7 @@ fn reading(key: i64, sensor: i64, units: Option<i64>) -> Row {
 
 fn request(cut: u64, operations: Vec<Mutation>) -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(cut)),
         operations,
     }

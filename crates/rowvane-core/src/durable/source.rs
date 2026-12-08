@@ -1,6 +1,6 @@
 use super::{
-    CatalogDefinition, Change, CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt,
-    DurableState, Id, RollingClockPayload, RollingClockStatus, SourceClock, Transition,
+    Change, CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt, DurableState, Id,
+    RollingClockPayload, RollingClockStatus, SourceClock, Transition,
     codec::canonical_request_sha256, memory, source_control::SourceControls,
     state::EngineCandidate,
 };
@@ -71,12 +71,24 @@ pub struct SourceBatch {
     pub epoch: DecimalU64,
     pub partition: u32,
     pub offset: DecimalU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<DecimalU64>,
     pub events: Vec<SourceEvent>,
 }
 
 impl SourceBatch {
     pub fn fingerprint(&self) -> Result<String> {
         canonical_request_sha256(self)
+    }
+    pub(super) fn schema_version(&self) -> u64 {
+        self.schema_version.map_or(1, DecimalU64::get)
+    }
+    pub(crate) fn payload_version(&self) -> &'static str {
+        if self.schema_version.is_some() {
+            super::migration::VERSION
+        } else {
+            VERSION
+        }
     }
 }
 
@@ -116,6 +128,8 @@ pub struct SourceStatus {
     pub retired_keys: DecimalU64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rolling_clock: Option<RollingClockStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<DecimalU64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -147,6 +161,8 @@ pub struct SourceRevision {
     pub(crate) revision: DecimalU64,
     pub(crate) sha256: String,
     pub(crate) deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) schema_version: Option<DecimalU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) retirement: Option<Box<RetiredRevision>>,
 }
@@ -313,6 +329,10 @@ impl DurableState {
                 .rolling_clock
                 .as_deref()
                 .map(RollingClockPayload::status),
+            schema_version: Some(
+                self.table_schema_version(&source.registration.definition.table_id)?,
+            )
+            .filter(|version| version.get() > 1),
         })
     }
 
@@ -330,13 +350,7 @@ impl DurableState {
     }
 
     fn source_schema(&self, table: &Id) -> Result<Schema> {
-        match self.catalog.get(table).map(Arc::as_ref) {
-            Some(Transition::Catalog(payload)) => match &payload.definition {
-                CatalogDefinition::Table(definition) => definition.schema(),
-                _ => Err(unknown_table()),
-            },
-            _ => Err(unknown_table()),
-        }
+        self.database.table_schema(table.as_str()).cloned()
     }
 
     pub(crate) fn prepare_source_registration(
@@ -473,6 +487,14 @@ impl DurableState {
                 "source partition has ended",
             ));
         }
+        let table = &source.registration.definition.table_id;
+        let schema_version = self.table_schema_version(table)?.get();
+        if request.schema_version() != schema_version {
+            return Err(Error::new(
+                "SCHEMA_VERSION_STALE",
+                "table schema version changed",
+            ));
+        }
         let limits = if recovery {
             self.limits.recovery()
         } else {
@@ -503,14 +525,24 @@ impl DurableState {
                 )
                 .saturating_add(self.sources.len() as u64 * 128),
         )?;
-        let schema = self.source_schema(&source.registration.definition.table_id)?;
+        let schema = self.source_schema(table)?;
+        let additions =
+            if schema_version > 1 && source.registration.definition.mode == SourceMode::Versioned {
+                budget.charge(self.catalog.len() as u64)?;
+                budget.reserve_bytes(schema_version.saturating_mul(
+                    2 * std::mem::size_of::<&super::SchemaMigrationPayload>() as u64,
+                ))?;
+                super::migration::schema_additions(&self.catalog, table, self.commit())
+            } else {
+                Vec::new()
+            };
         let digest = request.fingerprint()?;
         let StagedEvents {
             revisions,
             revision_bytes,
             operations,
             outcomes,
-        } = source.stage_events(&request, &schema, &self.database, &mut budget)?;
+        } = source.stage_events(&request, &schema, &self.database, &additions, &mut budget)?;
         let candidate = self.database.prepare_policy(
             &Batch {
                 expected_commit: None,
@@ -533,9 +565,10 @@ impl DurableState {
         }
         let id = request.source_id.clone();
         let position = request.partition as usize;
+        let version = request.payload_version();
         let payload = SourceBatchPayload {
-            payload_version: VERSION.into(),
-            semantic_version: VERSION.into(),
+            payload_version: version.into(),
+            semantic_version: version.into(),
             receipt: SourceReceipt {
                 commit: DecimalU64::new(candidate.receipt().commit),
                 offset: request.offset,
@@ -577,10 +610,6 @@ impl DurableState {
             budget,
         )
     }
-}
-
-fn unknown_table() -> Error {
-    Error::new("UNKNOWN_TABLE", "source table is not registered")
 }
 
 impl SourceDefinition {
@@ -645,6 +674,7 @@ impl RegisteredSource {
         request: &SourceBatch,
         schema: &Schema,
         database: &Database,
+        additions: &[&super::SchemaMigrationPayload],
         budget: &mut WorkBudget,
     ) -> Result<StagedEvents> {
         budget.charge(request.events.len() as u64 + self.revisions.len() as u64)?;
@@ -662,8 +692,12 @@ impl RegisteredSource {
             let outcome = match (self.registration.definition.mode, event.revision) {
                 (SourceMode::ArrivalOrder, None) => SourceOutcome::Applied,
                 (SourceMode::Versioned, Some(revision)) => {
-                    let digest = super::codec::canonical_request_sha256(&event.change)?;
-                    apply_revision(&mut revisions, key, revision, digest, &event.change, budget)?
+                    let changed = RevisionEvent {
+                        revision,
+                        schema_version: request.schema_version(),
+                        change: &event.change,
+                    };
+                    apply_revision(&mut revisions, key, changed, additions, budget)?
                 }
                 _ => {
                     return Err(Error::new(
@@ -767,20 +801,99 @@ pub(super) fn retirement_bytes(instants: usize) -> u64 {
         as u64
 }
 
+struct RevisionEvent<'a> {
+    revision: DecimalU64,
+    schema_version: u64,
+    change: &'a SourceChange,
+}
+
+impl SourceRevision {
+    pub(super) fn schema_version(&self) -> u64 {
+        self.schema_version.map_or(1, DecimalU64::get)
+    }
+}
+
+pub(super) fn revision_fingerprint(
+    change: &SourceChange,
+    event_version: u64,
+    revision_version: u64,
+    additions: &[&super::SchemaMigrationPayload],
+    budget: &mut WorkBudget,
+) -> Result<Option<String>> {
+    if revision_version == event_version || matches!(change, SourceChange::Delete { .. }) {
+        return super::codec::canonical_request_sha256(change).map(Some);
+    }
+    let SourceChange::Upsert { row } = change else {
+        unreachable!("delete is independent of schema width")
+    };
+    let Some(original) = row_at_schema(row, event_version, revision_version, additions, budget)?
+    else {
+        return Ok(None);
+    };
+    budget.reserve_bytes(crate::memory::row(row))?;
+    super::codec::canonical_request_sha256(&SourceChange::Upsert {
+        row: original.to_vec(),
+    })
+    .map(Some)
+}
+
+pub(super) fn row_at_schema<'a>(
+    row: &'a Row,
+    event_version: u64,
+    revision_version: u64,
+    additions: &[&super::SchemaMigrationPayload],
+    budget: &mut WorkBudget,
+) -> Result<Option<&'a [Value]>> {
+    let Some(count) = event_version
+        .checked_sub(revision_version)
+        .and_then(|count| usize::try_from(count).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(split) = row.len().checked_sub(count) else {
+        return Ok(None);
+    };
+    let (original, added) = row.split_at(split);
+    let mut migrations = additions.iter().filter(|payload| {
+        let version = payload.receipt.schema_version.get();
+        version > revision_version && version <= event_version
+    });
+    for value in added {
+        budget.charge(1)?;
+        let Some(migration) = migrations.next() else {
+            return Ok(None);
+        };
+        let matches = migration.request.default.as_ref().map_or_else(
+            || value.is_null() && value.data_type() == migration.request.column.data_type,
+            |default| default == value,
+        );
+        if !matches {
+            return Ok(None);
+        }
+    }
+    Ok(Some(original))
+}
+
 fn apply_revision(
     revisions: &mut BTreeMap<Value, SourceRevision>,
     key: &Value,
-    revision: DecimalU64,
-    sha256: String,
-    change: &SourceChange,
+    event: RevisionEvent<'_>,
+    additions: &[&super::SchemaMigrationPayload],
     budget: &mut WorkBudget,
 ) -> Result<SourceOutcome> {
     if let Some(previous) = revisions.get(key) {
-        if revision < previous.revision {
+        if event.revision < previous.revision {
             return Ok(SourceOutcome::Stale);
         }
-        if revision == previous.revision {
-            return if sha256 == previous.sha256 {
+        if event.revision == previous.revision {
+            let digest = revision_fingerprint(
+                event.change,
+                event.schema_version,
+                previous.schema_version(),
+                additions,
+                budget,
+            )?;
+            return if digest.as_deref() == Some(&previous.sha256) {
                 Ok(SourceOutcome::Duplicate)
             } else {
                 Err(Error::new(
@@ -803,9 +916,10 @@ fn apply_revision(
     }
     let record = SourceRevision {
         key: key.clone(),
-        revision,
-        sha256,
-        deleted: matches!(change, SourceChange::Delete { .. }),
+        revision: event.revision,
+        schema_version: (event.schema_version > 1).then_some(DecimalU64::new(event.schema_version)),
+        sha256: super::codec::canonical_request_sha256(event.change)?,
+        deleted: matches!(event.change, SourceChange::Delete { .. }),
         retirement: None,
     };
     budget.reserve_bytes(revision_bytes(&record))?;

@@ -80,6 +80,7 @@ fn all_mutations_blocked<F: StorageFs>(store: &mut EngineStore<F>) {
         &id(PRODUCER),
         3,
         Request {
+            schema_versions: Default::default(),
             expected_commit: None,
             operations: vec![],
         },
@@ -538,6 +539,7 @@ fn valid_torn_tail_is_repaired_only_in_guarded_destination_after_package_verific
         &id(PRODUCER),
         3,
         Request {
+            schema_versions: Default::default(),
             expected_commit: None,
             operations: vec![],
         },

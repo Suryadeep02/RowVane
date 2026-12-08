@@ -1,6 +1,7 @@
 mod catalog;
 mod codec;
 mod memory;
+mod migration;
 mod payload;
 mod producer;
 mod producer_slot;
@@ -21,6 +22,7 @@ pub(crate) use codec::{
     catalog_payload_version, decode_transition_limited, encode_transition_limited,
 };
 pub use codec::{decode_transition, encode_transition, request_bytes, request_sha256};
+pub use migration::{AddColumnRequest, SchemaMigrationPayload, SchemaMigrationReceipt};
 pub use payload::*;
 pub use producer::{MAX_PRODUCERS, ProducerStatus};
 pub use producer_slot::{

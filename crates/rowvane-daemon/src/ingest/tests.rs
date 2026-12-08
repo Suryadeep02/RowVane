@@ -102,10 +102,11 @@ impl Fixture {
             source_id: source,
             table_id,
             epoch: DecimalU64::new(1),
+            schema_version: None,
             partitions: 1,
             partition: 0,
             mode: SourceMode::Versioned,
-            retention: SourceRetention::KeepRows,
+            retention: None,
             format: Encoding::Ndjson,
             file_sha256: format!("{:x}", Sha256::digest(&bytes)),
             primary_key_column_id: key,
@@ -129,6 +130,69 @@ impl Drop for Fixture {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+}
+
+#[test]
+fn imported_requests_use_the_table_schema_version() {
+    let (fixture, mut manifest) = Fixture::new();
+    let data = fixture.0.join("data");
+    let progress = ProgressFile::open(&fixture.0.join("progress"), &data).unwrap();
+    let mut store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+    let column = StoredColumn {
+        column_id: Id::new("77660000-0000-4000-8000-000000000027").unwrap(),
+        name: Identifier::new("paid", false).unwrap(),
+        data_type: DataType::Bool,
+        nullable: false,
+    };
+    committed(
+        store.apply_schema_migration(rowvane_core::durable::AddColumnRequest {
+            operation_id: Id::new("77660000-0000-4000-8000-000000000028").unwrap(),
+            table_id: manifest.table_id.clone(),
+            expected_schema_version: DecimalU64::new(1),
+            column: column.clone(),
+            default: Some(Scalar::Bool(Some(false))),
+        }),
+    )
+    .unwrap();
+    let original = fs::read(fixture.0.join("input.ndjson")).unwrap();
+    assert_eq!(
+        import(&mut store, &manifest, &original, &progress)
+            .unwrap_err()
+            .code,
+        "SCHEMA_VERSION_STALE"
+    );
+    manifest.schema_version = Some(DecimalU64::new(2));
+    manifest.columns.push(column);
+    let mut updated = Vec::new();
+    for line in original
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let mut event: serde_json::Value = serde_json::from_slice(line).unwrap();
+        if let Some(row) = event
+            .get_mut("change")
+            .and_then(|change| change.get_mut("row"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            row.push(json!({"type":"bool","value":true}));
+        }
+        serde_json::to_writer(&mut updated, &event).unwrap();
+        updated.push(b'\n');
+    }
+    manifest.file_sha256 = format!("{:x}", Sha256::digest(&updated));
+    let imported = import(&mut store, &manifest, &updated, &progress).unwrap();
+    assert_eq!(imported["high_water"], "2");
+    assert_eq!(
+        store
+            .source_status(&manifest.source_id, 0)
+            .unwrap()
+            .schema_version,
+        Some(DecimalU64::new(2))
+    );
+    assert_eq!(
+        import(&mut store, &manifest, &updated, &progress).unwrap(),
+        imported
+    );
 }
 
 #[test]

@@ -68,6 +68,7 @@ fn setup(root: &std::path::Path, rows: i64, config: StoreOptions) -> (EngineStor
             &id(PRODUCER),
             sequence,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: None,
                 operations,
             },
@@ -187,6 +188,7 @@ fn checkpoint_pause_bytes_and_zero_replay_are_measured_on_fixed_synthetic_worklo
                 &id(PRODUCER),
                 sequence,
                 Request {
+                    schema_versions: Default::default(),
                     expected_commit: None,
                     operations: vec![],
                 },

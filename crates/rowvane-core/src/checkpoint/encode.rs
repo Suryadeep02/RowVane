@@ -54,7 +54,9 @@ fn write_source<W: Write>(
 ) -> Result<CheckpointSummary> {
     let slots = state.checkpoint_slots();
     let slot_count = slots.len() as u64;
-    let version = if state.has_rolling_clocks() {
+    let version = if state.has_versioned_schemas() {
+        Version::V7
+    } else if state.has_rolling_clocks() {
         Version::V6
     } else if state.has_source_controls() {
         Version::V5

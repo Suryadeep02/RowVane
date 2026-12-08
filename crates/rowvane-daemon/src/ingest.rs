@@ -9,8 +9,8 @@ use records::Records;
 use rowvane_core::{
     Error, Result,
     durable::{
-        CatalogDefinition, DecimalU64, DurableReceipt, Id, SourceBatch, SourceDefinition,
-        SourceMode, SourceRetention, SourceStatus, StoredColumn, Transition,
+        DecimalU64, DurableReceipt, Id, SourceBatch, SourceDefinition, SourceMode, SourceRetention,
+        SourceStatus, StoredColumn,
     },
     storage::{CommitOutcome, EngineStore, StoreOptions},
 };
@@ -31,18 +31,20 @@ enum Encoding {
     Csv,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     format_version: String,
     source_id: Id,
     table_id: Id,
     epoch: DecimalU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_version: Option<DecimalU64>,
     partitions: u32,
     partition: u32,
     mode: SourceMode,
-    #[serde(default)]
-    retention: SourceRetention,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention: Option<SourceRetention>,
     format: Encoding,
     file_sha256: String,
     primary_key_column_id: Id,
@@ -104,18 +106,15 @@ fn import(
     if store.restore_status().is_some() {
         return Err(reconcile());
     }
-    let table = store
-        .catalog_operations()
-        .find_map(|entry| {
-            if let Transition::Catalog(op) = entry
-                && op.catalog_id == manifest.table_id
-                && let CatalogDefinition::Table(table) = &op.definition
-            {
-                return Some(table);
-            }
-            None
-        })
-        .ok_or_else(reconcile)?;
+    if store.table_schema_version(&manifest.table_id)?
+        != manifest.schema_version.unwrap_or(DecimalU64::new(1))
+    {
+        return Err(Error::new(
+            "SCHEMA_VERSION_STALE",
+            "import manifest uses another table schema version",
+        ));
+    }
+    let table = store.current_table_definition(&manifest.table_id)?;
     if table.columns != manifest.columns
         || table.primary_key_column_id != manifest.primary_key_column_id
     {
@@ -135,8 +134,27 @@ fn import(
     let saved = progress_file.load()?;
     let first_run = saved.is_none();
     let mut progress = match saved {
-        Some(progress) if progress.binding == binding => progress,
-        Some(_) => return Err(reconcile()),
+        Some(progress) => {
+            if progress.binding != binding {
+                if manifest.retention.is_some() {
+                    return Err(reconcile());
+                }
+                // The first retention-aware importer wrote out the default policy.
+                let mut previous = manifest.clone();
+                previous.retention = Some(SourceRetention::KeepRows);
+                let previous_binding = Binding {
+                    manifest_sha256: format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&previous).map_err(|_| storage())?)
+                    ),
+                    ..binding
+                };
+                if progress.binding != previous_binding {
+                    return Err(reconcile());
+                }
+            }
+            progress
+        }
         None => Progress::new(binding),
     };
     let position = match store.source_status(&manifest.source_id, manifest.partition) {
@@ -150,7 +168,7 @@ fn import(
         SourceDefinition {
             table_id: manifest.table_id.clone(),
             mode: manifest.mode,
-            retention: manifest.retention,
+            retention: manifest.retention.unwrap_or_default(),
             partitions: manifest.partitions,
         },
     ))?;
@@ -220,6 +238,7 @@ fn import_transactions(
             continue;
         }
         let request = SourceBatch {
+            schema_version: manifest.schema_version,
             source_id: manifest.source_id.clone(),
             epoch: manifest.epoch,
             partition: manifest.partition,

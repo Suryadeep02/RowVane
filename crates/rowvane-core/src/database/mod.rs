@@ -1,5 +1,6 @@
 mod catalog;
 mod memory;
+mod migration;
 mod recorded_trace;
 pub use recorded_trace::{RecordedTrace, TraceRecord};
 mod restore;
@@ -25,6 +26,15 @@ pub enum Mutation {
     Insert { table_id: String, row: Row },
     Upsert { table_id: String, row: Row },
     Delete { table_id: String, key: Value },
+}
+impl Mutation {
+    pub(crate) fn table_id(&self) -> &str {
+        match self {
+            Self::Insert { table_id, .. }
+            | Self::Upsert { table_id, .. }
+            | Self::Delete { table_id, .. } => table_id,
+        }
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Batch {
@@ -129,6 +139,7 @@ impl PreparedCatalog {
 struct Table {
     name: Identifier,
     schema: Schema,
+    schema_version: u64,
     rows: BTreeMap<Value, Row>,
     receipt: CatalogReceipt,
 }

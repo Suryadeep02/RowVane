@@ -10,10 +10,10 @@ use rowvane_core::{
     canonical,
     database::Mutation,
     durable::{
-        DecimalU64, DurableReceipt, DurableState, Id, MAX_PRODUCERS, ProducerSlotKey,
-        ProducerSlotRequest, RegistrationDefinition, Request, RollingClock, SourceBatch,
-        SourceControl, SourceDefinition, TableDefinition, Transition, ViewLifecycleReceipt,
-        ViewLifecycleRequest,
+        AddColumnRequest, CatalogDefinition, DecimalU64, DurableReceipt, DurableState, Id,
+        MAX_PRODUCERS, ProducerSlotKey, ProducerSlotRequest, RegistrationDefinition, Request,
+        RollingClock, SourceBatch, SourceControl, SourceDefinition, TableDefinition, Transition,
+        ViewLifecycleReceipt, ViewLifecycleRequest,
     },
     sql,
     storage::{
@@ -47,6 +47,7 @@ pub(crate) enum Route {
     RegisterView,
     BuildView,
     ReplaceView,
+    AddColumn,
     RegisterProducer,
     RegisterSource,
     SubmitSource,
@@ -70,15 +71,26 @@ pub(crate) enum Route {
     Diagnostics,
 }
 
+pub(crate) enum CatalogRequest {
+    View(ViewLifecycleRequest),
+    AddColumn(AddColumnRequest),
+}
+
 impl Route {
-    pub(crate) fn view_request(&self, body: &[u8]) -> Result<Option<ViewLifecycleRequest>, Reply> {
+    pub(crate) fn catalog_request(&self, body: &[u8]) -> Result<Option<CatalogRequest>, Reply> {
         match self {
             Self::BuildView => decode(body)
                 .map(ViewLifecycleRequest::Build)
+                .map(CatalogRequest::View)
                 .map(Some)
                 .map_err(engine_error),
             Self::ReplaceView => decode(body)
                 .map(ViewLifecycleRequest::Replace)
+                .map(CatalogRequest::View)
+                .map(Some)
+                .map_err(engine_error),
+            Self::AddColumn => decode(body)
+                .map(CatalogRequest::AddColumn)
                 .map(Some)
                 .map_err(engine_error),
             _ => Ok(None),
@@ -99,6 +111,7 @@ impl Route {
             (&Method::POST, "/api/v1/catalog/views") => Self::RegisterView,
             (&Method::POST, "/api/v1/catalog/view-builds") => Self::BuildView,
             (&Method::POST, "/api/v1/catalog/view-replacements") => Self::ReplaceView,
+            (&Method::POST, "/api/v1/catalog/migrations") => Self::AddColumn,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
@@ -186,6 +199,7 @@ impl Route {
             | Self::SubmitSource
             | Self::ApplySourceControl
             | Self::ApplyRollingClock
+            | Self::AddColumn
             | Self::Submit
             | Self::ProducerSlotLifecycle
             | Self::ProducerSlotSubmit => Some(outcome_unknown),
@@ -202,6 +216,7 @@ impl Route {
             Self::RegisterView => "view_registered",
             Self::BuildView => "view_built",
             Self::ReplaceView => "generation_changed",
+            Self::AddColumn => "schema_migrated",
             Self::RegisterProducer => "producer_registered",
             Self::ProducerSlotLifecycle => "producer_slot_changed",
             _ => "data_committed",
@@ -329,7 +344,7 @@ fn encode_reply(document: impl Serialize) -> Reply {
 pub(crate) struct Envelope {
     pub(crate) id: u64,
     pub(crate) route: Route,
-    pub(crate) lifecycle: Option<ViewLifecycleRequest>,
+    pub(crate) lifecycle: Option<CatalogRequest>,
     pub(crate) body: Bytes,
     pub(crate) body_budget: Option<OwnedSemaphorePermit>,
     pub(crate) reply_budget: Option<OwnedSemaphorePermit>,
@@ -338,7 +353,10 @@ pub(crate) struct Envelope {
 
 #[derive(Clone, Serialize)]
 struct BuildProgress {
-    view_id: Id,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view_id: Option<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    table_id: Option<Id>,
     operation_id: Id,
     phase: &'static str,
     #[serde(skip)]
@@ -397,12 +415,20 @@ impl EngineAccess {
             };
         }
         let reserved = command.lifecycle.as_ref().map(|request| {
-            let (view_id, operation_id) = match request {
-                ViewLifecycleRequest::Build(request) => (&request.view_id, &request.operation_id),
-                ViewLifecycleRequest::Replace(request) => (&request.view_id, &request.operation_id),
+            let (view_id, table_id, operation_id) = match request {
+                CatalogRequest::View(ViewLifecycleRequest::Build(request)) => {
+                    (Some(request.view_id.clone()), None, &request.operation_id)
+                }
+                CatalogRequest::View(ViewLifecycleRequest::Replace(request)) => {
+                    (Some(request.view_id.clone()), None, &request.operation_id)
+                }
+                CatalogRequest::AddColumn(request) => {
+                    (None, Some(request.table_id.clone()), &request.operation_id)
+                }
             };
             BuildProgress {
-                view_id: view_id.clone(),
+                view_id,
+                table_id,
                 operation_id: operation_id.clone(),
                 phase: "queued",
                 started: Instant::now(),
@@ -622,15 +648,29 @@ pub(crate) fn start(
             }) = rx.blocking_recv()
             {
                 // A waiter can disappear after admission. The engine still resolves the command.
+                let build_finished = lifecycle.is_some();
+                if build_finished {
+                    writer.begin();
+                }
+                let barrier = if let (Some(CatalogRequest::AddColumn(request)), Some(gateway)) =
+                    (&lifecycle, gateway.as_mut())
+                    && store.lifecycle() == StoreLifecycle::Ready
+                    && matches!(store.schema_migration_receipt(request), Ok(None))
+                {
+                    drain_for_migration(&writer, &mut store, gateway, &events, || reply.is_closed())
+                } else {
+                    Ok(())
+                };
                 let before = store.published_commit();
                 let kind = route.event_kind();
                 let writing = route.unanswered().is_some() && !matches!(route, Route::Gateway(_));
-                let build_finished = lifecycle.is_some();
                 let (result, lifecycle_receipt) = if let Some(request) = lifecycle {
-                    writer.begin();
-                    execute_lifecycle(&mut store, &events, id, request, |point| {
-                        writer.check_build(point, reply.is_closed())
-                    })
+                    match barrier {
+                        Ok(()) => execute_lifecycle(&mut store, &events, id, request, |point| {
+                            writer.check_build(point, reply.is_closed())
+                        }),
+                        Err(error) => (engine_error(error), None),
+                    }
                 } else if let Route::Gateway(route) = route {
                     let result = match &mut gateway {
                         Some(gateway) => gateway
@@ -670,15 +710,8 @@ pub(crate) fn start(
                         if !can_deliver {
                             break;
                         }
-                        let before = store.published_commit();
-                        let progress = gateway.drive_one(&mut store);
-                        let cut = store.published_commit();
-                        let trace = store.take_commit_summary().map(|summary| (id, summary));
-                        writer.refresh(&store, &events, false, Some(gateway), || {
-                            if before != cut {
-                                events.publish(cut, "data_committed", trace, None);
-                            }
-                        });
+                        let progress =
+                            drive_gateway_once(&writer, &mut store, gateway, &events, Some(id));
                         if !progress || !rx.is_empty() {
                             break;
                         }
@@ -692,6 +725,44 @@ pub(crate) fn start(
         startup: watcher,
         thread: owner,
     })
+}
+
+fn drive_gateway_once(
+    writer: &EngineAccess,
+    store: &mut EngineStore,
+    gateway: &mut Gateway,
+    events: &Arc<Events>,
+    request_id: Option<u64>,
+) -> bool {
+    let before = store.published_commit();
+    let progress = gateway.drive_one(store);
+    let cut = store.published_commit();
+    let trace = request_id.zip(store.take_commit_summary());
+    writer.refresh(store, events, false, Some(gateway), || {
+        if before != cut {
+            events.publish(cut, "data_committed", trace, None);
+        }
+    });
+    progress
+}
+
+fn drain_for_migration(
+    writer: &EngineAccess,
+    store: &mut EngineStore,
+    gateway: &mut Gateway,
+    events: &Arc<Events>,
+    disconnected: impl Fn() -> bool,
+) -> rowvane_core::Result<()> {
+    while gateway.has_pending_work()? {
+        writer.check_build(LifecycleCheck::BeforeStaging, disconnected())?;
+        if !drive_gateway_once(writer, store, gateway, events, None) {
+            return Err(Error::new(
+                "MIGRATION_GATEWAY_PENDING",
+                "earlier gateway submissions still require delivery",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -726,6 +797,8 @@ struct TransactionInput {
     sequence: DecimalU64,
     expected_commit: Option<DecimalU64>,
     mutations: Vec<Mutation>,
+    #[serde(default)]
+    schema_versions: std::collections::BTreeMap<Id, DecimalU64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -734,6 +807,8 @@ struct SlotTransactionInput {
     sequence: DecimalU64,
     expected_commit: Option<DecimalU64>,
     mutations: Vec<Mutation>,
+    #[serde(default)]
+    schema_versions: std::collections::BTreeMap<Id, DecimalU64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -882,6 +957,7 @@ fn execute_inner(
                 input.key,
                 input.sequence.get(),
                 Request {
+                    schema_versions: input.schema_versions,
                     expected_commit: input.expected_commit,
                     operations: input.mutations,
                 },
@@ -957,10 +1033,12 @@ fn transaction_request(body: &[u8]) -> Result<(Id, DecimalU64, Request), Error> 
         sequence,
         expected_commit,
         mutations,
+        schema_versions,
     } = decode(body)?;
     let request = Request {
         expected_commit,
         operations: mutations,
+        schema_versions,
     };
     Ok((producer_id, sequence, request))
 }
@@ -969,10 +1047,21 @@ fn execute_lifecycle(
     store: &mut EngineStore,
     events: &Events,
     id: u64,
-    request: ViewLifecycleRequest,
+    request: CatalogRequest,
     check: impl FnMut(LifecycleCheck) -> rowvane_core::Result<()>,
 ) -> (Reply, Option<ViewLifecycleReceipt>) {
     let before = store.published_commit();
+    let request = match request {
+        CatalogRequest::View(request) => request,
+        CatalogRequest::AddColumn(request) => {
+            let fields = json!({"operation_id":request.operation_id,"table_id":request.table_id});
+            let result = store.apply_schema_migration_controlled(request, check);
+            return (
+                committed(store, events.run_id(), id, before, result, fields),
+                None,
+            );
+        }
+    };
     match store.apply_view_lifecycle_controlled(request, check) {
         CommitOutcome::Committed(DurableReceipt::ViewLifecycle(receipt)) => {
             let reply = published(
@@ -1068,6 +1157,7 @@ impl PublishedRead {
                     "tumbling_windows",
                     "window_source_retention",
                     "rolling_windows",
+                    "additive_schema_migration",
                     "left_join",
                     "relationship_completeness",
                     "counted_aggregates",
@@ -1131,6 +1221,13 @@ impl PublishedRead {
                 struct Catalog<'a> {
                     operations: Vec<&'a Transition>,
                     views: Vec<CatalogView<'a>>,
+                    tables: Vec<CatalogTable<'a>>,
+                }
+                #[derive(Serialize)]
+                struct CatalogTable<'a> {
+                    table_id: &'a Id,
+                    schema_version: DecimalU64,
+                    definition: TableDefinition,
                 }
                 #[derive(Serialize)]
                 struct CatalogView<'a> {
@@ -1140,6 +1237,22 @@ impl PublishedRead {
                     generation: DecimalU64,
                 }
                 let state = &self.state;
+                let mut tables = Vec::new();
+                for op in state.catalog_operations() {
+                    if let Transition::Catalog(record) = op
+                        && matches!(record.definition, CatalogDefinition::Table(_))
+                    {
+                        let table_id = &record.catalog_id;
+                        let schema_version = state.table_schema_version(table_id)?;
+                        if schema_version.get() > 1 {
+                            tables.push(CatalogTable {
+                                table_id,
+                                schema_version,
+                                definition: state.current_table_definition(table_id)?,
+                            });
+                        }
+                    }
+                }
                 self.reply(
                     run,
                     id,
@@ -1157,6 +1270,7 @@ impl PublishedRead {
                                 generation: DecimalU64::new(generation),
                             })
                             .collect(),
+                        tables,
                     },
                 )
             }
@@ -1333,6 +1447,7 @@ fn committed(
                 DurableReceipt::SourceControl(control) | DurableReceipt::RollingClock(control) => {
                     fields["receipt"] = json!(control);
                 }
+                DurableReceipt::SchemaMigration(migration) => fields["receipt"] = json!(migration),
                 _ => {}
             }
             published(store, run, id, fields)
@@ -1488,6 +1603,8 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "ROLLING_CLOCK_REGRESSION"
         | "WINDOW_EXPIRED"
         | "WINDOW_FUTURE_LIMIT"
+        | "SCHEMA_VERSION_STALE"
+        | "MIGRATION_CONFLICT"
         | "SOURCE_RETIRED_KEY"
         | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
@@ -1516,6 +1633,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             StatusCode::SERVICE_UNAVAILABLE,
             "recover the engine before retrying this request",
             false,
+        ),
+        "MIGRATION_GATEWAY_PENDING" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "resolve earlier gateway delivery before retrying the migration",
+            true,
         ),
         "DISK_BUDGET_EXCEEDED" => (
             StatusCode::INSUFFICIENT_STORAGE,
@@ -1568,7 +1690,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(2);
         let command = |id, route: Route, body: &[u8]| Envelope {
             id,
-            lifecycle: route.view_request(body).ok().unwrap(),
+            lifecycle: route.catalog_request(body).ok().unwrap(),
             route,
             body: Bytes::copy_from_slice(body),
             body_budget: None,
@@ -1636,7 +1758,7 @@ mod tests {
             store.instance_id().clone(),
         );
         let request = Route::BuildView
-            .view_request(operation)
+            .catalog_request(operation)
             .ok()
             .flatten()
             .unwrap();
@@ -1662,6 +1784,120 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn migration_drains_an_earlier_accepted_gateway_submission_with_the_old_schema() {
+        use rowvane_core::durable::{StoredColumn, request_sha256};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = Root::new();
+        let id = |value| Id::new(value).unwrap();
+        let table = id("77660000-0000-4000-8000-000000000020");
+        let primary = id("77660000-0000-4000-8000-000000000021");
+        let instance = id("77660000-0000-4000-8000-000000000022");
+        let ident = |value| Identifier::new(value, false).unwrap();
+        let mut store = EngineStore::initialize(
+            root.0.join("data"),
+            instance.clone(),
+            StoreOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.create_table(
+                table.clone(),
+                TableDefinition {
+                    name: ident("facts"),
+                    primary_key_column_id: primary.clone(),
+                    columns: vec![StoredColumn {
+                        column_id: primary,
+                        name: ident("id"),
+                        data_type: rowvane_core::DataType::Int64,
+                        nullable: false
+                    }],
+                }
+            ),
+            CommitOutcome::Committed(_)
+        ));
+        let path = root.0.join("gateway");
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let directory = GatewayDirectory::open(&path).unwrap();
+        let mut gateway = Gateway::open_bound(&directory, &mut store, None).unwrap();
+        let client = gateway.execute(GatewayRoute::Register,
+            br#"{"operation_id":"77660000-0000-4000-8000-000000000023","label":"migration ordering"}"#,
+            StoreLifecycle::Ready).unwrap();
+        let slot = client["slot"].as_str().unwrap().parse().unwrap();
+        let operations = vec![Mutation::Insert {
+            table_id: table.as_str().into(),
+            row: vec![rowvane_core::Value::Int64(Some(1))],
+        }];
+        let fingerprint = request_sha256(&Request {
+            expected_commit: None,
+            operations: operations.clone(),
+            schema_versions: Default::default(),
+        })
+        .unwrap();
+        let pending = json!({
+            "generation":client["generation"], "sequence":"1",
+            "submission_id":"77660000-0000-4000-8000-000000000024",
+            "sha256":fingerprint,"expected_commit":null,"mutations":operations,
+        });
+        let accepted = gateway
+            .execute(
+                GatewayRoute::Submit(slot),
+                pending.to_string().as_bytes(),
+                StoreLifecycle::Ready,
+            )
+            .unwrap();
+        assert_eq!(accepted["state"], "accepted");
+        assert!(store.base_snapshot()[0].rows.is_empty());
+
+        let before = store.published_commit();
+        let events = Arc::new(Events::new(before, "run".into(), instance));
+        let writer = EngineAccess::default();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let (reply, _response) = oneshot::channel();
+        let route = Route::AddColumn;
+        let body = Bytes::from(json!({
+            "table_id":table,"operation_id":"77660000-0000-4000-8000-000000000025","expected_schema_version":"1",
+            "column":{"column_id":"77660000-0000-4000-8000-000000000026","name":"note","type":"text","nullable":true},
+        }).to_string());
+        let lifecycle = route.catalog_request(&body).ok().flatten();
+        assert!(matches!(
+            writer.admit(
+                &sender,
+                Envelope {
+                    id: 1,
+                    route,
+                    lifecycle,
+                    body,
+                    body_budget: None,
+                    reply_budget: None,
+                    reply,
+                }
+            ),
+            Ok(None)
+        ));
+        writer.begin();
+        drain_for_migration(&writer, &mut store, &mut gateway, &events, || false).unwrap();
+        assert_eq!(store.published_commit(), before + 1);
+        let request = receiver.try_recv().unwrap().lifecycle.unwrap();
+        let (result, _) = execute_lifecycle(&mut store, &events, 1, request, |point| {
+            writer.check_build(point, false)
+        });
+        assert_eq!(result.into_parts(1).0, StatusCode::OK);
+        assert_eq!(store.published_commit(), before + 2);
+        assert_eq!(
+            store.base_snapshot()[0].rows,
+            [vec![
+                rowvane_core::Value::Int64(Some(1)),
+                rowvane_core::Value::Text(None)
+            ]]
+        );
+        let terminal = gateway
+            .execute(GatewayRoute::Client(slot), b"", StoreLifecycle::Ready)
+            .unwrap();
+        assert_eq!(terminal["latest"]["state"], "engine_committed");
     }
 
     #[tokio::test]
@@ -1881,6 +2117,7 @@ mod tests {
                 &producer,
                 seq,
                 Request {
+                    schema_versions: Default::default(),
                     expected_commit: None,
                     operations,
                 },
@@ -1906,6 +2143,7 @@ mod tests {
                 &producer,
                 11,
                 Request {
+                    schema_versions: Default::default(),
                     expected_commit: None,
                     operations: vec![extra]
                 }

@@ -11,6 +11,7 @@ const kindLabel: Record<TraceEvent["kind"], string> = {
   view_registered: "View registered",
   view_built: "View built",
   generation_changed: "View generation changed",
+  schema_migrated: "Table schema changed",
   producer_registered: "Producer registered",
   producer_slot_changed: "Producer slot changed",
 };
@@ -94,7 +95,7 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, 
                   }
                   updates.push(event);
                   cursor.current = decoder.cursor;
-                  if (event.kind === "view_built") void onResnapshot(event.commit_id);
+                  if (event.kind === "view_built" || event.kind === "schema_migrated") void onResnapshot(event.commit_id);
                   if (event.kind === "generation_changed") {
                     onUncertain();
                     setPhase("generation");

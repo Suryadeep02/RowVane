@@ -33,6 +33,7 @@ fn table() -> TableDefinition {
 }
 fn request(key: i64, amount: Option<i64>, expected: Option<u64>) -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: expected.map(DecimalU64::new),
         operations: vec![Mutation::Upsert {
             table_id: TABLE.into(),
@@ -693,6 +694,7 @@ fn text_primary_keys_and_ordered_normalization_replay_without_losing_exact_ident
     history.push(commit(&mut state, p).1.unwrap());
     let row = |key: &str| vec![Value::Text(Some(key.into())), Value::Int64(Some(10))];
     let input = Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(2)),
         operations: vec![
             Mutation::Insert {

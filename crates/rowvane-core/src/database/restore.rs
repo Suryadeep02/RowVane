@@ -46,6 +46,12 @@ impl RestoreDatabase {
     pub(crate) fn table_rows(&self, id: &str) -> Result<&BTreeMap<Value, Row>> {
         self.database.table_rows(id)
     }
+    pub(crate) fn table_schema(&self, id: &str) -> Result<&Schema> {
+        self.database.table_schema(id)
+    }
+    pub(crate) fn table_schema_version(&self, id: &str) -> Result<u64> {
+        self.database.table_schema_version(id)
+    }
 
     pub(crate) fn source_watermark(
         &mut self,
@@ -124,6 +130,17 @@ impl RestoreDatabase {
                         limits,
                     )?,
                     ViewLifecycleRequest::Replace(body) => {
+                        // The first generation is known to have remained active until a direct
+                        // replacement. A later replacement can have pruned intermediate plans.
+                        if body.expected_generation.get() == 1
+                            && let Some(view) = self.database.views.get(id)
+                            && view.needs_schema_rebind(&self.database.catalog)
+                        {
+                            view.rebind_schema(
+                                &self.database.catalog,
+                                &mut WorkBudget::new(limits),
+                            )?;
+                        }
                         let view = self.database.views.get_mut(id).ok_or_else(|| {
                             Error::new("CORRUPT_CHECKPOINT", "replacement has no creation record")
                         })?;
@@ -145,6 +162,18 @@ impl RestoreDatabase {
                         )?
                     }
                 };
+                (id, candidate)
+            }
+            Transition::SchemaMigration(payload) => {
+                let id = payload.request.table_id.as_str();
+                let candidate = self.database.prepare_add_column_mode(
+                    id,
+                    payload.request.expected_schema_version.get(),
+                    payload.request.column(),
+                    payload.request.default.clone(),
+                    limits,
+                    false,
+                )?;
                 (id, candidate)
             }
             _ => {
@@ -182,6 +211,24 @@ impl RestoreDatabase {
         }
         self.bytes = self.database.estimated_bytes();
         self.last_catalog_commit = commit;
+        Ok(())
+    }
+    pub(crate) fn rebind_migrated_views(&mut self, limits: &Limits) -> Result<()> {
+        let mut budget = WorkBudget::new(limits);
+        budget.reserve_bytes(self.bytes)?;
+        for view in self.database.views.values_mut() {
+            if view.needs_schema_rebind(&self.database.catalog) {
+                view.plan = view.rebind_schema(&self.database.catalog, &mut budget)?;
+                view.initialize_state(&mut budget)?;
+            }
+        }
+        self.bytes = self.database.estimated_bytes();
+        if self.bytes > limits.max_state_bytes {
+            return Err(Error::new(
+                "MEMORY_LIMIT",
+                "rebound views exceed the configured state estimate",
+            ));
+        }
         Ok(())
     }
     pub(crate) fn row(&mut self, table_id: &Id, row: Row, limits: &Limits) -> Result<()> {

@@ -145,6 +145,7 @@ pub fn populate<F: StorageFs>(store: &mut EngineStore<F>) {
             &id(PRODUCER),
             1,
             Request {
+                schema_versions: Default::default(),
                 expected_commit: Some(DecimalU64::new(5)),
                 operations: vec![
                     Mutation::Insert {
@@ -172,6 +173,7 @@ pub fn populate<F: StorageFs>(store: &mut EngineStore<F>) {
 }
 pub fn request() -> Request {
     Request {
+        schema_versions: Default::default(),
         expected_commit: Some(DecimalU64::new(OLD_COMMIT)),
         operations: vec![
             Mutation::Upsert {

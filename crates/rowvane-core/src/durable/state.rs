@@ -20,6 +20,7 @@ pub enum DurableReceipt {
     Source(SourceReceipt),
     SourceControl(CommitReceipt),
     RollingClock(CommitReceipt),
+    SchemaMigration(SchemaMigrationReceipt),
 }
 impl DurableReceipt {
     pub fn commit(&self) -> u64 {
@@ -32,6 +33,7 @@ impl DurableReceipt {
             Self::SourceRegistration(r) => r.commit.get(),
             Self::Source(r) => r.commit.get(),
             Self::SourceControl(r) | Self::RollingClock(r) => r.commit.get(),
+            Self::SchemaMigration(r) => r.commit.get(),
         }
     }
     pub(super) fn from_transition(t: &Transition) -> Self {
@@ -45,6 +47,7 @@ impl DurableReceipt {
             Transition::SourceBatch(p) => Self::Source(p.receipt.clone()),
             Transition::SourceControl(p) => Self::SourceControl(p.receipt.clone()),
             Transition::RollingClock(p) => Self::RollingClock(p.receipt.clone()),
+            Transition::SchemaMigration(p) => Self::SchemaMigration(p.receipt.clone()),
         }
     }
 }

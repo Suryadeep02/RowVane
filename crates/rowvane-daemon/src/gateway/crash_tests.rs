@@ -78,6 +78,7 @@ impl Drop for Root {
 
 fn request(sequence: u64, value: i64) -> (Submission, Request) {
     let request = Request {
+        schema_versions: Default::default(),
         expected_commit: None,
         operations: vec![Mutation::Insert {
             table_id: id(902).as_str().into(),

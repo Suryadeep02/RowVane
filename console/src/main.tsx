@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { ApiFailure, catalogViews, LocalClient } from "./client.ts";
+import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { GatewayWorkspace, GuardedGatewayWorkspace } from "./gateway-workspace.tsx";
@@ -250,7 +250,7 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
   const evidenceLatest = observed?.instance_id === cut.instance_id && observed.run_id === cut.run_id &&
     BigInt(observed.published_commit) > BigInt(cut.published_commit) ? observed : cut;
   const views = catalogViews(catalog);
-  const tables = catalog?.operations.filter((operation) => operation.operation === "create_table") ?? [];
+  const tables = catalogTables(catalog);
   const selected = views.find((entry) => entry.view_id === inspection.selected);
   const lifecycle = inspection.status.lifecycle.replaceAll("_", " ");
   const connectionLabel = refreshError ? "Stale" : busy ? "Refreshing" : "Connected";
@@ -296,7 +296,7 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
                 <p>RowVane maintains materialized SQL views as source rows change.</p>
                 <dl className="metrics">
                   <div><dt>Write state</dt><dd>{lifecycle}</dd></div>
-                  <div><dt>Source tables</dt><dd>{catalog?.operations.filter((entry) => entry.operation === "create_table").length ?? "—"}</dd></div>
+                  <div><dt>Source tables</dt><dd>{catalog ? tables.length : "—"}</dd></div>
                   <div><dt>Materialized views</dt><dd>{catalog ? views.length : "—"}</dd></div>
                 </dl>
                 <button type="button" className="primary" onClick={() => {

@@ -171,6 +171,27 @@ impl CheckpointSize {
                     next.tables.insert(payload.catalog_id.clone(), 0);
                 }
             }
+            Transition::SchemaMigration(payload) => {
+                next.add_catalog(candidate.transition(), budget)?;
+                let id = &payload.request.table_id;
+                let old = previous.database().table_rows(id.as_str())?;
+                let new = candidate
+                    .checkpoint_source()
+                    .database()
+                    .table_rows(id.as_str())?;
+                if old.len() != new.len() {
+                    return Err(drift());
+                }
+                for (key, row) in old {
+                    next.apply_row_images(
+                        id,
+                        key,
+                        Some(row),
+                        Some(new.get(key).ok_or_else(drift)?),
+                        budget,
+                    )?;
+                }
+            }
             Transition::ProducerRegistration(payload) => {
                 next.replace_producer(candidate.checkpoint_source(), &payload.producer_id, budget)?
             }

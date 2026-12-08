@@ -118,6 +118,7 @@ impl Database {
             Table {
                 name,
                 schema,
+                schema_version: 1,
                 rows: BTreeMap::new(),
                 receipt: receipt.clone(),
             },
@@ -316,9 +317,124 @@ impl Database {
                 }
             }
         }
+        let commit = self.next_commit()?;
+        let receipt = CatalogReceipt {
+            id: id.into(),
+            commit,
+        };
+        let registration_receipt = match admission {
+            ViewAdmission::Register => Some(receipt.clone()),
+            ViewAdmission::Build => None,
+            ViewAdmission::Replace(view) => view.registration_receipt.clone(),
+        };
+        let mut view = View {
+            name,
+            sql: sql.into(),
+            original_sql: original_sql.map(str::to_owned),
+            generation,
+            plan,
+            result: Relation::default(),
+            aggregate: None,
+            indexes: None,
+            rolling: None,
+            registration_receipt,
+        };
+        view.initialize_state(&mut budget)?;
+        if loaded {
+            self.materialize_view(id, &mut view, &mut budget)?;
+        }
+        let mut next = self.clone();
+        next.views.insert(id.into(), view);
+        next.check_memory()?;
+        next.commit = commit;
+        next.root = Arc::new(());
+        Ok(PreparedCatalog {
+            base_commit: self.commit,
+            base_token: self.root.clone(),
+            next,
+            receipt,
+            staged_bytes: budget.staged_bytes(),
+            work_units: budget.used(),
+        })
+    }
+    pub(super) fn materialize_view(
+        &self,
+        id: &str,
+        view: &mut View,
+        budget: &mut crate::operators::WorkBudget,
+    ) -> Result<()> {
+        let mut inputs = BTreeMap::new();
+        for input in &view.plan.inputs {
+            let table = self
+                .tables
+                .get(&input.id)
+                .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
+            let mut additions = Delta::default();
+            let clock = self.rolling_clock_for(&input.id);
+            for row in table.rows.values() {
+                if let Some(window) = view.plan.window.as_deref() {
+                    budget.charge(1)?;
+                    let watermark = self.window_frontiers.get(&input.id).copied();
+                    if window.geometry.phase(window.bounds(row)?, watermark)
+                        == crate::window::WindowPhase::Expired
+                    {
+                        continue;
+                    }
+                }
+                if let Some(plan) = view.plan.rolling.as_deref().copied() {
+                    let clock = clock.ok_or_else(super::rolling::clock_required)?;
+                    let index = view.rolling.as_mut().expect("initialized rolling index");
+                    if !index.insert(row, plan, input.schema.primary_key(), clock, budget)? {
+                        continue;
+                    }
+                }
+                budget.emit_clone(&mut additions, row, 1)?;
+            }
+            if !additions.is_empty() {
+                budget.reserve_bytes(input.id.len() as u64 + 80)?;
+                inputs.insert(input.id.clone(), additions);
+            }
+        }
+        if !inputs.is_empty() {
+            if view.rolling.is_some() {
+                let active = &inputs[&view.plan.inputs[0].id];
+                view.apply_view_input(id, active, budget, None)?;
+            } else {
+                view.maintain(id, &inputs, None, budget, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_catalog(&mut self, candidate: PreparedCatalog) -> Result<CatalogReceipt> {
+        let (next, receipt) = self.complete_catalog(candidate)?;
+        *self = next;
+        Ok(receipt)
+    }
+
+    pub(crate) fn complete_catalog(
+        &self,
+        candidate: PreparedCatalog,
+    ) -> Result<(Self, CatalogReceipt)> {
+        if candidate.base_commit != self.commit || !Arc::ptr_eq(&candidate.base_token, &self.root) {
+            return Err(Error::new(
+                "CONFLICT",
+                "prepared catalog is based on another published root",
+            ));
+        }
+        Ok((candidate.next, candidate.receipt))
+    }
+}
+
+impl View {
+    pub(super) fn initialize_state(
+        &mut self,
+        budget: &mut crate::operators::WorkBudget,
+    ) -> Result<()> {
+        let plan = &self.plan;
         let aggregate = if plan.uses_group_state() {
-            budget.reserve_bytes(AggregateState::initial_estimated_bytes(&plan))?;
-            Some(AggregateState::new(&plan)?)
+            budget.reserve_bytes(AggregateState::initial_estimated_bytes(plan))?;
+            Some(AggregateState::new(plan)?)
         } else {
             None
         };
@@ -330,10 +446,10 @@ impl Database {
         }
         let result = aggregate
             .as_ref()
-            .map(|a| a.initial_result(&plan))
+            .map(|a| a.initial_result(plan))
             .transpose()?
             .unwrap_or_default();
-        if result.rows().len() > limits.max_groups {
+        if result.rows().len() > budget.limits.max_groups {
             return Err(Error::new(
                 "GROUP_LIMIT",
                 "initial result exceeds group budget",
@@ -352,16 +468,6 @@ impl Database {
         } else {
             None
         };
-        let commit = self.next_commit()?;
-        let receipt = CatalogReceipt {
-            id: id.into(),
-            commit,
-        };
-        let registration_receipt = match admission {
-            ViewAdmission::Register => Some(receipt.clone()),
-            ViewAdmission::Build => None,
-            ViewAdmission::Replace(view) => view.registration_receipt.clone(),
-        };
         let rolling = if plan.rolling.is_some() {
             let index = super::rolling::RollingRows::default();
             budget.reserve_bytes(index.estimated_bytes())?;
@@ -369,97 +475,11 @@ impl Database {
         } else {
             None
         };
-        let mut view = View {
-            name,
-            sql: sql.into(),
-            original_sql: original_sql.map(str::to_owned),
-            generation,
-            plan,
-            result,
-            aggregate,
-            indexes,
-            rolling,
-            registration_receipt,
-        };
-        if loaded {
-            let mut inputs = BTreeMap::new();
-            for input in &view.plan.inputs {
-                let table = self
-                    .tables
-                    .get(&input.id)
-                    .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
-                let mut additions = Delta::default();
-                let clock = self.rolling_clock_for(&input.id);
-                for row in table.rows.values() {
-                    if let Some(window) = view.plan.window.as_deref() {
-                        budget.charge(1)?;
-                        let watermark = self.window_frontiers.get(&input.id).copied();
-                        if window.geometry.phase(window.bounds(row)?, watermark)
-                            == crate::window::WindowPhase::Expired
-                        {
-                            continue;
-                        }
-                    }
-                    if let Some(plan) = view.plan.rolling.as_deref().copied() {
-                        let clock = clock.ok_or_else(super::rolling::clock_required)?;
-                        let index = view.rolling.as_mut().expect("initialized rolling index");
-                        if !index.insert(
-                            row,
-                            plan,
-                            input.schema.primary_key(),
-                            clock,
-                            &mut budget,
-                        )? {
-                            continue;
-                        }
-                    }
-                    budget.emit_clone(&mut additions, row, 1)?;
-                }
-                if !additions.is_empty() {
-                    budget.reserve_bytes(input.id.len() as u64 + 80)?;
-                    inputs.insert(input.id.clone(), additions);
-                }
-            }
-            if !inputs.is_empty() {
-                if view.rolling.is_some() {
-                    let active = &inputs[&view.plan.inputs[0].id];
-                    view.apply_view_input(id, active, &mut budget, None)?;
-                } else {
-                    view.maintain(id, &inputs, None, &mut budget, None)?;
-                }
-            }
-        }
-        let mut next = self.clone();
-        next.views.insert(id.into(), view);
-        next.check_memory()?;
-        next.commit = commit;
-        next.root = Arc::new(());
-        Ok(PreparedCatalog {
-            base_commit: self.commit,
-            base_token: self.root.clone(),
-            next,
-            receipt,
-            staged_bytes: budget.staged_bytes(),
-            work_units: budget.used(),
-        })
-    }
-    pub(crate) fn publish_catalog(&mut self, candidate: PreparedCatalog) -> Result<CatalogReceipt> {
-        let (next, receipt) = self.complete_catalog(candidate)?;
-        *self = next;
-        Ok(receipt)
-    }
-
-    pub(crate) fn complete_catalog(
-        &self,
-        candidate: PreparedCatalog,
-    ) -> Result<(Self, CatalogReceipt)> {
-        if candidate.base_commit != self.commit || !Arc::ptr_eq(&candidate.base_token, &self.root) {
-            return Err(Error::new(
-                "CONFLICT",
-                "prepared catalog is based on another published root",
-            ));
-        }
-        Ok((candidate.next, candidate.receipt))
+        self.aggregate = aggregate;
+        self.result = result;
+        self.indexes = indexes;
+        self.rolling = rolling;
+        Ok(())
     }
 }
 

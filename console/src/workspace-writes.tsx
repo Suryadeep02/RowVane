@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { BrowserWriter } from "./browser-writer.ts";
-import { ApiFailure, catalogViews } from "./client.ts";
-import type { Catalog, CatalogView, Cut, LocalClient, Mutation, Status } from "./client.ts";
+import { ApiFailure, catalogTables, catalogViews } from "./client.ts";
+import type { Catalog, CatalogView, Cut, LocalClient, Status } from "./client.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
@@ -12,6 +12,7 @@ const writerMessages: Record<string, string> = {
   WRITER_STORAGE_UNAVAILABLE: "This browser could not save the producer metadata.",
   WRITER_METADATA_INVALID: "The stored producer metadata needs manual reconciliation.",
   STALE_PREVIEW: "The published commit changed. Refresh and review the batch again.",
+  SCHEMA_VERSION_STALE: "The table schema changed. Review the preview against the current columns.",
   UNAUTHORIZED: "The local session expired. Reconnect using the current capability.",
   UNAVAILABLE: "The local engine is unavailable.",
   CONFLICT: "The engine refused this batch because the published state changed.",
@@ -116,6 +117,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
         onChanged();
       }
     } catch (error) {
+      if (error instanceof ApiFailure && error.code === "SCHEMA_VERSION_STALE" && alive.current) onChanged();
       failure = writerMessage(error);
     } finally {
       if (alive.current) setView({ writer, busy: "", error: failure });
@@ -124,7 +126,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
   }
 
   const { writer, busy, error } = view;
-  const tables = catalog?.operations.filter((entry) => entry.operation === "create_table") ?? [];
+  const tables = catalogTables(catalog);
   const sample = matchesRevenueSample(tables);
   const sampleViewRegistered = catalogViews(catalog).some((entry) =>
     entry.view_id === revenueSample.view.view_id && entry.name === revenueSample.view.name && entry.sql === revenueSample.view.sql);
@@ -192,8 +194,8 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
         confirmedSequence={writer?.metadata.high_water_sequence}
         canSubmit={ready && !pending && !viewPending} busy={!!busy || registering || !!pending || viewPending}
-        submit={(batch: Mutation[], expected: string | null) =>
-          action("Submitting batch", (writer) => writer.submit(batch, expected))} />
+        submit={(batch, expected, versions) =>
+          action("Submitting batch", (writer) => writer.submit(batch, expected, versions))} />
     </>
   );
 }

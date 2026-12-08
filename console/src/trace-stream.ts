@@ -22,7 +22,7 @@ export type TraceEvent = {
   view_generation: string;
   view_id?: string;
   code?: "GENERATION_CHANGED";
-  kind: "data_committed" | "table_created" | "view_registered" | "producer_registered" | "producer_slot_changed" | "view_built" | "generation_changed";
+  kind: "data_committed" | "table_created" | "view_registered" | "producer_registered" | "producer_slot_changed" | "view_built" | "generation_changed" | "schema_migrated";
   trace?: CommitTrace;
 };
 
@@ -114,7 +114,7 @@ export class TraceDecoder {
     if (
       instance_id !== this.#cursor.instance_id || run_id !== this.#cursor.run_id ||
       !count(commit_id) || !count(event_sequence) ||
-      (kind !== "data_committed" && kind !== "table_created" &&
+      (kind !== "data_committed" && kind !== "table_created" && kind !== "schema_migrated" &&
        kind !== "view_registered" && kind !== "producer_registered" && kind !== "producer_slot_changed" && !lifecycle)
     ) {
       throw new ApiFailure("PROTOCOL_ERROR");

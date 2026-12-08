@@ -303,6 +303,7 @@ fn owned_checkpoint_sigkill_boundaries_preserve_acknowledged_state_previous_gene
             NEW_COMMIT
         );
         let next = Request {
+            schema_versions: Default::default(),
             expected_commit: Some(DecimalU64::new(NEW_COMMIT)),
             operations: vec![Mutation::Upsert {
                 table_id: TABLE.into(),

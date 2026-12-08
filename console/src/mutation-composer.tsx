@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { CatalogTable, Mutation } from "./client.ts";
+import type { CatalogTable, Mutation, SchemaVersions } from "./client.ts";
 import { composeMutation } from "./compose.ts";
 import { revenueSample } from "./sample.ts";
 
@@ -12,13 +12,14 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   sampleViewRegistered: boolean;
   canSubmit: boolean;
   busy: boolean;
-  submit: (batch: Mutation[], expected: string | null) => Promise<unknown>;
+  submit: (batch: Mutation[], expected: string | null, versions?: SchemaVersions) => Promise<unknown>;
 }) {
   const [tableId, setTableId] = useState("");
   const [op, setOp] = useState<Mutation["op"]>("insert");
   const [fields, setFields] = useState<Record<string, string>>({});
   const [nulls, setNulls] = useState<string[]>([]);
   const [batch, setBatch] = useState<Mutation[]>([]);
+  const [draftVersions, setDraftVersions] = useState<SchemaVersions>({});
   const [previewCommit, setPreviewCommit] = useState(commit);
   const [useGuard, setUseGuard] = useState(true);
   const [sampleStep, setSampleStep] = useState("0");
@@ -29,11 +30,14 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const columns = table?.definition.columns.filter((column) =>
     op !== "delete" || column.column_id === table.definition.primary_key_column_id,
   ) ?? [];
+  const schemaVersion = (id: string) => tables.find((item) => item.catalog_id === id)?.schema_version ?? "1";
+  const staleSchema = batch.some((operation) => draftVersions[operation.table_id] !== schemaVersion(operation.table_id));
 
   useEffect(() => {
     if (submittedSequence.current !== undefined && submittedSequence.current === confirmedSequence) {
       submittedSequence.current = undefined;
       setBatch([]);
+      setDraftVersions({});
       setSamplePreview(false);
     }
   }, [confirmedSequence]);
@@ -42,9 +46,11 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
     if (!table) return;
     setError("");
     try {
+      if (staleSchema) throw new Error("Clear the old preview before adding more operations.");
       const change = composeMutation(table, op, fields, nulls);
       if (!batch.length) setPreviewCommit(commit);
       setBatch((previous) => [...previous, change]);
+      setDraftVersions((previous) => ({ ...previous, [table.catalog_id]: schemaVersion(table.catalog_id) }));
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "Enter valid typed values.");
     }
@@ -54,6 +60,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
     const step = revenueSample.batches[Number(sampleStep)];
     if (!step || batch.length) return;
     setBatch(step.mutations);
+    setDraftVersions(Object.fromEntries(step.mutations.map(({ table_id }) => [table_id, schemaVersion(table_id)])));
     setSamplePreview(true);
     setPreviewCommit(commit);
     setError("");
@@ -77,6 +84,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
       </div>}
       {table ? (
         <>
+          {table.schema_version !== undefined && <p>Schema version {table.schema_version}</p>}
           <div className="editable-grid">
             <label>Source table
               <select value={table.catalog_id} onChange={(event) => {
@@ -136,6 +144,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
           <h3>Batch preview</h3>
           {samplePreview && <p>Fixture preview. Sample rows are uncommitted.</p>}
           {samplePreview && !sampleViewRegistered && <p>Register the revenue view before submitting sample rows.</p>}
+          {staleSchema && <p role="alert">A table schema changed. Review this preview, then clear it and compose the batch with the current columns.</p>}
           <p>{batch.length} operations · {keys.size} source keys. Submit to publish the batch.</p>
           <ol>
             {batch.map((change, index) => <li key={index}>
@@ -154,15 +163,17 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
           {sequence && <p>Producer sequence <span className="numeric">{sequence}</span></p>}
           <div className="editor-actions">
             <button type="button" className="primary"
-              disabled={!canSubmit || busy || (samplePreview && !sampleViewRegistered) ||
+              disabled={!canSubmit || busy || staleSchema || (samplePreview && !sampleViewRegistered) ||
                 (useGuard && previewCommit !== commit)}
               onClick={() => {
                 submittedSequence.current = sequence;
-                void submit(batch, useGuard ? previewCommit : null);
+                const versions = Object.fromEntries(Object.entries(draftVersions).filter(([, version]) => version !== "1"));
+                void submit(batch, useGuard ? previewCommit : null, Object.keys(versions).length ? versions : undefined);
               }}>Submit batch</button>
             <button type="button" disabled={busy} onClick={() => {
               submittedSequence.current = undefined;
               setBatch([]);
+              setDraftVersions({});
               setSamplePreview(false);
             }}>Clear preview</button>
           </div>

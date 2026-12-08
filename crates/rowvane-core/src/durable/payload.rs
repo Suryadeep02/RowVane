@@ -1,9 +1,11 @@
 use super::{
-    DecimalU64, Id, ProducerSlotKey, ProducerSlotPayload, RollingClockPayload, SourceBatchPayload,
-    SourceControlPayload, SourceRegistrationPayload, ViewLifecyclePayload,
+    DecimalU64, Id, ProducerSlotKey, ProducerSlotPayload, RollingClockPayload,
+    SchemaMigrationPayload, SourceBatchPayload, SourceControlPayload, SourceRegistrationPayload,
+    ViewLifecyclePayload,
 };
 use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::RecordKind};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 pub(super) const DECIMAL_CATALOG_VERSION: &str = "4";
 pub(super) const TIMESTAMP_CATALOG_VERSION: &str = "5";
 pub(super) const WINDOW_CATALOG_VERSION: &str = "7";
@@ -127,6 +129,8 @@ pub struct Request {
     #[serde(deserialize_with = "required_option")]
     pub expected_commit: Option<DecimalU64>,
     pub operations: Vec<Mutation>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub schema_versions: BTreeMap<Id, DecimalU64>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,6 +175,7 @@ pub enum Transition {
     SourceBatch(Box<SourceBatchPayload>),
     SourceControl(Box<SourceControlPayload>),
     RollingClock(Box<RollingClockPayload>),
+    SchemaMigration(Box<SchemaMigrationPayload>),
 }
 impl Transition {
     pub(crate) fn view_definition(&self) -> Option<&ViewDefinition> {
@@ -186,9 +191,10 @@ impl Transition {
 
     pub fn kind(&self) -> RecordKind {
         match self {
-            Self::Catalog(_) | Self::ViewLifecycle(_) | Self::SourceRegistration(_) => {
-                RecordKind::Catalog
-            }
+            Self::Catalog(_)
+            | Self::ViewLifecycle(_)
+            | Self::SourceRegistration(_)
+            | Self::SchemaMigration(_) => RecordKind::Catalog,
             Self::DataBatch(_)
             | Self::SourceBatch(_)
             | Self::SourceControl(_)
@@ -209,6 +215,7 @@ impl Transition {
             Self::SourceBatch(p) => p.receipt.commit.get(),
             Self::SourceControl(p) => p.receipt.commit.get(),
             Self::RollingClock(p) => p.receipt.commit.get(),
+            Self::SchemaMigration(p) => p.receipt.commit.get(),
         }
     }
 }
