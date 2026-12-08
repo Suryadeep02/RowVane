@@ -85,7 +85,7 @@ impl Database {
         if self.tables.len() >= limits.max_tables {
             return Err(Error::new("CATALOG_LIMIT", "table limit exceeded"));
         }
-        let mut budget = self.catalog_budget(limits, false)?;
+        let mut budget = self.catalog_budget(limits)?;
         budget.charge(schema.columns().len() as u64 * 2)?;
         // Both the keyed table and binder catalog own independent schema/name/ID copies.
         budget.reserve_bytes(
@@ -291,7 +291,7 @@ impl Database {
             _ => (1, None),
         };
         let loaded = !matches!(admission, ViewAdmission::Register);
-        let mut budget = self.catalog_budget(limits, loaded)?;
+        let mut budget = self.catalog_budget(limits)?;
         budget.reserve_bytes(
             (3 * id.len()
                 + name.as_str().len()
@@ -482,7 +482,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn root_copy_charges_counted_values_for_an_empty_batch_and_table_creation() {
+    fn empty_batch_and_table_creation_share_untouched_counted_groups() {
         let table = "88000000-0000-4000-8000-000000000066";
         let view = "88000000-0000-4000-8000-000000000067";
         let next_table = "88000000-0000-4000-8000-000000000068";
@@ -519,37 +519,28 @@ mod tests {
                 .collect(),
         })
         .unwrap();
-        let scoped = |max_work| Limits {
-            max_work,
-            ..limits.clone()
+        let scoped = Limits {
+            max_work: 3,
+            ..limits
         };
         assert_eq!(
-            db.prepare_policy(&Batch::default(), &scoped(5), false)
-                .unwrap_err()
-                .code,
-            "WORK_LIMIT"
+            db.prepare_policy(&Batch::default(), &scoped, false)
+                .unwrap()
+                .receipt()
+                .work_units,
+            0
         );
         assert_eq!(
-            db.prepare_table(next_table, name("empty"), schema.clone(), &scoped(8))
-                .unwrap_err()
-                .code,
-            "WORK_LIMIT"
-        );
-        assert_eq!(
-            db.prepare(&Batch::default()).unwrap().receipt().work_units,
-            6
-        );
-        assert_eq!(
-            db.prepare_table(next_table, name("empty"), schema, &limits)
+            db.prepare_table(next_table, name("empty"), schema, &scoped)
                 .unwrap()
                 .work_units,
-            9
+            3
         );
         assert_eq!(db.commit(), 4);
     }
 
     #[test]
-    fn loaded_build_charges_copies_of_hidden_join_rows_and_aggregate_groups() {
+    fn loaded_build_shares_hidden_join_rows_and_aggregate_groups() {
         let left = "88000000-0000-4000-8000-000000000001";
         let right = "88000000-0000-4000-8000-000000000002";
         let join = "88000000-0000-4000-8000-000000000003";
@@ -603,21 +594,15 @@ mod tests {
             .prepare_loaded_view(projection, name("ids"), sql, None, &limits)
             .unwrap()
             .work_units;
-        let without_state_copy = Limits {
+        let shared_budget = Limits {
             max_work: work_without_copies,
-            ..limits.clone()
+            ..limits
         };
         assert_eq!(
-            db.prepare_loaded_view(projection, name("ids"), sql, None, &without_state_copy)
-                .unwrap_err()
-                .code,
-            "WORK_LIMIT"
-        );
-        assert_eq!(
-            db.prepare_loaded_view(projection, name("ids"), sql, None, &limits)
+            db.prepare_loaded_view(projection, name("ids"), sql, None, &shared_budget)
                 .unwrap()
                 .work_units,
-            work_without_copies + 8 + 4
+            work_without_copies
         );
         assert_eq!(db.commit(), cut);
         assert_eq!(db.snapshot(join).unwrap(), join_snapshot);

@@ -19,6 +19,189 @@ fn completed(outcome: CheckpointOutcome) -> CheckpointReport {
 }
 
 #[test]
+fn aggregate_and_join_history_reopens_at_the_established_budgets() {
+    use rowvane_core::{Identifier, database::Mutation};
+
+    for (sql, staged_bytes, result_rows) in [
+        (
+            "SELECT COUNT(DISTINCT amount) AS amount_count FROM facts",
+            13_038_280,
+            1,
+        ),
+        (
+            "SELECT id, COUNT(DISTINCT amount) AS amount_count FROM facts GROUP BY id",
+            13_531_952,
+            500,
+        ),
+        (
+            "SELECT facts.id FROM facts JOIN labels ON facts.id = labels.id",
+            13_016_668,
+            0,
+        ),
+    ] {
+        let temp = Temp::new();
+        let mut options = StoreOptions {
+            checkpoint_commits: 0,
+            checkpoint_wal_bytes: 0,
+            ..StoreOptions::default()
+        };
+        options.limits.max_staged_bytes = staged_bytes;
+        if result_rows == 1 {
+            options.limits.max_state_bytes = 269_515;
+        }
+        let mut store = EngineStore::initialize(&temp.0, id(INSTANCE), options.clone()).unwrap();
+        success(store.create_table(id(TABLE), definition()));
+        if result_rows == 0 {
+            let mut labels = definition();
+            labels.name = Identifier::new("labels", false).unwrap();
+            success(store.create_table(id(LABELS), labels));
+        }
+        success(store.register_view(
+            id(VIEW),
+            Identifier::new("report", false).unwrap(),
+            sql.into(),
+        ));
+        success(store.register_producer(
+            id(PRODUCER),
+            RegistrationDefinition {
+                label: "writer".into(),
+            },
+        ));
+        let request = Request {
+            schema_versions: Default::default(),
+            expected_commit: None,
+            operations: (0..500)
+                .map(|key| Mutation::Insert {
+                    table_id: TABLE.into(),
+                    row: row(key, Some(key)),
+                })
+                .collect(),
+        };
+        let receipt = success(store.submit(&id(PRODUCER), 1, request.clone()));
+        let expected = store.snapshot(VIEW).unwrap();
+        assert_eq!(expected.result.rows().len(), result_rows);
+        drop(store);
+
+        let mut recovered = EngineStore::open(&temp.0, options).unwrap();
+        assert_eq!(recovered.snapshot(VIEW).unwrap(), expected);
+        assert_eq!(
+            success(recovered.submit(&id(PRODUCER), 1, request)),
+            receipt
+        );
+        if result_rows == 1 {
+            drop(recovered);
+            let mut store = EngineStore::open(&temp.0, StoreOptions::default()).unwrap();
+            assert_eq!(completed(store.checkpoint()).cut, receipt.commit());
+            drop(store);
+            let mut options = StoreOptions::default();
+            options.limits.max_state_bytes = 269_443;
+            let recovered = EngineStore::open(&temp.0, options).unwrap();
+            assert_eq!(recovered.snapshot(VIEW).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn singleton_operator_corrections_replay_after_a_checkpoint_at_the_original_budget() {
+    use rowvane_core::{DataType, Identifier, Value, database::Mutation};
+
+    for (sql, staged_bytes, joins, moves_key) in [
+        (
+            "SELECT facts.id FROM facts JOIN labels ON facts.id = labels.id",
+            613_764,
+            true,
+            false,
+        ),
+        (
+            "SELECT id, COUNT(DISTINCT amount) AS amount_count FROM facts GROUP BY id",
+            629_017,
+            false,
+            false,
+        ),
+        (
+            "SELECT id, MAX(amount) AS top FROM facts GROUP BY id",
+            680_086,
+            false,
+            false,
+        ),
+        (
+            "SELECT facts.id FROM facts JOIN labels ON facts.id = labels.id",
+            625_237,
+            true,
+            true,
+        ),
+    ] {
+        let temp = Temp::new();
+        let mut options = StoreOptions {
+            checkpoint_commits: 0,
+            checkpoint_wal_bytes: 0,
+            ..StoreOptions::default()
+        };
+        options.limits.max_staged_bytes = staged_bytes;
+        let mut store = EngineStore::initialize(&temp.0, id(INSTANCE), options.clone()).unwrap();
+        let mut schema = definition();
+        schema.columns[1].data_type = DataType::Text;
+        success(store.create_table(id(TABLE), schema));
+        if joins {
+            let mut labels = definition();
+            labels.name = Identifier::new("labels", false).unwrap();
+            success(store.create_table(id(LABELS), labels));
+        }
+        success(store.register_view(
+            id(VIEW),
+            Identifier::new("report", false).unwrap(),
+            sql.into(),
+        ));
+        success(store.register_producer(
+            id(PRODUCER),
+            RegistrationDefinition {
+                label: "writer".into(),
+            },
+        ));
+        let request = |amount| Request {
+            schema_versions: Default::default(),
+            expected_commit: None,
+            operations: vec![Mutation::Upsert {
+                table_id: TABLE.into(),
+                row: vec![Value::Int64(Some(0)), Value::Text(Some(amount))],
+            }],
+        };
+        success(store.submit(&id(PRODUCER), 1, request("a".into())));
+        let checkpoint = completed(store.checkpoint());
+        let correction = if moves_key {
+            Request {
+                schema_versions: Default::default(),
+                expected_commit: None,
+                operations: vec![
+                    Mutation::Delete {
+                        table_id: TABLE.into(),
+                        key: Value::Int64(Some(0)),
+                    },
+                    Mutation::Insert {
+                        table_id: TABLE.into(),
+                        row: vec![Value::Int64(Some(1)), Value::Text(Some("b".repeat(16_384)))],
+                    },
+                ],
+            }
+        } else {
+            request("b".repeat(16_384))
+        };
+        let receipt = success(store.submit(&id(PRODUCER), 2, correction.clone()));
+        let expected = store.snapshot(VIEW).unwrap();
+        assert_eq!(receipt.commit(), checkpoint.cut + 1);
+        drop(store);
+
+        let mut recovered = EngineStore::open(&temp.0, options).unwrap();
+        assert_eq!(recovered.recovery_report().replayed_frames, 1);
+        assert_eq!(recovered.snapshot(VIEW).unwrap(), expected);
+        assert_eq!(
+            success(recovered.submit(&id(PRODUCER), 2, correction)),
+            receipt
+        );
+    }
+}
+
+#[test]
 fn projected_history_reopens_at_the_established_wal_and_checkpoint_budgets() {
     use rowvane_core::{Identifier, Value, database::Mutation};
 

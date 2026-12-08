@@ -190,21 +190,9 @@ impl Database {
             });
         }
         let mut staged_base_rows_copied = 0;
-        let clock_advance = matches!(&advance, Some(SourceAdvance::Rolling { .. }));
         for view in self.views.values() {
-            if let Some(aggregate) = &view.aggregate {
-                budget.charge(if clock_advance || view.rolling.is_some() {
-                    aggregate.copy_work()
-                } else {
-                    aggregate.counted_copy_work()
-                })?;
-            }
             if let Some(index) = &view.rolling {
                 budget.charge(index.copy_work())?;
-            }
-            if clock_advance && let Some((left, right)) = &view.indexes {
-                budget.charge(left.copy_work())?;
-                budget.charge(right.copy_work())?;
             }
         }
         budget.reserve_bytes(self.estimated_clone_bytes())?;

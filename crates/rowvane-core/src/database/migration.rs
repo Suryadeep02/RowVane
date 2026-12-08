@@ -60,7 +60,7 @@ impl Database {
             ));
         }
 
-        let mut budget = self.catalog_budget(limits, true)?;
+        let mut budget = self.catalog_budget(limits)?;
         budget.reserve_bytes(
             crate::memory::schema(&table.schema)
                 .saturating_mul(2)

@@ -2,35 +2,43 @@ use super::{WorkBudget, wide_sum::WideSum};
 use crate::{
     DataType, Error, Result, Row, Value,
     bag::{Delta, Relation},
+    paged_map::PagedMap,
     sql::{AggregateKind, Output, Plan, WindowPlan},
     window::WindowPhase,
 };
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct CountedValues {
+    counts: BTreeMap<Value, i128>,
+    bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Cell {
     count: i128,
     sum: i128,
     wide: Option<Box<WideSum>>,
-    values: Option<BTreeMap<Value, i128>>,
+    values: Option<Box<CountedValues>>,
 }
 impl Cell {
     fn value_count(&self) -> usize {
-        self.values.as_ref().map_or(0, BTreeMap::len)
+        self.values.as_ref().map_or(0, |values| values.counts.len())
     }
 
     fn estimated_payload(&self) -> u64 {
-        let entries: u64 = self
-            .values
-            .iter()
-            .flat_map(|values| values.keys())
-            .map(value_bytes)
-            .sum();
-        entries.saturating_add(
-            self.wide
-                .as_ref()
-                .map_or(0, |sum| std::mem::size_of_val(sum.as_ref()) as u64),
-        )
+        self.values
+            .as_ref()
+            .map_or(0, |values| {
+                values
+                    .bytes
+                    .saturating_add(std::mem::size_of::<CountedValues>() as u64)
+            })
+            .saturating_add(
+                self.wide
+                    .as_ref()
+                    .map_or(0, |sum| std::mem::size_of_val(sum.as_ref()) as u64),
+            )
     }
 
     fn comparison_work(&self, value: &Value) -> u64 {
@@ -42,7 +50,7 @@ impl Cell {
     }
 
     fn extreme(&self, kind: AggregateKind) -> Option<&Value> {
-        let values = self.values.as_ref()?;
+        let values = &self.values.as_ref()?.counts;
         match kind {
             AggregateKind::Min => values.first_key_value(),
             AggregateKind::Max => values.last_key_value(),
@@ -101,8 +109,25 @@ impl Cell {
         } else if kind.counts_values()
             && let Some(value) = value.filter(|value| !value.is_null())
         {
-            let values = self.values.get_or_insert_with(BTreeMap::new);
-            if let Some(count) = values.get_mut(value) {
+            if self.values.is_none() && weight <= 0 {
+                return if weight < 0 {
+                    Err(excess_retraction())
+                } else {
+                    Ok(())
+                };
+            }
+            let entry_bytes = value_bytes(value);
+            if self.values.is_none() {
+                reserve(entry_bytes.saturating_add(std::mem::size_of::<CountedValues>() as u64))?;
+                let owned = value.clone();
+                self.values = Some(Box::new(CountedValues {
+                    bytes: value_bytes(&owned),
+                    counts: BTreeMap::from([(owned, weight)]),
+                }));
+                return Ok(());
+            }
+            let values = self.values.as_mut().expect("existing counted values");
+            if let Some(count) = values.counts.get_mut(value) {
                 let new = count.checked_add(weight).ok_or_else(|| {
                     Error::new("NUMERIC_OVERFLOW", "aggregate value count overflow")
                 })?;
@@ -110,7 +135,11 @@ impl Cell {
                     return Err(excess_retraction());
                 }
                 if new == 0 {
-                    values.remove(value);
+                    let (removed, _) = values
+                        .counts
+                        .remove_entry(value)
+                        .expect("located aggregate value");
+                    values.bytes -= value_bytes(&removed);
                 } else {
                     *count = new;
                 }
@@ -118,9 +147,11 @@ impl Cell {
                 return Err(excess_retraction());
             } else if weight > 0 {
                 reserve(value_bytes(value))?;
-                values.insert(value.clone(), weight);
+                let owned = value.clone();
+                values.bytes += value_bytes(&owned);
+                values.counts.insert(owned, weight);
             }
-            if values.is_empty() {
+            if values.counts.is_empty() {
                 self.values = None;
             }
         }
@@ -223,6 +254,22 @@ impl Group {
             cells: vec![Cell::default(); width],
         }
     }
+    fn bytes(&self) -> u64 {
+        ((std::mem::size_of::<Self>() + self.cells.capacity() * std::mem::size_of::<Cell>() + 64)
+            as u64)
+            .saturating_add(self.cells.iter().map(Cell::estimated_payload).sum())
+    }
+
+    fn retained_values(&self) -> usize {
+        self.cells.iter().map(Cell::value_count).sum()
+    }
+
+    fn reserve_copy(&self, budget: &mut WorkBudget) -> Result<()> {
+        let wide = self.cells.iter().filter(|cell| cell.wide.is_some()).count();
+        budget.charge((1 + self.retained_values() + wide) as u64)?;
+        budget.reserve_bytes(self.bytes())
+    }
+
     fn validate(&self) -> Result<()> {
         if self.rows < 0
             || self.cells.iter().any(|c| {
@@ -360,7 +407,8 @@ impl Group {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AggregateState {
-    groups: BTreeMap<Row, Group>,
+    groups: PagedMap<Row, Group>,
+    retained_values: usize,
     group_by: Vec<usize>,
     outputs: Vec<Output>,
     distinct: bool,
@@ -417,35 +465,27 @@ impl AggregateState {
         self.check_plan(plan)?;
         super::validate_input(row, plan, work)?;
         let (key, key_bytes) = group_key(plan, row, work)?;
-        if !self.groups.contains_key(&key) {
-            state.reserve(key_bytes.saturating_add(
-                (std::mem::size_of::<Group>()
-                    + plan.outputs.len() * std::mem::size_of::<Cell>()
-                    + 64) as u64,
-            ))?;
+        let mut updated_values = self.retained_values;
+        if self.groups.update_build(&key, |group| {
+            updated_values -= group.retained_values();
+            update_group(group, row, 1, plan, work, Some(state))?;
+            group.validate()?;
+            updated_values += group.retained_values();
+            Ok(key_bytes.saturating_add(group.bytes()))
+        })? {
+            self.retained_values = updated_values;
+            return Ok(());
         }
-        let group = self
-            .groups
-            .entry(key)
-            .or_insert_with(|| Group::empty(plan.outputs.len()));
-        group.rows = group
-            .rows
-            .checked_add(1)
-            .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "aggregate row count overflow"))?;
-        for (cell, output) in group.cells.iter_mut().zip(&plan.outputs) {
-            let Output::Aggregate { kind, column } = output else {
-                continue;
-            };
-            let value = column
-                .map(|i| {
-                    row.get(i)
-                        .ok_or_else(|| Error::new("ROW_SHAPE", "aggregate argument missing"))
-                })
-                .transpose()?;
-            cell.update(*kind, value, 1, |bytes| state.reserve(bytes))?;
-        }
-        group.validate()
+        let group_bytes = key_bytes.saturating_add(empty_group_bytes(plan));
+        state.reserve(group_bytes)?;
+        let mut group = Group::empty(plan.outputs.len());
+        update_group(&mut group, row, 1, plan, work, Some(state))?;
+        group.validate()?;
+        self.retained_values += group.retained_values();
+        let bytes = key_bytes.saturating_add(group.bytes());
+        self.groups.build_insert(key, group, bytes, work)
     }
+
     pub(crate) fn restore_result(
         &self,
         plan: &Plan,
@@ -453,7 +493,7 @@ impl AggregateState {
         state: &mut super::RebuildBudget,
     ) -> Result<()> {
         self.check_plan(plan)?;
-        for (key, group) in &self.groups {
+        for (key, group) in self.groups.iter() {
             group.validate()?;
             let mut work = state.work();
             group.reserve_output(key, plan, &mut work)?;
@@ -481,17 +521,14 @@ impl AggregateState {
             + plan.outputs.len() * std::mem::size_of::<Output>()) as u64;
         if plan.group_by.is_empty() {
             metadata.saturating_add(
-                (std::mem::size_of::<Row>()
-                    + std::mem::size_of::<Group>()
-                    + plan.outputs.len() * std::mem::size_of::<Cell>()
-                    + 64) as u64,
+                (std::mem::size_of::<Row>() as u64).saturating_add(empty_group_bytes(plan)),
             )
         } else {
             metadata
         }
     }
-    pub(crate) fn estimated_bytes(&self) -> u64 {
-        let metadata = (std::mem::size_of::<Self>()
+    pub(crate) fn clone_bytes(&self) -> u64 {
+        (std::mem::size_of::<Self>()
             + self
                 .window
                 .as_ref()
@@ -501,19 +538,14 @@ impl AggregateState {
                 .bound_types
                 .as_ref()
                 .map_or(0, |types| std::mem::size_of_val(types.as_ref()))
-            + self.outputs.len() * std::mem::size_of::<Output>()) as u64;
-        self.groups
-            .iter()
-            .map(|(key, g)| {
-                crate::memory::row(key)
-                    .saturating_add(
-                        (std::mem::size_of::<Group>()
-                            + g.cells.capacity() * std::mem::size_of::<Cell>()
-                            + 64) as u64,
-                    )
-                    .saturating_add(g.cells.iter().map(Cell::estimated_payload).sum())
-            })
-            .fold(metadata, u64::saturating_add)
+            + self.outputs.len() * std::mem::size_of::<Output>()) as u64
+    }
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        // Keep the durable estimate independent of the live retained-count
+        // cache. Its storage is included when staging a new aggregate root.
+        self.clone_bytes()
+            .saturating_sub(std::mem::size_of::<usize>() as u64)
+            .saturating_add(self.groups.entries_bytes())
     }
     pub fn new(plan: &Plan) -> Result<Self> {
         if !plan.uses_group_state()
@@ -543,12 +575,20 @@ impl AggregateState {
                 "expected valid grouped/global aggregate plan",
             ));
         }
-        let mut groups = BTreeMap::new();
+        let mut groups = PagedMap::default();
         if plan.group_by.is_empty() {
-            groups.insert(vec![], Group::empty(plan.outputs.len()));
+            let key = Vec::new();
+            let bytes = crate::memory::row(&key).saturating_add(empty_group_bytes(plan));
+            groups.build_insert(
+                key,
+                Group::empty(plan.outputs.len()),
+                bytes,
+                &mut WorkBudget::unbounded(),
+            )?;
         }
         Ok(Self {
             groups,
+            retained_values: 0,
             group_by: plan.group_by.clone(),
             outputs: plan.outputs.clone(),
             distinct: plan.distinct,
@@ -587,7 +627,7 @@ impl AggregateState {
     ) -> Result<Relation> {
         self.check_plan(plan)?;
         let mut delta = Delta::default();
-        for (key, group) in &self.groups {
+        for (key, group) in self.groups.iter() {
             group.validate()?;
             group.reserve_output(key, plan, budget)?;
             budget.emit_reserved(&mut delta, group.output(key, plan)?, 1)?;
@@ -596,34 +636,6 @@ impl AggregateState {
             .apply_counted(&delta, budget)
             .map(|(result, _)| result)
     }
-    pub(crate) fn copy_work(&self) -> u64 {
-        (self.groups.len() as u64).saturating_add(self.payload_copy_work())
-    }
-
-    pub(crate) fn counted_copy_work(&self) -> u64 {
-        if self.distinct {
-            self.copy_work()
-        } else {
-            self.payload_copy_work()
-        }
-    }
-
-    fn payload_copy_work(&self) -> u64 {
-        self.groups
-            .values()
-            .flat_map(|group| &group.cells)
-            .map(|cell| cell.value_count() as u64 + u64::from(cell.wide.is_some()))
-            .fold(0, u64::saturating_add)
-    }
-
-    fn retained_value_count(&self) -> usize {
-        self.groups
-            .values()
-            .flat_map(|group| &group.cells)
-            .map(Cell::value_count)
-            .sum()
-    }
-
     pub(crate) fn expire_windows(
         &mut self,
         plan: &Plan,
@@ -645,7 +657,8 @@ impl AggregateState {
         // Output reservation and construction both look up projected group keys.
         let output_work = width * 3 + group_columns * plan.group_by.len() as u64 * 2;
         let mut output = Delta::default();
-        while let Some((key, group)) = self.groups.first_key_value() {
+        let mut expired = Vec::new();
+        for (key, group) in self.groups.iter() {
             budget.charge(1)?;
             let Some(Value::TimestampUtc(Some(start))) = key.first() else {
                 return Err(Error::new(
@@ -659,9 +672,18 @@ impl AggregateState {
             }
             budget.charge(output_work)?;
             group.reserve_output(key, plan, budget)?;
-            budget.reserve_bytes(80)?;
+            budget.reserve_bytes(crate::memory::row(key).saturating_add(128))?;
             budget.emit_reserved(&mut output, group.output(key, plan)?, -1)?;
-            self.groups.pop_first();
+            expired.push(key.clone());
+        }
+        self.groups.reserve_deletions(expired.len(), budget)?;
+        for key in expired {
+            let group = self
+                .groups
+                .remove_reserved(&key, budget)?
+                .0
+                .ok_or_else(|| Error::new("INVARIANT_VIOLATION", "expired group missing"))?;
+            self.retained_values -= group.retained_values();
         }
         Ok(output)
     }
@@ -673,77 +695,60 @@ impl AggregateState {
         budget: &mut WorkBudget,
     ) -> Result<(Self, Delta)> {
         self.check_plan(plan)?;
-        // R0 candidate cloning is explicit work, not a hidden full-query rebuild.
-        budget.charge(self.copy_work())?;
-        budget.reserve_bytes(self.estimated_bytes())?;
-        let mut next = self.clone();
-        let mut touched = BTreeMap::new();
+        budget.reserve_bytes(self.clone_bytes())?;
+        let mut touched: BTreeMap<Row, (Option<Row>, Group, u64)> = BTreeMap::new();
+        let mut retained_values = self.retained_values;
         for (row, weight) in delta.iter() {
             budget.charge(1)?;
             super::validate_input(row, plan, budget)?;
             let (key, key_bytes) = group_key(plan, row, budget)?;
-            if !touched.contains_key(&key) {
-                budget.reserve_bytes(key_bytes.saturating_add(80))?;
-                if let Some(group) = self.groups.get(&key) {
-                    group.reserve_output(&key, plan, budget)?;
+            let group = match touched.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => &mut entry.into_mut().1,
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let previous = self.groups.get(entry.key());
+                    let (old, group) = if let Some(group) = previous {
+                        group.reserve_copy(budget)?;
+                        group.reserve_output(entry.key(), plan, budget)?;
+                        retained_values -= group.retained_values();
+                        (Some(group.output(entry.key(), plan)?), group.clone())
+                    } else {
+                        budget.reserve_bytes(empty_group_bytes(plan))?;
+                        (None, Group::empty(plan.outputs.len()))
+                    };
+                    budget.reserve_bytes(96)?;
+                    &mut entry.insert((old, group, key_bytes)).1
                 }
-                let old = self
-                    .groups
-                    .get(&key)
-                    .map(|g| g.output(&key, plan))
-                    .transpose()?;
-                touched.insert(key.clone(), old);
-            }
-            if !next.groups.contains_key(&key) {
-                budget.reserve_bytes(
-                    (std::mem::size_of::<Group>()
-                        + plan.outputs.len() * std::mem::size_of::<Cell>()
-                        + 64) as u64,
-                )?;
-            }
-            let group = next
-                .groups
-                .entry(key)
-                .or_insert_with(|| Group::empty(plan.outputs.len()));
-            group.rows = group
-                .rows
-                .checked_add(*weight)
-                .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "aggregate row count overflow"))?;
-            for (cell, output) in group.cells.iter_mut().zip(&plan.outputs) {
-                let Output::Aggregate { kind, column } = output else {
-                    continue;
-                };
-                budget.charge(1)?;
-                let value = column
-                    .map(|i| {
-                        row.get(i)
-                            .ok_or_else(|| Error::new("ROW_SHAPE", "aggregate argument missing"))
-                    })
-                    .transpose()?;
-                if kind.counts_values()
-                    && let Some(value) = value.filter(|value| !value.is_null())
-                {
-                    budget.charge(cell.comparison_work(value))?;
-                }
-                cell.update(*kind, value, *weight, |bytes| budget.reserve_bytes(bytes))?;
-            }
+            };
+            update_group(group, row, *weight, plan, budget, None)?;
+        }
+        let mut next = self.clone();
+        // A fresh or fully replaced group map can build directly in key order.
+        let building = self.groups.is_empty()
+            || (self.groups.len() == touched.len() && self.groups.keys().eq(touched.keys()));
+        if building {
+            next.groups = PagedMap::default();
+        } else {
+            next.groups
+                .reserve_edits(touched.len(), touched.len(), budget)?;
         }
         let mut output = Delta::default();
-        for (key, old) in touched {
-            let group = next
-                .groups
-                .get(&key)
-                .ok_or_else(|| Error::new("INVARIANT_VIOLATION", "touched group missing"))?;
+        for (key, (old, group, key_bytes)) in touched {
             group.validate()?;
             let new = if group.rows == 0 && !plan.group_by.is_empty() {
+                next.groups.remove_reserved(&key, budget)?;
                 None
             } else {
                 group.reserve_output(&key, plan, budget)?;
-                Some(group.output(&key, plan)?)
+                let new = group.output(&key, plan)?;
+                retained_values += group.retained_values();
+                let bytes = key_bytes.saturating_add(group.bytes());
+                if building {
+                    next.groups.push_sorted(key, group, bytes, budget)?;
+                } else {
+                    next.groups.insert_reserved(key, group, bytes, budget)?;
+                }
+                Some(new)
             };
-            if new.is_none() {
-                next.groups.remove(&key);
-            }
             if old != new {
                 if let Some(row) = old {
                     budget.emit(&mut output, row, -1)?;
@@ -756,12 +761,56 @@ impl AggregateState {
         if next.groups.len() > budget.limits.max_groups {
             return Err(Error::new("GROUP_LIMIT", "candidate group limit exceeded"));
         }
-        if next.retained_value_count() > budget.limits.max_groups {
+        if retained_values > budget.limits.max_groups {
             return Err(Error::new(
                 "AGGREGATE_VALUE_LIMIT",
                 "candidate retained distinct value limit exceeded",
             ));
         }
+        next.retained_values = retained_values;
         Ok((next, output))
     }
+}
+
+fn empty_group_bytes(plan: &Plan) -> u64 {
+    (std::mem::size_of::<Group>() + plan.outputs.len() * std::mem::size_of::<Cell>() + 64) as u64
+}
+
+fn update_group(
+    group: &mut Group,
+    row: &Row,
+    weight: i128,
+    plan: &Plan,
+    budget: &mut WorkBudget,
+    mut rebuild: Option<&mut super::RebuildBudget>,
+) -> Result<()> {
+    group.rows = group
+        .rows
+        .checked_add(weight)
+        .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "aggregate row count overflow"))?;
+    for (cell, output) in group.cells.iter_mut().zip(&plan.outputs) {
+        let Output::Aggregate { kind, column } = output else {
+            continue;
+        };
+        budget.charge(1)?;
+        let value = column
+            .map(|i| {
+                row.get(i)
+                    .ok_or_else(|| Error::new("ROW_SHAPE", "aggregate argument missing"))
+            })
+            .transpose()?;
+        if kind.counts_values()
+            && let Some(value) = value.filter(|value| !value.is_null())
+        {
+            budget.charge(cell.comparison_work(value))?;
+        }
+        cell.update(*kind, value, weight, |bytes| {
+            if let Some(rebuild) = rebuild.as_deref_mut() {
+                rebuild.reserve(bytes)
+            } else {
+                budget.reserve_bytes(bytes)
+            }
+        })?;
+    }
+    Ok(())
 }

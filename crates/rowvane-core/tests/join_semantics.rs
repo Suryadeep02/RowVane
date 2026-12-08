@@ -45,6 +45,34 @@ fn entries(delta: &Delta) -> Vec<(Row, i128)> {
 }
 
 #[test]
+fn one_correction_keeps_untouched_buckets_and_limits_skew_work() {
+    let (left, _) = empty();
+    let seed = d((1..=2_000)
+        .map(|key| (l(key, Some(if key <= 1000 { 7 } else { key }), 5), 1))
+        .collect());
+    let old = left.apply(&seed, &mut budget()).unwrap();
+    let old_row = l(531, Some(7), 5);
+    let revised_row = l(531, Some(7), 8);
+    let change = d(vec![(old_row.clone(), -1), (revised_row.clone(), 1)]);
+    let cap = Limits {
+        max_work: 300,
+        ..Limits::default()
+    };
+    let new = old.apply(&change, &mut WorkBudget::new(&cap)).unwrap();
+    assert_eq!(old.bucket(&i(7)).unwrap().rows().get(&old_row), Some(&1));
+    assert_eq!(new.bucket(&i(7)).unwrap().rows().get(&old_row), None);
+    assert_eq!(
+        new.bucket(&i(7)).unwrap().rows().get(&revised_row),
+        Some(&1)
+    );
+    assert_eq!(new.bucket(&i(7)).unwrap().rows().len(), 1_000);
+    assert!(std::ptr::eq(
+        old.bucket(&i(1300)).unwrap(),
+        new.bucket(&i(1300)).unwrap()
+    ));
+}
+
+#[test]
 fn both_new_inputs_produce_the_new_new_match_and_weight_product() {
     let (left, right) = empty();
     let result = join_delta(

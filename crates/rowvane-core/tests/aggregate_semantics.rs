@@ -15,6 +15,54 @@ fn n() -> Value {
 }
 
 #[test]
+fn one_group_changes_under_a_budget_smaller_than_the_group_count() {
+    let plan = bind(
+        "SELECT id, SUM(amount) AS total FROM orders GROUP BY id",
+        &common::catalog(),
+    )
+    .unwrap();
+    let dimensions = delta(
+        (1..=1_000)
+            .map(|key| (row(key, None, Some(5)), 1))
+            .collect(),
+    );
+    let before = AggregateState::new(&plan)
+        .unwrap()
+        .apply(&dimensions, &plan, &mut WorkBudget::new(&Limits::default()))
+        .unwrap()
+        .0;
+    let correction = delta(vec![
+        (row(531, None, Some(5)), -1),
+        (row(531, None, None), 1),
+    ]);
+    let limits = Limits {
+        max_work: 300,
+        ..Limits::default()
+    };
+    let (after, changed) = before
+        .apply(&correction, &plan, &mut WorkBudget::new(&limits))
+        .unwrap();
+    let previous = before.initial_result(&plan).unwrap();
+    assert_eq!(
+        previous.rows().get(&vec![Value::Int64(Some(531)), i(5)]),
+        Some(&1)
+    );
+    assert_eq!(
+        previous.apply(&changed).unwrap(),
+        after.initial_result(&plan).unwrap()
+    );
+    assert_eq!(
+        after
+            .initial_result(&plan)
+            .unwrap()
+            .rows()
+            .get(&vec![Value::Int64(Some(531)), n()]),
+        Some(&1)
+    );
+    assert_eq!(changed.len(), 2);
+}
+
+#[test]
 fn integer_average_rounds_half_to_even_at_six_places() {
     let p = bind("SELECT AVG(amount) AS mean FROM orders", &common::catalog()).unwrap();
     let limits = Limits::default();

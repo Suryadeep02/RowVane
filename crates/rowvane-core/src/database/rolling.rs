@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_advance_charges_for_hidden_aggregate_groups() {
+    fn an_unchanged_rolling_interval_shares_hidden_aggregate_groups() {
         const TABLE: &str = "77440000-0000-4000-8000-000000000008";
         const VIEW: &str = "77440000-0000-4000-8000-000000000009";
         let limits = Limits::default();
@@ -448,7 +448,7 @@ mod tests {
             &BTreeMap::from([(vec![Value::Int128(Some(1))], 20)])
         );
         let restricted = Limits {
-            max_work: 41,
+            max_work: 21,
             ..limits
         };
         assert_eq!(

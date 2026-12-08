@@ -1,25 +1,10 @@
 use super::*;
 
 impl Database {
-    pub(super) fn catalog_budget(
-        &self,
-        limits: &Limits,
-        copy_derived_state: bool,
-    ) -> Result<crate::operators::WorkBudget> {
+    pub(super) fn catalog_budget(&self, limits: &Limits) -> Result<crate::operators::WorkBudget> {
         let mut budget = crate::operators::WorkBudget::new(limits);
         budget.charge(1)?;
         for view in self.views.values() {
-            if let Some(aggregate) = &view.aggregate {
-                budget.charge(if copy_derived_state || view.rolling.is_some() {
-                    aggregate.copy_work()
-                } else {
-                    aggregate.counted_copy_work()
-                })?;
-            }
-            if copy_derived_state && let Some((left, right)) = &view.indexes {
-                budget.charge(left.copy_work())?;
-                budget.charge(right.copy_work())?;
-            }
             if let Some(rolling) = &view.rolling {
                 budget.charge(rolling.copy_work())?;
             }
@@ -81,12 +66,18 @@ impl Database {
                     std::mem::size_of::<Relation>() as u64
                 });
             if let Some(a) = &view.aggregate {
-                bytes = bytes.saturating_add(a.estimated_bytes());
+                bytes = bytes.saturating_add(if include_pages {
+                    a.estimated_bytes()
+                } else {
+                    a.clone_bytes()
+                });
             }
             if let Some((l, r)) = &view.indexes {
-                bytes = bytes
-                    .saturating_add(l.estimated_bytes())
-                    .saturating_add(r.estimated_bytes());
+                bytes = bytes.saturating_add(if include_pages {
+                    l.estimated_bytes().saturating_add(r.estimated_bytes())
+                } else {
+                    (2 * std::mem::size_of::<Arrangement>()) as u64
+                });
             }
             if let Some(rolling) = &view.rolling {
                 bytes = bytes.saturating_add(rolling.estimated_bytes());

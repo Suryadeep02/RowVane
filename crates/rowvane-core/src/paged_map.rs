@@ -1,4 +1,4 @@
-use crate::{Result, operators::WorkBudget};
+use crate::{Error, Result, operators::WorkBudget};
 use std::{
     collections::{BTreeMap, btree_map},
     ops::Bound::{Excluded, Included, Unbounded},
@@ -79,6 +79,14 @@ impl<K, V> Default for PagedMap<K, V> {
         }
     }
 }
+
+impl<K: Ord, V: PartialEq> PartialEq for PagedMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+}
+
+impl<K: Ord, V: Eq> Eq for PagedMap<K, V> {}
 
 pub(crate) struct PageIter<'a, K, V> {
     pages: btree_map::Values<'a, Arc<K>, Arc<Page<K, V>>>,
@@ -307,6 +315,29 @@ impl<K: Ord, V> PagedMap<K, V> {
         Ok(copied)
     }
 
+    pub(crate) fn update_build(
+        &mut self,
+        key: &K,
+        update: impl FnOnce(&mut V) -> Result<u64>,
+    ) -> Result<bool> {
+        let Some((fence, _)) = self.page_for(key) else {
+            return Ok(false);
+        };
+        let fence = Arc::clone(fence);
+        let unique = || Error::new("INVARIANT_VIOLATION", "rebuild must own its new pages");
+        let directory = Arc::get_mut(&mut self.pages).ok_or_else(unique)?;
+        let outer = directory.get_mut(&fence).expect("indexed page");
+        let page = Arc::get_mut(outer).ok_or_else(unique)?;
+        let Some((value, entry_bytes)) = page.rows.get_mut(key) else {
+            return Ok(false);
+        };
+        let next_bytes = update(Arc::get_mut(value).ok_or_else(unique)?)?;
+        self.bytes = (self.bytes - *entry_bytes).saturating_add(next_bytes);
+        page.bytes = (page.bytes - *entry_bytes).saturating_add(next_bytes);
+        *entry_bytes = next_bytes;
+        Ok(true)
+    }
+
     pub(crate) fn remove(
         &mut self,
         key: &K,
@@ -333,6 +364,12 @@ impl<K: Ord, V> PagedMap<K, V> {
             return Ok(());
         }
         let peak_rows = self.len.saturating_add(growth);
+        // Two existing neighbors would require more than LOW_WATER
+        // entries. This map has at most one leaf under any packing, and
+        // the edit fits that leaf without split or merge workspace.
+        if self.len <= LOW_WATER && peak_rows <= PAGE_ROWS {
+            return budget.reserve_bytes(peak_rows as u64 * 64 + PAGE_ENTRY_BYTES);
+        }
         // The evolving candidate owns at most this many new leaves.
         let pages = (count as u64).saturating_mul(2).min(leaf_bound(peak_rows));
         let slots = (peak_rows as u64).min(pages.saturating_mul(PAGE_ROWS as u64));

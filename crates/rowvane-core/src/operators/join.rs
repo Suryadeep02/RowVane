@@ -2,15 +2,45 @@ use super::WorkBudget;
 use crate::{
     Column, Error, Result, Row, Value,
     bag::{Delta, Relation},
+    paged_map::PagedMap,
     sql::Join,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Bucket {
+    rows: Relation,
+    weight: i128,
+}
+
+impl Bucket {
+    fn bytes(&self, key: &Value) -> u64 {
+        crate::memory::value(key)
+            .saturating_add(std::mem::size_of::<Relation>() as u64 + 64)
+            .saturating_add(self.rows.bytes())
+    }
+
+    fn restore(
+        &mut self,
+        row: &Row,
+        state: &mut super::RebuildBudget,
+        work: &mut WorkBudget,
+    ) -> Result<()> {
+        self.rows.restore_add(row.clone(), 1, state, work)?;
+        self.weight = self.weight.checked_add(1).ok_or_else(bucket_overflow)?;
+        Ok(())
+    }
+}
+
+fn bucket_overflow() -> Error {
+    Error::new("NUMERIC_OVERFLOW", "join bucket count overflow")
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Arrangement {
     key_column: usize,
     width: usize,
-    buckets: BTreeMap<Value, Relation>,
+    buckets: PagedMap<Value, Bucket>,
 }
 impl Arrangement {
     pub(crate) fn restore_row(
@@ -28,29 +58,21 @@ impl Arrangement {
                 .saturating_add(crate::memory::value(key))
                 .saturating_add(160),
         )?;
-        let bucket = self.buckets.get(key);
-        let extra = if bucket.is_none() {
-            crate::memory::value(key)
-                .saturating_add(std::mem::size_of::<Relation>() as u64)
-                .saturating_add(64)
-        } else {
-            0
-        };
-        state.reserve(extra)?;
+        if self.buckets.update_build(key, |bucket| {
+            bucket.restore(row, state, &mut work)?;
+            Ok(bucket.bytes(key))
+        })? {
+            return Ok(());
+        }
+        let mut bucket = Bucket::default();
+        state.reserve(bucket.bytes(key))?;
+        bucket.restore(row, state, &mut work)?;
+        let bytes = bucket.bytes(key);
         self.buckets
-            .entry(key.clone())
-            .or_default()
-            .restore_add(row.clone(), 1, state, &mut work)
+            .build_insert(key.clone(), bucket, bytes, &mut work)
     }
     pub(crate) fn estimated_bytes(&self) -> u64 {
-        self.buckets
-            .iter()
-            .map(|(key, r)| {
-                crate::memory::value(key)
-                    .saturating_add(crate::memory::relation(r))
-                    .saturating_add(64)
-            })
-            .fold(std::mem::size_of::<Self>() as u64, u64::saturating_add)
+        (std::mem::size_of::<Self>() as u64).saturating_add(self.buckets.entries_bytes())
     }
     pub fn new(key_column: usize, width: usize) -> Result<Self> {
         if key_column >= width {
@@ -59,7 +81,7 @@ impl Arrangement {
         Ok(Self {
             key_column,
             width,
-            buckets: BTreeMap::new(),
+            buckets: PagedMap::default(),
         })
     }
     fn key<'a>(&self, row: &'a Row) -> Result<&'a Value> {
@@ -71,44 +93,55 @@ impl Arrangement {
         }
         Ok(&row[self.key_column])
     }
-    pub(crate) fn copy_work(&self) -> u64 {
-        self.buckets
-            .values()
-            .map(|bucket| bucket.rows().len() as u64)
-            .fold(0, u64::saturating_add)
-    }
 
     pub fn apply(&self, delta: &Delta, budget: &mut WorkBudget) -> Result<Self> {
         let by_key = index_delta(self, delta, budget)?;
-        budget.charge(self.copy_work())?;
-        budget.reserve_bytes(self.estimated_bytes())?;
+        let building = self.buckets.is_empty()
+            || (self.buckets.len() == by_key.len() && self.buckets.keys().eq(by_key.keys()));
         let mut next = self.clone();
+        if building {
+            next.buckets = PagedMap::default();
+        } else {
+            next.buckets
+                .reserve_edits(by_key.len(), by_key.len(), budget)?;
+        }
         for (key, change) in by_key {
-            let empty = Relation::default();
+            let empty = Bucket::default();
             let old = self.buckets.get(&key).unwrap_or(&empty);
-            let (new, _) = old.apply_counted(&change, budget)?;
-            let mut count = 0_i128;
-            for weight in new.rows().values() {
-                count = count
-                    .checked_add(*weight)
-                    .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "join bucket count overflow"))?;
+            let (rows, _) = old.rows.apply_counted(&change, budget)?;
+            let mut added: i128 = 0;
+            let mut retained = old.weight;
+            for (_, weight) in change.iter() {
+                budget.charge(1)?;
+                if *weight < 0 {
+                    retained = retained.checked_add(*weight).ok_or_else(bucket_overflow)?;
+                } else {
+                    added = added.checked_add(*weight).ok_or_else(bucket_overflow)?;
+                }
             }
-            if count > budget.limits.max_join_bucket as i128 {
+            let weight = retained.checked_add(added).ok_or_else(bucket_overflow)?;
+            if weight > budget.limits.max_join_bucket as i128 {
                 return Err(Error::new(
                     "JOIN_BUCKET_LIMIT",
                     "candidate join bucket exceeds limit",
                 ));
             }
-            if new.rows().is_empty() {
-                next.buckets.remove(&key);
+            if rows.rows().is_empty() {
+                next.buckets.remove_reserved(&key, budget)?;
             } else {
-                next.buckets.insert(key, new);
+                let bucket = Bucket { rows, weight };
+                let bytes = bucket.bytes(&key);
+                if building {
+                    next.buckets.push_sorted(key, bucket, bytes, budget)?;
+                } else {
+                    next.buckets.insert_reserved(key, bucket, bytes, budget)?;
+                }
             }
         }
         Ok(next)
     }
     pub fn bucket(&self, key: &Value) -> Option<&Relation> {
-        self.buckets.get(key)
+        self.buckets.get(key).map(|bucket| &bucket.rows)
     }
 }
 
@@ -206,7 +239,7 @@ pub(crate) fn join_delta_observed(
         if key.is_null() {
             continue;
         }
-        let old_right = right.buckets.get(key);
+        let old_right = right.bucket(key);
         if let Some(capture) = observed.as_mut() {
             capture(JoinProbe {
                 arrangement: "old_right",
@@ -241,7 +274,7 @@ pub(crate) fn join_delta_observed(
         if key.is_null() {
             continue;
         }
-        let old_left = left.buckets.get(key);
+        let old_left = left.bucket(key);
         if let Some(capture) = observed.as_mut() {
             capture(JoinProbe {
                 arrangement: "old_left",
