@@ -158,7 +158,11 @@ fn decimal_catalog_fences_old_readers_before_interpreting_typed_history() {
 }
 
 fn decimal_predecessor(root: &Path, compatible: bool) {
-    if let Some(binary) = std::env::var_os("ROWVANE_DECIMAL_PREDECESSOR") {
+    check_predecessor(root, "ROWVANE_DECIMAL_PREDECESSOR", compatible);
+}
+
+fn check_predecessor(root: &Path, variable: &str, compatible: bool) {
+    if let Some(binary) = std::env::var_os(variable) {
         let before = tree(root);
         let output = std::process::Command::new(binary)
             .args(["status", "--data-dir"])
@@ -172,6 +176,80 @@ fn decimal_predecessor(root: &Path, compatible: bool) {
         }
         assert_eq!(before, tree(root));
     }
+}
+
+#[test]
+fn timestamp_catalog_refuses_the_previous_reader_and_recovers_exact_instants() {
+    use rowvane_core::{
+        Identifier, Value,
+        database::Mutation,
+        durable::{Request, TableDefinition},
+    };
+    const PREDECESSOR: &str = "ROWVANE_TIMESTAMP_PREDECESSOR";
+    let temp = Temp::new();
+    let root = temp.0.join("engine");
+    let options = StoreOptions::default();
+    let mut store = EngineStore::initialize(&root, id(INSTANCE), options.clone()).unwrap();
+    populate(&mut store);
+    drop(store);
+    check_predecessor(&root, PREDECESSOR, true);
+
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    let table = id("66770000-0000-4000-8000-000000000001");
+    let view = id("66770000-0000-4000-8000-000000000005");
+    let definition: TableDefinition = serde_json::from_value(serde_json::json!({
+        "name": "events", "primary_key_column_id":"66770000-0000-4000-8000-000000000002",
+        "columns":[
+            {"column_id":"66770000-0000-4000-8000-000000000002","name":"id","type":"int64","nullable":false},
+            {"column_id":"66770000-0000-4000-8000-000000000003","name":"occurred","type":"timestamp_utc","nullable":true},
+            {"column_id":"66770000-0000-4000-8000-000000000004","name":"observed","type":"timestamp_utc","nullable":false}
+        ],
+    })).unwrap();
+    success(store.create_table(table.clone(), definition));
+    success(store.register_view(
+        view.clone(),
+        Identifier::new("earlier", false).unwrap(),
+        "SELECT occurred FROM events WHERE occurred < observed".into(),
+    ));
+    let insert = |key, occurred| Mutation::Insert {
+        table_id: table.as_str().into(),
+        row: vec![
+            Value::Int64(Some(key)),
+            Value::TimestampUtc(occurred),
+            Value::TimestampUtc(Some(0)),
+        ],
+    };
+    let request = Request {
+        expected_commit: None,
+        operations: vec![
+            insert(1, Some(i64::MIN)),
+            insert(2, None),
+            insert(3, Some(0)),
+            insert(4, Some(i64::MAX)),
+        ],
+    };
+    let receipt = success(store.submit(&id(PRODUCER), 2, request.clone()));
+    let snapshot = store.snapshot(view.as_str()).unwrap();
+    assert_eq!(
+        snapshot.result.rows(),
+        &BTreeMap::from([(vec![Value::TimestampUtc(Some(i64::MIN))], 1)])
+    );
+    drop(store);
+    check_predecessor(&root, PREDECESSOR, false);
+    let mut store = EngineStore::open(&root, options.clone()).unwrap();
+    assert_eq!(
+        success(store.submit(&id(PRODUCER), 2, request.clone())),
+        receipt
+    );
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    drop(store);
+    check_predecessor(&root, PREDECESSOR, false);
+    let mut store = EngineStore::open(&root, options).unwrap();
+    assert_eq!(success(store.submit(&id(PRODUCER), 2, request)), receipt);
+    assert_eq!(store.snapshot(view.as_str()).unwrap(), snapshot);
 }
 
 #[test]

@@ -138,7 +138,14 @@ impl Plan {
     }
 
     pub(crate) fn semantic_version(&self) -> &'static str {
-        if self.uses_decimal_semantics() {
+        if self
+            .inputs
+            .iter()
+            .flat_map(|input| input.schema.columns())
+            .any(|column| column.data_type == DataType::TimestampUtc)
+        {
+            "5"
+        } else if self.uses_decimal_semantics() {
             "4"
         } else if self.uses_counted_state() {
             "3"

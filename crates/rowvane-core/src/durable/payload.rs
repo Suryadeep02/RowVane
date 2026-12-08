@@ -5,6 +5,7 @@ use super::{
 use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::RecordKind};
 use serde::{Deserialize, Deserializer, Serialize};
 pub(super) const DECIMAL_CATALOG_VERSION: &str = "4";
+pub(super) const TIMESTAMP_CATALOG_VERSION: &str = "5";
 pub(super) fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -29,6 +30,12 @@ pub struct TableDefinition {
 impl TableDefinition {
     pub(super) fn catalog_version(&self) -> &'static str {
         if self
+            .columns
+            .iter()
+            .any(|column| column.data_type == DataType::TimestampUtc)
+        {
+            TIMESTAMP_CATALOG_VERSION
+        } else if self
             .columns
             .iter()
             .any(|column| matches!(column.data_type, DataType::Decimal(_)))
@@ -58,10 +65,10 @@ pub struct ViewDefinition {
 }
 impl ViewDefinition {
     pub(super) fn catalog_version(&self, legacy: &'static str) -> &'static str {
-        if self.plan_semantic_version == "4" {
-            DECIMAL_CATALOG_VERSION
-        } else {
-            legacy
+        match self.plan_semantic_version.as_str() {
+            "4" => DECIMAL_CATALOG_VERSION,
+            "5" => TIMESTAMP_CATALOG_VERSION,
+            _ => legacy,
         }
     }
 }

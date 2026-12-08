@@ -102,6 +102,87 @@ fn typed_null_preserves_its_type_and_differs_from_text() {
 }
 
 #[test]
+fn utc_wire_requires_exact_microseconds_in_a_canonical_string() {
+    let kind = serde_json::from_str::<DataType>(r#""timestamp_utc""#).unwrap();
+    for input in [
+        None,
+        Some("-9223372036854775808"),
+        Some("-1"),
+        Some("0"),
+        Some("9223372036854775807"),
+    ] {
+        let wire = serde_json::json!({"type":"timestamp_utc", "value":input});
+        let value = serde_json::from_value::<Value>(wire.clone()).unwrap();
+        assert_eq!(value.data_type(), kind);
+        assert_eq!(value.is_null(), input.is_none());
+        assert_eq!(serde_json::to_value(value).unwrap(), wire);
+    }
+    for invalid in [
+        serde_json::json!(1),
+        serde_json::json!("-0"),
+        serde_json::json!("+1"),
+        serde_json::json!("01"),
+        serde_json::json!("9223372036854775808"),
+        serde_json::json!("1970-01-01T00:00:00Z"),
+    ] {
+        assert!(
+            serde_json::from_value::<Value>(
+                serde_json::json!({"type":"timestamp_utc", "value":invalid})
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        Schema::new(vec![col("time", kind, false)], 0)
+            .unwrap_err()
+            .code,
+        "INVALID_SCHEMA"
+    );
+}
+
+#[test]
+fn utc_text_normalizes_offsets_leap_days_and_fractional_microseconds() {
+    for (text, micros) in [
+        ("0001-01-01T00:00:00Z", -62_135_596_800_000_000),
+        ("1969-12-31T23:59:59.999999Z", -1),
+        ("1970-01-01T05:30:00.000001+05:30", 1),
+        ("1969-12-31T19:00:00.000001-05:00", 1),
+        ("2000-02-29T00:00:00.123Z", 951_782_400_123_000),
+        ("2025-03-09T02:30:00-05:00", 1_741_505_400_000_000),
+        ("2025-11-02T01:30:00-04:00", 1_762_061_400_000_000),
+        ("2025-11-02T01:30:00-05:00", 1_762_065_000_000_000),
+        ("9999-12-31T23:59:59.999999Z", 253_402_300_799_999_999),
+    ] {
+        assert_eq!(
+            Value::parse_timestamp_text(text).unwrap(),
+            Value::TimestampUtc(Some(micros)),
+            "{text}"
+        );
+    }
+    for text in [
+        "1970-01-01T00:00:00",
+        "1970-01-01T00:00:00-00:00",
+        "1970-01-01T24:00:00Z",
+        "2025-03-09T02:30:00",
+        "1900-02-29T00:00:00Z",
+        "2000-04-31T00:00:00Z",
+        "2000-01-01T00:00:60Z",
+        "0000-01-01T00:00:00Z",
+        "2000-01-01T00:00:00.Z",
+        "2000-01-01T00:00:00.0000001Z",
+        "2000-01-01T00:00:00+00:60",
+        "2000-01-01T00:00:00+24:00",
+        "2000-01-01T00:00:00Z\n",
+    ] {
+        assert_eq!(
+            Value::parse_timestamp_text(text).unwrap_err().code,
+            "INVALID_TIMESTAMP",
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn identifier_case_folding_does_not_normalize_data_text() {
     assert_eq!(Identifier::new("Orders", false).unwrap().as_str(), "orders");
     assert_eq!(

@@ -74,18 +74,23 @@ test("export row ordering follows Unicode scalar order for TEXT", async () => {
   assert.equal(await (await collectSnapshotExport(stream(ordered + encode(completion(ordered))), page)).data.text(), ordered);
 });
 
-test("export row ordering compares exact decimals of the same scale", async () => {
-  const type = "decimal(38,2)";
-  const columns = [{ name: "amount", data_type: type, nullable: false }];
-  const decimalPage = { ...page, columns };
-  const document = (values) => encode({ ...header, columns }) + values.map((value) =>
-    encode({ kind: "row", values: [{ type, value }], multiplicity: "2" })).join("");
-  for (const values of [["-12.34", "-2.34"], ["2.34", "12.34"]]) {
+test("export row ordering compares exact decimals and UTC microseconds", async () => {
+  for (const [type, values] of [
+    ["decimal(38,2)", ["-12.34", "-2.34"]],
+    ["decimal(38,2)", ["2.34", "12.34"]],
+    ["timestamp_utc", ["-9223372036854775808", "9223372036854775807"]],
+    ["timestamp_utc", ["-2", "-1"]],
+    ["timestamp_utc", ["2", "11"]],
+  ]) {
+    const columns = [{ name: "value", data_type: type, nullable: false }];
+    const pinnedPage = { ...page, columns };
+    const document = (ordered) => encode({ ...header, columns }) + ordered.map((value) =>
+      encode({ kind: "row", values: [{ type, value }], multiplicity: "2" })).join("");
     const ordered = document(values);
-    const result = await collectSnapshotExport(stream(ordered + encode(completion(ordered))), decimalPage);
+    const result = await collectSnapshotExport(stream(ordered + encode(completion(ordered))), pinnedPage);
     assert.equal(await result.data.text(), ordered);
     const unordered = document(values.toReversed());
-    await assert.rejects(collectSnapshotExport(stream(unordered + encode(completion(unordered))), decimalPage),
+    await assert.rejects(collectSnapshotExport(stream(unordered + encode(completion(unordered))), pinnedPage),
       { code: "EXPORT_INCOMPLETE" });
   }
 });

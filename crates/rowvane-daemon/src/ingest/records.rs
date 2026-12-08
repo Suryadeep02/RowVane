@@ -190,6 +190,10 @@ fn scalar(field: &(String, bool), data_type: DataType) -> Option<Value> {
         DataType::Bool => Value::Bool(Some(text.parse().ok()?)),
         DataType::Decimal(kind) if is_null => Value::Decimal(kind, None),
         DataType::Decimal(kind) => Value::parse_decimal(kind, text).ok()?,
+        DataType::TimestampUtc if is_null => Value::TimestampUtc(None),
+        DataType::TimestampUtc => Value::parse_timestamp_utc(text)
+            .or_else(|_| Value::parse_timestamp_text(text))
+            .ok()?,
         DataType::Int128 => return None,
     })
 }

@@ -53,3 +53,12 @@ test("decimal drafts preserve exact digits and require the declared scale", () =
     assert.throws(() => draft(input), /amount/);
   }
 });
+
+test("UTC drafts send canonical microseconds as a timestamp cell", () => {
+  const events = structuredClone(table);
+  events.definition.columns[0].type = "timestamp_utc";
+  const draft = (value) => composeMutation(events, "upsert", { [id]: "1", [paid]: "true", [amount]: value }, []);
+  assert.deepEqual(draft("-1").row[0], { type: "timestamp_utc", value: "-1" });
+  assert.throws(() => draft("1970-01-01T00:00:00Z"), /microseconds/);
+  assert.throws(() => draft("-9223372036854775809"), /microseconds/);
+});

@@ -8,7 +8,7 @@ import duckdb
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_ROWS = 250_000
-TYPES = {"int64": "BIGINT", "text": "VARCHAR", "bool": "BOOLEAN"}
+TYPES = {"int64": "BIGINT", "text": "VARCHAR", "bool": "BOOLEAN", "timestamp_utc": "BIGINT"}
 
 
 class ProtocolError(ValueError):
@@ -72,7 +72,7 @@ def scalar(value, column):
         if not column["nullable"]:
             fail()
         return None
-    if value["type"] == "int64":
+    if value["type"] in ("int64", "timestamp_utc"):
         return integer(raw, 64)
     if value["type"] == "text":
         if type(raw) is not str or len(raw.encode()) > 16_384:
@@ -196,8 +196,8 @@ class Oracle:
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             fail("INVALID_QUERY")
         cursor = self.connection.execute(sql)
-        compatible = {"int64": {"BIGINT"}, "int128": {"BIGINT", "HUGEINT"},
-                      "text": {"VARCHAR"}, "bool": {"BOOLEAN"}}
+        compatible = {kind: {database_type} for kind, database_type in TYPES.items()}
+        compatible["int128"] = {"BIGINT", "HUGEINT"}
         decimals = [decimal_type(kind, 38) for kind in types]
         if len(cursor.description) != len(types) or any(
                 str(column[1]) not in ({kind.upper()} if decimal else compatible.get(kind, set()))
@@ -216,11 +216,11 @@ class Oracle:
                 values = []
                 for value, kind, decimal in zip(row, types, decimals):
                     if value is not None:
-                        if kind in ("int64", "int128"):
+                        if kind in ("int64", "int128", "timestamp_utc"):
                             if type(value) is not int:
                                 fail("ORACLE_TYPE_MISMATCH")
                             value = str(value)
-                            integer(value, 64 if kind == "int64" else 128)
+                            integer(value, 128 if kind == "int128" else 64)
                         elif kind == "bool" and type(value) is not bool:
                             fail("ORACLE_TYPE_MISMATCH")
                         elif kind == "text" and (type(value) is not str or len(value.encode()) > 16_384):

@@ -31,7 +31,7 @@ export type Status = Cut & {
 };
 
 type DecimalType = `decimal(${number},${number})`;
-export type DataType = "bool" | "int64" | "int128" | "text" | DecimalType;
+export type DataType = "bool" | "int64" | "int128" | "text" | "timestamp_utc" | DecimalType;
 
 export type Cell = { type: DataType; value: boolean | string | null };
 
@@ -139,7 +139,7 @@ export class ApiFailure extends Error {
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX_U64 = (1n << 64n) - 1n;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
-const INPUT_TYPES: readonly string[] = ["int64", "text", "bool"];
+const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
 
 function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
   if (typeof kind !== "string" || kind.length > 14) return;
@@ -176,11 +176,15 @@ function id(value: unknown): value is string {
 }
 
 function integer(value: unknown, min: bigint, max: bigint): value is string {
-  if (typeof value !== "string" || value.length > 40 || !/^(?:0|-?[1-9][0-9]*)$/.test(value)) {
+  if (typeof value !== "string" || value.length > 40 || /^(?:0|-?[1-9][0-9]*)$/.exec(value)?.[0] !== value) {
     return false;
   }
   const number = BigInt(value);
   return number >= min && number <= max;
+}
+
+export function validInt64(value: unknown): value is string {
+  return integer(value, -(1n << 63n), (1n << 63n) - 1n);
 }
 
 function gatewaySlot(value: unknown): value is string {
@@ -312,7 +316,8 @@ function cellMatches(value: unknown, kind: DataType, nullable: boolean): boolean
     case "text":
       return typeof cell.value === "string";
     case "int64":
-      return integer(cell.value, -(1n << 63n), (1n << 63n) - 1n);
+    case "timestamp_utc":
+      return validInt64(cell.value);
     case "int128":
       return integer(cell.value, -(1n << 127n), MAX_MULTIPLICITY);
     default:

@@ -28,6 +28,8 @@ The query editor has revenue templates for the current customer segment and the 
 
 Use **Decimal revenue by currency** with TEXT `orders.currency` and DECIMAL `orders.amount`. Enter amounts with the declared number of places, such as `12.50` for `decimal(12,2)`. The template totals each currency separately.
 
+UTC timestamp columns use signed microseconds since the Unix epoch. CSV imports can also use timestamps with `Z` or an explicit offset, such as `2026-12-08T10:30:00+05:30`.
+
 For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
 
 Use **Manage client slots** in Workspace to retire a client after acknowledging its last result. You can then activate the slot’s next generation.

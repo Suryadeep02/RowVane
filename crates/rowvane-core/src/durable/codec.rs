@@ -47,12 +47,16 @@ pub(crate) fn catalog_payload_version(
     if matches!(
         value.get("kind").and_then(serde_json::Value::as_str),
         Some("catalog" | "view_lifecycle")
-    ) && value
-        .get("payload_version")
-        .and_then(serde_json::Value::as_str)
-        == Some(super::payload::DECIMAL_CATALOG_VERSION)
-    {
-        super::payload::DECIMAL_CATALOG_VERSION
+    ) {
+        use super::payload::{DECIMAL_CATALOG_VERSION, TIMESTAMP_CATALOG_VERSION};
+        match value
+            .get("payload_version")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(DECIMAL_CATALOG_VERSION) => DECIMAL_CATALOG_VERSION,
+            Some(TIMESTAMP_CATALOG_VERSION) => TIMESTAMP_CATALOG_VERSION,
+            _ => legacy,
+        }
     } else {
         legacy
     }

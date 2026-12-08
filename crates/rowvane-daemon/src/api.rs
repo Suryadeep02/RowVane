@@ -1047,6 +1047,7 @@ impl PublishedRead {
                     "relationship_completeness",
                     "counted_aggregates",
                     "fixed_decimal",
+                    "timestamp_utc",
                 ];
                 if self.gateway.is_some() {
                     capabilities.push("delivery_gateway");

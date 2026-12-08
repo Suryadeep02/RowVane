@@ -551,6 +551,95 @@ fn checker_failures_are_classified_without_becoming_successful_comparisons() {
 }
 
 #[test]
+fn oracle_matches_utc_column_comparison_and_join_after_corrections() {
+    let mut db = Database::new(Limits::default());
+    let time = DataType::TimestampUtc;
+    db.create_table(
+        ORDERS,
+        id("events"),
+        schema(&[
+            ("id", DataType::Int64, false),
+            ("occurred", time, true),
+            ("observed", time, false),
+        ]),
+    )
+    .unwrap();
+    db.create_table(
+        CUSTOMERS,
+        id("labels"),
+        schema(&[
+            ("id", DataType::Int64, false),
+            ("instant", time, true),
+            ("code", DataType::Text, false),
+        ]),
+    )
+    .unwrap();
+    for (sql, code) in [
+        (
+            "SELECT occurred FROM events WHERE occurred = 0",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "SELECT occurred FROM events JOIN labels ON events.occurred = labels.id",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "SELECT occurred - observed AS elapsed FROM events",
+            "UNSUPPORTED_SQL",
+        ),
+        ("SELECT SUM(occurred) AS total FROM events", "TYPE_MISMATCH"),
+        ("SELECT AVG(occurred) AS mean FROM events", "TYPE_MISMATCH"),
+    ] {
+        assert_eq!(
+            rowvane_core::sql::bind(sql, db.catalog()).unwrap_err().code,
+            code
+        );
+    }
+    let checks = [Check {
+        id: VIEW,
+        sql: "SELECT e.occurred, l.code FROM events e LEFT JOIN labels l ON e.occurred = l.instant WHERE e.occurred < e.observed OR e.occurred IS NULL",
+        types: &["timestamp_utc", "text"],
+        nullable: &[true, true],
+    }];
+    db.register_view(VIEW, id("event_labels"), checks[0].sql)
+        .unwrap();
+    let stamp = |time| Value::TimestampUtc(time);
+    let event = |id, occurred, observed| vec![i(id), stamp(occurred), stamp(Some(observed))];
+    let label = |id, instant, code| vec![i(id), stamp(instant), t(code)];
+    let history = [
+        vec![
+            insert(ORDERS, event(1, Some(i64::MIN), 1)),
+            insert(ORDERS, event(2, None, 1)),
+            insert(ORDERS, event(3, Some(i64::MAX), 1)),
+            insert(CUSTOMERS, label(1, Some(i64::MIN), "edge")),
+            insert(CUSTOMERS, label(2, Some(i64::MIN), "edge")),
+            insert(CUSTOMERS, label(3, None, "unexpected")),
+        ],
+        vec![
+            delete(CUSTOMERS, 2),
+            upsert(ORDERS, event(1, Some(0), 1)),
+            upsert(ORDERS, event(3, Some(0), 1)),
+            insert(CUSTOMERS, label(4, Some(0), "epoch")),
+        ],
+        vec![delete(CUSTOMERS, 4), delete(ORDERS, 2)],
+    ];
+    let mut oracle = OracleClient::new().unwrap();
+    let mut model = Model::empty(&db);
+    for (index, operations) in history.iter().enumerate() {
+        db.apply_batch(&batch(operations.clone())).unwrap();
+        model.apply(operations);
+        verify(
+            &db,
+            &model,
+            &checks,
+            &mut oracle,
+            &format!("utc-{index}"),
+            &history[..=index],
+        );
+    }
+}
+
+#[test]
 fn checker_timeout_terminates_its_owned_child_and_reports_no_match() {
     let mut client = OracleClient::new().unwrap();
     assert_eq!(

@@ -80,6 +80,12 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
             data_type: DataType::Decimal(amount),
             nullable: true,
         },
+        StoredColumn {
+            column_id: Id::new("536cff18-0876-44bd-bf60-b97170964f32").unwrap(),
+            name: Identifier::new("occurred", false).unwrap(),
+            data_type: DataType::TimestampUtc,
+            nullable: true,
+        },
     ];
     assert!(matches!(
         store.create_table(
@@ -125,7 +131,7 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
         )
         .unwrap();
     };
-    let input = b"op,revision,id,note,amount\r\nupsert,1,1,\"first, note\",99999999999999999999999999.99\r\nupsert,1,2,null,null\r\nupsert,2,1,unsent,-0.01\r\nupsert,2,3,should stay private,secret\r\n";
+    let input = b"op,revision,id,note,amount,occurred\r\nupsert,1,1,\"first, note\",99999999999999999999999999.99,1969-12-31T18:59:59.999999-05:00\r\nupsert,1,2,null,null,null\r\nupsert,2,1,unsent,-0.01,-10\r\nupsert,2,3,should stay private,secret,1970-01-01T00:00:00Z\r\n";
     set_input(input, &text, [2, 2]);
     let wrong_key = run(&root.0, &args);
     assert!(
@@ -172,13 +178,18 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
         rows[&Scalar::Int64(Some(2))][2],
         Scalar::Decimal(amount, None)
     );
+    assert_eq!(
+        rows[&Scalar::Int64(Some(1))][3],
+        Scalar::TimestampUtc(Some(-1))
+    );
+    assert_eq!(rows[&Scalar::Int64(Some(2))][3], Scalar::TimestampUtc(None));
     let cut = store.published_commit();
     drop(store);
 
     let retry = run(&root.0, &args);
     assert_eq!(String::from_utf8(retry.stderr).unwrap(), error);
     let changed =
-        b"op,revision,id,note,amount\nupsert,1,1,changed,0.01\nupsert,1,2,null,null\nupsert,2,1,new,0.00\ndelete,2,2,,\n";
+        b"op,revision,id,note,amount,occurred\nupsert,1,1,changed,0.01,-1\nupsert,1,2,null,null,null\nupsert,2,1,new,0.00,0\ndelete,2,2,,,\n";
     set_input(changed, &key, [2, 2]);
     let refused = run(&root.0, &args);
     assert!(!refused.status.success());

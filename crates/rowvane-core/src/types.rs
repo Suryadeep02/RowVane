@@ -12,6 +12,7 @@ pub enum DataType {
     Text,
     Bool,
     Decimal(DecimalType),
+    TimestampUtc,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -58,6 +59,7 @@ impl fmt::Display for DataType {
             Self::Text => formatter.write_str("text"),
             Self::Bool => formatter.write_str("bool"),
             Self::Decimal(kind) => write!(formatter, "decimal({},{})", kind.precision, kind.scale),
+            Self::TimestampUtc => formatter.write_str("timestamp_utc"),
         }
     }
 }
@@ -71,6 +73,7 @@ impl FromStr for DataType {
             "int128" => Self::Int128,
             "text" => Self::Text,
             "bool" => Self::Bool,
+            "timestamp_utc" => Self::TimestampUtc,
             _ => {
                 let (precision, scale) = input
                     .strip_prefix("decimal(")
@@ -107,6 +110,7 @@ pub enum Value {
     Text(Option<String>),
     Bool(Option<bool>),
     Decimal(DecimalType, Option<i128>),
+    TimestampUtc(Option<i64>),
 }
 
 impl Value {
@@ -117,12 +121,29 @@ impl Value {
             DataType::Text => Self::Text(None),
             DataType::Bool => Self::Bool(None),
             DataType::Decimal(kind) => Self::Decimal(kind, None),
+            DataType::TimestampUtc => Self::TimestampUtc(None),
         }
     }
 
     pub fn parse_int64(input: &str) -> Result<Self> {
         parse_integer(input).map(|v| Self::Int64(Some(v)))
     }
+
+    pub fn parse_timestamp_utc(input: &str) -> Result<Self> {
+        parse_integer(input).map(|v| Self::TimestampUtc(Some(v)))
+    }
+
+    pub fn parse_timestamp_text(input: &str) -> Result<Self> {
+        crate::timestamp::parse(input)
+            .map(|micros| Self::TimestampUtc(Some(micros)))
+            .ok_or_else(|| {
+                Error::new(
+                    "INVALID_TIMESTAMP",
+                    "expected an ISO 8601 timestamp with an explicit offset",
+                )
+            })
+    }
+
     pub fn parse_decimal(kind: DecimalType, input: &str) -> Result<Self> {
         let invalid = || {
             Error::new(
@@ -172,6 +193,7 @@ impl Value {
             Self::Text(_) => DataType::Text,
             Self::Bool(_) => DataType::Bool,
             Self::Decimal(kind, _) => DataType::Decimal(*kind),
+            Self::TimestampUtc(_) => DataType::TimestampUtc,
         }
     }
     pub fn is_null(&self) -> bool {
@@ -181,6 +203,7 @@ impl Value {
             Self::Text(v) => v.is_none(),
             Self::Bool(v) => v.is_none(),
             Self::Decimal(_, v) => v.is_none(),
+            Self::TimestampUtc(v) => v.is_none(),
         }
     }
     pub fn validate(&self) -> Result<()> {
@@ -237,7 +260,9 @@ impl Serialize for Value {
         let mut state = serializer.serialize_struct("Value", 2)?;
         state.serialize_field("type", &self.data_type())?;
         match self {
-            Self::Int64(v) => state.serialize_field("value", &v.map(|v| v.to_string()))?,
+            Self::Int64(v) | Self::TimestampUtc(v) => {
+                state.serialize_field("value", &v.map(|v| v.to_string()))?
+            }
             Self::Int128(v) => state.serialize_field("value", &v.map(|v| v.to_string()))?,
             Self::Text(v) => state.serialize_field("value", v)?,
             Self::Bool(v) => state.serialize_field("value", v)?,
@@ -292,6 +317,12 @@ impl<'de> Deserialize<'de> for Value {
                         })?,
                     )
                     .map_err(serde::de::Error::custom)?,
+                    DataType::TimestampUtc => {
+                        Self::parse_timestamp_utc(wire.value.as_str().ok_or_else(|| {
+                            serde::de::Error::custom("TIMESTAMP_UTC requires a microsecond string")
+                        })?)
+                        .map_err(serde::de::Error::custom)?
+                    }
                 }
             };
         value.validate().map_err(serde::de::Error::custom)?;

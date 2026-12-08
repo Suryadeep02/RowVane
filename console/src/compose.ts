@@ -1,4 +1,4 @@
-import { validDecimal, validText } from "./client.ts";
+import { validDecimal, validInt64, validText } from "./client.ts";
 import type { CatalogTable, Cell, InputColumn, Mutation } from "./client.ts";
 
 function value(column: InputColumn, fields: Record<string, string>, nulls: readonly string[]): Cell {
@@ -12,9 +12,10 @@ function value(column: InputColumn, fields: Record<string, string>, nulls: reado
     if (input !== "true" && input !== "false") throw new Error("Choose true or false for " + column.name + ".");
     return { type: kind, value: input === "true" };
   }
-  if (kind === "int64") {
-    if (!/^(?:0|-?[1-9][0-9]{0,18})$/.test(input) || BigInt(input) < -(1n << 63n) || BigInt(input) >= 1n << 63n) {
-      throw new Error("Enter an exact INT64 for " + column.name + ".");
+  if (kind === "int64" || kind === "timestamp_utc") {
+    if (!validInt64(input)) {
+      const expected = kind === "int64" ? "an exact INT64" : "signed microseconds since the Unix epoch";
+      throw new Error("Enter " + expected + " for " + column.name + ".");
     }
   } else if (kind === "text") {
     if (!validText(input)) throw new Error("Enter valid TEXT within 16,384 UTF-8 bytes for " + column.name + ".");

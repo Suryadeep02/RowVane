@@ -199,3 +199,16 @@ test("fixed-scale snapshots accept precise values and reject malformed decimal c
     await assert.rejects(new LocalClient(token, async () => reply(response)).snapshot(view, cut), /PROTOCOL_ERROR/);
   }
 });
+
+test("timestamp snapshots retain the complete signed microsecond range", async () => {
+  const type = "timestamp_utc";
+  const result = { ...snapshot,
+    columns: [{ name: "time", data_type: type, nullable: true }],
+    rows: [{ values: [{ type, value: "-9223372036854775808" }], multiplicity: "1" }],
+  };
+  assert.deepEqual(await new LocalClient(token, async () => reply(result)).snapshot(view, cut), result);
+  for (const value of [1700000000000000, "0.1", "1\n", "9223372036854775808", "1970-01-01T00:00:00Z"]) {
+    const response = { ...result, rows: [{ values: [{ type, value }], multiplicity: "1" }] };
+    await assert.rejects(new LocalClient(token, async () => reply(response)).snapshot(view, cut), /PROTOCOL_ERROR/);
+  }
+});
