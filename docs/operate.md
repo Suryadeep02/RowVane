@@ -16,6 +16,18 @@ scripts/package-offline output/RowVane-macos-arm64.tar.gz
 scripts/check-offline-install output/RowVane-macos-arm64.tar.gz
 ```
 
+## Build on ARM64 Linux
+
+From a source checkout with Rustup installed, build the native daemon. Build the console with Node 24.23 or later if you want to use the browser interface.
+
+```sh
+scripts/dev cargo build --locked --release -p rowvane-daemon
+scripts/dev npm --prefix console ci
+scripts/dev npm --prefix console run build
+```
+
+Use `target/release/rowvane-daemon` with the [sample startup commands](getting-started.md#build-and-start-the-sample). Put the engine, runtime, and any configured gateway directory on the same writable local ext4 mount. Keep the entire workspace on that mount and keep `/proc` available so `doctor` can verify it. The Linux qualification exercised native process-crash recovery and paired workspace restore on Debian ARM64 with ext4.
+
 ## Diagnose startup
 
 With the daemon stopped, run `doctor` with the same options you pass to `serve`.
@@ -26,6 +38,8 @@ rowvane-daemon doctor --data-dir ./data --runtime-dir ./runtime \
 ```
 
 You can also run `rowvane-daemon doctor --config config.json`. It checks the bind address, assets, storage metadata, permissions, locks and available disk space. If the engine reports an occupied lock, stop its owning process before running a full preflight. A restarted daemon writes a new session capability. Reconnect with the current value from `session.json`.
+
+On Linux, `PLATFORM_UNTESTED` means the architecture or workspace mounts fall outside the ARM64 ext4 qualification, or `doctor` could not identify the mounts. A healthy platform check still requires the rest of the preflight to pass.
 
 ## Back up and restore
 

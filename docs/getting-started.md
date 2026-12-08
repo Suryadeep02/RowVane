@@ -4,7 +4,7 @@ RowVane keeps the result of an SQL query current as your application changes the
 
 ## Build and start the sample
 
-The native walkthrough was tested on Apple Silicon macOS. Install Rustup and Node 24.23 or later to build from source. The repository pins the Rust toolchain. If you already have an Apple Silicon archive, use its `rowvane-daemon` and `console/` in the startup commands. [Offline installation](operate.md#install-offline-on-apple-silicon-macos)
+Install Rustup and Node 24.23 or later to build from source. The repository pins the Rust toolchain. The browser walkthrough was tested on Apple Silicon macOS. If you already have its offline archive, use the extracted `rowvane-daemon` and `console/` in the startup commands. For ARM64 Linux, put the sample workspace on the qualified ext4 configuration. [Offline installation](operate.md#install-offline-on-apple-silicon-macos) · [ARM64 Linux setup](operate.md#build-on-arm64-linux)
 
 From the repository root, build the daemon and console.
 

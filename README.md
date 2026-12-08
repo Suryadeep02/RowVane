@@ -1,8 +1,14 @@
 # RowVane
 
-RowVane is a local SQL engine for reports that need to stay current as data changes. Give it rows and a `SELECT`, then send inserts, corrections, or deletes. It keeps the result up to date and shows which commit the result came from.
+RowVane keeps SQL reports current on one machine. You define tables and save a `SELECT` as a view. When your application sends inserts, corrections, or deletes, RowVane updates the affected parts of the saved result. Every published result has a commit number, so you can see which version of the data a dashboard or export used.
 
-For example, a small shop can keep a revenue report grouped by customer segment. When an order changes from 3,000 to 4,500 cents, the matching total changes by 1,500 cents. The console lets you inspect the change and export the result at that commit.
+It’s for developers building dashboards alongside an app, analysts who need repeatable reports, and small teams maintaining a local reporting workflow. It’s a good fit when the report stays mostly the same and the records behind it keep changing.
+
+- **Sales and inventory reports.** When an order is corrected from 3,000 to 4,500 cents, the matching revenue total changes by 1,500 cents. You can inspect the change in the console and export the result at that commit.
+- **Live dashboards.** Send changes from a PostgreSQL orders table or an app that submits batches, then follow a saved view as new results are published.
+- **Repeatable imports.** Replay CSV or NDJSON changes into a local workspace and hand a fixed result to another tool.
+
+The daemon runs as a single local process and listens on loopback. The browser console, CLI, and local HTTP API share that workspace.
 
 ```mermaid
 flowchart LR
@@ -17,7 +23,7 @@ flowchart LR
 - Run a Python example, follow a live report, or send changes from PostgreSQL. [Integration guide](docs/integrate.md)
 - Install offline, diagnose startup, and back up or restore a workspace. [Operations guide](docs/operate.md)
 
-RowVane supports a subset of SQL with filters, projections, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN, MAX, and AVG. It also supports typed decimal and UTC timestamp values. The daemon runs as a single local process and listens on loopback.
+RowVane supports a subset of SQL with filters, projections, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN, MAX, and AVG. It also supports typed decimal and UTC timestamp values.
 
 ## Development
 

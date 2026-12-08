@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#![cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 
 use rowvane_core::{
     durable::Id,
@@ -114,12 +114,36 @@ fn result(output: Output, ok: bool) -> Value {
     report
 }
 
+fn otherwise_healthy(output: Output) -> Value {
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let platform = report["checks"]["platform"]["code"].as_str().unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(platform, "OK", "{report}");
+    } else if let Ok(expected) = std::env::var("ROWVANE_DOCTOR_EXPECT_PLATFORM") {
+        assert_eq!(platform, expected, "{report}");
+    } else {
+        assert!(matches!(platform, "OK" | "PLATFORM_UNTESTED"), "{report}");
+    }
+    for (name, check) in report["checks"].as_object().unwrap() {
+        if name != "platform" {
+            assert!(
+                matches!(
+                    check["code"].as_str(),
+                    Some("OK" | "NOT_CONFIGURED" | "NOT_CHECKED" | "UNLOCK_REQUIRED")
+                ),
+                "{report}"
+            );
+        }
+    }
+    result(output, platform == "OK")
+}
+
 #[test]
 fn healthy_doctor_checks_startup_inputs_without_creating_session_or_gateway_files() {
     let fixture = Fixture::new();
     fixture.init();
     let before = fixture.snapshot();
-    let report = result(fixture.doctor("127.0.0.1:0"), true);
+    let report = otherwise_healthy(fixture.doctor("127.0.0.1:0"));
     for check in ["bind", "runtime", "engine", "gateway", "assets", "disk"] {
         assert_eq!(report["checks"][check]["code"], "OK", "{report}");
     }
@@ -166,7 +190,7 @@ fn occupied_port_and_held_locks_remain_owned_by_the_original_process() {
     assert_eq!(still_blocked["checks"]["engine"]["code"], "LOCK_HELD");
     assert_eq!(fixture.snapshot(), before);
     drop((listener, owners));
-    assert!(fixture.doctor("127.0.0.1:0").status.success());
+    otherwise_healthy(fixture.doctor("127.0.0.1:0"));
 }
 
 #[test]
@@ -214,7 +238,7 @@ fn encrypted_doctor_reports_pending_authentication_without_prompting() {
     )
     .unwrap();
     let before = fixture.snapshot();
-    let report = result(fixture.run(&["doctor", "--config", "config.json"]), true);
+    let report = otherwise_healthy(fixture.run(&["doctor", "--config", "config.json"]));
     assert_eq!(report["versions"]["storage"]["identity_format"], 3);
     assert_eq!(report["checks"]["key"]["code"], "UNLOCK_REQUIRED");
     assert_eq!(

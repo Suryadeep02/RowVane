@@ -5,6 +5,9 @@ use rowvane_core::storage::{NativePreflight, inspect_native_preflight};
 use serde_json::{Value, json};
 use std::{env::consts, io, net::SocketAddr};
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod linux_mount;
+
 fn check(code: &'static str, remedy: &'static str) -> Value {
     json!({"code": code, "remedy": remedy})
 }
@@ -14,10 +17,37 @@ fn ok() -> Value {
 }
 
 fn permissions() -> Value {
-    check(
-        "PERMISSIONS",
-        "select writable owner-only directories and private regular files without symbolic links or extended ACLs",
-    )
+    let remedy = if cfg!(target_os = "macos") {
+        "select writable owner-only directories and private regular files without symbolic links or extended ACLs"
+    } else {
+        "select writable owner-only directories and private regular files without symbolic links"
+    };
+    check("PERMISSIONS", remedy)
+}
+
+fn platform_check(config: &ServeConfig) -> Value {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return ok();
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if linux_mount::qualifies(config) {
+            ok()
+        } else {
+            check(
+                "PLATFORM_UNTESTED",
+                "place the engine, runtime, and gateway on the same writable local ext4 mount",
+            )
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = config;
+        check(
+            "PLATFORM_UNTESTED",
+            "use Apple Silicon macOS or the qualified ARM64 Linux ext4 configuration",
+        )
+    }
 }
 
 fn io_check(result: io::Result<()>, remedy: &'static str) -> Value {
@@ -165,15 +195,7 @@ fn key_check(config: &ServeConfig, encrypted: bool) -> Value {
 pub(crate) async fn diagnose(config: &ServeConfig) -> (bool, Value) {
     let data = &config.data_dir;
     let runtime = &config.runtime_dir;
-    let supported = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    let platform = if supported {
-        ok()
-    } else {
-        check(
-            "PLATFORM_UNTESTED",
-            "use the tested Apple Silicon macOS release host",
-        )
-    };
+    let platform = platform_check(config);
     let sqlite_compatible = rusqlite::version_number() >= gateway::MIN_SQLITE_VERSION;
     let sqlite = if sqlite_compatible {
         ok()
