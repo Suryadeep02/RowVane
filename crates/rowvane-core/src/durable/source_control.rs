@@ -2,7 +2,7 @@ use super::{
     CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt, DurableState, Id, Transition,
     codec::canonical_request_sha256, source::RegisteredSource, state::EngineCandidate,
 };
-use crate::{Error, Result, Value, database::Batch};
+use crate::{Error, Result, Value};
 use serde::{Deserialize, Serialize, Serializer};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -234,18 +234,12 @@ impl DurableState {
             .max_staged_bytes
             .saturating_sub(budget.staged_bytes());
         budget.reserve_bytes(fingerprint_workspace(&request, available)?)?;
-        let candidate = self.database.prepare_policy(
-            &Batch {
-                expected_commit: None,
-                operations: vec![],
-            },
-            &self.core_limits(&budget, recovery),
-            recovery,
-        )?;
-        budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
-        budget.charge(candidate.receipt().work_units)?;
         let id = request.source_id.clone();
         let partition = request.partition;
+        let commit = self
+            .commit()
+            .checked_add(1)
+            .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "commit counter exhausted"))?;
         let payload = SourceControlPayload {
             payload_version: VERSION.into(),
             semantic_version: VERSION.into(),
@@ -253,7 +247,7 @@ impl DurableState {
             request,
             partition_watermark: watermark.map(|micros| Value::TimestampUtc(Some(micros))),
             receipt: CommitReceipt {
-                commit: DecimalU64::new(candidate.receipt().commit),
+                commit: DecimalU64::new(commit),
             },
         };
         let transition = Arc::new(Transition::SourceControl(Box::new(payload.clone())));
@@ -264,6 +258,14 @@ impl DurableState {
         {
             next.estimated_bytes = next.estimated_bytes.saturating_add(CONTROL_BYTES);
         }
+        let candidate = self.database.prepare_source_watermark(
+            source.registration.definition.table_id.as_str(),
+            next.clock().watermark,
+            &self.core_limits(&budget, recovery),
+            recovery,
+        )?;
+        budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
+        budget.charge(candidate.receipt().work_units)?;
         let mut sources = self.sources.as_ref().clone();
         sources.insert(id, Arc::new(next));
         self.finish_with_metadata(

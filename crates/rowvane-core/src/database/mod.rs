@@ -7,6 +7,7 @@ pub use restore::ReconstructionWork;
 pub(crate) use restore::RestoreDatabase;
 mod transaction;
 mod view;
+mod window;
 use crate::{
     Column, Error, Identifier, Result, Row, Schema, Value,
     bag::Relation,
@@ -149,6 +150,7 @@ pub struct Database {
     catalog: Catalog,
     tables: BTreeMap<String, Table>,
     views: BTreeMap<String, View>,
+    window_frontiers: BTreeMap<String, i64>,
     root: Arc<()>,
 }
 
@@ -160,6 +162,7 @@ impl Database {
             catalog: Catalog::default(),
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
+            window_frontiers: BTreeMap::new(),
             root: Arc::new(()),
         }
     }

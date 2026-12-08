@@ -128,6 +128,7 @@ impl DurableState {
         budget.reserve_bytes(engine.staged_bytes)?;
         budget.charge(engine.work_units)?;
         let plan = engine.database().view_plan(id.as_str())?;
+        self.require_window_source(plan)?;
         let definition = bound_definition(plan, name, sql, &mut budget)?;
         let version = definition.catalog_version("1");
         let transition = Arc::new(Transition::Catalog(CatalogPayload {
@@ -156,6 +157,16 @@ impl DurableState {
         request: ViewLifecycleRequest,
     ) -> Result<DurablePreparation> {
         self.prepare_view_lifecycle_mode(request, false, || Ok(()))
+    }
+
+    fn require_window_source(&self, plan: &crate::sql::Plan) -> Result<()> {
+        if plan.window.is_some() && !self.owns_source_table(&plan.inputs[0].id) {
+            return Err(Error::new(
+                "WINDOW_SOURCE_REQUIRED",
+                "a durable window view requires a registered source",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn prepare_view_lifecycle_mode(
@@ -241,12 +252,9 @@ impl DurableState {
         budget.reserve_bytes(engine.staged_bytes)?;
         budget.charge(engine.work_units)?;
         budget.reserve_bytes((name.as_str().len() + sql.len()) as u64)?;
-        let definition = bound_definition(
-            engine.database().view_plan(id)?,
-            name.clone(),
-            sql.clone(),
-            &mut budget,
-        )?;
+        let plan = engine.database().view_plan(id)?;
+        self.require_window_source(plan)?;
+        let definition = bound_definition(plan, name.clone(), sql.clone(), &mut budget)?;
         let receipt = ViewLifecycleReceipt {
             operation_id: operation_id.clone(),
             view_id: view_id.clone(),

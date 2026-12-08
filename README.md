@@ -30,6 +30,8 @@ Use **Decimal revenue by currency** with TEXT `orders.currency` and DECIMAL `ord
 
 UTC timestamp columns use signed microseconds since the Unix epoch. CSV imports can also use timestamps with `Z` or an explicit offset, such as `2026-12-08T10:30:00+05:30`.
 
+To group events from a registered source, use `TUMBLE_START(timestamp, width_us, origin_us, lateness_us, retention_us)` in SELECT and GROUP BY. Source watermarks close windows and expire their result rows.
+
 For durable browser delivery, create a separate directory with `mkdir -m 700 .tools/demo/gateway` and add `--gateway-dir .tools/demo/gateway` to the serve command.
 
 Use **Manage client slots** in Workspace to retire a client after acknowledging its last result. You can then activate the slot’s next generation.

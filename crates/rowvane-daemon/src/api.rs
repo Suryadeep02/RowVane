@@ -1054,6 +1054,7 @@ impl PublishedRead {
                     "producer_slots",
                     "ordered_sources",
                     "source_watermarks",
+                    "tumbling_windows",
                     "left_join",
                     "relationship_completeness",
                     "counted_aggregates",
@@ -1462,6 +1463,8 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "SOURCE_CONTROL_GAP"
         | "SOURCE_PARTITION_ENDED"
         | "WATERMARK_REGRESSION"
+        | "WINDOW_FINAL"
+        | "WINDOW_SOURCE_REQUIRED"
         | "VIEW_GENERATION_STALE"
         | "CATALOG_CONFLICT"
         | "PRODUCER_CONFLICT"

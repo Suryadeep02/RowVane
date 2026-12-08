@@ -31,12 +31,29 @@ impl Database {
         limits: &Limits,
         recovery: bool,
     ) -> Result<PreparedBatch> {
-        self.prepare_internal(batch, limits, recovery, None)
+        self.prepare_internal(batch, limits, recovery, None, None)
+    }
+
+    pub(crate) fn prepare_source_watermark(
+        &self,
+        table: &str,
+        watermark: Option<i64>,
+        limits: &Limits,
+        recovery: bool,
+    ) -> Result<PreparedBatch> {
+        self.prepare_internal(
+            &Batch::default(),
+            limits,
+            recovery,
+            None,
+            watermark.map(|time| (table, time)),
+        )
     }
 
     pub fn prepare_recorded(&self, batch: &Batch) -> Result<(PreparedBatch, RecordedTrace)> {
         let mut trace = TraceBuilder::new(self.commit);
-        let candidate = self.prepare_internal(batch, &self.limits, false, Some(&mut trace))?;
+        let candidate =
+            self.prepare_internal(batch, &self.limits, false, Some(&mut trace), None)?;
         Ok((candidate, trace.finish()))
     }
 
@@ -46,6 +63,7 @@ impl Database {
         limits: &Limits,
         recovery: bool,
         mut trace: Option<&mut TraceBuilder>,
+        advance: Option<(&str, i64)>,
     ) -> Result<PreparedBatch> {
         self.check_expected_commit(batch.expected_commit)?;
         if batch.operations.len() > limits.max_batch_ops {
@@ -67,6 +85,7 @@ impl Database {
         budget.charge(batch.operations.len() as u64)?;
         type Images = (Option<Row>, Option<Row>);
         let mut overlay: BTreeMap<(String, Value), Images> = BTreeMap::new();
+        let validate_windows = !batch.operations.is_empty() && self.has_window_views();
         for operation in &batch.operations {
             budget.charge(1)?;
             let (table_id, row, delete_key, is_insert) = match operation {
@@ -116,6 +135,9 @@ impl Database {
                     "DUPLICATE_KEY",
                     "INSERT key already exists in transaction state",
                 ));
+            }
+            if validate_windows {
+                self.validate_window_change(table_id, images.1.as_ref(), row, &mut budget)?;
             }
             if let Some(row) = row {
                 budget.reserve_bytes(crate::memory::row(row))?;
@@ -212,6 +234,9 @@ impl Database {
                 staged_result_rows_copied += view.result.rows().len();
                 view.maintain(view_id, &deltas, &mut budget, trace.as_deref_mut())?;
             }
+        }
+        if let Some((table, watermark)) = advance {
+            next.advance_window_frontier(table, watermark, &mut budget)?;
         }
         next.check_memory()?;
         next.commit = self.next_commit()?;

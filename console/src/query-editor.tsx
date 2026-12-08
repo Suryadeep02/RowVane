@@ -34,7 +34,7 @@ function sqlProblem(error: unknown, sql: string) {
   return message;
 }
 
-export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, selected, onLifecyclePending }: {
+export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, selected, onLifecyclePending }: {
   client: LocalClient;
   cut: Cut;
   canWrite: boolean;
@@ -48,6 +48,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   leftJoin: boolean;
   countedAggregates: boolean;
   fixedDecimal: boolean;
+  tumblingWindows: boolean;
   selected?: CatalogView;
   onLifecyclePending: (pending: boolean) => void;
 }) {
@@ -259,6 +260,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
         <p>Start with a projection, optional WHERE, {leftJoin ? "INNER or LEFT JOIN" : "INNER JOIN"} on matching columns and GROUP BY with {countedAggregates ? "SUM, COUNT, COUNT(DISTINCT column), MIN or MAX" : "SUM or COUNT"}. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
         {countedAggregates && <p>Use SELECT DISTINCT to return one row per projected tuple.</p>}
         {fixedDecimal && <p>Use AVG on an integer or decimal column. Decimal addition and subtraction require operands with the same precision and scale.</p>}
+        {tumblingWindows && <p>Use <code>TUMBLE_START(timestamp, width_us, origin_us, lateness_us, retention_us)</code> in SELECT and GROUP BY on a registered source with a non-null UTC timestamp column.</p>}
       </details>
       <div className="editor-actions">
         <button type="button" onClick={() => void validate()} disabled={pending !== null || operation !== null || validating || registering || !sql.trim()}>

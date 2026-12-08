@@ -18,6 +18,7 @@ pub mod sql;
 pub mod storage;
 mod timestamp;
 pub mod types;
+pub mod window;
 
 pub use error::{Error, Result};
 pub use schema::{Column, Identifier, Schema};

@@ -2,7 +2,8 @@ use super::{WorkBudget, wide_sum::WideSum};
 use crate::{
     DataType, Error, Result, Row, Value,
     bag::{Delta, Relation},
-    sql::{AggregateKind, Output, Plan},
+    sql::{AggregateKind, Output, Plan, WindowPlan},
+    window::WindowPhase,
 };
 use std::collections::BTreeMap;
 
@@ -364,6 +365,7 @@ pub struct AggregateState {
     group_by: Vec<usize>,
     outputs: Vec<Output>,
     distinct: bool,
+    window: Option<Box<WindowPlan>>,
     bound_types: Option<Box<[DataType]>>,
 }
 
@@ -373,6 +375,36 @@ fn plan_types(plan: &Plan) -> impl Iterator<Item = DataType> + '_ {
         .flat_map(|input| input.schema.columns())
         .chain(&plan.output_schema)
         .map(|column| column.data_type)
+}
+
+fn group_key(plan: &Plan, row: &Row, budget: &mut WorkBudget) -> Result<(Row, u64)> {
+    let window = plan.window.as_deref();
+    let bucket = window
+        .map(|window| {
+            budget.charge(1)?;
+            Ok(Value::TimestampUtc(Some(window.bounds(row)?.start)))
+        })
+        .transpose()?;
+    let value = |index| {
+        if window.is_some_and(|window| index == window.group_column) {
+            bucket.as_ref()
+        } else {
+            row.get(index)
+        }
+        .ok_or_else(|| Error::new("ROW_SHAPE", "group key missing"))
+    };
+    let bytes = plan
+        .group_by
+        .iter()
+        .try_fold(std::mem::size_of::<Row>() as u64, |bytes, &index| {
+            value(index).map(|v| bytes.saturating_add(crate::memory::value(v)))
+        })?;
+    budget.reserve_bytes(bytes)?;
+    let mut key = Vec::with_capacity(plan.group_by.len());
+    for &index in &plan.group_by {
+        key.push(value(index)?.clone());
+    }
+    Ok((key, bytes))
 }
 
 impl AggregateState {
@@ -385,16 +417,7 @@ impl AggregateState {
     ) -> Result<()> {
         self.check_plan(plan)?;
         super::validate_input(row, plan, work)?;
-        let key_bytes =
-            plan.group_by
-                .iter()
-                .try_fold(std::mem::size_of::<Row>() as u64, |n, &i| {
-                    row.get(i)
-                        .map(|v| n.saturating_add(crate::memory::value(v)))
-                        .ok_or_else(|| Error::new("ROW_SHAPE", "missing group key"))
-                })?;
-        work.reserve_bytes(key_bytes)?;
-        let key: Row = plan.group_by.iter().map(|&i| row[i].clone()).collect();
+        let (key, key_bytes) = group_key(plan, row, work)?;
         if !self.groups.contains_key(&key) {
             state.reserve(key_bytes.saturating_add(
                 (std::mem::size_of::<Group>()
@@ -444,12 +467,19 @@ impl AggregateState {
         Ok(())
     }
     pub(crate) fn initial_estimated_bytes(plan: &Plan) -> u64 {
-        let counted_types = if plan.uses_counted_state() || plan.uses_decimal_semantics() {
+        let counted_types = if plan.uses_counted_state()
+            || plan.uses_decimal_semantics()
+            || plan.window.is_some()
+        {
             plan_types(plan).count()
         } else {
             0
         };
         let metadata = (std::mem::size_of::<Self>()
+            + plan
+                .window
+                .as_ref()
+                .map_or(0, |window| std::mem::size_of_val(window.as_ref()))
             + plan.group_by.len() * std::mem::size_of::<usize>()
             + counted_types * std::mem::size_of::<DataType>()
             + plan.outputs.len() * std::mem::size_of::<Output>()) as u64;
@@ -466,6 +496,10 @@ impl AggregateState {
     }
     pub(crate) fn estimated_bytes(&self) -> u64 {
         let metadata = (std::mem::size_of::<Self>()
+            + self
+                .window
+                .as_ref()
+                .map_or(0, |window| std::mem::size_of_val(window.as_ref()))
             + self.group_by.len() * std::mem::size_of::<usize>()
             + self
                 .bound_types
@@ -522,14 +556,18 @@ impl AggregateState {
             group_by: plan.group_by.clone(),
             outputs: plan.outputs.clone(),
             distinct: plan.distinct,
-            bound_types: (plan.uses_counted_state() || plan.uses_decimal_semantics())
-                .then(|| plan_types(plan).collect()),
+            window: plan.window.clone(),
+            bound_types: (plan.uses_counted_state()
+                || plan.uses_decimal_semantics()
+                || plan.window.is_some())
+            .then(|| plan_types(plan).collect()),
         })
     }
     fn check_plan(&self, plan: &Plan) -> Result<()> {
         if self.group_by != plan.group_by
             || self.outputs != plan.outputs
             || self.distinct != plan.distinct
+            || self.window != plan.window
             || plan.output_schema.len() != plan.outputs.len()
             || self
                 .bound_types
@@ -580,6 +618,48 @@ impl AggregateState {
             .sum()
     }
 
+    pub(crate) fn expire_windows(
+        &mut self,
+        plan: &Plan,
+        watermark: i64,
+        budget: &mut WorkBudget,
+    ) -> Result<Delta> {
+        self.check_plan(plan)?;
+        let window = plan
+            .window
+            .as_deref()
+            .ok_or_else(|| Error::new("INVALID_PLAN", "missing window geometry"))?;
+        let width = plan.outputs.len() as u64;
+        budget.charge(width)?;
+        let group_columns = plan
+            .outputs
+            .iter()
+            .filter(|output| matches!(output, Output::Column(_)))
+            .count() as u64;
+        // Output reservation and construction both look up projected group keys.
+        let output_work = width * 3 + group_columns * plan.group_by.len() as u64 * 2;
+        let mut output = Delta::default();
+        while let Some((key, group)) = self.groups.first_key_value() {
+            budget.charge(1)?;
+            let Some(Value::TimestampUtc(Some(start))) = key.first() else {
+                return Err(Error::new(
+                    "INVALID_PLAN",
+                    "window must be the first group key",
+                ));
+            };
+            let bounds = window.geometry.bounds(*start)?;
+            if window.geometry.phase(bounds, Some(watermark)) != WindowPhase::Expired {
+                break;
+            }
+            budget.charge(output_work)?;
+            group.reserve_output(key, plan, budget)?;
+            budget.reserve_bytes(80)?;
+            budget.emit_reserved(&mut output, group.output(key, plan)?, -1)?;
+            self.groups.pop_first();
+        }
+        Ok(output)
+    }
+
     pub fn apply(
         &self,
         delta: &Delta,
@@ -595,23 +675,7 @@ impl AggregateState {
         for (row, weight) in delta.iter() {
             budget.charge(1)?;
             super::validate_input(row, plan, budget)?;
-            let key_bytes = plan.group_by.iter().try_fold(
-                std::mem::size_of::<Row>() as u64,
-                |bytes, index| {
-                    row.get(*index)
-                        .map(|v| bytes.saturating_add(crate::memory::value(v)))
-                        .ok_or_else(|| Error::new("ROW_SHAPE", "group key missing"))
-                },
-            )?;
-            budget.reserve_bytes(key_bytes)?;
-            let mut key = Vec::with_capacity(plan.group_by.len());
-            for index in &plan.group_by {
-                key.push(
-                    row.get(*index)
-                        .ok_or_else(|| Error::new("ROW_SHAPE", "group key missing"))?
-                        .clone(),
-                );
-            }
+            let (key, key_bytes) = group_key(plan, row, budget)?;
             if !touched.contains_key(&key) {
                 budget.reserve_bytes(key_bytes.saturating_add(80))?;
                 if let Some(group) = self.groups.get(&key) {

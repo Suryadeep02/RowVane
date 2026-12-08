@@ -379,6 +379,15 @@ impl Database {
                     .ok_or_else(|| Error::new("UNKNOWN_TABLE", "view input missing"))?;
                 let mut additions = Delta::default();
                 for row in table.rows.values() {
+                    if let Some(window) = view.plan.window.as_deref() {
+                        budget.charge(1)?;
+                        let watermark = self.window_frontiers.get(&input.id).copied();
+                        if window.geometry.phase(window.bounds(row)?, watermark)
+                            == crate::window::WindowPhase::Expired
+                        {
+                            continue;
+                        }
+                    }
                     budget.emit_clone(&mut additions, row, 1)?;
                 }
                 if !additions.is_empty() {

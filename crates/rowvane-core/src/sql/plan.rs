@@ -1,4 +1,7 @@
-use crate::{Column, DataType, Identifier, Schema, Value};
+use crate::{
+    Column, DataType, Error, Identifier, Result, Row, Schema, Value,
+    window::{TumblingWindow, WindowBounds},
+};
 use serde::Serialize;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -90,10 +93,31 @@ pub struct Plan {
     pub join: Option<Join>,
     pub predicate: Option<Expr>,
     pub group_by: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<Box<WindowPlan>>,
     #[serde(skip_serializing_if = "is_false")]
     pub distinct: bool,
     pub outputs: Vec<Output>,
     pub output_schema: Vec<Column>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct WindowPlan {
+    pub input_column: usize,
+    pub group_column: usize,
+    pub geometry: TumblingWindow,
+}
+
+impl WindowPlan {
+    pub(crate) fn bounds(self, row: &Row) -> Result<WindowBounds> {
+        let Some(Value::TimestampUtc(Some(instant))) = row.get(self.input_column) else {
+            return Err(Error::new(
+                "INVALID_WINDOW",
+                "window needs a non-null UTC timestamp",
+            ));
+        };
+        self.geometry.bounds(*instant)
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -138,7 +162,9 @@ impl Plan {
     }
 
     pub(crate) fn semantic_version(&self) -> &'static str {
-        if self
+        if self.window.is_some() {
+            "7"
+        } else if self
             .inputs
             .iter()
             .flat_map(|input| input.schema.columns())

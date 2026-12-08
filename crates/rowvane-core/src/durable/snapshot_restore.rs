@@ -780,7 +780,7 @@ impl SnapshotBuilder {
         self.finish_with_work().map(|(state, _)| state)
     }
     pub(crate) fn finish_with_work(
-        self,
+        mut self,
     ) -> Result<(DurableState, crate::database::ReconstructionWork)> {
         let table_count = self
             .catalog
@@ -883,6 +883,35 @@ impl SnapshotBuilder {
                 {
                     return Err(Self::corrupt());
                 }
+            }
+        }
+        for record in self.catalog.values().chain(self.replacements.values()) {
+            if let Some(view) = record.view_definition()
+                && view.plan_semantic_version == "7"
+            {
+                let [table] = view.bound_table_ids.as_slice() else {
+                    return Err(Self::corrupt());
+                };
+                if !self.sources.values().any(|source| {
+                    &source.registration.definition.table_id == table
+                        && source.registration.receipt.commit.get() < record.commit()
+                }) {
+                    return Err(Self::corrupt());
+                }
+            }
+        }
+        for source in self.sources.values() {
+            if let Some(watermark) = source.clock().watermark {
+                let mut limits = self.working(256)?;
+                limits.max_state_bytes =
+                    limits.max_state_bytes.saturating_sub(self.metadata_bytes());
+                self.database
+                    .source_watermark(
+                        source.registration.definition.table_id.as_str(),
+                        watermark,
+                        &limits,
+                    )
+                    .map_err(checkpoint_error)?;
             }
         }
         let mut limits = self.working(0)?;

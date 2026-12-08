@@ -384,37 +384,12 @@ impl Binder<'_> {
         })
     }
     fn aggregate(&mut self, function: &a::Function) -> Result<(Output, DataType, bool)> {
-        let a::Function {
-            name,
-            uses_odbc_syntax,
-            parameters,
-            args,
-            within_group,
-            filter,
-            null_treatment,
-            over,
-        } = function;
-        if *uses_odbc_syntax
-            || !matches!(parameters, a::FunctionArguments::None)
-            || !within_group.is_empty()
-            || filter.is_some()
-            || null_treatment.is_some()
-            || over.is_some()
-        {
-            return Err(unsupported());
-        }
-        let name = object(name)?;
-        let a::FunctionArguments::List(a::FunctionArgumentList {
+        let name = object(&function.name)?;
+        let a::FunctionArgumentList {
             duplicate_treatment,
             args,
-            clauses,
-        }) = args
-        else {
-            return Err(unsupported());
-        };
-        if !clauses.is_empty() {
-            return Err(unsupported());
-        }
+            ..
+        } = function_arguments(function)?;
         let kind = match (name.as_str(), duplicate_treatment) {
             ("sum", None) => AggregateKind::Sum,
             ("avg", None) => AggregateKind::Avg,
@@ -464,6 +439,98 @@ impl Binder<'_> {
         };
         Ok((Output::Aggregate { kind, column }, data_type, nullable))
     }
+
+    fn tumble(&mut self, expr: &a::Expr) -> Result<Option<WindowPlan>> {
+        let a::Expr::Function(function) = expr else {
+            return Ok(None);
+        };
+        if !object(&function.name).is_ok_and(|name| name.as_str() == "tumble_start") {
+            return Ok(None);
+        }
+        let [input] = self.inputs.as_slice() else {
+            return Err(unsupported());
+        };
+        let group_column = input.schema.columns().len();
+        let a::FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            ..
+        } = function_arguments(function)?
+        else {
+            return Err(unsupported());
+        };
+        let [
+            a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(timestamp)),
+            a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(width)),
+            a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(origin)),
+            a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(lateness)),
+            a::FunctionArg::Unnamed(a::FunctionArgExpr::Expr(retention)),
+        ] = args.as_slice()
+        else {
+            return Err(unsupported());
+        };
+        let (input_column, column) = self.column(timestamp)?;
+        if column.data_type != DataType::TimestampUtc || column.nullable {
+            return Err(Error::new(
+                "INVALID_WINDOW",
+                "tumbling windows require a non-null UTC timestamp column",
+            ));
+        }
+        let ExprKind::Literal(Value::Int64(Some(origin))) =
+            self.scalar(origin, Some(DataType::Int64), 1)?.kind
+        else {
+            return Err(unsupported());
+        };
+        let geometry = crate::window::TumblingWindow::new(
+            duration(width)?,
+            origin,
+            duration(lateness)?,
+            duration(retention)?,
+        )?;
+        Ok(Some(WindowPlan {
+            input_column,
+            group_column,
+            geometry,
+        }))
+    }
+}
+
+fn function_arguments(function: &a::Function) -> Result<&a::FunctionArgumentList> {
+    let a::Function {
+        name: _,
+        uses_odbc_syntax,
+        parameters,
+        args,
+        within_group,
+        filter,
+        null_treatment,
+        over,
+    } = function;
+    if *uses_odbc_syntax
+        || !matches!(parameters, a::FunctionArguments::None)
+        || !within_group.is_empty()
+        || filter.is_some()
+        || null_treatment.is_some()
+        || over.is_some()
+    {
+        return Err(unsupported());
+    }
+    let a::FunctionArguments::List(args) = args else {
+        return Err(unsupported());
+    };
+    if !args.clauses.is_empty() {
+        return Err(unsupported());
+    }
+    Ok(args)
+}
+
+fn duration(expr: &a::Expr) -> Result<u64> {
+    if let a::Expr::Value(value) = expr
+        && let a::Value::Number(text, false) = &value.value
+    {
+        return crate::types::parse_integer(text);
+    }
+    Err(unsupported())
 }
 
 pub fn bind(sql: &str, catalog: &Catalog) -> Result<Plan> {
@@ -615,8 +682,16 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
         return Err(unsupported());
     }
     let mut group_by = Vec::new();
+    let mut window = None;
     for group in groups {
         b.tick(0)?;
+        if let Some(tumble) = b.tumble(group).map_err(|error| b.at(group, error))? {
+            if window.replace(tumble).is_some() {
+                return Err(unsupported());
+            }
+            group_by.insert(0, tumble.group_column);
+            continue;
+        }
         let index = b.column(group)?.0;
         if !group_by.contains(&index) {
             group_by.push(index);
@@ -625,6 +700,7 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
     let mut outputs = Vec::new();
     let mut output_schema = Vec::new();
     let mut names = BTreeSet::new();
+    let mut window_projected = false;
     for item in &select.projection {
         b.tick(0)?;
         let (expr, alias) = match item {
@@ -632,7 +708,28 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
             a::SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident(alias)?)),
             _ => return Err(unsupported()),
         };
-        let (output, col) = if let a::Expr::Function(f) = expr {
+        let (output, col) = if let Some(tumble) =
+            b.tumble(expr).map_err(|error| b.at(expr, error))?
+        {
+            if window != Some(tumble) || window_projected {
+                return Err(unsupported());
+            }
+            let name = alias.ok_or_else(|| {
+                Error::new(
+                    "EXPRESSION_ALIAS_REQUIRED",
+                    "give the window start a unique output alias",
+                )
+            })?;
+            window_projected = true;
+            (
+                Output::Column(tumble.group_column),
+                Column {
+                    name,
+                    data_type: DataType::TimestampUtc,
+                    nullable: false,
+                },
+            )
+        } else if let a::Expr::Function(f) = expr {
             let name = alias.ok_or_else(|| {
                 Error::new(
                     "AGGREGATE_ALIAS_REQUIRED",
@@ -682,6 +779,9 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
         .iter()
         .any(|o| matches!(o, Output::Aggregate { .. }));
     let distinct = select.distinct.is_some();
+    if window.is_some() && !window_projected {
+        return Err(unsupported());
+    }
     if (distinct || has_aggregate || !group_by.is_empty())
         && outputs
             .iter()
@@ -716,6 +816,7 @@ fn bind_query(sql: &str, catalog: &Catalog, query: &a::Query) -> Result<Plan> {
         join,
         predicate,
         group_by,
+        window: window.map(Box::new),
         distinct,
         outputs,
         output_schema,

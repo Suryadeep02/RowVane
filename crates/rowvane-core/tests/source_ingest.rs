@@ -542,7 +542,7 @@ fn owned_process_kills_recover_source_offset_and_effect_together() {
 }
 
 #[test]
-fn owned_process_kills_recover_the_partition_control_and_its_receipt_together() {
+fn owned_process_kills_recover_the_control_receipt_and_window_expiration_together() {
     use std::os::unix::process::ExitStatusExt;
 
     let executable = std::env::current_exe().unwrap();
@@ -556,8 +556,35 @@ fn owned_process_kills_recover_the_partition_control_and_its_receipt_together() 
         .unwrap();
         fs::write(root.0.join("source-control-test"), b"").unwrap();
         let data = root.0.join("db");
-        let mut store = prepare(&data, SourceMode::Versioned, StoreOptions::default());
-        let before = success(store.apply_source_control(control(0, 1, 0, Some(20)))).commit();
+        let mut store =
+            EngineStore::initialize(&data, id(INSTANCE), StoreOptions::default()).unwrap();
+        let mut table = definition();
+        table.columns[1].name = Identifier::new("occurred", false).unwrap();
+        table.columns[1].data_type = DataType::TimestampUtc;
+        table.columns[1].nullable = false;
+        success(store.create_table(id(TABLE), table));
+        success(store.register_source(
+            id(SOURCE),
+            SourceDefinition {
+                table_id: id(TABLE),
+                partitions: 2,
+                mode: SourceMode::Versioned,
+            },
+        ));
+        success(store.register_view(id(VIEW), Identifier::new("buckets", false).unwrap(),
+            "SELECT TUMBLE_START(occurred, 10, 0, 0, 0) AS bucket, COUNT(*) AS total FROM facts GROUP BY TUMBLE_START(occurred, 10, 0, 0, 0)".into()));
+        success(store.submit_source(batch(
+            0,
+            1,
+            SourceEvent {
+                revision: Some(DecimalU64::new(1)),
+                change: SourceChange::Upsert {
+                    row: vec![Value::Int64(Some(1)), Value::TimestampUtc(Some(0))],
+                },
+            },
+        )));
+        let before = success(store.apply_source_control(control(0, 1, 1, Some(20)))).commit();
+        assert_eq!(store.snapshot(VIEW).unwrap().result.rows().len(), 1);
         drop(store);
         let observed = before + u64::from(matches!(phase, Phase::Published | Phase::Response));
         let mut child = Supervisor::launch_controlled(
@@ -579,12 +606,17 @@ fn owned_process_kills_recover_the_partition_control_and_its_receipt_together() 
         }
         assert_eq!(store.published_commit(), before + sequence);
         assert_eq!(status.clock.watermark, (sequence == 1).then_some(10));
+        assert_eq!(
+            store.snapshot(VIEW).unwrap().result.rows().len(),
+            (1 - sequence) as usize
+        );
         let input = control(1, 1, 0, Some(10));
         let receipt = success(store.apply_source_control(input.clone()));
         assert_eq!(receipt.commit(), before + 1);
         assert_eq!(success(store.apply_source_control(input)), receipt);
         assert_eq!(store.source_clock(&source).unwrap().watermark, Some(10));
         assert!(store.snapshot(VIEW).unwrap().result.rows().is_empty());
+        assert_eq!(store.base_snapshot()[0].rows.len(), 1);
     }
 }
 

@@ -6,6 +6,7 @@ use crate::{DataType, Identifier, Row, Value, database::Mutation, journal::Recor
 use serde::{Deserialize, Deserializer, Serialize};
 pub(super) const DECIMAL_CATALOG_VERSION: &str = "4";
 pub(super) const TIMESTAMP_CATALOG_VERSION: &str = "5";
+pub(super) const WINDOW_CATALOG_VERSION: &str = "7";
 pub(super) fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -68,6 +69,7 @@ impl ViewDefinition {
         match self.plan_semantic_version.as_str() {
             "4" => DECIMAL_CATALOG_VERSION,
             "5" => TIMESTAMP_CATALOG_VERSION,
+            "7" => WINDOW_CATALOG_VERSION,
             _ => legacy,
         }
     }

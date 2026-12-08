@@ -40,6 +40,36 @@ impl RestoreDatabase {
     pub(crate) fn estimated_bytes(&self) -> u64 {
         self.bytes
     }
+
+    pub(crate) fn source_watermark(
+        &mut self,
+        table: &str,
+        watermark: i64,
+        limits: &Limits,
+    ) -> Result<()> {
+        let bytes = self
+            .bytes
+            .saturating_add(super::window::frontier_bytes(table));
+        if bytes > limits.max_state_bytes {
+            return Err(Error::new(
+                "MEMORY_LIMIT",
+                "watermark state exceeds the rebuild estimate",
+            ));
+        }
+        if self
+            .database
+            .window_frontiers
+            .insert(table.into(), watermark)
+            .is_some()
+        {
+            return Err(Error::new(
+                "CORRUPT_CHECKPOINT",
+                "duplicate source watermark",
+            ));
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
     pub(crate) fn catalog(&mut self, record: &Transition, limits: &Limits) -> Result<()> {
         let commit = record.commit();
         if commit == 0 || commit <= self.last_catalog_commit {
@@ -230,7 +260,20 @@ impl RestoreDatabase {
             } else {
                 for row in left.rows.values() {
                     count(&mut self.work.view_input_rows)?;
-                    let work = state.work();
+                    let mut work = state.work();
+                    if let Some(window) = plan.window.as_deref() {
+                        work.charge(1)?;
+                        let watermark = self
+                            .database
+                            .window_frontiers
+                            .get(&plan.inputs[0].id)
+                            .copied();
+                        if window.geometry.phase(window.bounds(row)?, watermark)
+                            == crate::window::WindowPhase::Expired
+                        {
+                            continue;
+                        }
+                    }
                     restore_output(plan, aggregate, result, row, &mut state, work)?;
                 }
             }

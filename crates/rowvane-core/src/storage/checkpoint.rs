@@ -328,7 +328,8 @@ impl<F: StorageFs> EngineStore<F> {
         budget: CheckpointBudget,
     ) -> std::result::Result<(), CheckpointPublishError> {
         let source = self.state.checkpoint_source();
-        if !source.has_lifecycle()
+        if !source.database().has_window_views()
+            && !source.has_lifecycle()
             && source.checkpoint_slots().len() == 0
             && !source.has_source_controls()
         {

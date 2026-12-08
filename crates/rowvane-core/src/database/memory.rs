@@ -32,6 +32,9 @@ impl Database {
     }
     pub(crate) fn estimated_bytes(&self) -> u64 {
         let mut bytes = std::mem::size_of::<Self>() as u64;
+        for table_id in self.window_frontiers.keys() {
+            bytes = bytes.saturating_add(super::window::frontier_bytes(table_id));
+        }
         for (id, table) in &self.tables {
             bytes = bytes
                 .saturating_add(crate::memory::schema(&table.schema))

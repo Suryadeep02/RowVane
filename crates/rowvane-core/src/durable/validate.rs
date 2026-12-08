@@ -170,7 +170,7 @@ impl ViewDefinition {
         name(&self.name)?;
         if !matches!(
             self.plan_semantic_version.as_str(),
-            "1" | "2" | "3" | "4" | "5"
+            "1" | "2" | "3" | "4" | "5" | "7"
         ) {
             return Err(Error::new(
                 "UNSUPPORTED_SEMANTICS",

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Error, Result, Row, Schema, Value,
-    database::{Batch, Mutation},
+    database::{Batch, Database, Mutation},
     operators::WorkBudget,
 };
 use serde::{Deserialize, Serialize};
@@ -447,7 +447,7 @@ impl DurableState {
             revision_bytes,
             operations,
             outcomes,
-        } = source.stage_events(&request, &schema, &mut budget)?;
+        } = source.stage_events(&request, &schema, &self.database, &mut budget)?;
         let candidate = self.database.prepare_policy(
             &Batch {
                 expected_commit: None,
@@ -562,6 +562,7 @@ impl RegisteredSource {
         &self,
         request: &SourceBatch,
         schema: &Schema,
+        database: &Database,
         budget: &mut WorkBudget,
     ) -> Result<StagedEvents> {
         budget.charge(request.events.len() as u64 + self.revisions.len() as u64)?;
@@ -569,6 +570,11 @@ impl RegisteredSource {
         let mut revisions = self.revisions.as_ref().clone();
         let mut mutations = BTreeMap::new();
         let mut outcomes = Vec::with_capacity(request.events.len());
+        let table = &self.registration.definition.table_id;
+        let window_rows = database
+            .has_window_on(table.as_str())
+            .then(|| database.table_rows(table.as_str()))
+            .transpose()?;
         for event in &request.events {
             let key = event.change.key(schema)?;
             let outcome = match (self.registration.definition.mode, event.revision) {
@@ -585,12 +591,20 @@ impl RegisteredSource {
                 }
             };
             if outcome == SourceOutcome::Applied {
-                mutations.insert(
-                    key.clone(),
-                    event
-                        .change
-                        .mutation(&self.registration.definition.table_id),
-                );
+                if let Some(rows) = window_rows {
+                    // Check each effective correction before overwriting its staged image.
+                    let before = match mutations.get(key) {
+                        Some(Mutation::Upsert { row, .. }) => Some(row),
+                        Some(_) => None,
+                        None => rows.get(key),
+                    };
+                    let after = match &event.change {
+                        SourceChange::Upsert { row } => Some(row),
+                        SourceChange::Delete { .. } => None,
+                    };
+                    database.validate_window_change(table.as_str(), before, after, budget)?;
+                }
+                mutations.insert(key.clone(), event.change.mutation(table));
             }
             outcomes.push(outcome);
         }
