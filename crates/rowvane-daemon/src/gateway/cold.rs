@@ -1,6 +1,8 @@
 use super::{
     GatewayDirectory, contains_directory,
-    ledger::{DeliveryState, Ledger, Receipt},
+    ledger::{
+        DeliveryState, Ledger, Receipt, check_ledger_presence, check_restore_guard, ledger_paths,
+    },
     runtime::{engine_mismatch, verify_engine_position},
 };
 use crate::session;
@@ -30,6 +32,43 @@ const RESTORED_WAL: &CStr = c"restored.sqlite3-wal";
 const RESTORED_SHM: &CStr = c"restored.sqlite3-shm";
 const LOCK: &CStr = c"gateway.lock";
 const BUFFER_BYTES: usize = 64 * 1024;
+
+pub(crate) fn preflight(directory: &GatewayDirectory, protected: Option<bool>) -> Result<()> {
+    let permission = || Error::new("GATEWAY_STORAGE", "gateway needs private local storage");
+    owner_directory(directory).map_err(|_| permission())?;
+    let private_file = |name| match existing_file(directory, name, libc::O_RDONLY) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(permission()),
+    };
+    let lock = private_file(LOCK)?;
+    if let Some(lock) = &lock {
+        lock.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => {
+                Error::new("GATEWAY_IN_USE", "gateway ledger is already open")
+            }
+            fs::TryLockError::Error(_) => permission(),
+        })?;
+    }
+    if let Some(protected) = protected {
+        let (path, sidecars) = ledger_paths(directory, protected);
+        check_ledger_presence(&path, &sidecars, protected)?;
+        check_restore_guard(directory, protected)?;
+    }
+    for name in [
+        DATABASE,
+        WAL,
+        c"delivery.sqlite3-shm",
+        c"delivery.sqlite3-journal",
+        RESTORED_DATABASE,
+        RESTORED_WAL,
+        RESTORED_SHM,
+        c"restored.sqlite3-journal",
+    ] {
+        private_file(name)?;
+    }
+    directory.verify().map_err(io_error)
+}
 
 mod wal;
 

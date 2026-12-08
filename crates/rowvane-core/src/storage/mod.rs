@@ -19,6 +19,8 @@ pub use coordinator::{
     StoreLifecycle, StoreOptions,
 };
 pub use directory::OwnedDirectory;
+#[cfg(unix)]
+pub use directory::{NativePreflight, inspect_native_preflight};
 pub use fs::{DirectoryLock, StorageDir, StorageEntry, StorageEntryKind, StorageFile, StorageFs};
 pub use segments::BaseReadPin;
 pub(crate) use segments::{RootLimits as SegmentRootLimits, SegmentRoot};

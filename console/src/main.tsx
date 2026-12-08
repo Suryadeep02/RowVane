@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, Ref } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
@@ -43,6 +43,7 @@ function App() {
   const [connecting, setConnecting] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const attempt = useRef<AbortController | null>(null);
+  const reconnectButton = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => () => attempt.current?.abort(), []);
 
@@ -64,6 +65,7 @@ function App() {
       }
       if (!current.signal.aborted) {
         setSession((prior) => ({ client, status, connection: (prior?.connection ?? 0) + 1 }));
+        if (reconnecting) reconnectButton.current?.focus();
         setReconnecting(false);
       }
     } catch (error) {
@@ -77,6 +79,7 @@ function App() {
     attempt.current?.abort();
     setConnecting(false);
     setConnectionError(undefined);
+    if (reconnecting) reconnectButton.current?.focus();
     setReconnecting(false);
   }
 
@@ -103,7 +106,7 @@ function App() {
         <p>Enter the current capability from the runtime directory.</p>
         {connectionForm}
       </section>}
-      <WorkspaceApp {...session} reconnect={() => setReconnecting(true)} disconnect={() => {
+      <WorkspaceApp {...session} reconnectButton={reconnectButton} reconnect={() => setReconnecting(true)} disconnect={() => {
       attempt.current?.abort();
       setSession(null);
       cancelReconnect();
@@ -130,10 +133,11 @@ type Inspection = {
   selected: string;
 };
 
-function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
+function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect }: {
   client: LocalClient;
   status: Status;
   connection: number;
+  reconnectButton: Ref<HTMLButtonElement>;
   reconnect: () => void;
   disconnect: () => void;
 }) {
@@ -253,18 +257,21 @@ function WorkspaceApp({ client, status, connection, reconnect, disconnect }: {
   const tables = catalogTables(catalog);
   const selected = views.find((entry) => entry.view_id === inspection.selected);
   const lifecycle = inspection.status.lifecycle.replaceAll("_", " ");
-  const connectionLabel = refreshError ? "Stale" : busy ? "Refreshing" : "Connected";
+  const connectionLabel = refreshError ? "Stale" : traceUncertain ? "Live updates unconfirmed" : busy ? "Refreshing" : "Connected";
+  const connectionAnnouncement = refreshError ? "The workspace may be stale." : traceUncertain
+    ? "Live updates are unconfirmed." : "Connected to the local engine.";
 
   return (
     <div className="application">
       <a className="skip-link" href="#content">Skip to content</a>
       <header className="bar">
         <span className="brand">RowVane</span>
-        <p className="connection" role="status">
-          <span className={refreshError ? "state warning" : "state"}>{connectionLabel}</span>
+        <p className="connection">
+          <span className={refreshError || traceUncertain ? "state warning" : "state"}>{connectionLabel}</span>
           <span>Commit <strong className="numeric">{visibleCommit}</strong></span>
         </p>
-        <button type="button" onClick={reconnect}>Reconnect session</button>
+        <span className="visually-hidden" role="status">{connectionAnnouncement}</span>
+        <button type="button" ref={reconnectButton} onClick={reconnect}>Reconnect session</button>
         <button className="disconnect" type="button" onClick={disconnect}>Disconnect</button>
       </header>
       <div className="layout">

@@ -1,7 +1,7 @@
 use crate::{
     Server,
     api::CHECKPOINT_UNKNOWN,
-    demo,
+    demo, doctor,
     gateway::{
         ComparisonPackage, backup_workspace, gateway_retention, inspect_reconciliation,
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
@@ -22,9 +22,10 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs::File,
+    fs::OpenOptions,
     io::{self, Read, Write},
     net::SocketAddr,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -37,6 +38,8 @@ rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH
 rowvane-daemon demo-trace --sample revenue
 rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon serve --config PATH
+rowvane-daemon doctor --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
+rowvane-daemon doctor --config PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
 rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PATH
@@ -75,7 +78,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let allowed: &[&str] = match command {
         "demo-init" => &["--data-dir", "--sample"],
         "demo-trace" => &["--sample"],
-        "serve" => &[
+        "serve" | "doctor" => &[
             "--data-dir",
             "--runtime-dir",
             "--bind",
@@ -147,13 +150,31 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
-    if command == "serve" && flags.contains_key("--config") && flags.len() != 1 {
+    if matches!(command, "serve" | "doctor") && flags.contains_key("--config") && flags.len() != 1 {
         return Err("use --config alone or supply explicit server options".into());
     }
     let config = flags
         .get("--config")
         .map(|path| ServeConfig::read(Path::new(path)))
-        .transpose()?;
+        .transpose()
+        .map_err(|error| {
+            if command == "doctor" {
+                "cannot read configuration; check the path and supply a valid server JSON file"
+                    .into()
+            } else {
+                error
+            }
+        })?;
+    if command == "doctor" {
+        let config = server_config(config, &flags)?;
+        let (ok, report) = server_runtime()?.block_on(doctor::diagnose(&config));
+        output(report)?;
+        return if ok {
+            Ok(())
+        } else {
+            Err("one or more preflight checks failed".into())
+        };
+    }
     let data_dir = || {
         flags
             .get("--data-dir")
@@ -192,28 +213,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             options: &comparison_options,
         });
     match command {
-        "serve" => {
-            let config = if let Some(config) = config {
-                config
-            } else {
-                ServeConfig {
-                    data_dir: get("--data-dir")?.into(),
-                    runtime_dir: get("--runtime-dir")?.into(),
-                    bind: get("--bind")?
-                        .to_str()
-                        .ok_or("bind must be numeric IP:port")?
-                        .parse()?,
-                    console_dir: flags.get("--console-dir").map(PathBuf::from),
-                    gateway_dir: flags.get("--gateway-dir").map(PathBuf::from),
-                    key_file: None,
-                    limits: ApiLimits::default(),
-                }
-            };
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(serve(config, options))?;
-        }
+        "serve" => server_runtime()?.block_on(serve(server_config(config, &flags)?, options))?,
         "init" => {
             let id = Id::new(&session::random_id()?)?;
             if let Some(path) = key_file {
@@ -481,19 +481,19 @@ fn backup_json(report: BackupReport) -> serde_json::Value {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ServeConfig {
-    data_dir: PathBuf,
-    runtime_dir: PathBuf,
-    bind: SocketAddr,
-    console_dir: Option<PathBuf>,
-    gateway_dir: Option<PathBuf>,
-    key_file: Option<PathBuf>,
+pub(crate) struct ServeConfig {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) runtime_dir: PathBuf,
+    pub(crate) bind: SocketAddr,
+    pub(crate) console_dir: Option<PathBuf>,
+    pub(crate) gateway_dir: Option<PathBuf>,
+    pub(crate) key_file: Option<PathBuf>,
     #[serde(default)]
-    limits: ApiLimits,
+    pub(crate) limits: ApiLimits,
 }
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ApiLimits {
+pub(crate) struct ApiLimits {
     max_batch_ops: Option<usize>,
     max_state_bytes: Option<DecimalU64>,
     max_staged_bytes: Option<DecimalU64>,
@@ -506,7 +506,14 @@ struct ApiLimits {
 impl ServeConfig {
     fn read(path: &Path) -> Result<Self> {
         let mut text = String::new();
-        File::open(path)?.take(32769).read_to_string(&mut text)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err("configuration must be a regular file".into());
+        }
+        file.take(32769).read_to_string(&mut text)?;
         if text.len() > 32768 {
             return Err("configuration exceeds 32 KiB".into());
         }
@@ -515,7 +522,7 @@ impl ServeConfig {
 }
 
 impl ApiLimits {
-    fn store_options(&self) -> StoreOptions {
+    pub(crate) fn store_options(&self) -> StoreOptions {
         let mut options = StoreOptions {
             group_commit: self.group_commit,
             disk_state: self.disk_state,
@@ -541,6 +548,34 @@ impl ApiLimits {
         }
         options
     }
+}
+
+fn server_config(
+    config: Option<ServeConfig>,
+    flags: &BTreeMap<String, OsString>,
+) -> Result<ServeConfig> {
+    if let Some(config) = config {
+        return Ok(config);
+    }
+    let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    Ok(ServeConfig {
+        data_dir: get("--data-dir")?.into(),
+        runtime_dir: get("--runtime-dir")?.into(),
+        bind: get("--bind")?
+            .to_str()
+            .ok_or("bind must be numeric IP:port")?
+            .parse()?,
+        console_dir: flags.get("--console-dir").map(PathBuf::from),
+        gateway_dir: flags.get("--gateway-dir").map(PathBuf::from),
+        key_file: None,
+        limits: ApiLimits::default(),
+    })
+}
+
+fn server_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 async fn serve(config: ServeConfig, options: StoreOptions) -> Result<()> {

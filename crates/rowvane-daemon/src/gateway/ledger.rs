@@ -18,7 +18,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -33,7 +33,7 @@ const FORMAT: u32 = 2;
 const RECONCILED_FORMAT: u32 = 3;
 const ENCRYPTED_FORMAT: u32 = 4;
 const ENCRYPTED_RECONCILED_FORMAT: u32 = 5;
-const MIN_SQLITE_VERSION: i32 = 3_051_003;
+pub(crate) const MIN_SQLITE_VERSION: i32 = 3_051_003;
 const MAX_CLIENTS: u32 = 16;
 const MAX_SUBMISSION_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_BYTES: i64 = 8 * 1024 * 1024;
@@ -445,26 +445,8 @@ impl Ledger {
             ));
         }
         session::require_no_extended_acl(folder).map_err(storage)?;
-        let file = if protected.is_some() {
-            RESTORED_DATABASE.to_str().expect("fixed gateway file name")
-        } else {
-            LEDGER_FILE
-        };
-        let path = directory.path.join(file);
-        let sidecars = ["-wal", "-shm", "-journal"]
-            .map(|suffix| directory.path.join(format!("{file}{suffix}")));
-        if path
-            .symlink_metadata()
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-            && (producer.is_some()
-                || sidecars.iter().any(|path| {
-                    !path
-                        .symlink_metadata()
-                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-                }))
-        {
-            return Err(missing_ledger());
-        }
+        let (path, sidecars) = ledger_paths(directory, protected.is_some());
+        check_ledger_presence(&path, &sidecars, producer.is_some())?;
         let lock = private_file(&directory.path.join(LOCK_FILE), true).map_err(storage)?;
         lock.try_lock().map_err(|error| match error {
             fs::TryLockError::WouldBlock => {
@@ -474,18 +456,7 @@ impl Ledger {
         })?;
         let lock = LedgerLock(lock);
         directory.verify().map_err(storage)?;
-        match existing_file(directory, GATEWAY_GUARD, libc::O_RDONLY) {
-            Ok(guard)
-                if protected.is_some()
-                    && matches!(guard.metadata().map_err(storage)?.len(), 0 | 64) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound && protected.is_none() => {}
-            _ => {
-                return Err(Error::new(
-                    "GATEWAY_RESTORE_GUARD",
-                    "restored delivery ledger requires its paired engine and restore guard",
-                ));
-            }
-        }
+        check_restore_guard(directory, protected.is_some())?;
         private_file(&path, producer.is_none()).map_err(storage)?;
         for sidecar in sidecars {
             match private_file(&sidecar, false) {
@@ -1635,6 +1606,49 @@ fn sql(_error: rusqlite::Error) -> Error {
 
 fn format_error() -> Error {
     Error::new("GATEWAY_FORMAT", "delivery ledger format is unsupported")
+}
+
+pub(super) fn ledger_paths(
+    directory: &GatewayDirectory,
+    protected: bool,
+) -> (PathBuf, [PathBuf; 3]) {
+    let file = if protected {
+        RESTORED_DATABASE.to_str().expect("fixed gateway file name")
+    } else {
+        LEDGER_FILE
+    };
+    let path = directory.path.join(file);
+    let sidecars =
+        ["-wal", "-shm", "-journal"].map(|suffix| directory.path.join(format!("{file}{suffix}")));
+    (path, sidecars)
+}
+
+pub(super) fn check_ledger_presence(
+    path: &Path,
+    sidecars: &[PathBuf],
+    required: bool,
+) -> Result<()> {
+    let absent = |path: &Path| {
+        path.symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    if absent(path) && (required || sidecars.iter().any(|path| !absent(path))) {
+        return Err(missing_ledger());
+    }
+    Ok(())
+}
+
+pub(super) fn check_restore_guard(directory: &GatewayDirectory, protected: bool) -> Result<()> {
+    match existing_file(directory, GATEWAY_GUARD, libc::O_RDONLY) {
+        Ok(guard) if protected && matches!(guard.metadata().map_err(storage)?.len(), 0 | 64) => {
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !protected => Ok(()),
+        _ => Err(Error::new(
+            "GATEWAY_RESTORE_GUARD",
+            "restored delivery ledger requires its paired engine and restore guard",
+        )),
+    }
 }
 
 fn missing_ledger() -> Error {

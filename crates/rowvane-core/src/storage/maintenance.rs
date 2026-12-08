@@ -93,10 +93,7 @@ impl<F: StorageFs> EngineStore<F> {
                 ),
             );
         }
-        let reserve = needed
-            .saturating_add(self.options.max_payload_bytes as u64)
-            .saturating_add(96)
-            .max(self.options.minimum_free_bytes);
+        let reserve = self.options.checkpoint_disk_reserve(needed);
         if self.directory.fs.available_space()? < reserve {
             return Err(capacity());
         }
@@ -117,10 +114,7 @@ impl<F: StorageFs> EngineStore<F> {
             // Rotation consumed checkpoint/header/manifest bytes. The new
             // request still needs the future-root reserve before its append;
             // the earlier advisory sample cannot be reused after those writes.
-            let future_reserve = future_bytes
-                .saturating_add(self.options.max_payload_bytes as u64)
-                .saturating_add(96)
-                .max(self.options.minimum_free_bytes);
+            let future_reserve = self.options.checkpoint_disk_reserve(future_bytes);
             if self.directory.fs.available_space()? < future_reserve {
                 return Err(capacity());
             }

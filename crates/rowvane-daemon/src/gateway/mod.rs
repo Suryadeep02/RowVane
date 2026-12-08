@@ -7,7 +7,8 @@ mod workspace_reconcile;
 mod workspace_release;
 mod workspace_restore;
 
-pub(crate) use cold::gateway_retention;
+pub(crate) use cold::{gateway_retention, preflight as preflight_directory};
+pub(crate) use ledger::MIN_SQLITE_VERSION;
 pub(crate) use runtime::{Gateway, GatewayRoute, GatewayStatus};
 pub(crate) use workspace_backup::{backup_workspace, verify_workspace_backup};
 pub(crate) use workspace_decisions::{

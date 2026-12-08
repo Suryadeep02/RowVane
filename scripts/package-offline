@@ -1,0 +1,37 @@
+#!/bin/bash
+# Build a native bundle from already installed, locked development dependencies.
+set -euo pipefail
+umask 022
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+[[ $# -eq 1 && -n "$1" && "$1" != */ ]] || fail "Usage: scripts/package-offline NEW_ARCHIVE"
+task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+[[ "$(uname -sm)" == 'Darwin arm64' ]] || fail "The offline bundle supports Apple Silicon macOS."
+
+output="$(cd -- "$(dirname -- "$1")" && pwd -P)"
+archive="$output/$(basename -- "$1")"
+[[ ! -e "$archive" && ! -L "$archive" ]] || fail "Output archive already exists."
+stage="$(mktemp -d "$output/.rowvane-package.XXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+
+"$task_root/scripts/dev" cargo build --offline --locked --release -p rowvane-daemon --target-dir "$task_root/target"
+npm_config_offline=true "$task_root/scripts/dev" npm --prefix console run build
+
+daemon="$task_root/target/release/rowvane-daemon"
+assets="$task_root/console/dist"
+[[ "$(file -b "$daemon")" == 'Mach-O 64-bit executable arm64'* ]]
+mkdir -p "$stage/RowVane/console"
+install -m 755 "$daemon" "$stage/RowVane/rowvane-daemon"
+install -m 644 "$task_root/THIRD_PARTY_NOTICES.txt" "$stage/RowVane/"
+for name in index.html rowvane.js rowvane.css; do
+  [[ -s "$assets/$name" ]]
+  install -m 644 "$assets/$name" "$stage/RowVane/console/"
+done
+
+COPYFILE_DISABLE=1 tar -czf "$stage/package.tar.gz" -C "$stage" RowVane
+# linkSync publishes the complete archive under the exact requested name and
+# returns EEXIST if another caller has published there in the meantime.
+"$task_root/scripts/dev" node -e 'require("node:fs").linkSync(process.argv[1], process.argv[2]);' \
+  "$stage/package.tar.gz" "$archive"
+shasum -a 256 "$archive"

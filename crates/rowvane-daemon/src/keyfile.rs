@@ -149,7 +149,12 @@ fn write_packet(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_packet(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn preflight(path: &Path, workspace: &Path) -> Result<()> {
+    checked_packet(&external_path(path, workspace)?)?;
+    Ok(())
+}
+
+fn checked_packet(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -159,6 +164,11 @@ fn read_packet(path: &Path) -> Result<Vec<u8>> {
         return Err("recovery key file must be an owner-only regular file".into());
     }
     crate::session::require_no_extended_acl(&file)?;
+    Ok(file)
+}
+
+fn read_packet(path: &Path) -> Result<Vec<u8>> {
+    let file = checked_packet(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_KEY_PACKET_BYTES + 1)
         .read_to_end(&mut bytes)?;

@@ -179,10 +179,8 @@ impl<F: StorageFs> EngineStore<F> {
             budget,
         )?;
         let reserve = self
-            .stored_checkpoint_bytes(summary.bytes)
-            .saturating_add(self.options.max_payload_bytes as u64)
-            .saturating_add(96)
-            .max(self.options.minimum_free_bytes);
+            .options
+            .checkpoint_disk_reserve(self.stored_checkpoint_bytes(summary.bytes));
         if self.directory.fs.available_space()? < reserve {
             return Err(super::maintenance::capacity().into());
         }
@@ -412,10 +410,8 @@ impl<F: StorageFs> EngineStore<F> {
             Err(error) => return CheckpointOutcome::Unknown(error),
         };
         let reserve = self
-            .stored_checkpoint_bytes(summary.bytes)
-            .saturating_add(self.options.max_payload_bytes as u64)
-            .saturating_add(96)
-            .max(self.options.minimum_free_bytes);
+            .options
+            .checkpoint_disk_reserve(self.stored_checkpoint_bytes(summary.bytes));
         match self.directory.fs.available_space() {
             Err(error) => return CheckpointOutcome::Unknown(error),
             Ok(free) if free < reserve => {

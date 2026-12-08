@@ -5,8 +5,10 @@ import { revenueSample } from "./sample.ts";
 import revenueTemplates from "../../fixtures/revenue-templates.json" with { type: "json" };
 import currencyTotals from "../../fixtures/currency-totals.json" with { type: "json" };
 
-function sqlProblem(error: unknown, sql: string) {
-  if (!(error instanceof ApiFailure)) return "The SQL request is unavailable.";
+type QueryProblem = { message: string; editSql?: boolean };
+
+function sqlProblem(error: unknown, sql: string): QueryProblem {
+  if (!(error instanceof ApiFailure)) return { message: "The SQL request is unavailable." };
   const messages: Record<string, string> = {
     UNSUPPORTED_SQL: "This construct is outside the supported SELECT subset.",
     UNKNOWN_COLUMN: "A referenced column does not exist in this catalog.",
@@ -31,7 +33,10 @@ function sqlProblem(error: unknown, sql: string) {
       message += " SQL bytes " + start + "–" + end + ". " + fragment;
     }
   }
-  return message;
+  const editSql = Boolean(error.span) || [
+    "UNSUPPORTED_SQL", "UNKNOWN_COLUMN", "UNKNOWN_TABLE", "AGGREGATE_ALIAS_REQUIRED", "EXPRESSION_ALIAS_REQUIRED",
+  ].includes(error.code);
+  return { message, editSql };
 }
 
 export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, selected, onLifecyclePending }: {
@@ -56,7 +61,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   const [name, setName] = useState("");
   const [validated, setValidated] = useState<{ sql: string; plan: Record<string, unknown>; commit: string; buildPreview?: BuildPreview }>();
   const [notice, setNotice] = useState("");
-  const [problem, setProblem] = useState("");
+  const [problem, setProblem] = useState<QueryProblem>();
   const [pending, setPending] = useState<ViewRegistration | null>(null);
   const [released, setReleased] = useState<ViewRegistration | null>(null);
   const [validating, setValidating] = useState(false);
@@ -65,6 +70,8 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
   const [progress, setProgress] = useState<Status["view_build"]>(null);
   const [replacementUnconfirmed, setReplacementUnconfirmed] = useState(false);
   const waiting = useRef<AbortController | null>(null);
+  const draftInput = useRef<HTMLTextAreaElement | null>(null);
+  const draftRevision = useRef(0);
   const requestActive = useRef(false);
   const releasedMatch = released?.name === name.trim() && released.sql === sql ? released : null;
   const canOperate = canWrite && !otherWrite && !registering && !validating && !pending;
@@ -93,7 +100,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     setName(revenueSample.view.name);
     setSampleId(revenueSample.view.view_id);
     setValidated(undefined);
-    setProblem("");
+    setProblem(undefined);
     setNotice("");
   }
 
@@ -102,7 +109,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     setName(template.name);
     setSampleId("");
     setValidated(undefined);
-    setProblem("");
+    setProblem(undefined);
     setNotice("");
   }
 
@@ -110,12 +117,15 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     if (requestActive.current || !sql.trim()) return;
     requestActive.current = true;
     setValidating(true);
-    setProblem("");
+    setProblem(undefined);
     setNotice("");
+    const revision = draftRevision.current;
     try {
       const preview = await client.validateSql(sql, cut);
+      if (revision !== draftRevision.current) return;
       setValidated({ sql, plan: preview.plan, commit: preview.published_commit, buildPreview: preview.buildPreview });
     } catch (error) {
+      if (revision !== draftRevision.current) return;
       setValidated(undefined);
       setProblem(sqlProblem(error, sql));
     } finally {
@@ -140,7 +150,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     setProgress(null);
     setReplacementUnconfirmed(false);
     setNotice("");
-    setProblem("");
+    setProblem(undefined);
     let sent = false;
     try {
       const current = await authorizeRegistration();
@@ -163,7 +173,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
       }
       if (operation && next.kind === "replace" && sent && conflict) setReplacementUnconfirmed(true);
       if (controller.signal.aborted) setNotice(sent || operation ? "Stopped waiting. Retry the exact operation to resolve its outcome." : "Stopped before sending the view operation.");
-      else if (sent && !refused) setProblem("View operation outcome is unknown. Retry the exact request.");
+      else if (sent && !refused) setProblem({ message: "View operation outcome is unknown. Retry the exact request." });
       else setProblem(sqlProblem(error, next.body.sql));
     } finally {
       waiting.current = null;
@@ -180,7 +190,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     setPending(input);
     requestActive.current = true;
     onRegistering(true);
-    setProblem("");
+    setProblem(undefined);
     setNotice("");
     let sent = false;
     try {
@@ -208,7 +218,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     requestActive.current = true;
     setValidating(true);
     setNotice("");
-    setProblem("");
+    setProblem(undefined);
     try {
       const catalog = await client.catalog(cut);
       const view = catalog.operations.find((entry) => entry.catalog_id === pending.view_id);
@@ -216,7 +226,7 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
         setNotice("The current catalog has no matching registration. Its outcome remains unresolved.");
       } else if (view.operation !== "register_view" ||
           view.definition.name !== pending.name || view.definition.sql !== pending.sql) {
-        setProblem("This catalog ID belongs to a different definition.");
+        setProblem({ message: "This catalog ID belongs to a different definition." });
       } else {
         setPending(null);
         if (released?.view_id === pending.view_id) setReleased(null);
@@ -253,8 +263,14 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
       <input id="query-name" value={name} disabled={pending !== null || operation !== null || registering}
         onChange={(event) => { setName(event.target.value); setSampleId(""); }} />
       <label htmlFor="query-draft">SQL draft</label>
-      <textarea id="query-draft" rows={6} value={sql} spellCheck={false} disabled={pending !== null || operation !== null || registering}
-        onChange={(event) => { setSql(event.target.value); setSampleId(""); setProblem(""); }} />
+      <textarea id="query-draft" ref={draftInput} rows={6} value={sql} spellCheck={false} disabled={pending !== null || operation !== null || registering}
+        aria-invalid={problem?.editSql || undefined} aria-describedby={problem?.editSql ? "sql-draft-error" : undefined}
+        onChange={(event) => {
+          draftRevision.current++;
+          setSql(event.target.value);
+          setSampleId("");
+          setProblem(undefined);
+        }} />
       <details>
         <summary>Supported SELECT syntax</summary>
         <p>Start with a projection, optional WHERE, {leftJoin ? "INNER or LEFT JOIN" : "INNER JOIN"} on matching columns and GROUP BY with {countedAggregates ? "SUM, COUNT, COUNT(DISTINCT column), MIN or MAX" : "SUM or COUNT"}. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
@@ -292,14 +308,19 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
             <button type="button" onClick={() => {
               setOperation(null);
               onLifecyclePending(false);
-              setProblem("");
+              setProblem(undefined);
               setNotice("Pending replacement released. Its earlier outcome is unconfirmed.");
             }}>Release pending replacement</button>
           </>}
         </>}
       </div>}
       {notice && <p role="status">{notice}</p>}
-      {problem && <p className="error" role="alert">{problem}</p>}
+      {problem && <p className="error" role="alert"><span id="sql-draft-error">{problem.message}</span>
+        {problem.editSql && pending === null && operation === null && !registering && <> <a href="#query-draft" onClick={(event) => {
+          event.preventDefault();
+          draftInput.current?.focus();
+        }}>Go to the SQL draft</a></>}
+      </p>}
       {pending && !registering && <div className="pending">
         <p className="result-instance">Pending view <span className="numeric">{pending.view_id}</span>.</p>
         <p>Releasing the editor lets you work on another draft. The engine may still finish this registration.</p>

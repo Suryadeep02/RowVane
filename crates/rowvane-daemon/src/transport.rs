@@ -223,7 +223,7 @@ struct ReservedReply {
     _budget: OwnedSemaphorePermit,
 }
 
-fn gateway_directory(
+pub(crate) fn gateway_directory(
     gateway: &Path,
     data: &Path,
     runtime: &Path,

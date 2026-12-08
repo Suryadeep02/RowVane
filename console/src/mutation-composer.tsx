@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { CatalogTable, Mutation, SchemaVersions } from "./client.ts";
-import { composeMutation } from "./compose.ts";
+import { ComposeFieldError, composeMutation } from "./compose.ts";
 import { revenueSample } from "./sample.ts";
 
 export function MutationComposer({ tables, commit, sequence, confirmedSequence, sample, sampleViewRegistered, canSubmit, busy, submit }: {
@@ -24,12 +24,13 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const [useGuard, setUseGuard] = useState(true);
   const [sampleStep, setSampleStep] = useState("0");
   const [samplePreview, setSamplePreview] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<Error>();
   const submittedSequence = useRef<string | undefined>(undefined);
   const table = tables.find((item) => item.catalog_id === tableId) ?? tables[0];
   const columns = table?.definition.columns.filter((column) =>
     op !== "delete" || column.column_id === table.definition.primary_key_column_id,
   ) ?? [];
+  const invalidColumn = error instanceof ComposeFieldError ? columns.find((column) => column.column_id === error.columnId) : undefined;
   const schemaVersion = (id: string) => tables.find((item) => item.catalog_id === id)?.schema_version ?? "1";
   const staleSchema = batch.some((operation) => draftVersions[operation.table_id] !== schemaVersion(operation.table_id));
 
@@ -44,7 +45,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
 
   function add() {
     if (!table) return;
-    setError("");
+    setError(undefined);
     try {
       if (staleSchema) throw new Error("Clear the old preview before adding more operations.");
       const change = composeMutation(table, op, fields, nulls);
@@ -52,7 +53,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
       setBatch((previous) => [...previous, change]);
       setDraftVersions((previous) => ({ ...previous, [table.catalog_id]: schemaVersion(table.catalog_id) }));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "Enter valid typed values.");
+      setError(problem instanceof Error ? problem : new Error("Enter valid typed values."));
     }
   }
 
@@ -63,7 +64,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
     setDraftVersions(Object.fromEntries(step.mutations.map(({ table_id }) => [table_id, schemaVersion(table_id)])));
     setSamplePreview(true);
     setPreviewCommit(commit);
-    setError("");
+    setError(undefined);
   }
 
   const keys = new Set(batch.map((change) => {
@@ -91,13 +92,16 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
                 setTableId(event.target.value);
                 setFields({});
                 setNulls([]);
-                setError("");
+                setError(undefined);
               }}>
                 {tables.map((item) => <option value={item.catalog_id} key={item.catalog_id}>{item.definition.name}</option>)}
               </select>
             </label>
             <label>Operation
-              <select value={op} onChange={(event) => setOp(event.target.value as Mutation["op"])}>
+              <select value={op} onChange={(event) => {
+                setOp(event.target.value as Mutation["op"]);
+                setError(undefined);
+              }}>
                 <option value="insert">Insert</option>
                 <option value="upsert">Upsert full row</option>
                 <option value="delete">Delete by key</option>
@@ -109,27 +113,37 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
               const id = "field-" + column.column_id;
               const input = fields[column.column_id] ?? "";
               const isNull = nulls.includes(column.column_id);
-              const setValue = (value: string) => setFields({ ...fields, [column.column_id]: value });
+              const invalid = column === invalidColumn;
+              const field = {
+                id, value: input, disabled: isNull,
+                "aria-invalid": invalid || undefined,
+                "aria-describedby": invalid ? "mutation-draft-error" : undefined,
+              };
+              const setValue = (value: string) => {
+                setFields({ ...fields, [column.column_id]: value });
+                if (invalid) setError(undefined);
+              };
               return <div className="typed-field" key={column.column_id}>
                 <label htmlFor={id}>{column.name} <span className="cell-type">{column.type}</span></label>
                 {column.type === "bool" ? (
-                  <select id={id} value={input} disabled={isNull} onChange={(event) => setValue(event.target.value)}>
+                  <select {...field} onChange={(event) => setValue(event.target.value)}>
                     <option value="">Choose value</option>
                     <option value="true">true</option>
                     <option value="false">false</option>
                   </select>
                 ) : column.type === "text" ? (
-                  <textarea id={id} rows={2} value={input} disabled={isNull} spellCheck={false}
+                  <textarea {...field} rows={2} spellCheck={false}
                     onChange={(event) => setValue(event.target.value)} />
                 ) : (
-                  <input id={id} type="text" value={input} disabled={isNull} autoComplete="off" spellCheck={false}
+                  <input {...field} type="text" autoComplete="off" spellCheck={false}
                     onChange={(event) => setValue(event.target.value)} />
                 )}
                 {column.nullable && <label className="checkbox">
-                  <input type="checkbox" checked={isNull} onChange={(event) =>
+                  <input type="checkbox" checked={isNull} onChange={(event) => {
                     setNulls((previous) => event.target.checked
-                      ? [...previous, column.column_id] : previous.filter((key) => key !== column.column_id))
-                  } />
+                      ? [...previous, column.column_id] : previous.filter((key) => key !== column.column_id));
+                    if (invalid) setError(undefined);
+                  }} />
                   Set {column.name} to NULL
                 </label>}
               </div>;
@@ -138,7 +152,12 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
           <button type="button" onClick={add} disabled={busy}>Add operation to preview</button>
         </>
       ) : <p>There are no source tables in the catalog.</p>}
-      {error && <p className="error" role="alert">{error}</p>}
+      {error && <p className="error" role="alert"><span id="mutation-draft-error">{error.message}</span>
+        {invalidColumn && <> <a href={`#field-${invalidColumn.column_id}`} onClick={(event) => {
+          event.preventDefault();
+          document.getElementById(`field-${invalidColumn.column_id}`)?.focus();
+        }}>Go to {invalidColumn.name}</a></>}
+      </p>}
       {batch.length > 0 && (
         <div className="batch-preview">
           <h3>Batch preview</h3>

@@ -2,6 +2,8 @@
 
 RowVane is a local SQL engine that keeps query results up to date as rows change. It supports projections, filters, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN, MAX and AVG. The console shows results at a specific commit. A journal keeps committed changes available after a restart.
 
+RowVane owns the SQL binder, execution operators, incremental indexes, and recovery protocol. It uses sqlparser for parsing, SQLite for the delivery ledger, React for the console, and DuckDB for test comparisons.
+
 ## Run the sample
 
 Use Rustup and Node 24.23 or newer. The Rust toolchain is pinned in `rust-toolchain.toml`.
@@ -59,6 +61,14 @@ With the workspace stopped, run `rowvane-daemon release-workspace --workspace-di
 A later backup captures the active engine and delivery ledger. Keep the earlier restored workspace to inspect its archived ledger and decision receipt.
 
 Run `target/debug/rowvane-daemon --help` for the other commands.
+
+## Offline setup on Apple Silicon macOS
+
+Install the pinned Rust dependencies and the console packages once using the source setup above. Create the ignored output directory with `mkdir -p output`. Build with `scripts/package-offline output/RowVane-macos-arm64.tar.gz`, then verify with `scripts/check-offline-install output/RowVane-macos-arm64.tar.gz`.
+
+Extract the archive into an empty install directory. Use its `RowVane/rowvane-daemon` in the sample commands and point `--console-dir` at its `RowVane/console` directory. The extracted daemon and console run with the macOS system libraries.
+
+Run `rowvane-daemon doctor` with your `serve` options or `--config config.json` to check the stopped workspace, assets, bind address, and disk reserve. A locked workspace needs its owning process stopped before a full preflight. For encrypted data, doctor checks routing metadata and key-file permissions. Normal startup authenticates the history when you unlock it.
 
 ## Disk-backed tables
 

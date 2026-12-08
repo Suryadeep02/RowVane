@@ -67,7 +67,7 @@ pub(crate) fn require_no_extended_acl(_file: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Result<Session> {
+fn validate_runtime(runtime: &Path, data: &Path) -> io::Result<std::path::PathBuf> {
     let meta = fs::symlink_metadata(runtime)?;
     if !meta.is_dir() || !private(&meta, 0o700) {
         return Err(permission("runtime must be an owner-only directory (0700)"));
@@ -85,10 +85,14 @@ pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Res
         ));
     }
 
+    Ok(runtime)
+}
+
+fn lock_runtime(runtime: &Path, create: bool) -> io::Result<File> {
     let lock = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
+        .write(create)
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -105,20 +109,40 @@ pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Res
         ),
         std::fs::TryLockError::Error(error) => error,
     })?;
+    Ok(lock)
+}
 
-    let path = runtime.join("session.json");
-    match fs::symlink_metadata(&path) {
+fn check_credential(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && private(&meta, 0o600) && meta.nlink() == 1 => {
             let credential = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)?;
+                .open(path)?;
             require_no_extended_acl(&credential)?;
         }
         Ok(_) => return Err(permission("session file must be a private regular file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    Ok(())
+}
+
+pub(crate) fn preflight(runtime: &Path, data: &Path) -> io::Result<()> {
+    let runtime = validate_runtime(runtime, data)?;
+    let _lock = match lock_runtime(&runtime, false) {
+        Ok(lock) => Some(lock),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    check_credential(&runtime.join("session.json"))
+}
+
+pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Result<Session> {
+    let runtime = validate_runtime(runtime, data)?;
+    let lock = lock_runtime(&runtime, true)?;
+    let path = runtime.join("session.json");
+    check_credential(&path)?;
     let mut random = [0; 32];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
     let mut bearer = [0; 64];

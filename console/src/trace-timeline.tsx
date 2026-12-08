@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
 import type { Cut, LocalClient, Status } from "./client.ts";
 import { TraceDecoder } from "./trace-stream.ts";
@@ -26,6 +26,10 @@ const phaseLabel = {
 };
 type Phase = keyof typeof phaseLabel;
 
+function canRestart(phase: Phase): boolean {
+  return phase === "gap" || phase === "unavailable" || phase === "incompatible";
+}
+
 function statusCursor(status: Status): TraceCursor | null {
   if (!status.capabilities.includes("live_commit_trace") || !status.event_cursor) return null;
   return {
@@ -41,14 +45,27 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, 
   onResnapshot: (commit: string) => Promise<TraceCursor | null>;
 }) {
   const [history, setHistory] = useState<{ events: TraceEvent[]; removed: number }>({ events: [], removed: 0 });
-  const [phase, setPhase] = useState<Phase>("connecting");
+  const [anchorCommit, setAnchorCommit] = useState(session.published_commit);
+  const [phase, renderPhase] = useState<Phase>("connecting");
+  const currentPhase = useRef<Phase>("connecting");
   const [selected, setSelected] = useState<TraceEvent | null>(null);
-  const [paused, setPaused] = useState<{ through: string; events: TraceEvent[] } | null>(null);
+  const [focused, setFocused] = useState<TraceEvent | null>(null);
+  const [paused, setPaused] = useState<{ commit: string; events: TraceEvent[]; removed: number } | null>(null);
   const [rebasing, setRebasing] = useState(false);
   const [restart, setRestart] = useState<TraceCursor | null>(null);
   const cursor = useRef<TraceCursor | null>(null);
   const usedRestart = useRef<TraceCursor | null>(null);
   const restartRequest = useRef<AbortController | null>(null);
+  const displayButton = useRef<HTMLButtonElement | null>(null);
+  const restartButton = useRef<HTMLButtonElement | null>(null);
+  const focusDisplayFromRestart = useCallback(() => {
+    if (restartButton.current?.matches(":focus")) displayButton.current?.focus();
+  }, []);
+  const setPhase = useCallback((next: Phase) => {
+    if (!canRestart(next)) focusDisplayFromRestart();
+    currentPhase.current = next;
+    renderPhase(next);
+  }, [focusDisplayFromRestart]);
 
   useEffect(() => {
     setRebasing(false);
@@ -61,11 +78,16 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, 
     const controller = new AbortController();
     const signal = controller.signal;
     const explicit = restart?.run_id === base.run_id && restart !== usedRestart.current;
-    if (cursor.current?.run_id !== base.run_id || explicit) {
+    const changedRun = cursor.current?.run_id !== base.run_id;
+    if (changedRun || explicit) {
       cursor.current = explicit ? restart : base;
       usedRestart.current = restart;
       setHistory({ events: [], removed: 0 });
+      setAnchorCommit((cursor.current ?? base).published_commit);
+    }
+    if (changedRun) {
       setSelected(null);
+      setFocused(null);
       setPaused(null);
     }
     const position = cursor.current ?? base;
@@ -135,9 +157,9 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, 
     }
     void follow();
     return () => controller.abort();
-  }, [client, session, restart, onCommit, onLive, onUncertain, onResnapshot]);
+  }, [client, session, restart, onCommit, onLive, onUncertain, onResnapshot, setPhase]);
 
-  async function reconnectTrace() {
+  async function reconnectTrace(resume: boolean) {
     restartRequest.current?.abort();
     const request = new AbortController();
     restartRequest.current = request;
@@ -150,8 +172,19 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, 
         setPhase("unauthorized");
         return;
       }
-      onCommit(latest);
-      setRestart(base);
+      const fresh = await onResnapshot(base.published_commit);
+      if (request.signal.aborted) return;
+      if (!fresh || fresh.instance_id !== base.instance_id || fresh.run_id !== base.run_id ||
+          BigInt(fresh.published_commit) < BigInt(base.published_commit)) {
+        setPhase("gap");
+        return;
+      }
+      focusDisplayFromRestart();
+      onCommit(fresh);
+      // A live reader can advance while the snapshot is in flight. Keep it
+      // attached when resuming a paused display, and rebase a stopped trace.
+      if (!resume || currentPhase.current !== "live") setRestart(fresh);
+      if (resume) setPaused(null);
     } catch (error) {
       if (!request.signal.aborted) {
         setPhase(error instanceof ApiFailure && error.code === "UNAUTHORIZED" ? "unauthorized" : "unavailable");
@@ -163,31 +196,41 @@ export function TraceTimeline({ client, session, onCommit, onLive, onUncertain, 
 
   if (!statusCursor(session)) return <section className="panel"><h2>Live trace</h2><p>This daemon has no live trace capability.</p></section>;
 
-  const received = history.events.at(-1);
-  const visible = paused?.events ?? history.events;
-  const newer = paused && received && BigInt(received.event_sequence) > BigInt(paused.through);
+  const events = paused?.events ?? history.events;
+  // The one event being read stays mounted while the live window advances.
+  const visible = focused && !events.some((event) => event.event_sequence === focused.event_sequence)
+    ? [focused, ...events] : events;
+  const removed = paused?.removed ?? history.removed;
   const freeze = () => setPaused({
-    events: history.events,
-    through: received?.event_sequence ?? cursor.current?.sequence ?? "0",
+    events: visible,
+    commit: history.events.at(-1)?.commit_id ?? anchorCommit,
+    removed: history.removed,
   });
   return (
     <section className="panel editor">
       <h2>Live commit timeline</h2>
       <p role="status">{phaseLabel[phase]}</p>
       <div className="editor-actions">
-        <button type="button" onClick={() => { if (paused) setPaused(null); else freeze(); }}>
-          {!paused ? "Pause live display" : newer ? "Show new commits" : "Resume live display"}
+        <button type="button" ref={displayButton} aria-disabled={rebasing} onClick={() => {
+          if (rebasing) return;
+          if (paused) void reconnectTrace(true);
+          else freeze();
+        }}>
+          {paused ? "Resume live display" : "Pause live display"}
         </button>
-        {phase !== "live" && phase !== "connecting" && phase !== "unauthorized" &&
-          <button type="button" disabled={rebasing} onClick={() => void reconnectTrace()}>Restart trace at current commit</button>}
+        {canRestart(phase) &&
+          <button type="button" ref={restartButton} aria-disabled={rebasing}
+            onClick={() => { if (!rebasing) void reconnectTrace(false); }}>Restart trace at current commit</button>}
       </div>
-      {paused && <p>Display paused. The daemon continues processing.</p>}
-      {history.removed > 0 && <p>{history.removed} older live observations expired in this tab.</p>}
+      {paused && <p>Display paused at commit {paused.commit}. <span>The daemon continues processing.</span></p>}
+      {removed > 0 && <p>{removed} older live observations expired in this tab.</p>}
       {visible.length === 0 ? <p>No commits observed in this display window.</p> : (
-        <ol className="trace-list">
+        <ol className="trace-list" onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setFocused(null);
+        }}>
           {visible.map((event) => (
             <li key={event.event_sequence}>
-              <button type="button" aria-pressed={selected?.event_sequence === event.event_sequence} onClick={() => {
+              <button type="button" aria-pressed={selected?.event_sequence === event.event_sequence} onFocus={() => setFocused(event)} onClick={() => {
                 setSelected(event);
                 if (!paused) freeze();
               }}>Commit {event.commit_id} · {kindLabel[event.kind]}</button>

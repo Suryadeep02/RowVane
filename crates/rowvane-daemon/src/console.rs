@@ -80,6 +80,9 @@ fn read_asset(directory: &File, name: &CStr) -> io::Result<Bytes> {
         ));
     }
     let bytes = metadata.len();
+    if bytes == 0 {
+        return Err(io::Error::other("console asset is empty"));
+    }
     if bytes > MAX_ASSET_BYTES {
         return Err(io::Error::other("console asset exceeds the 4 MiB bound"));
     }

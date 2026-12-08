@@ -16,6 +16,54 @@ pub struct OwnedDirectory<F: StorageFs = NativeFs> {
     pub(super) restore_status: Option<RestoreStatus>,
     _lock: F::Lock,
 }
+
+/// On-disk compatibility and capacity observations. WAL replay and protected
+/// history authentication require a separate, normally configured open.
+#[cfg(unix)]
+pub struct NativePreflight {
+    pub identity_format: u64,
+    pub manifest_format: u64,
+    pub wal_format: u64,
+    pub semantic_version: u64,
+    pub encrypted: bool,
+    pub reconciliation_required: bool,
+    pub available_bytes: Result<u64>,
+    pub reserve_bytes: u64,
+}
+
+/// Inspect committed metadata under the existing process lock. This path
+/// never acquires a writable handle or creates, repairs, or truncates history.
+#[cfg(unix)]
+pub fn inspect_native_preflight(
+    path: impl AsRef<Path>,
+    options: &StoreOptions,
+) -> Result<NativePreflight> {
+    options.validate()?;
+    let directory = OwnedDirectory::open_readonly_with_budget(
+        NativeFs::new(path)?,
+        options.limits.max_staged_bytes,
+    )?;
+    directory.fs.require_writable_file(StorageFile::Lock)?;
+    directory.fs.require_writable_file(StorageFile::Wal(
+        directory.metadata.current().wal.generation.get(),
+    ))?;
+    let MetadataRecord::Identity(identity) = &directory.metadata.identity else {
+        unreachable!("validated storage identity");
+    };
+    let (identity_format, semantic_version) = directory.metadata.identity.versions();
+    let (manifest_format, _) = directory.metadata.manifest.versions();
+    let (wal_format, _) = directory.metadata.wal_header.versions();
+    Ok(NativePreflight {
+        identity_format,
+        manifest_format,
+        wal_format,
+        semantic_version,
+        encrypted: identity.key_proof.is_some(),
+        reconciliation_required: directory.restore_status.is_some(),
+        available_bytes: directory.fs.available_space(),
+        reserve_bytes: options.checkpoint_disk_reserve(directory.checkpoint_bytes),
+    })
+}
 fn io_error() -> Error {
     Error::new(
         "STORAGE_IO",

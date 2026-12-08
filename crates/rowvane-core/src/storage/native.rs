@@ -208,6 +208,22 @@ impl NativeFs {
         }
         Ok(path)
     }
+    #[cfg(unix)]
+    pub(super) fn require_writable_file(&self, file: StorageFile) -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(self.file_path(file)?.as_os_str().as_bytes())
+            .map_err(|_| io_error())?;
+        // SAFETY: path is a NUL-terminated string. faccessat only checks access.
+        if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) }
+            != 0
+        {
+            return Err(Error::new(
+                "INSECURE_PERMISSIONS",
+                "an active storage file is not writable by the process owner",
+            ));
+        }
+        Ok(())
+    }
     fn acquire(file: NativeFile) -> Result<NativeLock> {
         match file.file.try_lock() {
             Ok(()) => Ok(NativeLock { _file: file.file }),
@@ -384,12 +400,26 @@ impl StorageFs for NativeFs {
     }
     fn open_readonly(&mut self, file: StorageFile) -> Result<NativeReadFile> {
         let path = self.file_path(file)?;
-        if metadata(&path)?.is_none() {
-            return Err(missing());
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = options.open(path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                missing()
+            } else {
+                io_error()
+            }
+        })?;
+        let meta = file.metadata().map_err(|_| io_error())?;
+        if !meta.is_file() {
+            return Err(Error::new(
+                "INVALID_DATA_DIRECTORY",
+                "storage file role is occupied by another file type",
+            ));
         }
-        Ok(NativeReadFile {
-            file: File::open(path).map_err(|_| io_error())?,
-        })
+        private(&meta)?;
+        Ok(NativeReadFile { file })
     }
     fn sync_existing(&mut self, file: StorageFile) -> Result<()> {
         self.open_readonly(file)?

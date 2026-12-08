@@ -4,6 +4,7 @@ mod api;
 mod boundary;
 mod console;
 mod demo;
+mod doctor;
 mod events;
 mod gateway;
 mod ingest;

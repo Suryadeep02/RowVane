@@ -55,6 +55,13 @@ impl StoreOptions {
         }
         Ok(())
     }
+
+    pub(super) fn checkpoint_disk_reserve(&self, stored_checkpoint_bytes: u64) -> u64 {
+        stored_checkpoint_bytes
+            .saturating_add(self.max_payload_bytes as u64)
+            .saturating_add(96)
+            .max(self.minimum_free_bytes)
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreLifecycle {

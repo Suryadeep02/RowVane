@@ -1,0 +1,113 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+field() { /usr/bin/plutil -extract "$1" raw -o - "$2"; }
+
+serve_and_check() {
+  local engine=$1 runtime=$2 gateway=$3 expected=$4 address bearer
+  /bin/mkdir -m 700 "$runtime"
+  local options=(--data-dir "$engine" --runtime-dir "$runtime" --gateway-dir "$gateway"
+    --bind 127.0.0.1:0 --console-dir "$assets")
+  "$daemon" doctor "${options[@]}" > "$runtime/doctor.json"
+  [[ $(field ok "$runtime/doctor.json") == true ]]
+  [[ $(field checks.engine.reconciliation_required "$runtime/doctor.json") == "$expected" ]]
+  [[ ! -e "$runtime/session.json" && ! -e "$runtime/session.lock" ]]
+  "$daemon" serve "${options[@]}" > "$runtime/listen.json" &
+  server=$!
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    [[ -s "$runtime/session.json" ]] && break
+    kill -0 "$server" || fail "daemon exited before establishing a session"
+    /bin/sleep 0.1
+  done
+  address=$(field address "$runtime/session.json")
+  bearer=$(field bearer_token "$runtime/session.json")
+  [[ "$address" == 127.0.0.1:* && "$bearer" =~ ^[0-9a-f]{64}$ ]]
+  local base="http://$address"
+  for route in / /rowvane.js /rowvane.css; do
+    local asset=${route#/}
+    /usr/bin/curl -q -fsS --max-time 5 "$base$route" -o "$runtime/reply"
+    /usr/bin/cmp "$runtime/reply" "$assets/${asset:-index.html}"
+  done
+  [[ $(/usr/bin/curl -q -sS -o /dev/null -w '%{http_code}' --max-time 5 "$base/api/v1/catalog") == 401 ]]
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    if printf 'header = "Authorization: Bearer %s"\n' "$bearer" |
+      /usr/bin/curl -q -fs --max-time 5 --config - "$base/api/v1/status" -o "$runtime/status.json"; then
+      break
+    fi
+    kill -0 "$server" || fail "daemon exited while recovering"
+    /bin/sleep 0.1
+  done
+  [[ $(field api_major "$runtime/status.json") == 1 ]]
+  if [[ "$expected" == true ]]; then
+    [[ $(field lifecycle "$runtime/status.json") == reconciliation_required ]]
+  else
+    [[ $(field lifecycle "$runtime/status.json") == ready ]]
+  fi
+  printf 'header = "Authorization: Bearer %s"\n' "$bearer" |
+    /usr/bin/curl -q -fsS --max-time 5 --config - "$base/api/v1/catalog" -o "$runtime/catalog.json"
+  /usr/bin/grep -Fq '"customers"' "$runtime/catalog.json"
+  kill -TERM "$server"
+  wait "$server"
+  server=
+}
+
+if [[ "${1:-}" == --smoke ]]; then
+  daemon="$2/rowvane-daemon"
+  assets="$2/console"
+  for command in node npm cargo rustc git python3; do
+    if command -v "$command" >/dev/null; then fail "development tool on PATH"; fi
+  done
+  /usr/bin/sw_vers
+  printf 'Native architecture: %s\n' "$(/usr/bin/uname -m)"
+  printf '%s\n' 'Clean environment with system helpers, an empty PATH directory and loopback-only networking.'
+  server=
+  trap 'if [[ -n "$server" ]]; then kill -TERM "$server" 2>/dev/null || true; wait "$server" || true; fi' EXIT
+  /bin/mkdir -m 700 gateway
+  "$daemon" demo-init --sample revenue --data-dir engine > sample.json
+  serve_and_check engine runtime gateway false
+  printf '%s\n' 'Native doctor, served assets, API authentication and stopped sample passed.'
+  "$daemon" backup-workspace --data-dir engine --gateway-dir gateway --package backup > backup.json
+  "$daemon" verify-workspace-backup --package backup > verified.json
+  "$daemon" restore-workspace --package backup --workspace-dir restored > restored.json
+  serve_and_check restored/engine restored-runtime restored/gateway true
+  printf '%s\n' 'Verified paired backup, restored doctor and guarded offline startup passed.'
+  exit 0
+fi
+
+task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+[[ $# -eq 1 ]] || fail "Usage: scripts/check-offline-install ARCHIVE"
+archive="$1"
+[[ "$(uname -sm)" == 'Darwin arm64' ]] || fail "offline verification requires Apple Silicon macOS"
+[[ -f "$archive" && ! -L "$archive" ]] || fail "select a regular offline bundle"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/rowvane-offline.XXXXXX")"
+trap 'rm -rf -- "$scratch"' EXIT
+copy="$scratch/installer.tar.gz"
+/bin/cp -P -- "$archive" "$copy"
+[[ -f "$copy" && ! -L "$copy" ]] || fail "select a regular offline bundle"
+members="$(/usr/bin/tar -tzf "$copy" | LC_ALL=C sort)"
+[[ "$members" == 'RowVane/
+RowVane/THIRD_PARTY_NOTICES.txt
+RowVane/console/
+RowVane/console/index.html
+RowVane/console/rowvane.css
+RowVane/console/rowvane.js
+RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the release layout"
+/usr/bin/tar -tvzf "$copy" | awk 'substr($1,1,1) !~ /^[-d]$/ {exit 1}' ||
+  fail "offline bundle contains a non-regular member"
+/usr/bin/tar -xzf "$copy" -C "$scratch"
+printf '%s\n' "$members"
+[[ -x "$scratch/RowVane/rowvane-daemon" && -s "$scratch/RowVane/THIRD_PARTY_NOTICES.txt" ]]
+mkdir "$scratch"/{empty-path,home,run,tmp}
+cp "$task_root/scripts/check-offline-install" "$scratch/smoke"
+cd "$scratch/run"
+profile='(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))'
+/usr/bin/env -i PATH="$scratch/empty-path" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+  /usr/bin/sandbox-exec -p "$profile" /bin/bash "$scratch/smoke" --smoke "$scratch/RowVane"

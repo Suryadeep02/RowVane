@@ -42,6 +42,13 @@ test("draft refuses coercions, overflow, undefined booleans and key NULL", () =>
   assert.throws(() => composeMutation(table, "insert", { [id]: "2" }, [amount]), /paid/);
 });
 
+test("an invalid draft names the exact column a keyboard user can correct", () => {
+  assert.throws(
+    () => composeMutation(table, "insert", { [id]: "2" }, [amount]),
+    { columnId: paid, message: "Choose true or false for paid." },
+  );
+});
+
 test("decimal drafts preserve exact digits and require the declared scale", () => {
   const decimals = structuredClone(table);
   decimals.definition.columns[0].type = "decimal(28,4)";
