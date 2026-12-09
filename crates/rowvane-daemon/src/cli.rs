@@ -28,6 +28,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 const USAGE: &str =
@@ -40,7 +41,7 @@ rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--consol
 rowvane-daemon serve --config PATH
 rowvane-daemon doctor --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon doctor --config PATH
-rowvane-daemon status --runtime-dir PATH [--require-ready yes]
+rowvane-daemon status --runtime-dir PATH [--require-ready yes | --wait-ready SECONDS]
 rowvane-daemon checkpoint --runtime-dir PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
@@ -207,7 +208,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--input",
             "--progress-dir",
         ],
-        "status" => &["--data-dir", "--config", "--runtime-dir", "--require-ready"],
+        "status" => &[
+            "--data-dir",
+            "--config",
+            "--runtime-dir",
+            "--require-ready",
+            "--wait-ready",
+        ],
         "checkpoint" => &["--data-dir", "--config", "--runtime-dir"],
         "init" | "compact-history" | "inspect-log" | "export-diagnostics" => {
             &["--data-dir", "--config"]
@@ -239,6 +246,20 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Some(value) if value == "yes" => true,
             Some(_) => return Err("use --require-ready yes".into()),
         };
+        let wait = flags
+            .get("--wait-ready")
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|&seconds| seconds != 0)
+                    .map(Duration::from_secs)
+                    .ok_or("--wait-ready needs a positive number of whole seconds")
+            })
+            .transpose()?;
+        if require_ready && wait.is_some() {
+            return Err("choose --require-ready yes or --wait-ready SECONDS".into());
+        }
         if let Some(runtime) = flags.get("--runtime-dir") {
             if flags.contains_key("--data-dir") || flags.contains_key("--config") {
                 return Err("use --runtime-dir separately from --data-dir or --config".into());
@@ -247,6 +268,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             let executor = server_runtime()?;
             let report = if command == "checkpoint" {
                 serde_json::to_value(executor.block_on(live_workspace::checkpoint(runtime))?)?
+            } else if let Some(wait) = wait {
+                serde_json::to_value(executor.block_on(live_workspace::wait_ready(runtime, wait))?)?
             } else {
                 serde_json::to_value(
                     executor.block_on(live_workspace::read(runtime, require_ready))?,
@@ -257,6 +280,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
         if require_ready {
             return Err("--require-ready needs --runtime-dir".into());
+        }
+        if wait.is_some() {
+            return Err("--wait-ready needs --runtime-dir".into());
         }
     }
     if command == "compare-results" {

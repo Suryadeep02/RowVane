@@ -295,6 +295,376 @@ async fn live_status_reads_one_authenticated_cut_across_restart() {
 }
 
 #[tokio::test]
+async fn live_status_waits_for_a_session_and_write_readiness() {
+    use serde_json::json;
+    use std::time::Duration;
+
+    let roots = Roots::new();
+    let waiter_runtime = roots.0.join("waiter");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&waiter_runtime)
+        .unwrap();
+    let root = roots.0.clone();
+    let waiter = tokio::spawn(async move {
+        run_cli(
+            &root,
+            &["status", "--runtime-dir", "waiter", "--wait-ready", "5"],
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !waiter.is_finished(),
+        "the waiter exited before the private session appeared"
+    );
+
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let session_path = roots.0.join("runtime/session.json");
+    let original: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    let publish_waiter_session = |session: &Value| {
+        let staged = waiter_runtime.join("staged");
+        fs::copy(&session_path, &staged).unwrap();
+        fs::write(&staged, session.to_string()).unwrap();
+        fs::rename(staged, waiter_runtime.join("session.json")).unwrap();
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed = original.clone();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    publish_waiter_session(&relayed);
+    let authorized = auth.clone();
+    let relay = tokio::spawn(async move {
+        for step in ["starting", "building", "ready"] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, method, request) = relay_request(socket, address).await;
+            assert_eq!(method, "GET /api/v1/status HTTP/1.1\r\n");
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&authorized.to_ascii_lowercase())
+            );
+            let (code, mut reply) = exchange(address, &request).await;
+            assert_eq!(code, 200);
+            if step == "starting" {
+                relay_reply(socket, 503, r#"{"error":{"code":"NOT_READY"}}"#).await;
+                continue;
+            }
+            if step == "building" {
+                reply["view_build"] = json!({
+                    "operation_id":"6e38fc04-a890-4c01-9b03-1a4e88f9e9b9","phase":"building",
+                });
+            }
+            relay_reply(socket, code, &reply.to_string()).await;
+        }
+    });
+    let output = timeout(Duration::from_secs(6), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    let ready = submit_receipt(output);
+    assert_eq!(ready["run_id"], original["run_id"]);
+    assert_eq!(ready["published_commit"], "0");
+    assert_eq!(ready["ready"], true);
+    assert!(
+        !ready
+            .to_string()
+            .contains(original["bearer_token"].as_str().unwrap())
+    );
+    assert_eq!(fs::read_dir(&waiter_runtime).unwrap().count(), 1);
+    relay.await.unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    publish_waiter_session(&relayed);
+    let (request_seen, before_restart) = oneshot::channel();
+    let (published, after_restart) = oneshot::channel();
+    let relay = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (socket, method, request) = relay_request(socket, address).await;
+        assert_eq!(method, "GET /api/v1/status HTTP/1.1\r\n");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains(&auth.to_ascii_lowercase())
+        );
+        let (code, mut reply) = exchange(address, &request).await;
+        assert_eq!(code, 200);
+        reply["view_build"] = json!({
+            "operation_id":"6e38fc04-a890-4c01-9b03-1a4e88f9e9b9","phase":"building",
+        });
+        relay_reply(socket, code, &reply.to_string()).await;
+        let (socket, _) = listener.accept().await.unwrap();
+        let (socket, method, request) = relay_request(socket, address).await;
+        assert_eq!(method, "GET /api/v1/status HTTP/1.1\r\n");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains(&auth.to_ascii_lowercase())
+        );
+        let (code, mut delayed) = exchange(address, &request).await;
+        assert_eq!(code, 200);
+        delayed["lifecycle"] = json!("reconciliation_required");
+        request_seen.send(()).unwrap();
+        after_restart.await.unwrap();
+        relay_reply(socket, code, &delayed.to_string()).await;
+    });
+    let root = roots.0.clone();
+    let waiter = tokio::spawn(async move {
+        run_cli(
+            &root,
+            &["status", "--runtime-dir", "waiter", "--wait-ready", "5"],
+        )
+        .await
+    });
+    timeout(Duration::from_secs(5), before_restart)
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let (_, _, stop, task) = start_submit_server(server, &roots.0).await;
+    let restarted: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    publish_waiter_session(&restarted);
+    published.send(()).unwrap();
+    let output = timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    let resumed = submit_receipt(output);
+    assert_ne!(resumed["run_id"], ready["run_id"]);
+    assert_eq!(resumed["run_id"], restarted["run_id"]);
+    assert_eq!(resumed["instance_id"], ready["instance_id"]);
+    assert_eq!(resumed["published_commit"], ready["published_commit"]);
+    assert_eq!(resumed["ready"], true);
+    relay.await.unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn live_status_wait_does_not_return_a_reply_for_a_replaced_session() {
+    use serde_json::json;
+    use std::{os::unix::fs::symlink, time::Duration};
+
+    let roots = Roots::new();
+    let runtime = roots.0.join("runtime");
+    let session = runtime.join("session.json");
+    let alias = roots.0.join("alias");
+    let replacement = roots.0.join("replacement/runtime");
+    fs::create_dir_all(&replacement).unwrap();
+    symlink(".", &alias).unwrap();
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let original = fs::read(&session).unwrap();
+    for (scenario, expected) in [("token", "UNAUTHORIZED"), ("ancestor", "WORKSPACE_CHANGED")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut relayed: Value = serde_json::from_slice(&original).unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&session, relayed.to_string()).unwrap();
+        let path = session.clone();
+        let alias = alias.clone();
+        let authorized = auth.clone();
+        let mut stale: Value = serde_json::from_slice(&original).unwrap();
+        let relay = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, method, request) = relay_request(socket, address).await;
+            assert_eq!(method, "GET /api/v1/status HTTP/1.1\r\n");
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&authorized.to_ascii_lowercase())
+            );
+            let (code, reply) = exchange(address, &request).await;
+            assert_eq!(code, 200);
+            if scenario == "token" {
+                let staged = path.with_extension("staged");
+                stale["bearer_token"] = json!("1".repeat(64));
+                fs::copy(&path, &staged).unwrap();
+                fs::write(&staged, stale.to_string()).unwrap();
+                fs::rename(staged, path).unwrap();
+            } else {
+                let staged = alias.with_extension("staged");
+                symlink("replacement", &staged).unwrap();
+                fs::rename(staged, alias).unwrap();
+            }
+            relay_reply(socket, code, &reply.to_string()).await;
+        });
+        let output = timeout(
+            Duration::from_secs(5),
+            run_cli(
+                &roots.0,
+                &[
+                    "status",
+                    "--runtime-dir",
+                    "alias/runtime",
+                    "--wait-ready",
+                    "3",
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty() && stderr.contains(expected),
+            "{scenario}: {stderr}"
+        );
+        relay.await.unwrap();
+    }
+    fs::write(&session, original).unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn live_status_wait_is_bounded_and_refuses_unsafe_or_terminal_status() {
+    use serde_json::json;
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    let roots = Roots::new();
+    let runtime = roots.0.join("runtime");
+    let path = runtime.join("session.json");
+    let wait = ["status", "--runtime-dir", "runtime", "--wait-ready", "1"];
+    let refusal = |output: std::process::Output, code: &str| {
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(code), "{stderr}");
+    };
+    for (args, message) in [
+        (
+            vec!["status", "--data-dir", "data", "--wait-ready", "1"],
+            "needs --runtime-dir",
+        ),
+        (
+            vec!["status", "--runtime-dir", "runtime", "--wait-ready", "0"],
+            "positive",
+        ),
+        (
+            vec![
+                "status",
+                "--runtime-dir",
+                "runtime",
+                "--wait-ready",
+                "1",
+                "--require-ready",
+                "yes",
+            ],
+            "choose",
+        ),
+    ] {
+        refusal(run_cli(&roots.0, &args).await, message);
+    }
+    refusal(run_cli(&roots.0, &wait).await, "WORKSPACE_READY_TIMEOUT");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+    refusal(run_cli(&roots.0, &wait).await, "CLIENT_STORAGE");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&path, b"bad json").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    refusal(run_cli(&roots.0, &wait).await, "CLIENT_SESSION");
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("absent", &path).unwrap();
+    refusal(run_cli(&roots.0, &wait).await, "CLIENT_SESSION");
+    fs::remove_file(&path).unwrap();
+
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let bytes = fs::read(&path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session: Value = serde_json::from_slice(&bytes).unwrap();
+    session["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&path, session.to_string()).unwrap();
+    let relay = tokio::spawn(async move {
+        for step in [
+            "held",
+            "guarded",
+            "faulted",
+            "unauthorized",
+            "wrong run",
+            "building",
+            "regressed",
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (mut socket, method, request) = relay_request(socket, address).await;
+            assert_eq!(method, "GET /api/v1/status HTTP/1.1\r\n");
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&auth.to_ascii_lowercase())
+            );
+            if step == "held" {
+                let ended = timeout(Duration::from_secs(3), socket.read_u8())
+                    .await
+                    .unwrap();
+                assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+                continue;
+            }
+            let (code, mut reply) = exchange(address, &request).await;
+            assert_eq!(code, 200);
+            match step {
+                "guarded" => reply["lifecycle"] = json!("reconciliation_required"),
+                "faulted" => reply["lifecycle"] = json!("faulted"),
+                "unauthorized" => {
+                    relay_reply(socket, 401, r#"{"error":{"code":"UNAUTHORIZED"}}"#).await;
+                    continue;
+                }
+                "wrong run" => reply["run_id"] = json!("569e8a5b-0820-4ec4-a32b-da5b731bc7ea"),
+                "building" => {
+                    reply["published_commit"] = json!("1");
+                    reply["view_build"] = json!({
+                        "operation_id":"6e38fc04-a890-4c01-9b03-1a4e88f9e9b9","phase":"building",
+                    });
+                }
+                _ => {}
+            }
+            relay_reply(socket, code, &reply.to_string()).await;
+        }
+    });
+    for expected in [
+        "WORKSPACE_READY_TIMEOUT",
+        "WORKSPACE_NOT_READY",
+        "WORKSPACE_NOT_READY",
+        "UNAUTHORIZED",
+        "CLIENT_PROTOCOL",
+        "WORKSPACE_CHANGED",
+    ] {
+        let output = timeout(Duration::from_secs(4), run_cli(&roots.0, &wait))
+            .await
+            .unwrap();
+        refusal(output, expected);
+    }
+    relay.await.unwrap();
+    fs::write(path, bytes).unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn live_checkpoint_confirms_a_cut_and_recovers_after_losing_the_reply() {
     use serde_json::json;
 

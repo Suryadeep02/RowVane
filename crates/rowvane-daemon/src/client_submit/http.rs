@@ -63,6 +63,12 @@ impl Client {
         })
     }
 
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        self.run_id == other.run_id
+            && self.address == other.address
+            && self.authorization == other.authorization
+    }
+
     pub(super) async fn get<T: DeserializeOwned>(&self, route: &str) -> Result<T> {
         self.exchange(
             Method::GET,

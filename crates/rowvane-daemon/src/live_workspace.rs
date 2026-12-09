@@ -1,13 +1,15 @@
 use crate::{
     api::CHECKPOINT_UNKNOWN,
-    client_submit::{Client, open_private_directory, read_session},
+    client_submit::{Client, open_private_directory, read_session, read_session_if_present},
+    gateway::GatewayDirectory,
 };
 use rowvane_core::{
     Error, Result,
     durable::{DecimalU64, Id},
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{path::Path, time::Duration};
+use tokio::time::{Instant, sleep, timeout_at};
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Status {
@@ -90,12 +92,98 @@ pub(crate) struct CheckpointReceipt {
 pub(crate) async fn read(runtime_path: &Path, require_ready: bool) -> Result<Status> {
     let (_, status) = connect(runtime_path).await?;
     if require_ready && !status.ready {
-        return Err(Error::new(
-            "WORKSPACE_NOT_READY",
-            "the workspace cannot currently admit writes",
-        ));
+        return Err(not_ready());
     }
     Ok(status)
+}
+
+pub(crate) async fn wait_ready(runtime_path: &Path, wait: Duration) -> Result<Status> {
+    let deadline = Instant::now()
+        .checked_add(wait)
+        .ok_or_else(|| Error::new("INVALID_WAIT", "the requested readiness wait is too long"))?;
+    let runtime = open_private_directory(runtime_path)?;
+    timeout_at(deadline, async {
+        let mut observed = None;
+        loop {
+            check_wait_runtime(runtime_path, &runtime)?;
+            if let Some(session) = read_session_if_present(&runtime)? {
+                let client = Client::new(session)?;
+                match checked_status(&client).await {
+                    Ok(status) => {
+                        if observed.as_ref().is_some_and(|(instance, commit)| {
+                            status.instance_id != *instance || status.published_commit < *commit
+                        }) {
+                            return Err(Error::new(
+                                "WORKSPACE_CHANGED",
+                                "the workspace changed instance or moved to an earlier commit while waiting",
+                            ));
+                        }
+                        if same_live_session(runtime_path, &runtime, &client)? {
+                            if !status.healthy() {
+                                return Err(not_ready());
+                            }
+                            if status.ready {
+                                if Instant::now() >= deadline {
+                                    return Err(ready_timeout());
+                                }
+                                return Ok(status);
+                            }
+                        }
+                        observed = Some((status.instance_id, status.published_commit));
+                    }
+                    Err(error) if matches!(error.code.as_str(), "NOT_READY" | "CLIENT_NETWORK") => {}
+                    Err(error) if error.code == "UNAUTHORIZED"
+                        && !same_live_session(runtime_path, &runtime, &client)? => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| ready_timeout())?
+}
+
+fn same_live_session(path: &Path, runtime: &GatewayDirectory, client: &Client) -> Result<bool> {
+    let current = read_session_if_present(runtime)?
+        .map(Client::new)
+        .transpose()?;
+    check_wait_runtime(path, runtime)?;
+    Ok(current.is_some_and(|current| current.same_session(client)))
+}
+
+fn check_wait_runtime(path: &Path, runtime: &GatewayDirectory) -> Result<()> {
+    if path.canonicalize().is_ok_and(|named| named == runtime.path) {
+        return Ok(());
+    }
+    Err(Error::new(
+        "WORKSPACE_CHANGED",
+        "the runtime path changed while waiting for readiness",
+    ))
+}
+
+fn ready_timeout() -> Error {
+    Error::new(
+        "WORKSPACE_READY_TIMEOUT",
+        "the workspace did not become ready before the deadline",
+    )
+}
+
+fn not_ready() -> Error {
+    Error::new(
+        "WORKSPACE_NOT_READY",
+        "the workspace cannot currently admit writes",
+    )
+}
+
+impl Status {
+    fn healthy(&self) -> bool {
+        self.lifecycle == Availability::Ready
+            && self
+                .delivery_gateway
+                .as_ref()
+                .is_none_or(|gateway| gateway.health == Availability::Ready)
+    }
 }
 
 pub(crate) async fn checkpoint(runtime_path: &Path) -> Result<CheckpointReceipt> {
@@ -141,6 +229,11 @@ fn checkpoint_unknown() -> Error {
 async fn connect(runtime_path: &Path) -> Result<(Client, Status)> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
+    let status = checked_status(&client).await?;
+    Ok((client, status))
+}
+
+async fn checked_status(client: &Client) -> Result<Status> {
     let mut status: Status = client.checked_get("/api/v1/status").await?;
     let gateway_enabled = status
         .capabilities
@@ -155,11 +248,6 @@ async fn connect(runtime_path: &Path) -> Result<(Client, Status)> {
             "invalid live status response",
         ));
     }
-    status.ready = status.lifecycle == Availability::Ready
-        && status.view_build.is_none()
-        && status
-            .delivery_gateway
-            .as_ref()
-            .is_none_or(|gateway| gateway.health == Availability::Ready);
-    Ok((client, status))
+    status.ready = status.healthy() && status.view_build.is_none();
+    Ok(status)
 }

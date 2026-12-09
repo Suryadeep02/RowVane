@@ -120,26 +120,42 @@ fn remove_stage(directory: &File) -> io::Result<()> {
 
 pub(crate) fn open_private_directory(path: &Path) -> Result<GatewayDirectory> {
     let directory = GatewayDirectory::open(path).map_err(|_| storage())?;
-    if !private(&directory.folder.metadata().map_err(|_| storage())?, 0o700) {
-        return Err(storage());
-    }
-    require_no_extended_acl(&directory.folder).map_err(|_| storage())?;
+    check_private_directory(&directory)?;
     Ok(directory)
 }
 
+fn check_private_directory(directory: &GatewayDirectory) -> Result<()> {
+    if !private(&directory.folder.metadata().map_err(|_| storage())?, 0o700) {
+        return Err(storage());
+    }
+    require_no_extended_acl(&directory.folder).map_err(|_| storage())
+}
+
 pub(crate) fn read_session(runtime: &GatewayDirectory) -> Result<Session> {
-    let session = entry(&runtime.folder, c"session.json", libc::O_RDONLY)
-        .and_then(|file| bounded(file, 4096))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(|| {
-            Error::new(
-                "CLIENT_SESSION",
-                "read the running daemon's private session file",
-            )
-        })?;
+    read_session_if_present(runtime)?.ok_or_else(session_error)
+}
+
+pub(crate) fn read_session_if_present(runtime: &GatewayDirectory) -> Result<Option<Session>> {
+    check_private_directory(runtime)?;
+    let file = match entry(&runtime.folder, c"session.json", libc::O_RDONLY) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            runtime.verify().map_err(|_| storage())?;
+            return Ok(None);
+        }
+        Err(_) => return Err(session_error()),
+    };
+    let bytes = bounded(file, 4096).map_err(|_| session_error())?;
+    let session = serde_json::from_slice(&bytes).map_err(|_| session_error())?;
     runtime.verify().map_err(|_| storage())?;
-    Ok(session)
+    Ok(Some(session))
+}
+
+fn session_error() -> Error {
+    Error::new(
+        "CLIENT_SESSION",
+        "read the running daemon's private session file",
+    )
 }
 
 fn entry(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {

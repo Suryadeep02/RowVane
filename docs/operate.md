@@ -130,6 +130,8 @@ rowvane-daemon status --runtime-dir ./runtime
 
 The JSON reports the current run, published commit, checkpoint, any view operation in progress, and gateway health when configured. Add `--require-ready yes` in a script that needs a workspace accepting writes. A fault, pending reconciliation, or view operation that pauses writes makes that check fail.
 
+Use `--wait-ready 30` to give a starting daemon up to 30 seconds to accept writes. Create the owner-only runtime directory before starting the daemon and the waiter. Waiting also covers view work that pauses writes. The command exits with `WORKSPACE_READY_TIMEOUT` if the deadline passes, or reports a fault or pending reconciliation as soon as it sees one.
+
 Use `status --data-dir ./data` to inspect a stopped workspace.
 
 ## Checkpoint a running workspace
