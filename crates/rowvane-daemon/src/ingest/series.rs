@@ -4,12 +4,18 @@ use super::{
     reconcile,
 };
 use rowvane_core::{
-    Result,
+    Error, Result,
     durable::{DecimalU64, Id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+#[derive(Serialize)]
+pub(crate) struct SeriesBoundary {
+    pub(crate) segment: DecimalU64,
+    pub(crate) previous_offset: DecimalU64,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -124,6 +130,26 @@ impl SeriesProgress {
             },
             "previous_offset": DecimalU64::new(previous_offset),
         }))
+    }
+
+    pub(super) fn next_prepared_boundary(&self) -> Result<SeriesBoundary> {
+        let (last, offset) = self.boundary()?;
+        if last == 0 || self.active.is_some() {
+            return Err(Error::new(
+                "IMPORT_SERIES_NOT_READY",
+                "finish importing the current file with its original manifest before preparing the next segment",
+            ));
+        }
+        let next = last.checked_add(1).ok_or_else(|| {
+            Error::new(
+                "IMPORT_SERIES_LIMIT",
+                "the series has reached its last segment",
+            )
+        })?;
+        Ok(SeriesBoundary {
+            segment: DecimalU64::new(next),
+            previous_offset: DecimalU64::new(offset),
+        })
     }
 
     pub(super) fn finish(&mut self) -> Result<()> {

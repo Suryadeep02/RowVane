@@ -6444,6 +6444,30 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
         assert_eq!(corrected["rows"][0]["values"][1]["value"], "25");
         let progress_file = roots.0.join(PROGRESS).join("progress.json");
         let original_progress = fs::read(&progress_file).unwrap();
+        let next = run_cli(
+            &roots.0,
+            &[
+                "prepare-import",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                TABLE,
+                "--source",
+                SOURCE,
+                "--format",
+                format,
+                "--mode",
+                "versioned",
+                "--input",
+                "input",
+                "--next-segment",
+                "yes",
+            ],
+        )
+        .await;
+        assert!(!next.status.success() && next.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&next.stderr).contains("IMPORT_SERIES_REQUIRED"));
+        assert_eq!(fs::read(&progress_file).unwrap(), original_progress);
         fs::write(roots.0.join("input"), input.replace("25", "26")).unwrap();
         let changed = ingest(false).await.unwrap();
         assert!(!changed.status.success());
@@ -6528,7 +6552,9 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
             "--batch-rows",
             rows,
         ];
-        if let Some(segment) = segment {
+        if segment == Some("next") {
+            args.extend(["--next-segment", "yes"]);
+        } else if let Some(segment) = segment {
             args.extend(["--segment", segment]);
         }
         if let Some(previous) = previous {
@@ -6553,6 +6579,11 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
     };
     let write_manifest =
         |manifest: &Value| fs::write(roots.0.join("series.json"), manifest.to_string()).unwrap();
+    let refused = |output: std::process::Output, code: &str| {
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(code), "{error}");
+    };
     let first = submit_receipt(prepare("first.ndjson", "1", Some("1"), Some("0")).await);
     assert_eq!(first["format_version"], "2");
     assert_eq!(first["segment"], "1");
@@ -6565,6 +6596,14 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
     fields.remove("previous_offset");
     fields.insert("format_version".to_owned(), json!("1"));
     assert_eq!(v1.stdout, format!("{original}\n").into_bytes());
+    refused(
+        prepare("first.ndjson", "1", Some("next"), None).await,
+        "IMPORT_PROGRESS_MISSING",
+    );
+    refused(
+        prepare("first.ndjson", "1", Some("next"), Some("0")).await,
+        "cannot be combined",
+    );
     assert!(!roots.0.join("runtime/imports").exists());
     write_manifest(&first);
     assert_eq!(
@@ -6572,8 +6611,48 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
         "8"
     );
 
+    let explicit = prepare("second.ndjson", "2", Some("2"), Some("8")).await;
+    let next = prepare("second.ndjson", "2", Some("next"), None).await;
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert_eq!(next.stdout, explicit.stdout);
+
     let session_path = roots.0.join("runtime/session.json");
     let live_session = fs::read(&session_path).unwrap();
+    let progress_path = roots
+        .0
+        .join(format!("runtime/imports/{source}-0/series-progress.json"));
+    let completed_progress = fs::read(&progress_path).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(progress_path.with_file_name("progress.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    refused(
+        prepare("second.ndjson", "2", Some("next"), None).await,
+        "IMPORT_IN_USE",
+    );
+    drop(lock);
+    for field in ["instance_id", "write_epoch", "manifest_sha256"] {
+        let mut changed: Value = serde_json::from_slice(&completed_progress).unwrap();
+        changed["cursor"]["binding"][field] = json!(if field == "manifest_sha256" {
+            "f".repeat(64)
+        } else {
+            id(100)
+        });
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        fs::write(&progress_path, &bytes).unwrap();
+        refused(
+            prepare("second.ndjson", "2", Some("next"), None).await,
+            "IMPORT_NEEDS_RECONCILIATION",
+        );
+        assert_eq!(fs::read(&progress_path).unwrap(), bytes);
+    }
+    fs::write(&progress_path, &completed_progress).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut relayed: Value = serde_json::from_slice(&live_session).unwrap();
     relayed["address"] = json!(listener.local_addr().unwrap().to_string());
@@ -6582,8 +6661,9 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
         "events":[event(20),event(21)]})
     .to_string()
     .len();
+    let source_path = format!("/api/v1/sources/{source}/partitions/0");
     let relay = tokio::spawn(async move {
-        for path in ["/api/v1/status", "/api/v1/catalog"] {
+        for path in ["/api/v1/status", "/api/v1/catalog", &source_path] {
             let (socket, _) = listener.accept().await.unwrap();
             let (socket, request, forwarded) = relay_request(socket, address).await;
             assert_eq!(request, format!("GET {path} HTTP/1.1\r\n"));
@@ -6594,15 +6674,16 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
             relay_reply(socket, code, &reply.to_string()).await;
         }
     });
-    let second = submit_receipt(prepare("second.ndjson", "2", Some("2"), Some("8")).await);
+    let second = submit_receipt(prepare("second.ndjson", "2", Some("next"), None).await);
     relay.await.unwrap();
     fs::write(&session_path, &live_session).unwrap();
+    assert_eq!(fs::read(&progress_path).unwrap(), completed_progress);
+    assert_eq!(second["segment"], "2");
+    assert_eq!(second["previous_offset"], "8");
     assert_eq!(second["transaction_rows"], json!([2, 1, 1]));
     let wrong = submit_receipt(prepare("second.ndjson", "2", Some("2"), Some("7")).await);
     write_manifest(&wrong);
-    let refused = ingest("second.ndjson").await;
-    assert!(!refused.status.success() && refused.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+    refused(ingest("second.ndjson").await, "IMPORT_NEEDS_RECONCILIATION");
 
     write_manifest(&second);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6619,7 +6700,11 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
     assert_eq!(lost.await.unwrap().unwrap()["receipt"]["offset"], "9");
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    let (_, _, stop, task) = start_client_server(&roots).await;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    refused(
+        prepare("empty.ndjson", "2", Some("next"), None).await,
+        "IMPORT_SERIES_NOT_READY",
+    );
     let second_receipt = submit_receipt(ingest("second.ndjson").await);
     assert_eq!(second_receipt["high_water"], "11");
     assert_eq!(
@@ -6627,7 +6712,9 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
         second_receipt
     );
 
-    let empty = submit_receipt(prepare("empty.ndjson", "2", Some("3"), Some("11")).await);
+    let empty = submit_receipt(prepare("empty.ndjson", "2", Some("next"), None).await);
+    assert_eq!(empty["segment"], "3");
+    assert_eq!(empty["previous_offset"], "11");
     write_manifest(&empty);
     let finished = submit_receipt(ingest("empty.ndjson").await);
     assert_eq!(finished["high_water"], "11");
@@ -6635,6 +6722,9 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
         finished["published_commit"],
         second_receipt["published_commit"]
     );
+    let next = submit_receipt(prepare("empty.ndjson", "2", Some("next"), None).await);
+    assert_eq!(next["segment"], "4");
+    assert_eq!(next["previous_offset"], "11");
     let last_offset = (u64::MAX - 1).to_string();
     let maximum =
         submit_receipt(prepare("second.ndjson", "4", Some("4"), Some(&last_offset)).await);
@@ -6646,6 +6736,31 @@ async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
     ] {
         assert!(!invalid.status.success() && invalid.stdout.is_empty());
     }
+    let appended = catalog_fixture_post(
+        address,
+        &auth,
+        "source-batches",
+        json!({"source_id":source,"epoch":"1","partition":0,"offset":"12",
+            "events":[event(24)]}),
+    )
+    .await;
+    assert_eq!(appended["receipt"]["offset"], "12");
+    refused(
+        prepare("empty.ndjson", "2", Some("next"), None).await,
+        "IMPORT_NEEDS_RECONCILIATION",
+    );
+    catalog_fixture_post(
+        address,
+        &auth,
+        "source-controls",
+        json!({"source_id":source,"epoch":"1","partition":0,"sequence":"1",
+            "expected_offset":"12","action":{"op":"end_partition"}}),
+    )
+    .await;
+    refused(
+        prepare("empty.ndjson", "2", Some("next"), None).await,
+        "IMPORT_PARTITION_ENDED",
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

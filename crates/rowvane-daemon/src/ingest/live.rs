@@ -2,10 +2,10 @@ use super::{
     Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TRANSACTION_BYTES, Manifest,
     invalid_manifest,
     live_cursor::{Cursor, Opening},
-    progress::{Progress, ProgressFile, SourcePosition},
+    progress::{Progress, ProgressFile, SavedProgress, SourcePosition},
     read_file, reconcile,
     records::Records,
-    series::{Segment, SegmentState},
+    series::{self, Segment, SegmentState, SeriesBoundary},
     source_definition, summary,
     transactions::{Batch, Transactions, at_record, confirm_position, stage_pending},
     validate_input, validate_manifest,
@@ -14,6 +14,7 @@ use crate::{
     api::decode,
     catalog_apply::{Catalog, TableSelector},
     client_submit::{Client, open_private_directory, read_session},
+    gateway::GatewayDirectory,
     transport::BODY_LIMIT,
 };
 use rowvane_core::{
@@ -56,6 +57,7 @@ struct Source {
     schema_version: Option<DecimalU64>,
     latest_request_sha256: Option<String>,
     latest_receipt: Option<SourceReceipt>,
+    partition_ended: bool,
 }
 
 impl Source {
@@ -97,10 +99,9 @@ impl Reply {
     }
 }
 
-#[derive(Serialize)]
-pub(crate) struct SeriesBoundary {
-    pub(crate) segment: DecimalU64,
-    pub(crate) previous_offset: DecimalU64,
+pub(crate) enum PrepareSeries {
+    Explicit(SeriesBoundary),
+    Next,
 }
 
 pub(crate) struct PrepareOptions {
@@ -109,7 +110,7 @@ pub(crate) struct PrepareOptions {
     pub(crate) format: Encoding,
     pub(crate) mode: SourceMode,
     pub(crate) batch_rows: Option<usize>,
-    pub(crate) series: Option<SeriesBoundary>,
+    pub(crate) series: Option<PrepareSeries>,
 }
 
 pub(crate) async fn prepare(
@@ -125,18 +126,15 @@ pub(crate) async fn prepare(
         batch_rows,
         series,
     } = options;
-    if series.as_ref().is_some_and(|bounds| {
-        bounds.segment.get() == 0
-            || (bounds.segment.get() == 1 && bounds.previous_offset.get() != 0)
-    }) {
+    if let Some(PrepareSeries::Explicit(bounds)) = &series
+        && (bounds.segment.get() == 0
+            || (bounds.segment.get() == 1 && bounds.previous_offset.get() != 0))
+    {
         return Err(Error::new(
             "IMPORT_MANIFEST",
             "segment numbers start at 1, and segment 1 requires previous offset 0",
         ));
     }
-    let previous_offset = series
-        .as_ref()
-        .map_or(0, |bounds| bounds.previous_offset.get());
     let format_version = if series.is_some() { "2" } else { "1" };
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
@@ -150,6 +148,12 @@ pub(crate) async fn prepare(
         return Err(Error::new(
             "IMPORT_UNAVAILABLE",
             "import preparation needs a daemon with source support",
+        ));
+    }
+    if matches!(series, Some(PrepareSeries::Next)) && status.lifecycle != "ready" {
+        return Err(Error::new(
+            "IMPORT_UNAVAILABLE",
+            "preparing the next segment needs a ready daemon",
         ));
     }
     let catalog: Catalog = client.checked_catalog().await?;
@@ -177,6 +181,23 @@ pub(crate) async fn prepare(
         transaction_rows: None,
     };
     validate_manifest(&manifest, format_version)?;
+    let series = match series {
+        Some(PrepareSeries::Explicit(boundary)) => Some(boundary),
+        Some(PrepareSeries::Next) => Some(
+            next_series_boundary(
+                &runtime,
+                &client,
+                &manifest,
+                &status,
+                catalog.published_commit,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let previous_offset = series
+        .as_ref()
+        .map_or(0, |bounds| bounds.previous_offset.get());
     let mut transactions =
         Transactions::new(&manifest, Records::new(&bytes, format, schema)?).check_snapshot_keys();
     let row_limit = batch_rows
@@ -211,6 +232,56 @@ pub(crate) async fn prepare(
     serde_json::to_writer(ByteBudget(MAX_MANIFEST_BYTES as usize - 1), &document)
         .map_err(|_| invalid_manifest())?;
     serde_json::to_value(document).map_err(|_| invalid_manifest())
+}
+
+async fn next_series_boundary(
+    runtime: &GatewayDirectory,
+    client: &Client,
+    manifest: &Manifest,
+    status: &Status,
+    minimum: DecimalU64,
+) -> Result<SeriesBoundary> {
+    let file = ProgressFile::for_inspection(runtime, &manifest.source_id, manifest.partition)?;
+    let SavedProgress::Series(saved) = file.read_saved()? else {
+        return Err(Error::new(
+            "IMPORT_SERIES_REQUIRED",
+            "automatic preparation requires a completed version 2 import segment",
+        ));
+    };
+    if saved.cursor.binding
+        != series::binding(
+            manifest,
+            status.instance_id.clone(),
+            status.authority_epoch.clone(),
+        )?
+    {
+        return Err(reconcile());
+    }
+    let boundary = saved.next_prepared_boundary()?;
+    let route = format!(
+        "/api/v1/sources/{}/partitions/{}",
+        manifest.source_id.as_str(),
+        manifest.partition
+    );
+    let remote = source(client, &route, manifest, &status.instance_id, minimum)
+        .await?
+        .ok_or_else(reconcile)?;
+    if remote.partition_ended {
+        return Err(Error::new(
+            "IMPORT_PARTITION_ENDED",
+            "the source partition has ended",
+        ));
+    }
+    if remote.latest_receipt.as_ref().is_some_and(|receipt| {
+        receipt.commit.get() == 0 || receipt.commit > remote.published_commit
+    }) {
+        return Err(reconcile());
+    }
+    saved
+        .cursor
+        .verify_position(Some(remote.position()), manifest.epoch)?;
+    file.verify()?;
+    Ok(boundary)
 }
 
 pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path) -> Result<Value> {

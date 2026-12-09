@@ -10,7 +10,7 @@ mod transactions;
 
 use crate::api::decode;
 pub(crate) use inspect::run as inspect_import;
-pub(crate) use live::{PrepareOptions, SeriesBoundary, prepare as prepare_import, run as run_live};
+pub(crate) use live::{PrepareOptions, PrepareSeries, prepare as prepare_import, run as run_live};
 use progress::{Binding, Progress, ProgressFile};
 use records::Records;
 use rowvane_core::{
@@ -23,6 +23,7 @@ use rowvane_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub(crate) use series::SeriesBoundary;
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 use transactions::{Transactions, at_record, confirm, stage};

@@ -69,7 +69,7 @@ rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
-rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P]
+rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes]
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon source-control --runtime-dir PATH --request FILE
@@ -141,6 +141,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--batch-rows",
             "--segment",
             "--previous-offset",
+            "--next-segment",
         ],
         "list-sources" | "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
@@ -348,12 +349,25 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 .map(DecimalU64::new)
                 .ok_or_else(|| format!("{flag} requires an unsigned decimal integer").into())
         };
-        let series = match (flags.get("--segment"), flags.get("--previous-offset")) {
-            (None, None) => None,
-            (Some(_), Some(_)) => Some(ingest::SeriesBoundary {
-                segment: decimal_flag("--segment")?,
-                previous_offset: decimal_flag("--previous-offset")?,
-            }),
+        let series = match (
+            flags.get("--segment"),
+            flags.get("--previous-offset"),
+            flags.get("--next-segment"),
+        ) {
+            (None, None, None) => None,
+            (None, None, Some(value)) if value == "yes" => Some(ingest::PrepareSeries::Next),
+            (None, None, Some(_)) => return Err("use --next-segment yes".into()),
+            (_, _, Some(_)) => {
+                return Err(
+                    "--next-segment cannot be combined with explicit segment options".into(),
+                );
+            }
+            (Some(_), Some(_), None) => {
+                Some(ingest::PrepareSeries::Explicit(ingest::SeriesBoundary {
+                    segment: decimal_flag("--segment")?,
+                    previous_offset: decimal_flag("--previous-offset")?,
+                }))
+            }
             _ => return Err("use --segment and --previous-offset together".into()),
         };
         output(server_runtime()?.block_on(ingest::prepare_import(

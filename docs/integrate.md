@@ -461,7 +461,19 @@ rowvane-daemon ingest-live-file --runtime-dir ./runtime \
   --manifest ./week-01.json --input ./week-01.csv
 ```
 
-For the next file, increase the segment number by one and pass the prior run's `high_water` as `--previous-offset`. `inspect-import` also reports the next boundary. Keep the source, target and schema the same across files. A header-only CSV or empty NDJSON segment finishes at the previous offset. In versioned mode, keep each key's revisions ordered across the series. If file order should determine which change wins, use arrival-order mode when starting the series.
+Once the import finishes, use `--next-segment yes` for the next file. It reads the saved boundary and checks it against the running daemon before printing the manifest.
+
+```sh
+rowvane-daemon prepare-import --runtime-dir ./runtime \
+  --table-name inventory --source SOURCE_UUID --format csv --mode versioned \
+  --next-segment yes --input ./week-02.csv > ./week-02.json
+rowvane-daemon ingest-live-file --runtime-dir ./runtime \
+  --manifest ./week-02.json --input ./week-02.csv
+```
+
+If the last import is unfinished, rerun it with its original file and manifest before preparing the next one. You can also supply the boundary explicitly. Increase the segment number by one and pass the prior run's `high_water` as `--previous-offset`, or read both values from `inspect-import`.
+
+Keep the source, target and schema the same across files. A header-only CSV or empty NDJSON segment finishes at the previous offset. In versioned mode, keep each key's revisions ordered across the series. If file order should determine which change wins, use arrival-order mode when starting the series.
 
 Prepared manifests use `keep_rows` retention. For an existing `window_only` series, keep the retention setting in its manually maintained manifest.
 
