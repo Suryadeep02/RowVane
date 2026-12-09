@@ -41,6 +41,8 @@ Choose a new directory in a parent controlled by your account or a sticky tempor
 
 To create a fresh workspace with an existing catalog, pass a portable `export-catalog` file as `--catalog-manifest catalog.json`. RowVane installs all table, source and view definitions before publishing the directory. The workspace has its own identity, empty tables and new source positions. [Copy a catalog to a fresh workspace](integrate.md#copy-a-catalog-to-a-fresh-workspace)
 
+Once your tables are in place, your app can turn JSON records with field names into a checked batch for the native writer. [Prepare changes from named rows](integrate.md#prepare-changes-from-named-rows)
+
 ## Correct an order
 
 1. Open **Workspace** and select **Enable writes in this tab**.

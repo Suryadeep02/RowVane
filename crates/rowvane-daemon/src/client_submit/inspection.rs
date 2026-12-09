@@ -251,7 +251,7 @@ pub(crate) async fn check_transaction(
         published_commit: producer.cut.published_commit,
     };
     let candidate = prepare(state, file, &observed.client.run_id)?;
-    let proposal = json!({"expected":expected,"request":candidate.wire(state)});
+    let proposal = super::transaction_check_wire(&expected, candidate.wire(state));
     if proposal.to_string().len() > BODY_LIMIT {
         return Err(Error::new(
             "TRANSACTION_CHECK_LIMIT",

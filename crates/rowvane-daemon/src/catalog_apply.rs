@@ -289,6 +289,10 @@ impl PublishedSource {
 }
 
 impl SourceInventory {
+    pub(crate) fn owns_table(&self, table: &Id) -> bool {
+        self.sources.iter().any(|source| &source.table_id == table)
+    }
+
     pub(crate) fn retention_of(&self, id: &Id) -> Option<SourceRetention> {
         self.sources
             .iter()

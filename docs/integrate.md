@@ -330,6 +330,39 @@ Use `Authorization: Bearer TOKEN` on API requests. Keep the token out of command
 2. Send `POST /api/v1/catalog/views` with a new UUIDv4 `view_id`, name and supported SQL while the referenced tables are empty. For an existing loaded table, build a view with `POST /api/v1/catalog/view-builds`. The console also supports building over loaded data and replacing a saved view after validating its new SQL.
 3. Read `GET /api/v1/catalog` for table, view and column IDs. Keep those IDs for the operations that refer to them. The published view generation changes when its query is replaced.
 
+### Prepare changes from named rows
+
+Use `prepare-transaction` when your app already has JSON records with field names. The command reads the current table definitions and produces the transaction file used by the native writer. It resolves table and column names, encodes values in catalog order, and includes the schema version for each table.
+
+Save this example as `named-orders.json` for the revenue sample. It upserts order 117 and deletes order 116.
+
+```json
+{
+  "format_version": "1",
+  "mutations": [
+    {
+      "op": "upsert",
+      "table": "orders",
+      "row": {"amount_minor": "1250", "id": "117", "customer_id": "17"}
+    },
+    {"op": "delete", "table": "orders", "key": "116"}
+  ]
+}
+```
+
+```sh
+rowvane-daemon prepare-transaction --runtime-dir ./runtime \
+  --input named-orders.json --output batch.json
+```
+
+Use exact stored table and column names. For `insert` and `upsert`, supply every current column, using JSON `null` for a nullable field with no value. A `delete` needs only the primary key. Use decimal strings for INT64, fixed-scale DECIMAL, and UTC timestamps in microseconds. Use JSON strings for TEXT and JSON booleans for BOOL. For a column added by migration, include it in the named row even if its value is null.
+
+The command checks the schema and source ownership at one published cut. Tables registered to a source use [ordered source delivery](#send-upstream-changes-with-a-source). Preparation saves a new owner-only file, prints its request digest, and leaves the workspace and producer state alone. Keep the original and prepared files private when they contain app data.
+
+Each file can contain up to 1,000 changes, or fewer if the workspace sets a lower limit. Prepare large imports in several batches so each request fits the native transaction check. The check also applies workspace conditions such as the current cut and work budget.
+
+Use the resulting `batch.json` with [the native writer](#write-explicit-row-changes). To require that a write applies to a specific cut, register the client first and put the current `published_commit` from `status` in the input document's optional `expected_commit`. If the catalog changes after preparation, read the new schema, prepare a new file, and check it before submitting.
+
 ### Write explicit row changes
 
 Give each writer a private client directory outside the engine and runtime directories. For a guarded first write, register the client and use the returned `published_commit` as `expected_commit` in the request. For an unguarded first write, `submit` registers the client automatically. Use the path to your daemon if `rowvane-daemon` is outside your PATH.
@@ -343,7 +376,7 @@ rowvane-daemon submit --runtime-dir ./runtime --client-dir ./rowvane-client \
   --request batch.json
 ```
 
-The batch has a `mutations` array and an optional `expected_commit`. For an `upsert`, send the complete row in catalog column order. For a `delete`, send just its typed primary key. Use strings for wide numeric values and commits. For example an INT64 key is `{"type":"int64","value":"17"}`. Typed NULL uses the same type tag with a null value. Supply `schema_versions` with the current version for tables that require a schema guard after migration.
+You can use the file from `prepare-transaction` or build the request directly. The batch has a `mutations` array and an optional `expected_commit`. For an `upsert`, send the complete row in catalog column order. For a `delete`, send just its typed primary key. Use strings for wide numeric values and commits. For example an INT64 key is `{"type":"int64","value":"17"}`. Typed NULL uses the same type tag with a null value. Supply `schema_versions` with the current version for tables that require a schema guard after migration.
 
 The optional `check-transaction` command stages a candidate against the current in-memory workspace and checks its batch, schema, key conflicts, source ownership, and bounded work. It reports the checked commit, canonical request fingerprint, operation count, and how many keys would change. The producer cursor advances only through `submit`. Use the current commit as `expected_commit` when the write should apply to the same state. In a direct-write browser workspace, **Check batch** runs the same check from the composer.
 

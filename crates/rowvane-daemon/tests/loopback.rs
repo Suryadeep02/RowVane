@@ -15,6 +15,8 @@ mod live_read_wait;
 mod managed_client;
 #[path = "loopback/prepare_csv_snapshot.rs"]
 mod prepare_csv_snapshot;
+#[path = "loopback/prepare_transaction.rs"]
+mod prepare_transaction;
 #[path = "loopback/prepare_view.rs"]
 mod prepare_view;
 #[path = "loopback/query_preview.rs"]

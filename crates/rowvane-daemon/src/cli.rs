@@ -105,6 +105,7 @@ rowvane-daemon source-control --runtime-dir PATH --request FILE
 rowvane-daemon source-clock --runtime-dir PATH --request FILE
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon fingerprint-request --request FILE
+rowvane-daemon prepare-transaction --runtime-dir PATH --input FILE --output NEW_PATH
 rowvane-daemon check-transaction --runtime-dir PATH --client-dir PATH --request FILE
 rowvane-daemon inspect-client --runtime-dir PATH --client-dir PATH
 rowvane-daemon prepare-write-proof --runtime-dir PATH --client-dir PATH --output NEW_PATH
@@ -329,6 +330,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "inspect-workspace-reapplication" => &["--runtime-dir", "--review"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "fingerprint-request" => &["--request"],
+        "prepare-transaction" => &["--runtime-dir", "--input", "--output"],
         "check-transaction" => &["--runtime-dir", "--client-dir", "--request"],
         "inspect-client" => &["--runtime-dir", "--client-dir"],
         "retention-report" => &[
@@ -396,6 +398,15 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(client_submit::fingerprint_request(Path::new(get(
             "--request",
         )?))?)?;
+        return Ok(());
+    }
+    if command == "prepare-transaction" {
+        let report = server_runtime()?.block_on(client_submit::prepare_transaction(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--input")?),
+            Path::new(get("--output")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if command == "check-transaction" {

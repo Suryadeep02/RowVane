@@ -48,6 +48,7 @@ pub use source_control::{
 };
 pub use source_key::{SourceKeyInspection, SourceKeyRetirement, SourceKeyState};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
+pub use submit::TRANSACTION_CHECK_MAX_OPS;
 pub use view_lifecycle::{
     BuildViewRequest, ReplaceViewRequest, ViewLifecyclePayload, ViewLifecycleReceipt,
     ViewLifecycleRequest,

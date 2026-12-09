@@ -2,8 +2,13 @@ mod files;
 mod http;
 mod inspection;
 mod managed;
+mod preparation;
 
-use crate::{api::decode, session::random_id, transport::BODY_LIMIT};
+use crate::{
+    api::{ReadCut, decode},
+    session::random_id,
+    transport::BODY_LIMIT,
+};
 use files::ClientFiles;
 pub(crate) use files::{
     check_runtime_path, input_bytes, open_private_directory, read_session, read_session_if_present,
@@ -13,6 +18,7 @@ pub(crate) use http::{Client, is_digest};
 pub(crate) use inspection::{check_transaction, inspect_client, prepare_write_proof};
 use managed::ManagedClient;
 pub(crate) use managed::{list_producer_slots, parse_slot};
+pub(crate) use preparation::prepare_transaction;
 use rowvane_core::{
     Error, Result,
     database::Mutation,
@@ -73,13 +79,50 @@ struct CommitReply {
     receipt: StableReceipt,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Batch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     expected_commit: Option<DecimalU64>,
     mutations: Vec<Mutation>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     schema_versions: BTreeMap<Id, DecimalU64>,
+}
+
+impl From<Batch> for Request {
+    fn from(batch: Batch) -> Self {
+        Self {
+            expected_commit: batch.expected_commit,
+            operations: batch.mutations,
+            schema_versions: batch.schema_versions,
+        }
+    }
+}
+
+fn transaction_wire(
+    request: &Request,
+    sequence: DecimalU64,
+    producer_id: &Id,
+    key: Option<ProducerSlotKey>,
+) -> Value {
+    let mut wire = json!({
+        "sequence":sequence,
+        "expected_commit":request.expected_commit,
+        "mutations":request.operations,
+    });
+    if let Some(key) = key {
+        wire["key"] = json!(key);
+    } else {
+        wire["producer_id"] = json!(producer_id);
+    }
+    if !request.schema_versions.is_empty() {
+        wire["schema_versions"] = json!(request.schema_versions);
+    }
+    wire
+}
+
+fn transaction_check_wire(expected: &ReadCut, request: Value) -> Value {
+    json!({"expected":expected,"request":request})
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,20 +136,12 @@ struct Pending {
 
 impl Pending {
     fn wire(&self, state: &State) -> Value {
-        let mut wire = json!({
-            "sequence":self.sequence,
-            "expected_commit":self.request.expected_commit,
-            "mutations":self.request.operations,
-        });
-        if let Some(key) = state.key() {
-            wire["key"] = json!(key);
-        } else {
-            wire["producer_id"] = json!(state.producer_id);
-        }
-        if !self.request.schema_versions.is_empty() {
-            wire["schema_versions"] = json!(self.request.schema_versions);
-        }
-        wire
+        transaction_wire(
+            &self.request,
+            self.sequence,
+            &state.producer_id,
+            state.key(),
+        )
     }
 
     fn validate_receipt(&self, minimum_commit: DecimalU64, receipt: &StableReceipt) -> Result<()> {
@@ -521,11 +556,7 @@ pub(crate) fn fingerprint_request(path: &Path) -> Result<Value> {
 
 fn read_batch(path: &Path) -> Result<Request> {
     let batch: Batch = decode(&input_bytes(path, BODY_LIMIT)?)?;
-    Ok(Request {
-        expected_commit: batch.expected_commit,
-        operations: batch.mutations,
-        schema_versions: batch.schema_versions,
-    })
+    Ok(batch.into())
 }
 
 fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(

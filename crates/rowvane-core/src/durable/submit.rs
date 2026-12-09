@@ -14,6 +14,9 @@ use std::{
     io::{self, Write},
     sync::Arc,
 };
+
+pub const TRANSACTION_CHECK_MAX_OPS: usize = 1_000;
+
 struct Counter {
     bytes: usize,
     limit: usize,
@@ -182,7 +185,7 @@ impl DurableState {
         let encoding_budget = if let Some(max_staged_bytes) = check_bytes {
             limits.max_staged_bytes = limits.max_staged_bytes.min(max_staged_bytes);
             limits.max_work = limits.max_work.min(250_000);
-            limits.max_batch_ops = limits.max_batch_ops.min(1_000);
+            limits.max_batch_ops = limits.max_batch_ops.min(TRANSACTION_CHECK_MAX_OPS);
             limits.max_staged_bytes
         } else {
             self.limits.max_staged_bytes
