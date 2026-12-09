@@ -937,11 +937,11 @@ struct ProducerInput {
     producer_id: Id,
     definition: RegistrationDefinition,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SourceInput {
-    source_id: Id,
-    definition: SourceDefinition,
+pub(crate) struct SourceInput {
+    pub(crate) source_id: Id,
+    pub(crate) definition: SourceDefinition,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

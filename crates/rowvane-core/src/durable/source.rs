@@ -17,7 +17,7 @@ pub(super) const VERSION: &str = "3";
 pub(crate) const WINDOW_RETENTION_VERSION: &str = "8";
 const MAX_PARTITIONS: u32 = 32;
 pub(super) const MAX_KEYS: usize = 100_000;
-pub(super) const MAX_SOURCES: usize = 32;
+pub const MAX_SOURCES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -682,7 +682,7 @@ impl SourceDefinition {
         }
     }
 
-    pub(super) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if !(1..=MAX_PARTITIONS).contains(&self.partitions) {
             return Err(Error::new(
                 "SOURCE_PARTITION_LIMIT",

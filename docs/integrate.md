@@ -72,6 +72,30 @@ rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest catalog.json
 
 The command creates tables before their initial views and prints the number of applied and unchanged definitions. Use it before loading data. Each definition commits separately. If setup is interrupted, run the same file again to continue. Definitions already applied with the same IDs and effective schema stay at their existing commits. A migrated table or a view built or replaced through the view lifecycle is reported as a conflict. Use the [write commands](#write-explicit-row-changes) to load data once setup succeeds.
 
+### Register sources in the same manifest
+
+Use `"format_version": "2"` and add a `sources` array to register ordered sources between table creation and view creation. Each source needs its own stable UUID and an empty target table. The target can be in the same manifest or already in the workspace.
+
+Add this `sources` member to the inventory manifest above and change its format version to `"2"`.
+
+```json
+{
+  "sources": [
+    {
+      "source_id": "59a9b02d-b929-412b-98fc-94e6f07dab15",
+      "definition": {
+        "table_id": "59a9b02d-b929-412b-98fc-94e6f07dab11",
+        "partitions": 1,
+        "mode": "versioned",
+        "retention": "keep_rows"
+      }
+    }
+  ]
+}
+```
+
+For a tumbling report, give the target table a non-null `timestamp_utc` column and use `TUMBLE_START` in the view's SELECT and GROUP BY. Choose `"window_only"` for a versioned source when base rows can retire after their windows expire. Run the same manifest again after an interruption. RowVane checks the source's table, mode, retention and partition count and keeps its existing offsets and watermarks.
+
 ## Connect to a running daemon
 
 Use the numeric loopback address in `session.json` inside the daemon's private runtime directory. The Python examples accept IPv4 loopback and bracketed IPv6 loopback such as `[::1]:8080`. Issue an authenticated `GET /api/v1/status` and check `api_major`, `lifecycle` and `capabilities` before choosing an operation. A write client can proceed when the lifecycle is `ready`.

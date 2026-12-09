@@ -89,6 +89,25 @@ async fn run_submit(root: &std::path::Path, request: bool) -> std::process::Outp
     run_client(root, "submit", request).await
 }
 
+async fn run_catalog_apply(root: &std::path::Path) -> std::process::Output {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+            .current_dir(root)
+            .args([
+                "apply-catalog",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "catalog.json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 async fn run_live_export(
     root: &std::path::Path,
     view: &str,
@@ -612,45 +631,58 @@ async fn drop_first_submit(listener: tokio::net::TcpListener, target: SocketAddr
     }
 }
 
+async fn relay_request(stream: TcpStream, target: SocketAddr) -> (TcpStream, String, String) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut request = BufReader::new(stream);
+    let mut first = String::new();
+    request.read_line(&mut first).await.unwrap();
+    let mut forwarded = first.clone();
+    let mut body_size = 0;
+    loop {
+        let mut line = String::new();
+        assert!(request.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            forwarded.push_str(&line);
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("host") {
+            forwarded.push_str(&format!("Host: {target}\r\n"));
+        } else {
+            if name.eq_ignore_ascii_case("content-length") {
+                body_size = value.trim().parse::<usize>().unwrap();
+            }
+            forwarded.push_str(&line);
+        }
+    }
+    let mut body = vec![0; body_size];
+    request.read_exact(&mut body).await.unwrap();
+    forwarded.push_str(std::str::from_utf8(&body).unwrap());
+    (request.into_inner(), first, forwarded)
+}
+
+async fn relay_reply(mut stream: TcpStream, code: u16, response: &str) {
+    let reply = format!(
+        "HTTP/1.1 {code} Relay\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+        response.len()
+    );
+    stream.write_all(reply.as_bytes()).await.unwrap();
+}
+
 async fn drop_first_reply(
     listener: tokio::net::TcpListener,
     target: SocketAddr,
     match_request: &str,
     admitted: bool,
 ) -> Option<Value> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
     timeout(std::time::Duration::from_secs(10), async {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut request = BufReader::new(stream);
-            let mut first = String::new();
-            request.read_line(&mut first).await.unwrap();
+            let (stream, first, forwarded) = relay_request(stream, target).await;
             let should_drop = first.starts_with(match_request);
-            let mut forwarded = first;
-            let mut body_size = 0;
-            loop {
-                let mut line = String::new();
-                assert!(request.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    forwarded.push_str(&line);
-                    break;
-                }
-                let (name, value) = line.split_once(':').unwrap();
-                if name.eq_ignore_ascii_case("host") {
-                    forwarded.push_str(&format!("Host: {target}\r\n"));
-                } else {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        body_size = value.trim().parse::<usize>().unwrap();
-                    }
-                    forwarded.push_str(&line);
-                }
-            }
-            let mut body = vec![0; body_size];
-            request.read_exact(&mut body).await.unwrap();
             if should_drop && !admitted {
                 return None;
             }
-            forwarded.push_str(std::str::from_utf8(&body).unwrap());
             let (code, response) = exchange_text(target, &forwarded).await;
             if should_drop {
                 let receipt: Value = serde_json::from_str(&response).unwrap();
@@ -658,10 +690,48 @@ async fn drop_first_reply(
                 assert_eq!(receipt["outcome"], "committed");
                 return Some(receipt);
             }
-            let reply = format!("HTTP/1.1 {code} Relay\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len());
-            request.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            relay_reply(stream, code, &response).await;
         }
-    }).await.unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn relay_manifest_reads(
+    listener: tokio::net::TcpListener,
+    target: SocketAddr,
+    pairs: usize,
+    changes: Vec<String>,
+) {
+    let paths = std::iter::once("GET /api/v1/status ").chain(
+        ["GET /api/v1/catalog ", "GET /api/v1/sources "]
+            .into_iter()
+            .cycle()
+            .take(pairs * 2),
+    );
+    let mut changes = changes.into_iter();
+    timeout(std::time::Duration::from_secs(10), async {
+        for expected in paths {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, first, forwarded) = relay_request(stream, target).await;
+            assert!(
+                first.starts_with(expected),
+                "unexpected manifest request: {first}"
+            );
+            let (code, response) = exchange_text(target, &forwarded).await;
+            assert_eq!(code, 200, "{response}");
+            if expected == "GET /api/v1/catalog "
+                && let Some(change) = changes.next()
+            {
+                let (code, reply) = exchange(target, &change).await;
+                assert_eq!(code, 200, "{reply}");
+            }
+            relay_reply(stream, code, &response).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(changes.next().is_none());
 }
 
 #[tokio::test]
@@ -2253,6 +2323,202 @@ async fn native_live_export_reads_a_large_cut_while_writes_continue() {
 }
 
 #[tokio::test]
+async fn catalog_source_manifest_recovers_registration_and_deploys_a_window() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let table = "59a9b02d-b929-412b-98fc-94e6f07dab11";
+    let column = "59a9b02d-b929-412b-98fc-94e6f07dab12";
+    let timestamp = "59a9b02d-b929-412b-98fc-94e6f07dab13";
+    let source = "59a9b02d-b929-412b-98fc-94e6f07dab14";
+    let view = "59a9b02d-b929-412b-98fc-94e6f07dab15";
+    let absent = "59a9b02d-b929-412b-98fc-94e6f07dab16";
+    let manifest = json!({
+        "format_version": "2",
+        "tables": [{
+            "table_id": table,
+            "definition": {
+                "name": "samples", "primary_key_column_id": column,
+                "columns": [
+                    {"column_id":column,"name":"id","type":"int64","nullable":false},
+                    {"column_id":timestamp,"name":"seen_at","type":"timestamp_utc","nullable":false},
+                ],
+            },
+        }],
+        "sources": [{
+            "source_id":source,
+            "definition":{"table_id":table,"partitions":1,"mode":"versioned","retention":"window_only"},
+        }],
+        "views": [{
+            "view_id":view,"name":"window_counts",
+            "sql":"SELECT TUMBLE_START(seen_at, 10, 0, 0, 20) AS bucket, COUNT(*) AS points FROM samples GROUP BY TUMBLE_START(seen_at, 10, 0, 0, 20)",
+        }],
+    });
+    let path = roots.0.join("catalog.json");
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let duplicate = manifest["sources"][0].clone();
+    for (key, input) in [
+        ("format_version", json!("1")),
+        ("sources", json!([duplicate, duplicate])),
+        (
+            "sources",
+            json!([{"source_id":source,
+            "definition":{"table_id":table,"partitions":33,"mode":"versioned"}}]),
+        ),
+        (
+            "sources",
+            json!([{"source_id":source,
+            "definition":{"table_id":absent,"partitions":1,"mode":"versioned"}}]),
+        ),
+    ] {
+        let mut invalid = manifest.clone();
+        invalid[key] = input;
+        fs::write(&path, invalid.to_string()).unwrap();
+        let output = run_catalog_apply(&roots.0).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("CATALOG_MANIFEST"));
+    }
+    let before = format!("GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    assert_eq!(exchange(address, &before).await.1["published_commit"], "0");
+
+    fs::write(&path, manifest.to_string()).unwrap();
+    let session_path = roots.0.join("runtime/session.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/sources ",
+        true,
+    ));
+    let lost = run_catalog_apply(&roots.0).await;
+    let stderr = String::from_utf8_lossy(&lost.stderr);
+    assert!(
+        !lost.status.success() && stderr.contains("CATALOG_OUTCOME_UNKNOWN"),
+        "{stderr}"
+    );
+    let receipt = relay.await.unwrap().unwrap();
+    assert_eq!(receipt["source_id"], source);
+    assert_eq!(receipt["commit_id"], "2");
+    assert_eq!(exchange(address, &before).await.1["published_commit"], "2");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let initial = submit_receipt(run_catalog_apply(&roots.0).await);
+    assert_eq!(initial["applied"], 1);
+    assert_eq!(initial["unchanged"], 2);
+    assert_eq!(initial["published_commit"], "3");
+
+    let post = |route, value: Value| {
+        let body = value.to_string();
+        format!(
+            "POST /api/v1/{route} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let snapshot =
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let batch = post(
+        "source-batches",
+        json!({
+            "source_id":source,"epoch":"1","partition":0,"offset":"1",
+            "events":[{"revision":"1","change":{"op":"upsert","row":[
+                {"type":"int64","value":"1"},{"type":"timestamp_utc","value":"1"}
+            ]}}],
+        }),
+    );
+    let (code, batch) = exchange(address, &batch).await;
+    assert_eq!(code, 200, "{batch}");
+    let (code, window) = exchange(address, &snapshot).await;
+    assert_eq!(code, 200, "{window}");
+    assert_eq!(window["published_commit"], "4");
+    assert_eq!(
+        window["rows"][0]["values"][0],
+        json!({"type":"timestamp_utc","value":"0"})
+    );
+    assert_eq!(window["rows"][0]["values"][1]["value"], "1");
+    assert_eq!(window["rows"][0]["multiplicity"], "1");
+
+    let watermark = post(
+        "source-controls",
+        json!({
+            "source_id":source,"epoch":"1","partition":0,"sequence":"1","expected_offset":"1",
+            "action":{"op":"advance_watermark","watermark":{"type":"timestamp_utc","value":"30"}},
+        }),
+    );
+    let (code, watermark) = exchange(address, &watermark).await;
+    assert_eq!(code, 200, "{watermark}");
+    let (_, window) = exchange(address, &snapshot).await;
+    assert_eq!(window["published_commit"], "5");
+    assert_eq!(window["rows"], json!([]));
+    let repeated = submit_receipt(run_catalog_apply(&roots.0).await);
+    assert_eq!(repeated["applied"], 0);
+    assert_eq!(repeated["unchanged"], 3);
+    assert_eq!(repeated["published_commit"], "5");
+
+    let mut changed = manifest.clone();
+    changed["sources"][0]["definition"]["partitions"] = json!(2);
+    changed["views"].as_array_mut().unwrap().push(json!({
+        "view_id":absent,"name":"unexpected_view","sql":"SELECT id FROM samples",
+    }));
+    fs::write(&path, changed.to_string()).unwrap();
+    let output = run_catalog_apply(&roots.0).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CATALOG_CONFLICT"));
+    assert_eq!(
+        exchange(address, &snapshot).await.1["published_commit"],
+        "5"
+    );
+
+    let original_session = fs::read(&session_path).unwrap();
+    for (pairs, advances) in [(3, 2..3), (4, 3..7)] {
+        let mut requested = manifest.clone();
+        if pairs == 4 {
+            let mut added = manifest["views"][0].clone();
+            added["view_id"] = json!(absent);
+            added["name"] = json!("second_window");
+            requested["views"].as_array_mut().unwrap().push(added);
+        }
+        fs::write(&path, requested.to_string()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut relayed: Value = serde_json::from_slice(&original_session).unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&session_path, relayed.to_string()).unwrap();
+        let changes = advances.map(|sequence| {
+            post("source-controls", json!({
+                "source_id":source,"epoch":"1","partition":0,"sequence":sequence.to_string(),"expected_offset":"1",
+                "action":{"op":"advance_watermark","watermark":{"type":"timestamp_utc","value":(29 + sequence).to_string()}},
+            }))
+        }).collect();
+        let relay = tokio::spawn(relay_manifest_reads(listener, address, pairs, changes));
+        let output = run_catalog_apply(&roots.0).await;
+        relay.await.unwrap();
+        if pairs == 3 {
+            let verified = submit_receipt(output);
+            assert_eq!(verified["applied"], 0);
+            assert_eq!(verified["unchanged"], 3);
+            assert_eq!(verified["published_commit"], "6");
+        } else {
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("CATALOG_CUT_CHANGED"));
+        }
+    }
+    fs::write(session_path, original_session).unwrap();
+    assert_eq!(
+        exchange(address, &snapshot).await.1["published_commit"],
+        "10"
+    );
+    let missing =
+        format!("GET /api/v1/views/{absent}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    assert_eq!(exchange(address, &missing).await.0, 404);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits() {
     use serde_json::json;
 
@@ -2285,22 +2551,7 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     )
     .unwrap();
     let (address, _, stop, task) = start_client_server(&roots).await;
-    let apply = || {
-        let root = roots.0.clone();
-        tokio::task::spawn_blocking(move || {
-            std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
-                .current_dir(root)
-                .args([
-                    "apply-catalog",
-                    "--runtime-dir",
-                    "runtime",
-                    "--manifest",
-                    "catalog.json",
-                ])
-                .output()
-                .unwrap()
-        })
-    };
+    let apply = || run_catalog_apply(&roots.0);
     let session_path = roots.0.join("runtime/session.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut relayed: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
@@ -2312,7 +2563,7 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
         "POST /api/v1/catalog/tables ",
         true,
     ));
-    let lost = apply().await.unwrap();
+    let lost = apply().await;
     assert!(!lost.status.success());
     assert!(String::from_utf8_lossy(&lost.stderr).contains("CATALOG_OUTCOME_UNKNOWN"));
     let first_receipt = relay.await.unwrap().unwrap();
@@ -2322,7 +2573,7 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     task.await.unwrap().unwrap();
 
     let (address, auth, stop, task) = start_client_server(&roots).await;
-    let initial = apply().await.unwrap();
+    let initial = apply().await;
     assert!(
         initial.status.success(),
         "{}",
@@ -2332,7 +2583,7 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     assert_eq!(initial["applied"], 2);
     assert_eq!(initial["unchanged"], 1);
     assert_eq!(initial["published_commit"], "3");
-    let repeated = apply().await.unwrap();
+    let repeated = apply().await;
     assert!(
         repeated.status.success(),
         "{}",
@@ -2471,7 +2722,7 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     );
     let (status, body) = exchange(address, &request).await;
     assert_eq!(status, 200, "{body}");
-    let conflict = apply().await.unwrap();
+    let conflict = apply().await;
     assert!(!conflict.status.success());
     assert!(String::from_utf8_lossy(&conflict.stderr).contains("CATALOG_CONFLICT"));
     let (status, snapshot) = exchange(address, &query).await;
@@ -2489,7 +2740,7 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     );
     let (status, body) = exchange(address, &request).await;
     assert_eq!(status, 200, "{body}");
-    let conflict = apply().await.unwrap();
+    let conflict = apply().await;
     assert!(!conflict.status.success());
     let message = String::from_utf8_lossy(&conflict.stderr);
     assert!(message.contains("CATALOG_CONFLICT") && message.contains(right));

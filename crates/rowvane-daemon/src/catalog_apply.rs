@@ -1,20 +1,37 @@
 use crate::{
-    api::{TableInput, ViewInput, decode},
+    api::{SourceInput, TableInput, ViewInput, decode},
     client_submit::{Client, input_bytes, open_private_directory, read_session},
     transport::BODY_LIMIT,
 };
 use rowvane_core::{
     Error, Identifier, Result,
-    durable::{CatalogDefinition, CatalogOperation, DecimalU64, Id, TableDefinition},
+    durable::{
+        CatalogDefinition, CatalogOperation, DecimalU64, Id, MAX_SOURCES, SourceDefinition,
+        SourceMode, SourceRetention, TableDefinition,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(tag = "format_version", deny_unknown_fields)]
+enum ManifestFormat {
+    #[serde(rename = "1")]
+    TablesAndViews {
+        tables: Vec<TableInput>,
+        views: Vec<ViewInput>,
+    },
+    #[serde(rename = "2")]
+    WithSources {
+        tables: Vec<TableInput>,
+        sources: Vec<SourceInput>,
+        views: Vec<ViewInput>,
+    },
+}
+
 struct Manifest {
-    format_version: String,
     tables: Vec<TableInput>,
+    sources: Vec<SourceInput>,
     views: Vec<ViewInput>,
 }
 
@@ -23,14 +40,26 @@ impl Manifest {
         let bad = || {
             Error::new(
                 "CATALOG_MANIFEST",
-                "provide a version 1 catalog manifest within 1 MiB",
+                "provide a version 1 or 2 catalog manifest within 1 MiB",
             )
         };
         let bytes = input_bytes(path, BODY_LIMIT).map_err(|_| bad())?;
-        let manifest: Self = decode(&bytes).map_err(|_| bad())?;
-        if manifest.format_version != "1" {
-            return Err(bad());
-        }
+        let manifest = match decode(&bytes).map_err(|_| bad())? {
+            ManifestFormat::TablesAndViews { tables, views } => Self {
+                tables,
+                sources: Vec::new(),
+                views,
+            },
+            ManifestFormat::WithSources {
+                tables,
+                sources,
+                views,
+            } => Self {
+                tables,
+                sources,
+                views,
+            },
+        };
         let mut ids = BTreeSet::new();
         if manifest
             .tables
@@ -44,6 +73,20 @@ impl Manifest {
                 "table and view IDs must be unique in the manifest",
             ));
         }
+        let mut source_ids = BTreeSet::new();
+        let mut source_tables = BTreeSet::new();
+        if manifest.sources.len() > MAX_SOURCES
+            || manifest.sources.iter().any(|source| {
+                !source_ids.insert(&source.source_id)
+                    || !source_tables.insert(&source.definition.table_id)
+                    || source.definition.validate().is_err()
+            })
+        {
+            return Err(Error::new(
+                "CATALOG_MANIFEST",
+                "use valid source definitions with unique source IDs and target tables",
+            ));
+        }
         Ok(manifest)
     }
 }
@@ -55,6 +98,8 @@ struct Status {
     lifecycle: String,
     published_commit: DecimalU64,
     authority_epoch: Option<Id>,
+    #[serde(default)]
+    capabilities: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +131,80 @@ struct CurrentView {
     name: Identifier,
     sql: String,
     generation: DecimalU64,
+}
+
+#[derive(Deserialize)]
+struct SourceInventory {
+    instance_id: Id,
+    published_commit: DecimalU64,
+    sources: Vec<PublishedSource>,
+}
+
+#[derive(Deserialize)]
+struct PublishedSource {
+    source_id: Id,
+    table_id: Id,
+    mode: SourceMode,
+    retention: SourceRetention,
+    partitions: Vec<PublishedPartition>,
+}
+
+#[derive(Deserialize)]
+struct PublishedPartition {
+    partition: usize,
+}
+
+impl PublishedSource {
+    fn definition(&self) -> SourceDefinition {
+        SourceDefinition {
+            table_id: self.table_id.clone(),
+            partitions: self.partitions.len() as u32,
+            mode: self.mode,
+            retention: self.retention,
+        }
+    }
+}
+
+impl SourceInventory {
+    fn check(&self, instance: &Id, minimum: DecimalU64) -> Result<()> {
+        if &self.instance_id != instance
+            || self.published_commit < minimum
+            || self.sources.len() > MAX_SOURCES
+        {
+            return Err(incompatible());
+        }
+        let mut ids = BTreeSet::new();
+        let mut tables = BTreeSet::new();
+        for source in &self.sources {
+            if !ids.insert(&source.source_id)
+                || !tables.insert(&source.table_id)
+                || source.definition().validate().is_err()
+                || source
+                    .partitions
+                    .iter()
+                    .enumerate()
+                    .any(|(index, part)| index != part.partition)
+            {
+                return Err(incompatible());
+            }
+        }
+        Ok(())
+    }
+
+    fn contains_source(&self, input: &SourceInput) -> Result<bool> {
+        for registered in &self.sources {
+            if registered.source_id == input.source_id {
+                if registered.definition() == input.definition {
+                    return Ok(true);
+                }
+                return Err(conflict(&input.source_id));
+            }
+            if registered.table_id == input.definition.table_id {
+                return Err(conflict(&input.source_id));
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl Catalog {
@@ -167,7 +286,15 @@ struct Receipt {
     outcome: String,
     replayed_receipt: bool,
     table_id: Option<Id>,
+    source_id: Option<Id>,
     view_id: Option<Id>,
+}
+
+#[derive(PartialEq)]
+enum DefinitionId<'a> {
+    Table(&'a Id),
+    Source(&'a Id),
+    View(&'a Id),
 }
 
 #[derive(Serialize)]
@@ -179,11 +306,16 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    fn record(&mut self, reply: Receipt, table: Option<&Id>, view: Option<&Id>) -> Result<()> {
+    fn record(&mut self, reply: Receipt, expected: DefinitionId<'_>) -> Result<()> {
+        let actual = match (&reply.table_id, &reply.source_id, &reply.view_id) {
+            (Some(id), None, None) => DefinitionId::Table(id),
+            (None, Some(id), None) => DefinitionId::Source(id),
+            (None, None, Some(id)) => DefinitionId::View(id),
+            _ => return Err(incompatible()),
+        };
         if reply.instance_id != self.instance_id
             || reply.outcome != "committed"
-            || reply.table_id.as_ref() != table
-            || reply.view_id.as_ref() != view
+            || actual != expected
             || reply.commit_id.get() == 0
             || reply.commit_id > reply.published_commit
             || reply.published_commit < self.published_commit
@@ -198,6 +330,31 @@ impl Report {
     }
 }
 
+async fn read_definitions(
+    client: &Client,
+    instance: &Id,
+    mut minimum: DecimalU64,
+    include_sources: bool,
+) -> Result<(Catalog, Option<SourceInventory>)> {
+    for _ in 0..4 {
+        let catalog: Catalog = client.checked_catalog().await?;
+        catalog.check(instance, minimum)?;
+        if !include_sources {
+            return Ok((catalog, None));
+        }
+        let inventory: SourceInventory = client.checked_get("/api/v1/sources").await?;
+        inventory.check(instance, catalog.published_commit)?;
+        if inventory.published_commit == catalog.published_commit {
+            return Ok((catalog, Some(inventory)));
+        }
+        minimum = inventory.published_commit;
+    }
+    Err(Error::new(
+        "CATALOG_CUT_CHANGED",
+        "catalog and sources moved during verification; rerun the same manifest",
+    ))
+}
+
 pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<Report> {
     let manifest = Manifest::read(manifest_path)?;
     let runtime = open_private_directory(runtime_path)?;
@@ -209,14 +366,62 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
             "catalog setup needs a ready daemon",
         ));
     }
+    let include_sources = !manifest.sources.is_empty();
+    if include_sources
+        && !["ordered_sources", "source_inventory"]
+            .iter()
+            .all(|&needed| {
+                status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == needed)
+            })
+    {
+        return Err(Error::new(
+            "CATALOG_UNAVAILABLE",
+            "manifest sources need ordered sources and source inventory",
+        ));
+    }
     client.write_epoch = status.authority_epoch;
-    let catalog: Catalog = client.checked_catalog().await?;
-    catalog.check(&status.instance_id, status.published_commit)?;
+    let (catalog, inventory) = read_definitions(
+        &client,
+        &status.instance_id,
+        status.published_commit,
+        include_sources,
+    )
+    .await?;
     let tables = manifest
         .tables
         .iter()
         .map(|table| catalog.contains_table(table))
         .collect::<Result<Vec<_>>>()?;
+    let sources = manifest
+        .sources
+        .iter()
+        .map(|source| {
+            let table = &source.definition.table_id;
+            if catalog.effective_table(table).is_none()
+                && !manifest.tables.iter().any(|input| &input.table_id == table)
+            {
+                return Err(Error::new(
+                    "CATALOG_MANIFEST",
+                    "source target table is missing",
+                ));
+            }
+            inventory
+                .as_ref()
+                .ok_or_else(incompatible)?
+                .contains_source(source)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if inventory.as_ref().is_some_and(|inventory| {
+        inventory.sources.len() + sources.iter().filter(|&&present| !present).count() > MAX_SOURCES
+    }) {
+        return Err(Error::new(
+            "SOURCE_LIMIT",
+            "manifest sources exceed workspace capacity",
+        ));
+    }
     let views = manifest
         .views
         .iter()
@@ -236,7 +441,18 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
                 .checked_post("/api/v1/catalog/tables", table)
                 .await
                 .map_err(write_error)?;
-            report.record(reply, Some(&table.table_id), None)?;
+            report.record(reply, DefinitionId::Table(&table.table_id))?;
+        }
+    }
+    for (source, present) in manifest.sources.iter().zip(sources) {
+        if present {
+            report.unchanged += 1;
+        } else {
+            let reply = client
+                .checked_post("/api/v1/sources", source)
+                .await
+                .map_err(write_error)?;
+            report.record(reply, DefinitionId::Source(&source.source_id))?;
         }
     }
     for (view, present) in manifest.views.iter().zip(views) {
@@ -247,13 +463,27 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
                 .checked_post("/api/v1/catalog/views", view)
                 .await
                 .map_err(write_error)?;
-            report.record(reply, None, Some(&view.view_id))?;
+            report.record(reply, DefinitionId::View(&view.view_id))?;
         }
     }
-    let verified: Catalog = client.checked_catalog().await?;
-    verified.check(&report.instance_id, report.published_commit)?;
+    let (verified, sources) = read_definitions(
+        &client,
+        &report.instance_id,
+        report.published_commit,
+        include_sources,
+    )
+    .await?;
     for table in &manifest.tables {
         if !verified.contains_table(table)? {
+            return Err(incompatible());
+        }
+    }
+    for source in &manifest.sources {
+        if !sources
+            .as_ref()
+            .ok_or_else(incompatible)?
+            .contains_source(source)?
+        {
             return Err(incompatible());
         }
     }
