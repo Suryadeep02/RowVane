@@ -7,7 +7,7 @@ use crate::client_submit::{
     Client, check_runtime_path, open_private_directory, read_session, same_live_session,
 };
 use crate::source_handoff::{self, SourceProof};
-use crate::view_cli::Selector;
+use crate::view_cli::{Selector, check_expected_generation};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
 use rowvane_core::{
@@ -62,13 +62,45 @@ pub(crate) async fn wait_for_export(
     duration: Duration,
     name: &OsStr,
     consent: bool,
+    selector: &mut Selector,
+    expected_generation: Option<DecimalU64>,
 ) -> Result<SourceProof> {
-    Publication::check_runtime_name(name).map_err(destination)?;
-    source_handoff::wait_with_check(runtime_path, requirements, duration, async |client| {
-        let status: Status = client.checked_get("/api/v1/status").await?;
-        check_export_status(&status, consent)?;
-        Ok(())
-    })
+    {
+        let runtime = open_private_directory(runtime_path)?;
+        Publication::check_runtime_destination(&runtime.folder, name).map_err(destination)?;
+    }
+    source_handoff::wait_with_check(
+        runtime_path,
+        requirements,
+        duration,
+        async |client, proof| {
+            let (verified_instance, source_commit) = proof.observed_cut();
+            let status: Status = client.checked_get("/api/v1/status").await?;
+            check_export_status(&status, consent)?;
+            if &status.instance_id != verified_instance || status.published_commit < source_commit {
+                return Err(Error::new(
+                    "WORKSPACE_CHANGED",
+                    "the view status does not match the observed source workspace and cut",
+                ));
+            }
+            if expected_generation.is_some() {
+                let selected = selector
+                    .resolve(
+                        client,
+                        &status.instance_id,
+                        status.published_commit,
+                        expected_generation,
+                    )
+                    .await?;
+                let minimum = selected
+                    .discovered_commit()
+                    .unwrap_or(status.published_commit);
+                *selector = Selector::Id(selected.id);
+                return Ok(minimum);
+            }
+            Ok(status.published_commit)
+        },
+    )
     .await
 }
 
@@ -101,6 +133,7 @@ pub(crate) async fn export_live(
     name: &OsStr,
     consent: bool,
     proof: Option<&SourceProof>,
+    expected_generation: Option<DecimalU64>,
 ) -> Result<Completion> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
@@ -127,7 +160,7 @@ pub(crate) async fn export_live(
         None => status.published_commit,
     };
     let view = selector
-        .resolve(&client, &status.instance_id, minimum)
+        .resolve(&client, &status.instance_id, minimum, expected_generation)
         .await?;
     let mut publication = Publication::in_runtime(&runtime.folder, name).map_err(destination)?;
     let snapshot = client
@@ -145,8 +178,11 @@ pub(crate) async fn export_live(
             || snapshot.cut.instance_id != status.instance_id
             || snapshot.cut.view_id != view.id
             || snapshot.cut.published_commit < minimum
-            || !view.includes(snapshot.cut.published_commit, snapshot.cut.generation)
         {
+            return Err(incomplete());
+        }
+        check_expected_generation(expected_generation, snapshot.cut.generation)?;
+        if !view.includes(snapshot.cut.published_commit, snapshot.cut.generation) {
             return Err(incomplete());
         }
         let (body, _connection) = client

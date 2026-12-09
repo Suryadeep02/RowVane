@@ -80,6 +80,41 @@ class OutputTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "header"):
             verify_export([header, complete], {}, expected_columns=[{"name": "total"}])
 
+    def test_event_reads_are_bounded_and_malformed_cursors_request_a_refresh(self):
+        class EventReply(io.BytesIO):
+            status = 200
+
+            def __init__(self, content):
+                super().__init__(content)
+                self.sizes = []
+
+            def readline(self, size=-1):
+                self.sizes.append(size)
+                return super().readline(size)
+
+        frame = {"instance_id": str(uuid4()), "run_id": str(uuid4()), "published_commit": "7"}
+        cursor = {"run_id": frame["run_id"], "sequence": "6"}
+        event = {"instance_id": frame["instance_id"], "run_id": frame["run_id"], "event_sequence": "7"}
+        for malformed in [
+            b"x" * 8192 + b"\n",
+            b"[]\n",
+            (json.dumps(event) + "\n").encode(),
+            (json.dumps({**event, "commit_id": "01"}) + "\n").encode(),
+            (json.dumps({**event, "commit_id": "18446744073709551616"}) + "\n").encode(),
+        ]:
+            with self.subTest(start=malformed[:24]):
+                reply = EventReply(malformed)
+                with patch.object(dashboard, "open_response", return_value=contextlib.nullcontext(reply)):
+                    dashboard.wait_for_change({}, cursor, frame)
+                self.assertEqual(reply.sizes, [4097])
+
+        same_cut = {**event, "commit_id": "7"}
+        newer_cut = {**event, "event_sequence": "8", "commit_id": "8"}
+        reply = EventReply(b"".join((json.dumps(record) + "\n").encode() for record in [same_cut, newer_cut]))
+        with patch.object(dashboard, "open_response", return_value=contextlib.nullcontext(reply)):
+            dashboard.wait_for_change({}, cursor, frame)
+        self.assertEqual(reply.sizes, [4097, 4097])
+
 
 class LiveDashboardTests(unittest.TestCase):
     def setUp(self):
@@ -131,8 +166,8 @@ class LiveDashboardTests(unittest.TestCase):
         return self.send("/transactions", {"producer_id": self.producer, "sequence": str(sequence),
                                            "expected_commit": None, "mutations": mutations})
 
-    def stream(self):
-        return contextlib.closing(dashboard.watch(self.runtime / "session.json", self.view, 1))
+    def stream(self, **options):
+        return contextlib.closing(dashboard.watch(self.runtime / "session.json", self.view, 1, **options))
 
     def assert_amounts(self, frame, amounts):
         self.assertEqual([row["values"][1]["value"] for row in frame["rows"]], amounts)
@@ -222,6 +257,24 @@ class LiveDashboardTests(unittest.TestCase):
               self.assertRaisesRegex(RuntimeError, "export limit")):
             next(frames)
 
+    def test_page_cannot_grow_past_the_pinned_row_count_before_verification(self):
+        original = dashboard.json_response
+        status = original(self.session, "GET", "/status")
+        seen = []
+
+        def incompatible_metadata(session, method, route, payload=None):
+            seen.append((method, route))
+            result = original(session, method, route, payload)
+            if method == "POST" and route.endswith("/snapshot-handles"):
+                self.assertEqual(len(result["rows"]), 1)
+                result["total_rows"] = "0"
+            return result
+
+        with (patch.object(dashboard, "json_response", incompatible_metadata),
+              self.assertRaises(dashboard.RefreshNeeded)):
+            dashboard.read_snapshot(self.session, self.view, 1, status)
+        self.assertEqual([method for method, _ in seen], ["POST", "DELETE"])
+
     def test_reconnect_after_cursor_conflict_and_daemon_restart(self):
         open_response = dashboard.open_response
         rejected = False
@@ -254,6 +307,86 @@ class LiveDashboardTests(unittest.TestCase):
         self.assert_amounts(restarted, ["11", "22"])
         self.assertEqual(restarted["instance_id"], before["instance_id"])
         self.assertNotEqual(restarted["run_id"], before["run_id"])
+
+    def test_fixed_generation_refuses_a_replacement_before_requesting_its_remaining_rows(self):
+        original_json, original_response = dashboard.json_response, dashboard.open_response
+        with self.stream(expected_generation=1) as frames:
+            first = next(frames)
+            self.assert_amounts(first, ["10", "20"])
+            self.send("/catalog/view-replacements", {
+                "operation_id": str(uuid4()), "view_id": self.view, "expected_generation": "1",
+                "expected_commit": None, "sql": "SELECT id, amount AS revised FROM orders",
+            })
+            requests = []
+
+            def record_json(session, method, route, payload=None):
+                requests.append((method, route))
+                return original_json(session, method, route, payload)
+
+            @contextlib.contextmanager
+            def record_response(session, method, route, *args, **kwargs):
+                requests.append((method, route))
+                with original_response(session, method, route, *args, **kwargs) as response:
+                    yield response
+
+            with (patch.object(dashboard, "json_response", record_json),
+                  patch.object(dashboard, "open_response", record_response),
+                  self.assertRaisesRegex(RuntimeError, "VIEW_GENERATION_CHANGED")):
+                next(frames)
+            self.assertTrue(any(method == "DELETE" and route.startswith("/snapshot-handles/")
+                                for method, route in requests))
+            self.assertTrue(any(method == "POST" and route.endswith("/snapshot-handles")
+                                for method, route in requests))
+            self.assertFalse(any("/pages/" in route or route.endswith("/export") for _, route in requests))
+        with self.stream() as frames:
+            current = next(frames)
+        self.assertEqual(current["generation"], "2")
+        self.assert_amounts(current, ["10", "20"])
+        self.assertEqual(current["columns"][1]["name"], "revised")
+
+    def test_checkpoint_skips_same_cut_after_restart_and_rejects_ahead_checkpoint(self):
+        with self.stream() as frames:
+            before = next(frames)
+        checkpoint = int(before["published_commit"])
+        inspected_cuts = []
+
+        def advance_after_restart(session, cursor, frame):
+            inspected_cuts.append((frame["run_id"], int(frame["published_commit"])))
+            self.assertNotIn("columns", frame)
+            self.assertNotIn("rows", frame)
+            if len(inspected_cuts) == 1:
+                self.stop(self.process)
+                self.start()
+            elif len(inspected_cuts) == 2:
+                self.commit(2, [(1, 11)])
+            else:
+                self.fail("watcher did not emit the first newer cut")
+
+        with (patch.object(dashboard, "wait_for_change", advance_after_restart),
+              self.stream(expected_generation=1, after_commit=checkpoint) as frames):
+            resumed = next(frames)
+        self.assertEqual(len(inspected_cuts), 2)
+        self.assertEqual([position for _, position in inspected_cuts], [checkpoint, checkpoint])
+        self.assertNotEqual(inspected_cuts[0][0], inspected_cuts[1][0])
+        self.assertEqual(int(resumed["published_commit"]), checkpoint + 1)
+        self.assert_amounts(resumed, ["11", "20"])
+        with self.stream(after_commit=checkpoint + 2) as frames:
+            with self.assertRaisesRegex(RuntimeError, "WATCH_CHECKPOINT_AHEAD"):
+                next(frames)
+        command = [sys.executable, "-B", dashboard.__file__, "--runtime-dir", self.runtime,
+                   "--view", self.view, "--json"]
+        for option, value, message in [
+            ("--expect-instance", str(uuid4()), b"WATCH_INSTANCE_CHANGED"),
+            ("--after-commit", "18446744073709551615", b"WATCH_CHECKPOINT_AHEAD"),
+            ("--after-commit", "18446744073709551616", b"canonical unsigned 64-bit"),
+            ("--after-commit", "01", b"canonical unsigned 64-bit"),
+            ("--expect-generation", "0", b"requires a positive integer"),
+        ]:
+            with self.subTest(option=option, value=value):
+                refused = subprocess.run([*command, option, value], capture_output=True, timeout=5)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, b"")
+                self.assertIn(message, refused.stderr)
 
 
 if __name__ == "__main__":

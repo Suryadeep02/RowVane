@@ -204,14 +204,17 @@ pub(crate) async fn wait(
     input: &Path,
     duration: Duration,
 ) -> Result<SourceProof> {
-    wait_with_check(runtime_path, input, duration, async |_| Ok(())).await
+    wait_with_check(runtime_path, input, duration, async |_, proof| {
+        Ok(proof.published_commit)
+    })
+    .await
 }
 
 pub(crate) async fn wait_with_check(
     runtime_path: &Path,
     input: &Path,
     duration: Duration,
-    check_session: impl AsyncFn(&Client) -> Result<()>,
+    mut check_session: impl AsyncFnMut(&Client, &SourceProof) -> Result<DecimalU64>,
 ) -> Result<SourceProof> {
     let requirements = read_requirements(input)?;
     let runtime = open_private_directory(runtime_path)?;
@@ -220,47 +223,57 @@ pub(crate) async fn wait_with_check(
         .ok_or_else(source_input)?;
     let mut latest: Option<SourceProof> = None;
     let mut checked_run = None;
+    let mut minimum_commit = DecimalU64::new(0);
     let inventory = inventory_path(requirements.watermarks.is_some());
     timeout_at(deadline, async {
         loop {
             check_runtime_path(runtime_path, &runtime)?;
             if let Some(session) = read_session_if_present(&runtime)? {
                 let client = Client::new(session)?;
-                let observed = async {
+                let observed: Result<Option<SourceProof>> = async {
+                    let inventory = client
+                        .checked_get_large::<SourceInventory>(inventory)
+                        .await?;
+                    if !same_live_session(runtime_path, &runtime, &client)? {
+                        return Ok(None);
+                    }
+                    let checked =
+                        inspect(&requirements, inventory, &client.run_id, latest.as_ref())?;
                     if checked_run.as_ref() != Some(&client.run_id) {
-                        check_session(&client).await?;
+                        minimum_commit =
+                            minimum_commit.max(check_session(&client, &checked).await?);
+                        if !same_live_session(runtime_path, &runtime, &client)? {
+                            return Ok(None);
+                        }
                         checked_run = Some(client.run_id.clone());
                     }
-                    client.checked_get_large::<SourceInventory>(inventory).await
+                    Ok(Some(checked))
                 }
                 .await;
                 match observed {
-                    Ok(inventory) => {
-                        if same_live_session(runtime_path, &runtime, &client)? {
-                            let checked =
-                                inspect(&requirements, inventory, &client.run_id, latest.as_ref())?;
-                            if let Some(error) = checked.ended_below_threshold() {
-                                return Err(error);
-                            }
-                            if checked.reached() {
-                                if serde_json::to_vec(&checked)
-                                    .map_err(|_| source_input())?
-                                    .len()
-                                    >= MAX_INPUT_BYTES
-                                {
-                                    return Err(Error::new(
-                                        "SOURCE_WAIT_LIMIT",
-                                        "the completed proof exceeds the proof file limit",
-                                    ));
-                                }
-                                if Instant::now() >= deadline {
-                                    return Err(timed_out());
-                                }
-                                return Ok(checked);
-                            }
-                            latest = Some(checked);
+                    Ok(Some(checked)) => {
+                        if let Some(error) = checked.ended_below_threshold() {
+                            return Err(error);
                         }
+                        if checked.published_commit >= minimum_commit && checked.reached() {
+                            if serde_json::to_vec(&checked)
+                                .map_err(|_| source_input())?
+                                .len()
+                                >= MAX_INPUT_BYTES
+                            {
+                                return Err(Error::new(
+                                    "SOURCE_WAIT_LIMIT",
+                                    "the completed proof exceeds the proof file limit",
+                                ));
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(timed_out());
+                            }
+                            return Ok(checked);
+                        }
+                        latest = Some(checked);
                     }
+                    Ok(None) => {}
                     Err(error)
                         if matches!(
                             error.code.as_str(),
@@ -370,6 +383,10 @@ fn inspect(
 }
 
 impl SourceProof {
+    pub(crate) fn observed_cut(&self) -> (&Id, DecimalU64) {
+        (&self.instance_id, self.published_commit)
+    }
+
     fn ended_below_threshold(&self) -> Option<Error> {
         if let Some(item) = self
             .positions

@@ -1,6 +1,6 @@
 use crate::bag_prefix::{self, PreviewRow};
 use crate::client_submit::{Client, open_private_directory, read_session};
-use crate::view_cli::Selector;
+use crate::view_cli::{Selector, check_expected_generation};
 use http_body_util::BodyExt;
 use rowvane_core::{
     Column, Error, Result, canonical,
@@ -54,15 +54,22 @@ struct Event {
     commit_id: DecimalU64,
 }
 
+pub(crate) struct WatchOptions {
+    pub(crate) preview: usize,
+    pub(crate) limit: Option<u64>,
+    pub(crate) consent: bool,
+    pub(crate) expected_instance: Option<Id>,
+    pub(crate) expected_generation: Option<DecimalU64>,
+    pub(crate) after_commit: Option<DecimalU64>,
+}
+
 pub(crate) async fn watch(
     runtime_path: &Path,
     selector: &Selector,
-    preview: usize,
-    limit: Option<u64>,
-    consent: bool,
+    options: WatchOptions,
 ) -> Result<()> {
     tokio::select! {
-        result = follow(runtime_path, selector, preview, limit, consent) => result,
+        result = follow(runtime_path, selector, options) => result,
         () = wait_for_stdout_close() => Ok(()),
     }
 }
@@ -83,13 +90,15 @@ async fn wait_for_stdout_close() {
     }
 }
 
-async fn follow(
-    runtime_path: &Path,
-    selector: &Selector,
-    preview: usize,
-    limit: Option<u64>,
-    consent: bool,
-) -> Result<()> {
+async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions) -> Result<()> {
+    let WatchOptions {
+        preview,
+        limit,
+        consent,
+        expected_instance,
+        expected_generation,
+        after_commit,
+    } = options;
     let runtime = open_private_directory(runtime_path)?;
     let mut instance = None;
     let mut previous = None;
@@ -110,9 +119,12 @@ async fn follow(
             }
             Err(error) => return Err(error),
         };
-        if instance
+        if expected_instance
             .as_ref()
             .is_some_and(|id| id != &status.instance_id)
+            || instance
+                .as_ref()
+                .is_some_and(|id| id != &status.instance_id)
         {
             return Err(Error::new(
                 "WATCH_INSTANCE_CHANGED",
@@ -146,7 +158,12 @@ async fn follow(
         let view = match &selection {
             Some(view) => view,
             None => match selector
-                .resolve(&client, &status.instance_id, status.published_commit)
+                .resolve(
+                    &client,
+                    &status.instance_id,
+                    status.published_commit,
+                    expected_generation,
+                )
                 .await
             {
                 Ok(view) => selection.insert(view),
@@ -168,7 +185,14 @@ async fn follow(
             Err(error) => return Err(error),
         };
         frame.check(&status, &client.run_id, &view.id, preview)?;
+        check_expected_generation(expected_generation, frame.generation)?;
         let position = (frame.published_commit, frame.generation);
+        if after_commit.is_some_and(|checkpoint| position.0 < checkpoint) {
+            return Err(Error::new(
+                "WATCH_CHECKPOINT_AHEAD",
+                "the selected view has not reached the supplied commit checkpoint",
+            ));
+        }
         if !view.includes(position.0, position.1)
             || previous.is_some_and(|(commit, generation)| {
                 position.0 < commit
@@ -181,7 +205,7 @@ async fn follow(
                 "the published view moved behind its last reported cut",
             ));
         }
-        if previous != Some(position) {
+        if previous != Some(position) && after_commit != Some(position.0) {
             if !write_frame(&frame)? {
                 return Ok(());
             }
@@ -189,8 +213,8 @@ async fn follow(
             if limit == Some(written) {
                 return Ok(());
             }
-            previous = Some(position);
         }
+        previous = Some(position);
         match tokio::time::timeout(EVENT_TIMEOUT, wait_for_change(&client, &frame)).await {
             Ok(Ok(true)) => continue,
             Ok(Err(error)) if !retryable(&error) => return Err(error),

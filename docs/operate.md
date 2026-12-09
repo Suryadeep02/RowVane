@@ -73,8 +73,10 @@ Pass a requirements file directly to an export job. The timeout covers the sourc
 ```sh
 rowvane-daemon export-live-results --runtime-dir ./runtime \
   --view-name 'Daily revenue' --name revenue.ndjson \
-  --wait-for feeds.json --timeout 60
+  --wait-for feeds.json --timeout 60 --expect-generation "$REPORT_GENERATION"
 ```
+
+Set `REPORT_GENERATION` from `list-views` when a job requires a specific report definition. If the view is replaced before the export pins the result, the job fails with `VIEW_GENERATION_CHANGED`. Review the new definition before updating the job's expected generation. The flag also works for an immediate export or an export using `--after`. When scheduling, choose a new destination path. The command refuses an existing report or completion manifest before waiting.
 
 Use the successful output from `wait-source` to make the export check the workspace's write history, source bindings, epochs and offsets before it opens a snapshot. A proof stays valid across a restart of that history. The export runs at or after the checked commit and can include later corrections. The completion manifest reports the actual exported commit. [Prepare the source requirements](integrate.md#wait-for-several-source-partitions)
 

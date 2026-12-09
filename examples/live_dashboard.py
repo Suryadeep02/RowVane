@@ -19,6 +19,7 @@ class RefreshNeeded(Exception):
 
 RETRY = (RefreshNeeded, OSError, HTTPException)
 CUT_KEYS = ("instance_id", "run_id", "view_id", "generation", "published_commit")
+MAX_EVENT_BYTES = 4 * 1024
 
 
 def json_response(session, method, route, payload=None):
@@ -30,7 +31,7 @@ def json_response(session, method, route, payload=None):
     return document
 
 
-def read_snapshot(session, view, page_size, status):
+def read_snapshot(session, view, page_size, status, *, expected_generation=None, after_commit=None):
     first = json_response(session, "POST", f"/views/{view}/snapshot-handles", {"page_size": str(page_size)})
     route = f"/snapshot-handles/{first['handle']}"
     try:
@@ -38,17 +39,33 @@ def read_snapshot(session, view, page_size, status):
                 or first["view_id"] != view or int(first["published_commit"]) < int(status["published_commit"])):
             raise RefreshNeeded
         cut = {key: first[key] for key in CUT_KEYS}
+        if expected_generation is not None and first["generation"] != str(expected_generation):
+            raise RuntimeError("VIEW_GENERATION_CHANGED: the saved view generation differs from the requested generation")
+        if after_commit is not None:
+            observed = int(first["published_commit"])
+            if observed < after_commit:
+                raise RuntimeError("WATCH_CHECKPOINT_AHEAD: the selected view has not reached the supplied commit checkpoint")
+            if observed == after_commit:
+                return cut
         page_keys = (*CUT_KEYS, "handle", "columns", "total_rows", "total_multiplicity")
+        total_rows = parse_u64(first.get("total_rows"))
+        if total_rows is None:
+            raise RefreshNeeded
         page, rows = first, []
         while True:
-            if (any(page[key] != first[key] for key in page_keys) or page["offset"] != str(len(rows))
-                    or (page["next_cursor"] is not None and not page["rows"])):
+            page_rows = page["rows"]
+            if not isinstance(page_rows, list):
                 raise RefreshNeeded
-            rows.extend(page["rows"])
+            count = len(rows) + len(page_rows)
+            if (any(page[key] != first[key] for key in page_keys) or page["offset"] != str(len(rows))
+                    or count > total_rows
+                    or (page["next_cursor"] is not None and (not page_rows or count == total_rows))):
+                raise RefreshNeeded
+            rows.extend(page_rows)
             if page["next_cursor"] is None:
                 break
             page = json_response(session, "GET", f"{route}/pages/{page['next_cursor']}")
-        if (first["total_rows"] != str(len(rows))
+        if (total_rows != len(rows)
                 or first["total_multiplicity"] != str(sum(int(row["multiplicity"]) for row in rows))):
             raise RefreshNeeded
         with open_response(session, "GET", route + "/export") as reply:
@@ -76,23 +93,25 @@ def wait_for_change(session, cursor, frame):
             return
         if reply.status != 200:
             raise RuntimeError(f"Event stream returned HTTP {reply.status}")
-        for line in reply:
-            if not line.endswith(b"\n"):
+        while line := reply.readline(MAX_EVENT_BYTES + 1):
+            if len(line) > MAX_EVENT_BYTES or not line.endswith(b"\n"):
                 return
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 return
             sequence += 1
-            if (event.get("kind") == "resnapshot_required" or event.get("run_id") != frame["run_id"]
+            if (not isinstance(event, dict)
+                    or event.get("kind") == "resnapshot_required" or event.get("run_id") != frame["run_id"]
                     or event.get("instance_id") != frame["instance_id"]
                     or event.get("event_sequence") != str(sequence)):
                 return
-            if int(event["commit_id"]) > int(frame["published_commit"]):
+            commit = parse_u64(event.get("commit_id"))
+            if commit is None or commit > int(frame["published_commit"]):
                 return
 
 
-def watch(session_file, view, page_size):
+def watch(session_file, view, page_size, *, expected_instance=None, expected_generation=None, after_commit=None):
     previous = None
     while True:
         try:
@@ -100,12 +119,18 @@ def watch(session_file, view, page_size):
             status = json_response(session, "GET", "/status")
             if "encrypted_storage" in status["capabilities"]:
                 raise RuntimeError("Use an unencrypted workspace for this dashboard example")
-            frame = read_snapshot(session, view, page_size, status)
+            if ((expected_instance is not None and status["instance_id"] != expected_instance)
+                    or (previous is not None and status["instance_id"] != previous[0])):
+                raise RuntimeError("WATCH_INSTANCE_CHANGED: the session belongs to a different workspace")
+            frame = read_snapshot(session, view, page_size, status, expected_generation=expected_generation,
+                                  after_commit=after_commit)
             cut = tuple(frame[key] for key in CUT_KEYS)
-            if previous is not None and cut[0] != previous[0]:
-                raise RuntimeError("The session now belongs to a different workspace")
-            if cut != previous:
-                previous = cut
+            changed = cut != previous
+            previous = cut
+            commit = int(frame["published_commit"])
+            if changed and (after_commit is None or commit > after_commit):
+                if after_commit is not None:
+                    after_commit = commit
                 yield frame
             wait_for_change(session, status["event_cursor"], frame)
         except RETRY:
@@ -123,17 +148,39 @@ def render(frame):
     print(flush=True)
 
 
+def parse_u64(text):
+    if (not isinstance(text, str) or not 1 <= len(text) <= 20 or not text.isascii() or not text.isdecimal()
+            or (len(text) > 1 and text.startswith("0"))):
+        return None
+    number = int(text)
+    return number if number < 1 << 64 else None
+
+
+def decimal_u64(text):
+    number = parse_u64(text)
+    if number is None:
+        raise argparse.ArgumentTypeError("provide a canonical unsigned 64-bit decimal integer")
+    return number
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-dir", type=Path, required=True)
     parser.add_argument("--view", type=UUID, required=True, help="ID of the view to follow")
     parser.add_argument("--page-size", type=int, default=100)
     parser.add_argument("--json", action="store_true", help="Print one JSON document per complete result")
+    parser.add_argument("--expect-instance", type=UUID, help="Require this workspace instance")
+    parser.add_argument("--expect-generation", type=decimal_u64, help="Require this saved view generation")
+    parser.add_argument("--after-commit", type=decimal_u64, help="Resume after the last accepted published commit")
     options = parser.parse_args()
     if not 1 <= options.page_size <= 1000:
         parser.error("--page-size must be between 1 and 1000")
+    if options.expect_generation == 0:
+        parser.error("--expect-generation requires a positive integer")
     try:
-        for frame in watch(options.runtime_dir / "session.json", str(options.view), options.page_size):
+        for frame in watch(options.runtime_dir / "session.json", str(options.view), options.page_size,
+                           expected_instance=str(options.expect_instance) if options.expect_instance else None,
+                           expected_generation=options.expect_generation, after_commit=options.after_commit):
             if options.json:
                 print(json.dumps(frame, ensure_ascii=False), flush=True)
             else:

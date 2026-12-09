@@ -58,7 +58,21 @@ impl Publication {
         Self::stage(parent, Some(runtime.try_clone()?), name)
     }
 
-    pub(super) fn check_runtime_name(name: &OsStr) -> io::Result<()> {
+    pub(super) fn check_runtime_destination(runtime: &File, name: &OsStr) -> io::Result<()> {
+        Self::check_runtime_name(name)?;
+        let (target, manifest) = export_names(name)?;
+        match open_at(runtime, EXPORTS, DIRECTORY_FLAGS, 0) {
+            Ok(parent) => {
+                Self::check_parent(runtime, &parent)?;
+                require_absent(&parent, &target)?;
+                require_absent(&parent, &manifest)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn check_runtime_name(name: &OsStr) -> io::Result<()> {
         if !matches!(
             Path::new(name).components().next(),
             Some(Component::Normal(_))
@@ -87,10 +101,7 @@ impl Publication {
     }
 
     fn stage(parent: File, runtime: Option<File>, name: &OsStr) -> io::Result<Self> {
-        let target_name = CString::new(name.as_bytes())?;
-        let mut sibling = name.to_os_string();
-        sibling.push(".manifest.json");
-        let manifest_name = CString::new(sibling.as_bytes())?;
+        let (target_name, manifest_name) = export_names(name)?;
         require_absent(&parent, &target_name)?;
         require_absent(&parent, &manifest_name)?;
 
@@ -166,6 +177,14 @@ impl Publication {
         self.complete = true;
         self.parent.sync_all()
     }
+}
+
+fn export_names(name: &OsStr) -> io::Result<(CString, CString)> {
+    let target = CString::new(name.as_bytes())?;
+    let mut sibling = name.to_os_string();
+    sibling.push(".manifest.json");
+    let manifest = CString::new(sibling.as_bytes())?;
+    Ok((target, manifest))
 }
 
 impl Drop for Publication {

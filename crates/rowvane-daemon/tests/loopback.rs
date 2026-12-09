@@ -3194,21 +3194,27 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
         json!([{"values":[{"type":"text","value":null}],"multiplicity":"2"}])
     );
 
-    let spawn_watch = |count: &str| {
+    let spawn_watch = |count: &str, generation: Option<&str>, after: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"));
+        command.current_dir(&roots.0).args([
+            "watch-view",
+            "--runtime-dir",
+            "runtime",
+            "--view-name",
+            "kinds",
+            "--preview",
+            "2",
+            "--count",
+            count,
+        ]);
+        if let Some(generation) = generation {
+            command.args(["--expect-generation", generation]);
+        }
+        if let Some(after) = after {
+            command.args(["--after-commit", after]);
+        }
         let mut child = WatchChild(
-            Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
-                .current_dir(&roots.0)
-                .args([
-                    "watch-view",
-                    "--runtime-dir",
-                    "runtime",
-                    "--view-name",
-                    "kinds",
-                    "--preview",
-                    "2",
-                    "--count",
-                    count,
-                ])
+            command
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -3265,7 +3271,7 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
             }
         }
     });
-    let (mut watcher, mut lines) = spawn_watch("4");
+    let (mut watcher, mut lines) = spawn_watch("4", None, None);
     let original = next_frame(&mut lines).await;
     assert_eq!(original["published_commit"], "4");
     timeout(Duration::from_secs(5), gap).await.unwrap().unwrap();
@@ -3274,6 +3280,9 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
             .await
             .is_err()
     );
+    let (mut fixed_watcher, mut fixed_lines) = spawn_watch("4", Some("1"), None);
+    let fixed = next_frame(&mut fixed_lines).await;
+    assert_eq!(fixed, original);
     let mut change = row("1", json!("changed"));
     change["op"] = json!("upsert");
     catalog_fixture_post(
@@ -3290,6 +3299,15 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
     assert_eq!(corrected["total_rows"], "3");
     assert_eq!(corrected["rows"][0]["multiplicity"], "1");
     assert_eq!(corrected["rows"][1]["values"][0]["value"], "changed");
+    assert_eq!(next_frame(&mut fixed_lines).await, corrected);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    assert!(
+        timeout(Duration::from_millis(500), fixed_lines.recv())
+            .await
+            .is_err()
+    );
     catalog_fixture_post(
         address,
         &auth,
@@ -3307,12 +3325,53 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
         replacement["rows"][0]["values"][0],
         json!({"type":"int128","value":"3"})
     );
+    assert!(
+        timeout(Duration::from_secs(5), fixed_lines.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!fixed_watcher.0.wait().unwrap().success());
+    let mut fixed_error = String::new();
+    std::io::Read::read_to_string(
+        &mut fixed_watcher.0.stderr.take().unwrap(),
+        &mut fixed_error,
+    )
+    .unwrap();
+    assert!(
+        fixed_error.contains("VIEW_GENERATION_CHANGED"),
+        "{fixed_error}"
+    );
+    let stale = run_cli(
+        &roots.0,
+        &[
+            "watch-view",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            view.as_str(),
+            "--expect-generation",
+            "1",
+            "--count",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!stale.status.success());
+    assert!(stale.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("VIEW_GENERATION_CHANGED"));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 
     let (address, auth, stop, task) = start_client_server(&roots).await;
     assert!(
         timeout(Duration::from_millis(700), lines.recv())
+            .await
+            .is_err()
+    );
+    let (mut resumed_watcher, mut resumed_lines) = spawn_watch("1", Some("2"), Some("6"));
+    assert!(
+        timeout(Duration::from_millis(350), resumed_lines.recv())
             .await
             .is_err()
     );
@@ -3331,6 +3390,70 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
     assert_ne!(resumed["run_id"], original["run_id"]);
     assert_eq!(resumed["instance_id"], original["instance_id"]);
     assert_eq!(resumed["rows"][0]["values"][0]["value"], "2");
+    assert_eq!(next_frame(&mut resumed_lines).await, resumed);
+    assert!(resumed_watcher.0.wait().unwrap().success());
+    let ahead = run_cli(
+        &roots.0,
+        &[
+            "watch-view",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            view.as_str(),
+            "--after-commit",
+            "18446744073709551615",
+            "--count",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!ahead.status.success());
+    assert!(ahead.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&ahead.stderr).contains("WATCH_CHECKPOINT_AHEAD"));
+    let wrong_workspace = run_cli(
+        &roots.0,
+        &[
+            "watch-view",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            view.as_str(),
+            "--expect-instance",
+            id(999).as_str(),
+            "--expect-generation",
+            "2",
+            "--after-commit",
+            "6",
+            "--count",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!wrong_workspace.status.success());
+    assert!(wrong_workspace.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong_workspace.stderr).contains("WATCH_INSTANCE_CHANGED"));
+    let zero = run_cli(
+        &roots.0,
+        &[
+            "watch-view",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            view.as_str(),
+            "--after-commit",
+            "0",
+            "--expect-instance",
+            resumed["instance_id"].as_str().unwrap(),
+            "--expect-generation",
+            "2",
+            "--count",
+            "1",
+            "--preview",
+            "2",
+        ],
+    )
+    .await;
+    assert_eq!(submit_receipt(zero), resumed);
     assert!(
         timeout(Duration::from_secs(5), lines.recv())
             .await
@@ -3339,7 +3462,7 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
     );
     assert!(watcher.0.wait().unwrap().success());
 
-    let (mut replaced_watcher, mut lines) = spawn_watch("2");
+    let (mut replaced_watcher, mut lines) = spawn_watch("2", None, None);
     assert_eq!(next_frame(&mut lines).await["published_commit"], "7");
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

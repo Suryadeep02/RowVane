@@ -718,12 +718,27 @@ async fn scheduled_export_requires_plaintext_consent_and_keeps_a_completed_pair_
         row["values"],
         json!([{"type":"text","value":"private fixture row"}])
     );
+    write_json(&roots, "required.json", &requirements("2"));
     let retry = run_cli(&roots.0, &export).await;
-    assert!(!retry.status.success());
-    assert!(retry.stdout.is_empty());
+    assert_refused(retry, "EXPORT_DESTINATION");
     assert_eq!(fs::read_to_string(output).unwrap(), rows);
     assert_eq!(fs::read(receipt).unwrap(), receipt_bytes);
     assert_eq!(fs::read_dir(directory).unwrap().count(), 2);
+    let existing = roots
+        .0
+        .join("runtime/exports/manifest-only.ndjson.manifest.json");
+    fs::write(&existing, b"previous completion file").unwrap();
+    let mut occupied = export;
+    let name = occupied.iter().position(|flag| *flag == "--name").unwrap() + 1;
+    occupied[name] = "manifest-only.ndjson";
+    assert_refused(run_cli(&roots.0, &occupied).await, "EXPORT_DESTINATION");
+    assert_eq!(fs::read(existing).unwrap(), b"previous completion file");
+    assert!(
+        !roots
+            .0
+            .join("runtime/exports/manifest-only.ndjson")
+            .exists()
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -1620,4 +1635,387 @@ async fn source_handoff_waits_for_the_effective_watermark_and_checks_it_before_e
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+#[tokio::test]
+async fn scheduled_export_refuses_a_replaced_generation_while_its_sources_catch_up() {
+    let roots = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let id = |n| format!("e1857735-93ca-4dba-a742-{n:012x}");
+    let (table, source, view, key) = (id(1), id(2), id(3), id(4));
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":table,"definition":{"name":"inventory","primary_key_column_id":key,"columns":[
+            {"column_id":key,"name":"sku","type":"int64","nullable":false},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "sources",
+        json!({
+            "source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":1},
+        }),
+    )
+    .await;
+    let first = catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"Inventory report","sql":"SELECT sku FROM inventory",
+        }),
+    )
+    .await;
+    let before =
+        submit_receipt(run_cli(&roots.0, &["list-views", "--runtime-dir", "runtime"]).await);
+    let first_generation = before["views"][0]["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    write_json(
+        &roots,
+        "generation-requirements.json",
+        &json!({
+            "format_version":"1","instance_id":first["instance_id"],"lineage":{"kind":"original"},
+            "positions":[{"source_id":source,"epoch":"1","partition":0,"min_offset":"1"}],
+        }),
+    );
+    fs::write(
+        roots.0.join("replacement.sql"),
+        "SELECT sku FROM inventory WHERE sku > 10\n",
+    )
+    .unwrap();
+    let replacement = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-view",
+                "--runtime-dir",
+                "runtime",
+                "--view",
+                view.as_str(),
+                "--input",
+                "replacement.sql",
+            ],
+        )
+        .await,
+    );
+    write_json(&roots, "generation-replacement.json", &replacement);
+
+    let working = roots.0.clone();
+    let previous = first_generation.clone();
+    let mut export = tokio::spawn(async move {
+        run_cli(
+            &working,
+            &[
+                "export-live-results",
+                "--runtime-dir",
+                "runtime",
+                "--view-name",
+                "Inventory report",
+                "--name",
+                "old-generation.ndjson",
+                "--wait-for",
+                "generation-requirements.json",
+                "--timeout",
+                "10",
+                "--expect-generation",
+                previous.as_str(),
+            ],
+        )
+        .await
+    });
+    assert!(
+        timeout(Duration::from_millis(350), &mut export)
+            .await
+            .is_err(),
+        "the exact-generation export should still be waiting for the source"
+    );
+    assert!(!roots.0.join("runtime/exports").exists());
+    submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "replace-view",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "generation-replacement.json",
+            ],
+        )
+        .await,
+    );
+    let stale_before_progress = run_cli(
+        &roots.0,
+        &[
+            "export-live-results",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            view.as_str(),
+            "--name",
+            "stale-before-progress.ndjson",
+            "--wait-for",
+            "generation-requirements.json",
+            "--timeout",
+            "1",
+            "--expect-generation",
+            first_generation.as_str(),
+        ],
+    )
+    .await;
+    assert_refused(stale_before_progress, "VIEW_GENERATION_CHANGED");
+    assert!(!roots.0.join("runtime/exports").exists());
+    catalog_fixture_post(
+        address,
+        &auth,
+        "source-batches",
+        json!({
+            "source_id":source,"epoch":"1","partition":0,"offset":"1","events":[
+                {"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":"2"}]}},
+                {"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":"12"}]}},
+            ],
+        }),
+    )
+    .await;
+    let refused = timeout(Duration::from_secs(5), export)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_refused(refused, "VIEW_GENERATION_CHANGED");
+    assert!(
+        !roots
+            .0
+            .join("runtime/exports/old-generation.ndjson")
+            .exists()
+    );
+    assert!(
+        !roots
+            .0
+            .join("runtime/exports/old-generation.ndjson.manifest.json")
+            .exists()
+    );
+
+    let current =
+        submit_receipt(run_cli(&roots.0, &["list-views", "--runtime-dir", "runtime"]).await);
+    let generation = current["views"][0]["generation"].as_str().unwrap();
+    assert_ne!(generation, first_generation);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (address, _, stop, task) = start_client_server(&roots).await;
+    let accepted = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "export-live-results",
+                "--runtime-dir",
+                "runtime",
+                "--view",
+                view.as_str(),
+                "--name",
+                "current-generation.ndjson",
+                "--wait-for",
+                "generation-requirements.json",
+                "--timeout",
+                "3",
+                "--expect-generation",
+                generation,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(accepted["generation"], generation);
+    assert_eq!(accepted["total_rows"], "1");
+    let verified = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "verify-results",
+                "--input",
+                "runtime/exports/current-generation.ndjson",
+                "--expect-generation",
+                generation,
+                "--expect-view",
+                view.as_str(),
+            ],
+        )
+        .await,
+    );
+    assert_eq!(verified, accepted);
+    let (listener, live_session) = relay_inventory(&roots).await;
+    let exchange_during_pin = async {
+        let pin_route = format!("POST /api/v1/views/{view}/snapshot-handles ");
+        for prefix in [
+            "GET /api/v1/status ",
+            "GET /api/v1/catalog ",
+            pin_route.as_str(),
+            "DELETE /api/v1/snapshot-handles/",
+        ] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, method, forwarded) = relay_request(socket, address).await;
+            assert!(method.starts_with(prefix), "{method}");
+            let (code, mut response) = exchange(address, &forwarded).await;
+            assert_eq!(code, 200, "{response}");
+            if prefix.starts_with("GET /api/v1/catalog") {
+                response["views"][0]["generation"] = json!(first_generation);
+            }
+            if prefix == pin_route {
+                assert_eq!(response["generation"], generation);
+            }
+            relay_reply(socket, code, &response.to_string()).await;
+        }
+    };
+    let command = [
+        "export-live-results",
+        "--runtime-dir",
+        "runtime",
+        "--view",
+        view.as_str(),
+        "--name",
+        "lease-race.ndjson",
+        "--expect-generation",
+        first_generation.as_str(),
+    ];
+    let ((), refused) = timeout(Duration::from_secs(5), async {
+        tokio::join!(exchange_during_pin, run_cli(&roots.0, &command))
+    })
+    .await
+    .unwrap();
+    fs::write(roots.0.join("runtime/session.json"), live_session).unwrap();
+    assert_refused(refused, "VIEW_GENERATION_CHANGED");
+    let exports = roots.0.join("runtime/exports");
+    assert_eq!(fs::read_dir(exports).unwrap().count(), 2);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_export_binds_a_name_only_in_the_requirements_workspace() {
+    let roots = Roots::new();
+    let other = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let (target, target_auth, stop_target, target_task) = start_client_server(&other).await;
+    let id = |n| format!("44f52c12-6672-4ed8-a78a-{n:012x}");
+    let (table, source, portable_view, wanted_view, key) = (id(1), id(2), id(3), id(4), id(5));
+    let setup = async |address, auth: &str, name| {
+        catalog_fixture_post(address, auth, "catalog/tables", json!({
+            "table_id":table,"definition":{"name":"items","primary_key_column_id":key,"columns":[
+                {"column_id":key,"name":"id","type":"int64","nullable":false},
+            ]},
+        })).await;
+        catalog_fixture_post(address, auth, "sources", json!({
+            "source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":1},
+        })).await;
+        catalog_fixture_post(
+            address,
+            auth,
+            "catalog/views",
+            json!({
+                "view_id":portable_view,"name":name,"sql":"SELECT id FROM items",
+            }),
+        )
+        .await
+    };
+    setup(address, &auth, "Requested").await;
+    setup(target, &target_auth, "Different report").await;
+    let shared_generation = "1";
+    let correct = catalog_fixture_post(
+        target,
+        &target_auth,
+        "catalog/views",
+        json!({
+            "view_id":wanted_view,"name":"Requested","sql":"SELECT id FROM items WHERE id > 1",
+        }),
+    )
+    .await;
+    fs::write(
+        other.0.join("target-report.sql"),
+        "SELECT id FROM items WHERE id > 2\n",
+    )
+    .unwrap();
+    let updated = submit_receipt(
+        run_cli(
+            &other.0,
+            &[
+                "prepare-view",
+                "--runtime-dir",
+                "runtime",
+                "--view",
+                wanted_view.as_str(),
+                "--input",
+                "target-report.sql",
+            ],
+        )
+        .await,
+    );
+    write_json(&other, "target-replacement.json", &updated);
+    let replaced = submit_receipt(
+        run_cli(
+            &other.0,
+            &[
+                "replace-view",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "target-replacement.json",
+            ],
+        )
+        .await,
+    );
+    write_json(
+        &roots,
+        "target-requirements.json",
+        &json!({
+            "format_version":"1","instance_id":correct["instance_id"],"lineage":{"kind":"original"},
+            "positions":[{"source_id":source,"epoch":"1","partition":0,"min_offset":"0"}],
+        }),
+    );
+    let (listener, _) = relay_inventory(&roots).await;
+    let target_session = fs::read(other.0.join("runtime/session.json")).unwrap();
+    let rotate_during_read = async {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, method, request) = relay_request(socket, address).await;
+            let (code, response) = exchange(address, &request).await;
+            assert_eq!(code, 200, "{method} {response}");
+            if method.starts_with("GET /api/v1/sources ") {
+                fs::write(roots.0.join("runtime/session.json"), &target_session).unwrap();
+                relay_reply(socket, code, &response.to_string()).await;
+                return;
+            }
+            relay_reply(socket, code, &response.to_string()).await;
+        }
+    };
+    let command = [
+        "export-live-results",
+        "--runtime-dir",
+        "runtime",
+        "--view-name",
+        "Requested",
+        "--name",
+        "bound.ndjson",
+        "--wait-for",
+        "target-requirements.json",
+        "--timeout",
+        "5",
+        "--expect-generation",
+        shared_generation,
+    ];
+    let ((), refused) = timeout(Duration::from_secs(8), async {
+        tokio::join!(rotate_during_read, run_cli(&roots.0, &command))
+    })
+    .await
+    .unwrap();
+    assert_refused(refused, "VIEW_GENERATION_CHANGED");
+    assert!(!roots.0.join("runtime/exports").exists());
+
+    let mut corrected = command;
+    corrected[corrected.len() - 1] = replaced["generation"].as_str().unwrap();
+    let completed = submit_receipt(run_cli(&roots.0, &corrected).await);
+    assert_eq!(completed["view_id"], wanted_view);
+    assert_eq!(completed["instance_id"], correct["instance_id"]);
+    assert_eq!(completed["generation"], replaced["generation"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    stop_target.send(()).unwrap();
+    target_task.await.unwrap().unwrap();
 }

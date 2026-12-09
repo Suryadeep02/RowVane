@@ -38,6 +38,10 @@ pub(crate) struct SelectedView {
 }
 
 impl SelectedView {
+    pub(crate) fn discovered_commit(&self) -> Option<DecimalU64> {
+        self.discovered_at.map(|(commit, _)| commit)
+    }
+
     pub(crate) fn includes(&self, commit: DecimalU64, generation: DecimalU64) -> bool {
         self.discovered_at
             .is_none_or(|(cut, discovered_generation)| {
@@ -78,8 +82,11 @@ impl Selector {
         client: &Client,
         instance: &Id,
         commit: DecimalU64,
+        expected: Option<DecimalU64>,
     ) -> Result<SelectedView> {
-        if let Self::Id(id) = self {
+        if let Self::Id(id) = self
+            && expected.is_none()
+        {
             return Ok(SelectedView {
                 id: id.clone(),
                 discovered_at: None,
@@ -87,11 +94,25 @@ impl Selector {
         }
         let catalog = read_inventory(client, instance, commit).await?;
         let view = self.select(catalog.views.iter(), |view| view)?;
+        check_expected_generation(expected, view.generation)?;
         Ok(SelectedView {
             id: view.view_id.clone(),
             discovered_at: Some((catalog.published_commit, view.generation)),
         })
     }
+}
+
+pub(crate) fn check_expected_generation(
+    expected: Option<DecimalU64>,
+    actual: DecimalU64,
+) -> Result<()> {
+    if expected.is_some_and(|expected| actual != expected) {
+        return Err(Error::new(
+            "VIEW_GENERATION_CHANGED",
+            "the saved view generation differs from the requested generation",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]

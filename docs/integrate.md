@@ -411,6 +411,16 @@ rowvane-daemon watch-view --runtime-dir ./runtime --view-name 'Daily revenue' --
 
 `list-views` prints the published commit and each view's ID, name and generation. Use the exact stored name or pass `--view VIEW_ID` instead. Quote names that contain spaces. The watcher follows the selected ID after a restart of the same workspace and may skip intermediate commits when writes arrive close together. Previewing rows from an encrypted workspace requires `--confirm-plaintext yes`. Press Ctrl+C to stop.
 
+If your reader expects a particular report schema, pass its generation from `list-views`. A replacement changes the generation. The watcher stops with `VIEW_GENERATION_CHANGED` before printing a preview from the replacement.
+
+```sh
+rowvane-daemon watch-view --runtime-dir ./runtime --view "$REPORT_VIEW_ID" \
+  --expect-instance "$WORKSPACE_ID" --expect-generation "$REPORT_GENERATION" \
+  --after-commit "$LAST_ACCEPTED_COMMIT" --preview 5
+```
+
+Use `--after-commit` when resuming in the same workspace and view after your app accepted a result. Keep the instance, view, generation and published commit from that result. The watcher skips that published commit and emits a newer live cut. If the workspace is behind the supplied commit, it stops with `WATCH_CHECKPOINT_AHEAD`. On a first run, omit the checkpoint to receive the current result. The watcher can skip intermediate commits as writes arrive.
+
 The Python example below fetches a complete verified result for each refresh.
 
 Open a second terminal after registering the revenue view in the [console walkthrough](getting-started.md#correct-an-order). From the repository root, use the sample directory from startup in place of `SAMPLE_DIR`.
@@ -421,6 +431,8 @@ python3 examples/live_dashboard.py --runtime-dir SAMPLE_DIR/runtime \
 ```
 
 Load the sample rows and correct order 102 in the console. The dashboard displays the view at the new commit, including its generation and row multiplicities. For your own workspace, use the view ID from `/api/v1/catalog`. Add `--json` to emit one complete result per line for your app to consume.
+
+The Python example accepts the same instance, generation and checkpoint flags. It checks the generation and checkpoint on the pinned result before fetching the remaining pages.
 
 The example opens a pinned read and checks the export against its pages before displaying the result. It keeps the last displayed result while it fetches a new snapshot after a connection loss, cursor gap, or daemon restart. Use an unencrypted workspace on numeric loopback and a view whose result fits the snapshot export limit. [Dashboard source](../examples/live_dashboard.py)
 

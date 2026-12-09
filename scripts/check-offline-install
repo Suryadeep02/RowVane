@@ -405,6 +405,7 @@ serve_and_check() {
       --after "$runtime/time-proof.json" > "$runtime/at-watermark.json"
     [[ $(field published_commit "$runtime/at-watermark.json") == "$(field published_commit "$runtime/time-proof.json")" ]]
     "$daemon" export-live-results --runtime-dir "$runtime" --view "$customer_view" --name scheduled-watermark.ndjson \
+      --expect-generation "$(field generation "$runtime/at-watermark.json")" \
       --wait-for "$runtime/time-requirements.json" --timeout 5 > "$runtime/scheduled-watermark.json"
     [[ $(field published_commit "$runtime/scheduled-watermark.json") == "$(field published_commit "$runtime/time-proof.json")" ]]
     /usr/bin/cmp "$runtime/exports/at-watermark.ndjson" "$runtime/exports/scheduled-watermark.ndjson"
@@ -416,6 +417,23 @@ serve_and_check() {
       > "$runtime/verified-watermark-stdout.json"
     /usr/bin/cmp "$runtime/verified-watermark.json" "$runtime/verified-watermark-stdout.json"
     /usr/bin/cmp "$runtime/scheduled-watermark.json" "$runtime/verified-watermark.json"
+    local report_instance report_generation report_commit
+    report_instance=$(field instance_id "$runtime/scheduled-watermark.json")
+    report_generation=$(field generation "$runtime/scheduled-watermark.json")
+    report_commit=$(field published_commit "$runtime/scheduled-watermark.json")
+    "$daemon" watch-view --runtime-dir "$runtime" --view "$customer_view" --count 1 --preview 1 \
+      --expect-instance "$report_instance" --expect-generation "$report_generation" > "$runtime/fixed-watch.json"
+    [[ $(field generation "$runtime/fixed-watch.json") == "$report_generation" ]]
+    [[ $(field published_commit "$runtime/fixed-watch.json") == "$report_commit" ]]
+    if "$daemon" export-live-results --runtime-dir "$runtime" --view "$customer_view" --name stale-generation.ndjson \
+      --expect-generation 18446744073709551615 --wait-for "$runtime/time-requirements.json" --timeout 5 > "$runtime/stale-generation.json"; then
+      fail "stale report generation unexpectedly exported"
+    fi
+    [[ ! -s "$runtime/stale-generation.json" && ! -e "$runtime/exports/stale-generation.ndjson" ]]
+    "$daemon" watch-view --runtime-dir "$runtime" --view "$customer_view" --count 1 \
+      --expect-instance "$report_instance" --expect-generation "$report_generation" \
+      --after-commit "$report_commit" > "$runtime/resumed-watch.json" &
+    watcher=$!
     printf '%s\n' 'Installed watermark progress checks and guarded export agreed at one source cut.'
 
     local sheet_source sheet_table
@@ -437,6 +455,17 @@ serve_and_check() {
       > "$runtime/spreadsheet-catalog-check.json"
     "$daemon" apply-catalog --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
       > "$runtime/spreadsheet-catalog.json"
+    for ((attempt = 0; attempt < 100; attempt++)); do
+      [[ -s "$runtime/resumed-watch.json" ]] && break
+      kill -0 "$watcher" || fail 'Checkpointed watcher exited before reporting a newer cut.'
+      /bin/sleep 0.1
+    done
+    [[ -s "$runtime/resumed-watch.json" ]]
+    wait "$watcher"
+    watcher=
+    [[ $(field published_commit "$runtime/resumed-watch.json") -gt "$report_commit" ]]
+    [[ $(field generation "$runtime/resumed-watch.json") == "$report_generation" ]]
+    printf '%s\n' 'Installed watcher resumed past an accepted commit at the expected report generation.'
     "$daemon" check-import --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
       --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-import-check.json"
     [[ $(field remaining_records "$runtime/spreadsheet-import-check.json") == 2 ]]

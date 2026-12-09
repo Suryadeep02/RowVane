@@ -55,10 +55,10 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
-rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--after PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
+rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-generation N] [--after PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
 rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS [--output NEW_PATH]
 rowvane-daemon check-source-progress --runtime-dir PATH --requirements FILE
-rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
+rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--expect-instance ID] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST] [--expect-instance ID] [--expect-view ID] [--expect-generation N] [--min-commit N] [--output NEW_PATH]
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH [--format ndjson|csv] [--primary-key NAME [--change added|removed|updated]]
@@ -126,6 +126,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--view",
             "--view-name",
             "--name",
+            "--expect-generation",
             "--after",
             "--wait-for",
             "--timeout",
@@ -137,6 +138,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--runtime-dir",
             "--view",
             "--view-name",
+            "--expect-instance",
+            "--expect-generation",
+            "--after-commit",
             "--preview",
             "--count",
             "--confirm-plaintext",
@@ -623,14 +627,6 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                     .ok_or("--sha256 requires 64 lowercase hexadecimal digits")
             })
             .transpose()?;
-        let expected_id = |flag: &str| -> Result<Option<Id>> {
-            let Some(value) = flags.get(flag) else {
-                return Ok(None);
-            };
-            Ok(Some(Id::new(
-                value.to_str().ok_or("expected ID must be UTF-8")?,
-            )?))
-        };
         let expected_decimal = |flag| {
             flags
                 .get(flag)
@@ -641,8 +637,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--input")?),
             snapshot_export::ExportExpectation {
                 sha256: expected_digest,
-                instance_id: expected_id("--expect-instance")?,
-                view_id: expected_id("--expect-view")?,
+                instance_id: expected_id(&flags, "--expect-instance")?,
+                view_id: expected_id(&flags, "--expect-view")?,
                 generation: expected_decimal("--expect-generation")?,
                 min_commit: expected_decimal("--min-commit")?,
             },
@@ -822,17 +818,26 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         server_runtime()?.block_on(watch_view::watch(
             Path::new(get("--runtime-dir")?),
             &view,
-            preview,
-            count,
-            plaintext_consent(flags.get("--confirm-plaintext"))?,
+            watch_view::WatchOptions {
+                preview,
+                limit: count,
+                consent: plaintext_consent(flags.get("--confirm-plaintext"))?,
+                expected_instance: expected_id(&flags, "--expect-instance")?,
+                expected_generation: expected_generation(&flags)?,
+                after_commit: flags
+                    .get("--after-commit")
+                    .map(|value| unsigned_decimal(value, "--after-commit"))
+                    .transpose()?,
+            },
         ))?;
         return Ok(());
     }
     if command == "export-live-results" {
-        let view = view_selector(&flags)?;
+        let mut view = view_selector(&flags)?;
         let runtime = Path::new(get("--runtime-dir")?);
         let name = get("--name")?;
         let consent = plaintext_consent(flags.get("--confirm-plaintext"))?;
+        let expected_generation = expected_generation(&flags)?;
         let after = flags.get("--after").map(Path::new);
         let wait = match (flags.get("--wait-for"), flags.get("--timeout"), after) {
             (Some(requirements), Some(seconds), None) => {
@@ -850,12 +855,22 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                         duration,
                         name,
                         consent,
+                        &mut view,
+                        expected_generation,
                     )
                     .await?,
                 ),
                 None => after.map(source_handoff::SourceProof::read).transpose()?,
             };
-            snapshot_export::export_live(runtime, &view, name, consent, proof.as_ref()).await
+            snapshot_export::export_live(
+                runtime,
+                &view,
+                name,
+                consent,
+                proof.as_ref(),
+                expected_generation,
+            )
+            .await
         })?;
         output(serde_json::to_value(manifest)?)?;
         return Ok(());
@@ -1222,6 +1237,26 @@ fn unsigned_decimal(value: &OsString, flag: &str) -> Result<DecimalU64> {
         })
         .map(DecimalU64::new)
         .ok_or_else(|| format!("{flag} requires an unsigned decimal integer").into())
+}
+
+fn expected_generation(flags: &BTreeMap<String, OsString>) -> Result<Option<DecimalU64>> {
+    let Some(value) = flags.get("--expect-generation") else {
+        return Ok(None);
+    };
+    let generation = unsigned_decimal(value, "--expect-generation")?;
+    if generation.get() == 0 {
+        return Err("--expect-generation requires a positive integer".into());
+    }
+    Ok(Some(generation))
+}
+
+fn expected_id(flags: &BTreeMap<String, OsString>, flag: &str) -> Result<Option<Id>> {
+    let Some(value) = flags.get(flag) else {
+        return Ok(None);
+    };
+    Ok(Some(Id::new(
+        value.to_str().ok_or("expected ID must be UTF-8")?,
+    )?))
 }
 
 fn view_selector(flags: &BTreeMap<String, OsString>) -> Result<view_cli::Selector> {
