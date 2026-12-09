@@ -24,6 +24,13 @@ pub struct StoreOptions {
     pub disk_state: bool,
     pub workspace_key: Option<Arc<crate::privacy::WorkspaceKey>>,
 }
+
+pub struct TransactionCheck {
+    pub already_committed: bool,
+    pub request_sha256: String,
+    pub receipt: StableReceipt,
+}
+
 impl Default for StoreOptions {
     fn default() -> Self {
         Self {
@@ -40,6 +47,65 @@ impl Default for StoreOptions {
     }
 }
 impl StoreOptions {
+    pub fn check_transaction(
+        &self,
+        state: &DurableState,
+        producer: &Id,
+        sequence: u64,
+        request: Request,
+    ) -> Result<TransactionCheck> {
+        if self.disk_state || state.database().uses_cold_rows() {
+            return Err(Error::new(
+                "TRANSACTION_CHECK_UNSUPPORTED",
+                "transaction checks require memory-backed base rows",
+            ));
+        }
+        if state
+            .producer_label(producer)
+            .is_some_and(|label| delivery_producer_label_matches(producer, label))
+        {
+            return Err(Error::new(
+                "GATEWAY_PRODUCER_RESERVED",
+                "the delivery gateway owns this producer",
+            ));
+        }
+        let staged_limit = self.limits.max_staged_bytes.min(32 * 1_048_576);
+        let invariant = || {
+            Error::new(
+                "INVARIANT_VIOLATION",
+                "direct transaction check receipt is unavailable",
+            )
+        };
+        match state.prepare_submit_check(producer, sequence, request, staged_limit)? {
+            DurablePreparation::Pending(candidate) => {
+                let payload = self.frame_payload(&candidate, staged_limit)?;
+                if self.workspace_key.is_some() {
+                    Self::check_encrypted_staging(&candidate, payload.capacity(), staged_limit)?;
+                }
+                let Transition::DataBatch(batch) = candidate.transition() else {
+                    return Err(invariant());
+                };
+                Ok(TransactionCheck {
+                    already_committed: false,
+                    request_sha256: batch.request_sha256.clone(),
+                    receipt: batch.receipt.clone(),
+                })
+            }
+            DurablePreparation::Existing(DurableReceipt::Data(receipt)) => {
+                let request_sha256 = state
+                    .producer_status(producer)?
+                    .latest_request_sha256
+                    .ok_or_else(invariant)?;
+                Ok(TransactionCheck {
+                    already_committed: true,
+                    request_sha256,
+                    receipt,
+                })
+            }
+            _ => Err(invariant()),
+        }
+    }
+
     pub fn check_source_batch(
         &self,
         state: &DurableState,

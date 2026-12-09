@@ -27,6 +27,7 @@ struct SubmitScope<'a> {
     recovery: bool,
     retained: u64,
     load: Option<LoadBefore<'a>>,
+    check_bytes: Option<u64>,
 }
 impl Write for Counter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -77,6 +78,25 @@ impl DurableState {
             false,
         )
     }
+    pub(crate) fn prepare_submit_check(
+        &self,
+        id: &Id,
+        sequence: u64,
+        request: Request,
+        max_staged_bytes: u64,
+    ) -> Result<DurablePreparation> {
+        self.prepare_submit_bounded(
+            id,
+            None,
+            sequence,
+            request,
+            SubmitScope {
+                check_bytes: Some(max_staged_bytes),
+                ..SubmitScope::default()
+            },
+        )
+    }
+
     pub(super) fn prepare_submit_mode(
         &self,
         id: &Id,
@@ -151,7 +171,21 @@ impl DurableState {
             recovery,
             retained,
             load,
+            check_bytes,
         } = scope;
+        let mut limits = if recovery {
+            self.limits.recovery()
+        } else {
+            self.limits.clone()
+        };
+        let encoding_budget = if let Some(max_staged_bytes) = check_bytes {
+            limits.max_staged_bytes = limits.max_staged_bytes.min(max_staged_bytes);
+            limits.max_work = limits.max_work.min(250_000);
+            limits.max_batch_ops = limits.max_batch_ops.min(1_000);
+            limits.max_staged_bytes
+        } else {
+            self.limits.max_staged_bytes
+        };
         match slot {
             Some(key) if self.slot_producer(key)? != id => {
                 return Err(Error::new(
@@ -182,7 +216,7 @@ impl DurableState {
                 crate::canonical::metrics::serialized(
                     &request,
                     crate::journal::MAX_FRAME_BYTES - 96,
-                    self.limits.max_staged_bytes.saturating_sub(retained),
+                    encoding_budget.saturating_sub(retained),
                 )?;
                 let bytes = request_bytes(&request)?;
                 if bytes.as_slice() == latest.bytes.as_ref()
@@ -232,7 +266,7 @@ impl DurableState {
                 1_048_576
             },
         )?;
-        let mut budget = self.budget(recovery)?;
+        let mut budget = self.budget_with_limits(&limits)?;
         budget.reserve_bytes(retained)?;
         if !request.schema_versions.is_empty()
             || self
@@ -250,7 +284,7 @@ impl DurableState {
         let json = crate::canonical::metrics::serialized(
             &request,
             crate::journal::MAX_FRAME_BYTES - 96,
-            self.limits.max_staged_bytes.saturating_sub(retained),
+            encoding_budget.saturating_sub(retained),
         )?;
         budget.reserve_bytes(
             memory::request(&request)
@@ -266,21 +300,24 @@ impl DurableState {
         };
         let candidate = if let Some(load) = load {
             self.database.check_expected_commit(batch.expected_commit)?;
-            let limits = self.core_limits(&budget, recovery);
-            if batch.operations.len() > limits.max_batch_ops {
+            let load_limits = Self::remaining_limits(&budget, limits.clone());
+            if batch.operations.len() > load_limits.max_batch_ops {
                 return Err(Error::new("BATCH_LIMIT", "batch operation limit exceeded"));
             }
-            let (before, held) = load(self, &batch, limits.max_staged_bytes)?;
+            let (before, held) = load(self, &batch, load_limits.max_staged_bytes)?;
             budget.reserve_bytes(held)?;
             self.database.prepare_cold_policy(
                 &batch,
-                &self.core_limits(&budget, recovery),
+                &Self::remaining_limits(&budget, limits),
                 recovery,
                 &before,
             )?
         } else {
-            self.database
-                .prepare_policy(&batch, &self.core_limits(&budget, recovery), recovery)?
+            self.database.prepare_policy(
+                &batch,
+                &Self::remaining_limits(&budget, limits),
+                recovery,
+            )?
         };
         budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
         budget.charge(candidate.receipt().work_units)?;

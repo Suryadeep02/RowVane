@@ -16,7 +16,7 @@ pub use authority::DirectoryAuthority;
 pub use checkpoint::{CheckpointOutcome, CheckpointPoint, CheckpointReport};
 pub use coordinator::{
     CommitOutcome, CommitPoint, CommitSummary, EngineStore, LifecycleCheck, RecoveryReport,
-    StoreLifecycle, StoreOptions,
+    StoreLifecycle, StoreOptions, TransactionCheck,
 };
 pub use directory::OwnedDirectory;
 #[cfg(unix)]

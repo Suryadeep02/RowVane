@@ -337,13 +337,19 @@ Give each writer a private client directory outside the engine and runtime direc
 ```sh
 mkdir -m 700 ./rowvane-client
 rowvane-daemon register-client --runtime-dir ./runtime --client-dir ./rowvane-client
+rowvane-daemon check-transaction --runtime-dir ./runtime --client-dir ./rowvane-client \
+  --request batch.json
 rowvane-daemon submit --runtime-dir ./runtime --client-dir ./rowvane-client \
   --request batch.json
 ```
 
 The batch has a `mutations` array and an optional `expected_commit`. For an `upsert`, send the complete row in catalog column order. For a `delete`, send just its typed primary key. Use strings for wide numeric values and commits. For example an INT64 key is `{"type":"int64","value":"17"}`. Typed NULL uses the same type tag with a null value. Supply `schema_versions` with the current version for tables that require a schema guard after migration.
 
-If the response disappears, run `submit` with the same client directory and omit `--request`. It checks the retained receipt or retries the original batch. Keep the client directory between invocations. Pending payloads in it are plaintext and require private local storage. A direct HTTP writer that bypasses the CLI must persist its producer, sequence and exact request until it resolves the outcome.
+The optional `check-transaction` command stages a candidate against the current in-memory workspace and checks its batch, schema, key conflicts, source ownership, and bounded work. It reports the checked commit, canonical request fingerprint, operation count, and how many keys would change. The producer cursor advances only through `submit`. Use the current commit as `expected_commit` when the write should apply to the same state. In a direct-write browser workspace, **Check batch** runs the same check from the composer.
+
+For a direct HTTP integration, check the `transaction_check` capability and send an authenticated `POST /api/v1/transactions/check`. Use `expected` with the current `instance_id`, `run_id` and `published_commit`. Put the normal transaction fields in `request`, including `producer_id`, `sequence`, and `mutations`. An exact retry at the current cut reports `already_committed` and `receipt_commit` when the producer still retains that receipt. A new candidate can contain up to 1,000 mutations within the request and evaluation limits.
+
+Use `inspect-client --runtime-dir ./runtime --client-dir ./rowvane-client` to see the saved sequence, the daemon lifecycle, and any matching retained receipt. A `synchronized` client matches the current producer cursor. A `pending_unconfirmed` result means the outcome is still unknown. To resolve it, run `submit` with the same client directory and omit `--request`. It checks the retained receipt or retries the original batch. Keep the client directory between invocations. Pending payloads in it are plaintext and require private local storage. A direct HTTP writer that bypasses the CLI must persist its producer, sequence and exact request until it resolves the outcome.
 
 ### Inspect a source table
 

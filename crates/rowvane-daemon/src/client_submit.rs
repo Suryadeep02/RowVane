@@ -1,5 +1,6 @@
 mod files;
 mod http;
+mod inspection;
 
 use crate::{api::decode, session::random_id, transport::BODY_LIMIT};
 use files::ClientFiles;
@@ -8,6 +9,7 @@ pub(crate) use files::{
     same_live_session,
 };
 pub(crate) use http::{Client, is_digest};
+pub(crate) use inspection::{check_transaction, inspect_client};
 use rowvane_core::{
     Error, Result,
     database::Mutation,
@@ -183,19 +185,21 @@ impl State {
     }
 
     async fn producer(&self, client: &Client) -> Result<ProducerStatus> {
+        self.find_producer(client).await?.ok_or_else(reconcile)
+    }
+
+    async fn find_producer(&self, client: &Client) -> Result<Option<ProducerStatus>> {
         let route = format!("/api/v1/producers/{}/status", self.producer_id.as_str());
-        let status: ProducerStatus = client.get(&route).await.map_err(|error| {
-            if error.code == "UNKNOWN_PRODUCER" {
-                reconcile()
-            } else {
-                error
-            }
-        })?;
+        let status: ProducerStatus = match client.checked_get(&route).await {
+            Ok(status) => status,
+            Err(error) if error.code == "UNKNOWN_PRODUCER" => return Ok(None),
+            Err(error) => return Err(error),
+        };
         self.verify_cut(&status.cut)?;
         if status.producer_id != self.producer_id {
             return Err(reconcile());
         }
-        Ok(status)
+        Ok(Some(status))
     }
 
     fn matches_confirmed(&self, status: &ProducerStatus) -> bool {
@@ -205,16 +209,22 @@ impl State {
             && status.latest_receipt.as_ref() == confirmed.map(|record| &record.receipt)
     }
 
-    fn confirm(&mut self, status: ProducerStatus) -> Result<()> {
+    fn pending_receipt<'a>(&self, status: &'a ProducerStatus) -> Result<&'a StableReceipt> {
         let pending = self.pending.as_ref().ok_or_else(reconcile)?;
-        let receipt = status.latest_receipt.ok_or_else(reconcile)?;
+        let receipt = status.latest_receipt.as_ref().ok_or_else(reconcile)?;
         if status.high_water_sequence != pending.sequence
             || status.latest_request_sha256.as_ref() != Some(&pending.sha256)
             || receipt.commit > status.cut.published_commit
         {
             return Err(reconcile());
         }
-        pending.validate_receipt(self.published_commit, &receipt)?;
+        pending.validate_receipt(self.published_commit, receipt)?;
+        Ok(receipt)
+    }
+
+    fn confirm(&mut self, status: ProducerStatus) -> Result<()> {
+        let receipt = self.pending_receipt(&status)?.clone();
+        let pending = self.pending.as_ref().ok_or_else(reconcile)?;
         self.confirmed = Some(Confirmed {
             sequence: pending.sequence,
             sha256: pending.sha256.clone(),
@@ -235,6 +245,13 @@ impl State {
             "receipt":record.receipt,
         }))
     }
+}
+
+fn not_registered() -> Error {
+    Error::new(
+        "CLIENT_NOT_REGISTERED",
+        "run register-client to initialize this client",
+    )
 }
 
 pub(crate) enum Action<'a> {

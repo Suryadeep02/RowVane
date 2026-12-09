@@ -1,4 +1,4 @@
-use super::{Client, State, http::Session, reconcile};
+use super::{Client, State, http::Session, not_registered, reconcile};
 use crate::{
     gateway::{GatewayDirectory, contains_directory},
     session::{private, require_no_extended_acl},
@@ -27,28 +27,14 @@ pub(super) struct ClientFiles {
 
 impl ClientFiles {
     pub(super) fn open(path: &Path, runtime: &Path) -> Result<(Self, Session)> {
-        let directory = open_private_directory(path)?;
-        let runtime = open_private_directory(runtime)?;
-        if contains_directory(&directory.path, &runtime.path).map_err(|_| storage())?
-            || contains_directory(&runtime.path, &directory.path).map_err(|_| storage())?
-        {
-            return Err(Error::new(
-                "CLIENT_DIRECTORY",
-                "client and runtime directories must be separate",
-            ));
-        }
+        let (directory, runtime) = client_directories(path, runtime)?;
         let lock = entry(
             &directory.folder,
             c"client.lock",
             libc::O_CREAT | libc::O_RDWR,
         )
         .map_err(|_| storage())?;
-        lock.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => {
-                Error::new("CLIENT_IN_USE", "the client directory is in use")
-            }
-            TryLockError::Error(_) => storage(),
-        })?;
+        lock.try_lock().map_err(lock_error)?;
         match entry(&directory.folder, STAGE, libc::O_RDONLY) {
             Ok(_) => {
                 remove_stage(&directory.folder).map_err(|_| storage())?;
@@ -67,7 +53,41 @@ impl ClientFiles {
         ))
     }
 
+    pub(super) fn open_read_only(
+        path: &Path,
+        runtime: &Path,
+    ) -> Result<(Self, GatewayDirectory, Session)> {
+        let (directory, runtime) = client_directories(path, runtime)?;
+        let lock = entry(&directory.folder, c"client.lock", libc::O_RDONLY).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                not_registered()
+            } else {
+                storage()
+            }
+        })?;
+        lock.try_lock_shared().map_err(lock_error)?;
+        let session = read_session(&runtime)?;
+        Ok((
+            Self {
+                directory,
+                _lock: lock,
+            },
+            runtime,
+            session,
+        ))
+    }
+
     pub(super) fn load(&self) -> Result<Option<State>> {
+        let state = self.read_state()?;
+        if state.is_some() {
+            // A prior process may have installed the state just before the directory sync.
+            self.directory.folder.sync_all().map_err(|_| storage())?;
+            self.directory.verify().map_err(|_| storage())?;
+        }
+        Ok(state)
+    }
+
+    pub(super) fn read_state(&self) -> Result<Option<State>> {
         self.directory.verify().map_err(|_| storage())?;
         let file = match entry(&self.directory.folder, STATE, libc::O_RDONLY) {
             Ok(file) => file,
@@ -76,10 +96,19 @@ impl ClientFiles {
         };
         let bytes = bounded(file, STATE_LIMIT).map_err(|_| storage())?;
         let state = serde_json::from_slice(&bytes).map_err(|_| reconcile())?;
-        // A prior process may have installed the state just before the directory sync.
-        self.directory.folder.sync_all().map_err(|_| storage())?;
         self.directory.verify().map_err(|_| storage())?;
         Ok(Some(state))
+    }
+
+    pub(super) fn verify_path(&self, path: &Path) -> Result<()> {
+        self.directory.verify().map_err(|_| storage())?;
+        if path.canonicalize().map_err(|_| storage())? != self.directory.path {
+            return Err(Error::new(
+                "CLIENT_DIRECTORY",
+                "the client directory changed during inspection",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn save(&self, state: &State) -> Result<()> {
@@ -107,6 +136,27 @@ impl ClientFiles {
         write?;
         directory.sync_all().map_err(|_| storage())?;
         self.directory.verify().map_err(|_| storage())
+    }
+}
+
+fn client_directories(path: &Path, runtime: &Path) -> Result<(GatewayDirectory, GatewayDirectory)> {
+    let directory = open_private_directory(path)?;
+    let runtime = open_private_directory(runtime)?;
+    if contains_directory(&directory.path, &runtime.path).map_err(|_| storage())?
+        || contains_directory(&runtime.path, &directory.path).map_err(|_| storage())?
+    {
+        return Err(Error::new(
+            "CLIENT_DIRECTORY",
+            "client and runtime directories must be separate",
+        ));
+    }
+    Ok((directory, runtime))
+}
+
+fn lock_error(error: TryLockError) -> Error {
+    match error {
+        TryLockError::WouldBlock => Error::new("CLIENT_IN_USE", "the client directory is in use"),
+        TryLockError::Error(_) => storage(),
     }
 }
 

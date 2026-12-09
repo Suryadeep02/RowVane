@@ -171,6 +171,16 @@ export type Transaction = TransactionBatch & {
   sequence: string;
 };
 
+export type TransactionCheck = Cut & {
+  producer_id: string;
+  sequence: string;
+  request_sha256: string;
+  state: "would_commit" | "already_committed";
+  operation_count: string;
+  changed_key_count: string;
+  receipt_commit: string | null;
+};
+
 export type GatewayIdentity = {
   slot: string;
   generation: string;
@@ -1475,6 +1485,31 @@ export class LocalClient {
 
   async fingerprint(input: Transaction, expected: Cut, signal?: AbortSignal) {
     return this.#fingerprint(JSON.stringify(input), input.producer_id, input.sequence, expected, signal);
+  }
+
+  async checkTransaction(input: Transaction, expected: Cut, signal?: AbortSignal): Promise<TransactionCheck> {
+    if (!id(input.producer_id) || !integer(input.sequence, 1n, MAX_U64) ||
+        (input.expected_commit !== null && !integer(input.expected_commit, 0n, MAX_U64))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const { instance_id, run_id, published_commit } = expected;
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request: input });
+    if (new TextEncoder().encode(body).length > MAX_TRANSACTION_BYTES) throw new ApiFailure("TRANSACTION_CHECK_LIMIT");
+    const value = cut(await this.#request("/transactions/check", signal, body), expected);
+    const { producer_id, sequence, request_sha256, state, receipt_commit, operation_count, changed_key_count } = value;
+    if (value.published_commit !== published_commit || producer_id !== input.producer_id || sequence !== input.sequence ||
+        !digest(request_sha256) || operation_count !== input.mutations.length.toString() ||
+        !integer(changed_key_count, 0n, BigInt(operation_count))) throw new ApiFailure("PROTOCOL_ERROR");
+    if (state === "would_commit") {
+      if (receipt_commit !== null || (input.expected_commit !== null && input.expected_commit !== published_commit)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+    } else if (state !== "already_committed" || !integer(receipt_commit, 1n, BigInt(published_commit)) ||
+        (input.expected_commit !== null && BigInt(receipt_commit) !== BigInt(input.expected_commit) + 1n)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { instance_id, run_id, published_commit, producer_id, sequence, request_sha256, state,
+      operation_count, changed_key_count, receipt_commit };
   }
 
   async fingerprintRequestFile(savedJson: string, producer: string, sequence: string, expected: Cut, signal?: AbortSignal) {

@@ -96,6 +96,8 @@ rowvane-daemon source-control --runtime-dir PATH --request FILE
 rowvane-daemon source-clock --runtime-dir PATH --request FILE
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon fingerprint-request --request FILE
+rowvane-daemon check-transaction --runtime-dir PATH --client-dir PATH --request FILE
+rowvane-daemon inspect-client --runtime-dir PATH --client-dir PATH
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
@@ -277,6 +279,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "inspect-workspace-reapplication" => &["--runtime-dir", "--review"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "fingerprint-request" => &["--request"],
+        "check-transaction" => &["--runtime-dir", "--client-dir", "--request"],
+        "inspect-client" => &["--runtime-dir", "--client-dir"],
         "retention-report" => &[
             "--data-dir",
             "--config",
@@ -339,6 +343,22 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(client_submit::fingerprint_request(Path::new(get(
             "--request",
         )?))?)?;
+        return Ok(());
+    }
+    if command == "check-transaction" {
+        let report = server_runtime()?.block_on(client_submit::check_transaction(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--client-dir")?),
+            Path::new(get("--request")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "inspect-client" {
+        output(server_runtime()?.block_on(client_submit::inspect_client(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--client-dir")?),
+        ))?)?;
         return Ok(());
     }
     if command == "list-workspace-reapplications" {

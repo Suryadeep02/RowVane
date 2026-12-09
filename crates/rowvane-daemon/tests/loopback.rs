@@ -23,6 +23,8 @@ mod source_handoff;
 mod source_key;
 #[path = "loopback/table_inspection.rs"]
 mod table_inspection;
+#[path = "loopback/transaction_check.rs"]
+mod transaction_check;
 #[path = "loopback/workspace_recovery.rs"]
 mod workspace_recovery;
 
@@ -1521,6 +1523,7 @@ async fn native_submit_keeps_a_rejected_retry_pending_until_the_run_changes() {
 #[tokio::test]
 async fn native_submit_resumes_the_exact_payload_on_either_side_of_admission() {
     use serde_json::json;
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let table = "d21544b9-32e1-4422-aa01-000000000001";
     let column = "d21544b9-32e1-4422-aa01-000000000002";
     let mutation = json!({"op":"insert","table_id":table,"row":[{"type":"int64","value":"17"}]});
@@ -1567,11 +1570,48 @@ async fn native_submit_resumes_the_exact_payload_on_either_side_of_admission() {
             before["high_water_sequence"],
             if admitted { "1" } else { "0" }
         );
+        let stage = roots.0.join("client/client-state.tmp");
+        fs::OpenOptions::new()
+            .mode(0o600)
+            .create_new(true)
+            .write(true)
+            .open(&stage)
+            .unwrap()
+            .write_all(b"owned unpublished stage")
+            .unwrap();
+        let inspected = submit_receipt(run_client(&roots.0, "inspect-client", false).await);
+        assert_eq!(
+            inspected["state"],
+            if admitted {
+                "pending_committed"
+            } else {
+                "pending_unconfirmed"
+            }
+        );
+        assert_eq!(inspected["producer_id"], producer);
+        assert_eq!(inspected["pending"]["sequence"], "1");
+        assert_eq!(
+            inspected["pending"]["request_sha256"],
+            retained["pending"]["sha256"]
+        );
+        assert!(!inspected.to_string().contains("operations"));
+        assert_eq!(fs::read(&client_file).unwrap(), retained_bytes);
+        assert_eq!(fs::read(&stage).unwrap(), b"owned unpublished stage");
+        let (_, after_inspection) = exchange(address, &producer_request).await;
+        assert_eq!(
+            after_inspection["high_water_sequence"],
+            before["high_water_sequence"]
+        );
+        assert_eq!(
+            after_inspection["published_commit"],
+            before["published_commit"]
+        );
         fs::write(&batch_path, br#"{"mutations":[]}"#).unwrap();
         let replacement = run_submit(&roots.0, true).await;
         assert!(!replacement.status.success());
         assert!(String::from_utf8_lossy(&replacement.stderr).contains("PENDING_REQUEST"));
         assert_eq!(fs::read(&client_file).unwrap(), retained_bytes);
+        assert!(!stage.exists());
 
         if !admitted && !conflicting {
             let mut incomplete = retained.clone();
@@ -1590,6 +1630,9 @@ async fn native_submit_resumes_the_exact_payload_on_either_side_of_admission() {
                 other.len()
             );
             assert_eq!(exchange(address, &request).await.0, 200);
+            let inspection = run_client(&roots.0, "inspect-client", false).await;
+            assert!(!inspection.status.success());
+            assert!(String::from_utf8_lossy(&inspection.stderr).contains("CLIENT_RECONCILE"));
             let conflict = run_submit(&roots.0, false).await;
             assert!(!conflict.status.success());
             assert!(String::from_utf8_lossy(&conflict.stderr).contains("CLIENT_RECONCILE"));

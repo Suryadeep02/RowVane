@@ -41,6 +41,7 @@ pub(crate) mod source_batch_check;
 pub(crate) mod source_enrollment;
 mod source_key;
 pub(crate) mod table_inspection;
+pub(crate) mod transaction_check;
 
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_LEASE_BYTES: u64 = 64 * 1024 * 1024;
@@ -70,6 +71,7 @@ pub(crate) enum Route {
     CheckSourceProgress,
     SubmitSource,
     CheckSourceBatch,
+    CheckTransaction,
     ApplySourceControl,
     ApplyRollingClock,
     SourceClocks(Id),
@@ -143,6 +145,7 @@ impl Route {
             (&Method::POST, source_enrollment::ROUTE) => Self::CheckSourceEnrollment,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
             (&Method::POST, "/api/v1/source-batches/check") => Self::CheckSourceBatch,
+            (&Method::POST, "/api/v1/transactions/check") => Self::CheckTransaction,
             (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
             (&Method::POST, "/api/v1/source-clocks") => Self::ApplyRollingClock,
             (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
@@ -532,6 +535,7 @@ impl EngineAccess {
                 Route::ViewSummary { .. }
                     | Route::QueryPreview
                     | Route::CheckSourceBatch
+                    | Route::CheckTransaction
                     | Route::CheckSourceProgress
                     | Route::CheckSourceEnrollment
             )
@@ -651,9 +655,13 @@ impl EngineAccess {
                 .unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
         }
-        if matches!(command.route, Route::QueryPreview | Route::CheckSourceBatch) {
+        if matches!(
+            command.route,
+            Route::QueryPreview | Route::CheckSourceBatch | Route::CheckTransaction
+        ) {
             let reply = match command.route {
                 Route::CheckSourceBatch => self.check_source_batch(&command),
+                Route::CheckTransaction => self.check_transaction(&command),
                 _ => self.preview_query(&command),
             }
             .unwrap_or_else(engine_error);
@@ -1364,19 +1372,21 @@ fn reject_reserved_producer(
 }
 
 fn transaction_request(body: &[u8]) -> Result<(Id, DecimalU64, Request), Error> {
-    let TransactionInput {
-        producer_id,
-        sequence,
-        expected_commit,
-        mutations,
-        schema_versions,
-    } = decode(body)?;
-    let request = Request {
-        expected_commit,
-        operations: mutations,
-        schema_versions,
-    };
-    Ok((producer_id, sequence, request))
+    Ok(decode::<TransactionInput>(body)?.into_parts())
+}
+
+impl TransactionInput {
+    fn into_parts(self) -> (Id, DecimalU64, Request) {
+        (
+            self.producer_id,
+            self.sequence,
+            Request {
+                expected_commit: self.expected_commit,
+                operations: self.mutations,
+                schema_versions: self.schema_versions,
+            },
+        )
+    }
 }
 
 fn data_submission(
@@ -1573,6 +1583,7 @@ impl PublishedRead {
                         "ordered_sources",
                         "query_preview",
                         "source_batch_check",
+                        transaction_check::CAPABILITY,
                         "source_watermarks",
                         "source_key_inspection",
                         "tumbling_windows",
@@ -2038,6 +2049,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "refresh the workspace before checking the source batch again",
             false,
         ),
+        "TRANSACTION_CHECK_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace before checking the transaction again",
+            false,
+        ),
         "SOURCE_ENROLLMENT_CUT_CHANGED" => (
             StatusCode::CONFLICT,
             "refresh the workspace before checking source enrollment again",
@@ -2063,7 +2079,7 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "the checked source progress report exceeds the byte limit",
             false,
         ),
-        "SOURCE_BATCH_CHECK_BUSY" => (
+        "SOURCE_BATCH_CHECK_BUSY" | "TRANSACTION_CHECK_BUSY" => (
             StatusCode::SERVICE_UNAVAILABLE,
             "another bounded evaluation is running",
             true,
@@ -2071,6 +2087,16 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "SOURCE_BATCH_CHECK_LIMIT" => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "source batch exceeds the check budget",
+            false,
+        ),
+        "TRANSACTION_CHECK_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "transaction exceeds the check budget",
+            false,
+        ),
+        "TRANSACTION_CHECK_UNSUPPORTED" => (
+            StatusCode::BAD_REQUEST,
+            "transaction checks require memory-backed base rows",
             false,
         ),
         "SOURCE_BATCH_CHECK_UNSUPPORTED" => (

@@ -114,12 +114,23 @@ serve_and_check() {
     local client_options=(--runtime-dir "$runtime" --client-dir client)
     "$daemon" register-client "${client_options[@]}" > client/registration.json
     printf '{"expected_commit":"%s","mutations":[]}\n' "$(field published_commit client/registration.json)" > client/batch.json
+    /bin/cp client/client-state.json client/before-check.json
+    "$daemon" check-transaction "${client_options[@]}" --request client/batch.json > client/batch-check.json
+    [[ $(field state client/batch-check.json) == would_commit ]]
+    [[ $(field published_commit client/batch-check.json) == "$(field published_commit client/registration.json)" ]]
+    "$daemon" inspect-client "${client_options[@]}" > client/before-submit.json
+    [[ $(field state client/before-submit.json) == synchronized ]]
+    /usr/bin/cmp client/client-state.json client/before-check.json
     "$daemon" submit "${client_options[@]}" --request client/batch.json > client/receipt.json
     [[ $(field producer_id client/receipt.json) == "$(field producer_id client/registration.json)" ]]
     [[ $(field sequence client/receipt.json) == 1 ]]
+    [[ $(field request_sha256 client/receipt.json) == "$(field request_sha256 client/batch-check.json)" ]]
+    "$daemon" inspect-client "${client_options[@]}" > client/inspected-receipt.json
+    [[ $(field confirmed.receipt.commit client/inspected-receipt.json) == "$(field receipt.commit client/receipt.json)" ]]
     "$daemon" submit "${client_options[@]}" > client/recovered.json
     /usr/bin/cmp client/receipt.json client/recovered.json
     printf '%s\n' 'Installed CLI registration, guarded submit and retained receipt passed.'
+    printf '%s\n' 'Installed transaction preflight and client inspection matched the later committed receipt.'
 
     local view=554ecd7b-100a-4c05-b0f9-dcd485809eb9
     local view_name='Watched orders'

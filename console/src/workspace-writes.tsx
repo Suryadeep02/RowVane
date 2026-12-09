@@ -231,6 +231,8 @@ export function WorkspaceWrites({
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
         confirmedSequence={writer?.metadata.high_water_sequence}
         canSubmit={ready && !pending && !catalogPending && !columnBusy} busy={!!busy || registering || !!pending || !!catalogPending || columnBusy}
+        checkScope={writer && ready && status.capabilities.includes("transaction_check")
+          ? { client, cut, producer: writer.metadata.producer_id, authority: status.authority_epoch } : undefined}
         submit={(batch, expected, versions) =>
           action("Submitting batch", (writer) => writer.submit(batch, expected, versions))} />
       </div>

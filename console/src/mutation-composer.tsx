@@ -1,9 +1,28 @@
-import { useEffect, useRef, useState } from "react";
-import type { CatalogTable, Mutation, SchemaVersions } from "./client.ts";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ApiFailure } from "./client.ts";
+import type { CatalogTable, Cut, LocalClient, Mutation, SchemaVersions, TransactionCheck } from "./client.ts";
 import { ComposeFieldError, composeMutation } from "./compose.ts";
 import { revenueSample } from "./sample.ts";
 
-export function MutationComposer({ tables, commit, sequence, confirmedSequence, sample, sampleViewRegistered, canSubmit, busy, submit }: {
+type CheckScope = { client: LocalClient; cut: Cut; producer: string; authority?: string };
+
+function checkFailure(problem: unknown): string {
+  if (problem instanceof ApiFailure) {
+    switch (problem.code) {
+      case "TRANSACTION_CHECK_CUT_CHANGED": case "CONFLICT": return "Refresh the workspace and check the batch at the current commit.";
+      case "TRANSACTION_CHECK_LIMIT": return "This batch exceeds the check budget. Try a smaller batch.";
+      case "TRANSACTION_CHECK_BUSY": case "VIEW_BUILDING": return "The engine is busy. Check the batch when it is ready.";
+      case "SCHEMA_VERSION_STALE": return "Refresh the table schema and review the batch again.";
+      case "SOURCE_OWNS_TABLE": return "Use source ingestion for this table.";
+      case "DUPLICATE_KEY": return "An insert repeats a primary key. Review the existing row and the batch.";
+      case "UNAUTHORIZED": return "Reconnect with the current session capability.";
+      default: return `The transaction check returned ${problem.code}.`;
+    }
+  }
+  return "The transaction check was interrupted.";
+}
+
+export function MutationComposer({ tables, commit, sequence, confirmedSequence, sample, sampleViewRegistered, canSubmit, busy, submit, checkScope }: {
   tables: CatalogTable[];
   commit: string;
   sequence?: string;
@@ -13,6 +32,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   canSubmit: boolean;
   busy: boolean;
   submit: (batch: Mutation[], expected: string | null, versions?: SchemaVersions) => Promise<unknown>;
+  checkScope?: CheckScope;
 }) {
   const [tableId, setTableId] = useState("");
   const [op, setOp] = useState<Mutation["op"]>("insert");
@@ -25,6 +45,10 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const [sampleStep, setSampleStep] = useState("0");
   const [samplePreview, setSamplePreview] = useState(false);
   const [error, setError] = useState<Error>();
+  const [checking, setChecking] = useState(false);
+  const [checked, setChecked] = useState<TransactionCheck>();
+  const [checkError, setCheckError] = useState("");
+  const checkInFlight = useRef<AbortController | undefined>(undefined);
   const submittedSequence = useRef<string | undefined>(undefined);
   const table = tables.find((item) => item.catalog_id === tableId) ?? tables[0];
   const columns = table?.definition.columns.filter((column) =>
@@ -33,6 +57,45 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const invalidColumn = error instanceof ComposeFieldError ? columns.find((column) => column.column_id === error.columnId) : undefined;
   const schemaVersion = (id: string) => tables.find((item) => item.catalog_id === id)?.schema_version ?? "1";
   const staleSchema = batch.some((operation) => draftVersions[operation.table_id] !== schemaVersion(operation.table_id));
+  const blocked = !canSubmit || busy || staleSchema || (samplePreview && !sampleViewRegistered) || (useGuard && previewCommit !== commit);
+
+  useLayoutEffect(() => {
+    setChecking(false);
+    setChecked(undefined);
+    setCheckError("");
+    return () => {
+      checkInFlight.current?.abort();
+      checkInFlight.current = undefined;
+    };
+  }, [batch, draftVersions, staleSchema, useGuard, previewCommit, sequence, checkScope?.client, checkScope?.producer,
+    checkScope?.cut.instance_id, checkScope?.cut.run_id, checkScope?.cut.published_commit, checkScope?.authority]);
+
+  function versionGuards() {
+    const versions = Object.fromEntries(Object.entries(draftVersions).filter(([, version]) => version !== "1"));
+    return Object.keys(versions).length ? versions : undefined;
+  }
+
+  async function checkBatch() {
+    if (!checkScope || !sequence || blocked || checkInFlight.current || !batch.length) return;
+    const operation = new AbortController();
+    checkInFlight.current = operation;
+    setChecked(undefined);
+    setCheckError("");
+    setChecking(true);
+    try {
+      const result = await checkScope.client.checkTransaction({ producer_id: checkScope.producer, sequence,
+        expected_commit: useGuard ? previewCommit : null, mutations: batch, schema_versions: versionGuards() },
+      checkScope.cut, operation.signal);
+      if (checkInFlight.current === operation) setChecked(result);
+    } catch (problem) {
+      if (checkInFlight.current === operation) setCheckError(checkFailure(problem));
+    } finally {
+      if (checkInFlight.current === operation) {
+        checkInFlight.current = undefined;
+        setChecking(false);
+      }
+    }
+  }
 
   useEffect(() => {
     if (submittedSequence.current !== undefined && submittedSequence.current === confirmedSequence) {
@@ -180,14 +243,18 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
             <button type="button" disabled={busy} onClick={() => setPreviewCommit(commit)}>Use current commit {commit}</button>
           )}
           {sequence && <p>Producer sequence <span className="numeric">{sequence}</span></p>}
+          {checking && <p role="status">Checking the batch against the engine…</p>}
+          {checkError && <p role="alert" className="error">{checkError}</p>}
+          {checked && <p role="status">{checked.state === "already_committed"
+            ? `This batch committed at ${checked.receipt_commit}.`
+            : `Check passed at commit ${checked.published_commit}. ${checked.operation_count} ${checked.operation_count === "1" ? "operation" : "operations"} would change ${checked.changed_key_count} ${checked.changed_key_count === "1" ? "key" : "keys"}.`}</p>}
           <div className="editor-actions">
+            {checkScope && <button type="button" disabled={blocked || checking || !sequence} onClick={() => void checkBatch()}>Check batch</button>}
             <button type="button" className="primary"
-              disabled={!canSubmit || busy || staleSchema || (samplePreview && !sampleViewRegistered) ||
-                (useGuard && previewCommit !== commit)}
+              disabled={blocked || checking}
               onClick={() => {
                 submittedSequence.current = sequence;
-                const versions = Object.fromEntries(Object.entries(draftVersions).filter(([, version]) => version !== "1"));
-                void submit(batch, useGuard ? previewCommit : null, Object.keys(versions).length ? versions : undefined);
+                void submit(batch, useGuard ? previewCommit : null, versionGuards());
               }}>Submit batch</button>
             <button type="button" disabled={busy} onClick={() => {
               submittedSequence.current = undefined;
