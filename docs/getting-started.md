@@ -44,6 +44,8 @@ In **Workspace**, enable writes and open **Create a table**. Give the table a na
 
 After creating the table, use the **Query editor** to validate and register a `SELECT`. Use the **Batch composer** to insert rows and correct them. If the table request loses its reply, keep the tab open and choose **Retry exact table creation** or **Check catalog**.
 
+For a loaded table, validate your SQL and choose **Build view from loaded data**, or select an existing view and choose **Replace**. If the reply is lost, keep this tab open and reconnect to the original workspace. Choose **Retry exact view operation** to recover its receipt. If the change committed and the catalog could not refresh, choose **Refresh committed view**. Reloading or closing the tab clears the pending request.
+
 ## Draft a report from a table
 
 In the **Query editor**, open **Draft a report** and choose a table. Show selected columns, count rows, or sum one numeric column. For a count or sum per category, choose that column under **Group by**.

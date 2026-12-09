@@ -182,6 +182,13 @@ test("view lifecycle uses stable request identity and exact generation counters"
     });
     const send = (client) => body === build ? client.buildView(body, cut) : client.replaceView(body, cut);
     assert.equal((await send(verify(reply))).generation, generation);
+    await assert.rejects(send(verify({ ...reply, replayed_receipt: undefined })), { code: "PROTOCOL_ERROR" });
+    await assert.rejects(send(verify({ ...reply, commit_id: cut.published_commit })), { code: "PROTOCOL_ERROR" });
+    const later = { ...current, published_commit: (BigInt(current.published_commit) + 1n).toString() };
+    const replay = { ...reply, ...later, replayed_receipt: true };
+    const retry = (response) => body === build ? verify(response).buildView(body, later) : verify(response).replaceView(body, later);
+    assert.equal((await retry(replay)).commit_id, reply.commit_id);
+    await assert.rejects(retry({ ...replay, replayed_receipt: false }), { code: "PROTOCOL_ERROR" });
     await assert.rejects(send(verify({ ...reply, operation_id: table })), { code: "PROTOCOL_ERROR" });
     await assert.rejects(send(verify({ ...reply, generation: Number(generation) })), { code: "PROTOCOL_ERROR" });
   }

@@ -17,7 +17,16 @@ use std::{
 pub(crate) struct Session {
     pub(crate) bearer: [u8; 64],
     pub(crate) run_id: String,
-    _lock: File,
+    _lock: RuntimeLock,
+}
+
+struct RuntimeLock(File);
+
+impl Drop for RuntimeLock {
+    fn drop(&mut self) {
+        // Release ownership even while a duplicate descriptor remains open.
+        let _ = self.0.unlock();
+    }
 }
 
 pub(crate) fn random_id() -> io::Result<String> {
@@ -176,7 +185,7 @@ fn validate_runtime(runtime: &Path, data: &Path) -> io::Result<std::path::PathBu
     Ok(runtime)
 }
 
-fn lock_runtime(runtime: &Path, create: bool) -> io::Result<File> {
+fn lock_runtime(runtime: &Path, create: bool) -> io::Result<RuntimeLock> {
     let lock = OpenOptions::new()
         .read(true)
         .write(create)
@@ -197,7 +206,7 @@ fn lock_runtime(runtime: &Path, create: bool) -> io::Result<File> {
         ),
         std::fs::TryLockError::Error(error) => error,
     })?;
-    Ok(lock)
+    Ok(RuntimeLock(lock))
 }
 
 fn check_credential(path: &Path) -> io::Result<()> {
@@ -326,13 +335,19 @@ mod tests {
         );
         assert_eq!(value["run_id"], first.run_id);
         assert_eq!(value["address"], addr.to_string());
+        let inherited = first._lock.0.try_clone().unwrap();
         assert!(start(&runtime, &data, addr).is_err());
+        assert!(preflight(&runtime, &data).is_err());
         assert_eq!(value, read());
         let old = first.bearer;
         drop(first);
+        preflight(&runtime, &data).unwrap();
+        assert_eq!(value, read());
         let second = start(&runtime, &data, addr).unwrap();
         assert_ne!(old, second.bearer);
         assert_ne!(value["run_id"], read()["run_id"]);
+        drop(inherited);
+        assert!(start(&runtime, &data, addr).is_err());
     }
 
     #[test]

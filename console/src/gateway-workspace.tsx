@@ -54,7 +54,7 @@ export function GuardedGatewayWorkspace({ client, status }: { client: LocalClien
   </section>;
 }
 
-export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration }:
+export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation }:
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
   const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
@@ -64,7 +64,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   const [reviews, setReviews] = useState<ReviewedReapplication[]>([]);
   const [selectedReview, setSelectedReview] = useState("");
   const [registering, setRegistering] = useState(false);
-  const [viewPending, setViewPending] = useState(false);
+  const viewPending = viewOperation.pending !== null;
   const [paused, setPaused] = useState(false);
   const active = useRef(false);
   const alive = useRef(false);
@@ -73,8 +73,8 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   const attached = useRef<LocalClient | null>(null);
   const retirement = useRef<{ identity: string; operation: string } | null>(null);
 
-  async function run(label: string, work: () => Promise<void>, observeOnly = false) {
-    if (active.current || registering || (viewPending && !observeOnly)) return;
+  async function run(label: string, work: () => Promise<void>, allowPendingView = false) {
+    if (active.current || registering || (viewPending && !allowPendingView)) return;
     active.current = true;
     setView({ writer: writerRef.current, busy: label, error: "" });
     const previous = writerRef.current?.delivery?.receipt;
@@ -229,11 +229,11 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
             {inventory.map((entry) => <option key={entry.slot} value={entry.slot}>{entry.label} · Slot {entry.slot}</option>)}
           </select>
           <button type="button" disabled={!!busy || !clientSlot} onClick={() => {
-            if (clientSlot) void run("Connecting gateway client", () => open({ slot: clientSlot }));
+            if (clientSlot) void run("Connecting gateway client", () => open({ slot: clientSlot }), true);
           }}>Connect gateway client</button>
         </>}
         {!inventory.length && !slots.length && <button type="button" disabled={!!busy || status.delivery_gateway?.health !== "ready"}
-          onClick={() => void run("Registering gateway client", () => open("new"))}>Enable writes in this tab</button>}
+          onClick={() => void run("Registering gateway client", () => open("new"), true)}>Enable writes in this tab</button>}
       </div>}
       {status.delivery_gateway?.health !== "ready" && <p>The gateway is available for inspection only.</p>}
       {writer?.recoveryOnly && <p>This browser lost its submission history. The client is available for inspection until its history can be reconciled.</p>}
@@ -272,7 +272,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
           const attached = own?.slot === slot.slot && own.generation === slot.generation;
           const canAttach = !own || own.slot === slot.slot;
           const safeToRetire = !slot.latest || slot.latest.state === "acknowledged" || slot.latest.state === "not_accepted_fenced";
-          const writable = !busy && status.delivery_gateway?.health === "ready" && !viewPending;
+          const writable = !busy && status.delivery_gateway?.health === "ready";
           return <li key={slot.slot}>
             <p>{slot.label} · Slot {slot.slot} · Generation {slot.generation} · {slot.active ? "Active" : "Retired"}</p>
             {slot.latest && <p>Submission {slot.latest.sequence} · {slot.latest.state.replaceAll("_", " ")}</p>}
@@ -281,13 +281,13 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
                 void run("Inspecting client generation", () => open({ slot: slot.slot, generation: slot.generation }), true)}>
                 Inspect generation
               </button>}
-              {slot.active && <button type="button" disabled={!writable || !safeToRetire || columnBusy}
+              {slot.active && <button type="button" disabled={!writable || !safeToRetire || viewPending || columnBusy}
                 onClick={() => void run("Retiring client", () => retire(slot))}>Retire client</button>}
-              {!slot.active && <button type="button" disabled={!writable || !canAttach || columnBusy && ready || slot.generation === "18446744073709551615"}
+              {!slot.active && <button type="button" disabled={!writable || !canAttach || (columnBusy || viewPending) && ready || slot.generation === "18446744073709551615"}
                 onClick={() => void run("Activating next generation", async () => {
                   await open({ reuse: { slot: slot.slot, generation: slot.generation } });
                   await refreshSlots();
-                })}>Activate next generation</button>}
+                }, !ready)}>Activate next generation</button>}
             </div>
           </li>;
         })}</ul>
@@ -310,7 +310,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       countedAggregates={status.capabilities.includes("counted_aggregates")}
       fixedDecimal={status.capabilities.includes("fixed_decimal")}
       tumblingWindows={status.capabilities.includes("tumbling_windows")}
-      selected={selected} onLifecyclePending={setViewPending}
+      selected={selected} viewOperation={viewOperation} onViewChanged={onViewChanged}
       authorizeRegistration={authorizeRegistration} onRegistered={onChanged} />
     {(availableReviews.length > 0 || selectedReview) && <section className="panel">
       <label htmlFor="reviewed-reapplication">Submission intent</label>

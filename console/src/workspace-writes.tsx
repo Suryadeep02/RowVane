@@ -4,6 +4,7 @@ import { ApiFailure, catalogTables, catalogViews } from "./client.ts";
 import type { Catalog, CatalogView, Cut, LocalClient, Status } from "./client.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
+import type { ViewOperationSession } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
 import { TableEditor } from "./table-editor.tsx";
 import type { TableCreationSession } from "./table-editor.tsx";
@@ -52,16 +53,18 @@ export type WorkspaceWriteProps = {
   tableCreation: TableCreationSession;
   onColumnMigrated: (cut: Cut) => Promise<boolean>;
   columnMigration: ColumnMigrationSession;
+  onViewChanged: (cut: Cut, viewId: string, signal: AbortSignal) => Promise<boolean>;
+  viewOperation: ViewOperationSession;
 };
 
 export function WorkspaceWrites({
-  client, session, status, catalog, cut, selected, onChanged, onTableCreated, tableCreation, onColumnMigrated, columnMigration,
+  client, session, status, catalog, cut, selected, onChanged, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
 }: WorkspaceWriteProps) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
   });
   const [registering, setRegistering] = useState(false);
-  const [viewPending, setViewPending] = useState(false);
+  const viewPending = viewOperation.pending !== null;
   const writerRef = useRef<BrowserWriter | null>(null);
   const attachedClient = useRef<LocalClient | null>(null);
   const active = useRef(false);
@@ -210,7 +213,7 @@ export function WorkspaceWrites({
         countedAggregates={status.capabilities.includes("counted_aggregates")}
         fixedDecimal={status.capabilities.includes("fixed_decimal")}
         tumblingWindows={status.capabilities.includes("tumbling_windows")}
-        selected={selected} onLifecyclePending={setViewPending}
+        selected={selected} viewOperation={viewOperation} onViewChanged={onViewChanged}
         authorizeRegistration={authorizeRegistration}
         onRegistered={onChanged} />
       <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}

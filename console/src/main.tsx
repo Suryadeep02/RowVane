@@ -16,6 +16,7 @@ import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport, createSnapshotCsv } from "./snapshot-export.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
+import type { PendingViewOperation, ViewOperationSession } from "./query-editor.tsx";
 import "./style.css";
 
 const pages = ["Overview", "Workspace", "Sources", "Trace", "Recovery lab", "Evidence"] as const;
@@ -40,7 +41,7 @@ function errorText(error: unknown): string {
   }
 }
 
-function columnScope(instance: string, authority?: string) {
+function catalogScope(instance: string, authority?: string) {
   return `${instance}:${authority ?? ""}`;
 }
 
@@ -51,8 +52,9 @@ function App() {
   const [reconnecting, setReconnecting] = useState(false);
   const [pendingTables, setPendingTables] = useState(() => new Map<string, PendingTableCreation>());
   const [pendingColumns, setPendingColumns] = useState(() => new Map<string, PendingColumnMigration>());
-  const tableFlights = useRef(new Set<string>());
-  const [activeTables, setActiveTables] = useState(tableFlights.current);
+  const [pendingViews, setPendingViews] = useState(() => new Map<string, PendingViewOperation>());
+  const catalogFlights = useRef(new Set<string>());
+  const [activeCatalog, setActiveCatalog] = useState(catalogFlights.current);
   const attempt = useRef<AbortController | null>(null);
   const reconnectButton = useRef<HTMLButtonElement | null>(null);
 
@@ -71,7 +73,7 @@ function App() {
   }
 
   function rememberColumn(column: PendingColumnMigration, retain: boolean) {
-    const scope = columnScope(column.instance, column.authority);
+    const scope = catalogScope(column.instance, column.authority);
     setPendingColumns((current) => {
       const previous = current.get(scope);
       if (previous && previous.request.operation_id !== column.request.operation_id) return current;
@@ -83,15 +85,27 @@ function App() {
     });
   }
 
-  function claimTable(instance: string) {
-    if (tableFlights.current.has(instance)) return null;
-    tableFlights.current = new Set(tableFlights.current).add(instance);
-    setActiveTables(tableFlights.current);
+  function rememberView(scope: string, view: PendingViewOperation, retain: boolean) {
+    setPendingViews((current) => {
+      const previous = current.get(scope);
+      if (previous && previous.body.operation_id !== view.body.operation_id) return current;
+      if ((!retain && !previous) || (retain && previous === view)) return current;
+      const next = new Map(current);
+      if (retain) next.set(scope, view);
+      else next.delete(scope);
+      return next;
+    });
+  }
+
+  function claimCatalog(instance: string) {
+    if (catalogFlights.current.has(instance)) return null;
+    catalogFlights.current = new Set(catalogFlights.current).add(instance);
+    setActiveCatalog(catalogFlights.current);
     return () => {
-      const remaining = new Set(tableFlights.current);
+      const remaining = new Set(catalogFlights.current);
       remaining.delete(instance);
-      tableFlights.current = remaining;
-      setActiveTables(remaining);
+      catalogFlights.current = remaining;
+      setActiveCatalog(remaining);
     };
   }
 
@@ -149,17 +163,26 @@ function App() {
 
   if (session) {
     const instance = session.status.instance_id;
+    const scope = catalogScope(instance, session.status.authority_epoch);
+    const active = activeCatalog.has(instance);
+    const claim = () => claimCatalog(instance);
     const tableCreation: TableCreationSession = {
       pending: pendingTables.get(instance) ?? null,
-      active: activeTables.has(instance),
-      claim: () => claimTable(instance),
+      active,
+      claim,
       remember: rememberTable,
     };
     const columnMigration: ColumnMigrationSession = {
-      pending: pendingColumns.get(columnScope(instance, session.status.authority_epoch)) ?? null,
-      active: activeTables.has(instance),
-      claim: () => claimTable(instance),
+      pending: pendingColumns.get(scope) ?? null,
+      active,
+      claim,
       remember: rememberColumn,
+    };
+    const viewOperation: ViewOperationSession = {
+      pending: pendingViews.get(scope) ?? null,
+      active,
+      claim,
+      remember: (view, retain) => rememberView(scope, view, retain),
     };
     return <>
       {reconnecting && <section className="reconnect panel" aria-labelledby="reconnect-title">
@@ -167,7 +190,7 @@ function App() {
         <p>Enter the current capability from the runtime directory.</p>
         {connectionForm}
       </section>}
-      <WorkspaceApp {...session} tableCreation={tableCreation} columnMigration={columnMigration}
+      <WorkspaceApp {...session} tableCreation={tableCreation} columnMigration={columnMigration} viewOperation={viewOperation}
         reconnectButton={reconnectButton} reconnect={() => setReconnecting(true)} disconnect={() => {
       attempt.current?.abort();
       setSession(null);
@@ -196,7 +219,7 @@ type Inspection = {
 };
 type WorkspaceRefresh = TraceCursor & { catalogCommit: string };
 
-function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation, columnMigration }: {
+function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation, columnMigration, viewOperation }: {
   client: LocalClient;
   status: Status;
   connection: number;
@@ -205,6 +228,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   disconnect: () => void;
   tableCreation: TableCreationSession;
   columnMigration: ColumnMigrationSession;
+  viewOperation: ViewOperationSession;
 }) {
   const [page, setPage] = useState<Page>("Overview");
   const [inspection, setInspection] = useState<Inspection>({ status, selected: "" });
@@ -298,16 +322,17 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   }
   const currentRefresh = useRef(refresh);
   currentRefresh.current = refresh;
-  const resnapshot = useCallback(async (commit: string, verifyCatalog = false) => {
-    const first = await currentRefresh.current();
+  const resnapshot = useCallback(async (commit: string, verifyCatalog = false, viewId?: string, signal?: AbortSignal) => {
+    if (signal?.aborted) return null;
+    const first = await currentRefresh.current(viewId);
     if (first && BigInt(verifyCatalog ? first.catalogCommit : first.published_commit) >= BigInt(commit)) return first;
     // An in-flight refresh may have started before this commit or been
     // superseded by an explicit selection. Read the current selection again.
-    return currentRefresh.current();
+    return signal?.aborted ? null : currentRefresh.current(viewId);
   }, []);
   const tableCreated = (commit: string) => { void resnapshot(commit, true); };
-  const columnMigrated = async (expected: Cut) => {
-    const refreshed = await resnapshot(expected.published_commit, true);
+  const refreshCatalog = async (expected: Cut, viewId?: string, signal?: AbortSignal) => {
+    const refreshed = await resnapshot(expected.published_commit, true, viewId, signal);
     return !!refreshed && refreshed.instance_id === expected.instance_id && refreshed.run_id === expected.run_id &&
       BigInt(refreshed.catalogCommit) >= BigInt(expected.published_commit);
   };
@@ -447,7 +472,8 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                 : <GatewayWorkspace key={writerStatus.authority_epoch ?? status.instance_id}
                   client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
                   tableCreation={tableCreation} onTableCreated={tableCreated}
-                  columnMigration={columnMigration} onColumnMigrated={columnMigrated}
+                  columnMigration={columnMigration} onColumnMigrated={refreshCatalog}
+                  viewOperation={viewOperation} onViewChanged={refreshCatalog}
                   onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
               : hasGatewayHistory(status.instance_id)
                 ? <section className="panel" aria-label="Browser writer">
@@ -456,7 +482,8 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   </section>
                 : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
                   tableCreation={tableCreation} onTableCreated={tableCreated}
-                  columnMigration={columnMigration} onColumnMigrated={columnMigrated}
+                  columnMigration={columnMigration} onColumnMigrated={refreshCatalog}
+                  viewOperation={viewOperation} onViewChanged={refreshCatalog}
                   onChanged={(id) => { void refresh(id); }} />}
           </div>
 

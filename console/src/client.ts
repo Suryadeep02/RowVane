@@ -952,7 +952,11 @@ export class LocalClient {
     const value = cut(await this.#request(path, signal, JSON.stringify(input)), expected);
     const committed = committedCut(value, "view_id", input.view_id);
     if (value.operation_id !== input.operation_id || !integer(value.generation, 1n, MAX_U64) ||
-        BigInt(value.generation) !== generation) throw new ApiFailure("PROTOCOL_ERROR");
+        BigInt(value.generation) !== generation || typeof value.replayed_receipt !== "boolean" ||
+        (input.expected_commit !== null && BigInt(committed.commit_id) !== BigInt(input.expected_commit) + 1n) ||
+        (!value.replayed_receipt && BigInt(committed.commit_id) <= BigInt(expected.published_commit))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
     return { ...committed, generation: value.generation };
   }
 
