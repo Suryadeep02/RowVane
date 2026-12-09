@@ -10,7 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from revenue_integration import request
 
@@ -134,7 +134,27 @@ def cursor_position(outbox, source_id, instance_id, table_id):
 
 
 def mapped_columns(pg):
-    return projection_columns(pg("SELECT rowvane_orders.checked_projection();"))
+    return projection_columns(pg("""
+        BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY;
+        SELECT rowvane_orders.checked_projection();
+        COMMIT;
+    """))
+
+
+def prepare_catalog(pg, table_id, table_name):
+    try:
+        identity = UUID(table_id)
+    except ValueError:
+        raise ValueError("table ID must be a canonical lowercase UUIDv4") from None
+    if identity.version != 4 or str(identity) != table_id:
+        raise ValueError("table ID must be a canonical lowercase UUIDv4")
+    if not table_name or "\0" in table_name or len(table_name.encode("utf-8")) > 16_384:
+        raise ValueError("table name must contain 1 through 16384 UTF-8 bytes without NUL")
+    columns = [{"column_id": str(uuid4()), "name": name, "type": kind, "nullable": nullable}
+               for name, kind, nullable in mapped_columns(pg)]
+    return {"format_version": "1", "tables": [{"table_id": table_id, "definition": {
+        "name": table_name, "primary_key_column_id": columns[0]["column_id"], "columns": columns,
+    }}], "views": []}
 
 
 def decimal_type(kind):
@@ -387,12 +407,14 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime-dir", type=Path, required=True, help="RowVane directory containing session.json")
+    parser.add_argument("--runtime-dir", type=Path, help="RowVane directory containing session.json")
     parser.add_argument("--table-id", required=True, help="Matching RowVane table UUID")
     parser.add_argument("--mapped", action="store_true", help="Follow an explicitly mapped PostgreSQL table")
     parser.add_argument("--psql", default="psql", help="Path to psql. Connection settings come from libpq.")
     parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
     parser.add_argument("--inspect", action="store_true", help="Read the outbox and RowVane positions once")
+    parser.add_argument("--prepare-catalog", metavar="TABLE_NAME",
+                        help="Print a table manifest from the checked PostgreSQL mapping")
     parser.add_argument("--prune-confirmed", action="store_true",
                         help="Remove up to 1000 older confirmed rows after verifying the latest receipt")
     options = parser.parse_args()
@@ -405,6 +427,16 @@ def main():
 
     def emit(result):
         print(json.dumps(result), flush=True)
+
+    if options.prepare_catalog is not None:
+        if not options.mapped:
+            parser.error("--prepare-catalog requires --mapped")
+        if options.runtime_dir is not None or options.once or options.inspect or options.prune_confirmed:
+            parser.error("--prepare-catalog is a separate mode without runtime, watching, inspection or pruning")
+        emit(prepare_catalog(pg, options.table_id, options.prepare_catalog))
+        return
+    if options.runtime_dir is None:
+        parser.error("--runtime-dir is required")
 
     while True:
         try:

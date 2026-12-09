@@ -369,7 +369,7 @@ The installer accepts up to 100,000 existing keys. Leave room for future inserts
 
 #### Map a different PostgreSQL table
 
-Use a fresh outbox installation to follow an existing table such as `warehouse.stock`. Choose up to eight columns and put the nondeferrable integer primary key first. PostgreSQL `SMALLINT`, `INTEGER` and `BIGINT` map to RowVane `INT64`. Non-key `BOOLEAN` and `TIMESTAMPTZ` columns map to `BOOL` and `TIMESTAMP_UTC`. The projection can skip columns and rename fields. Use target names of up to 63 lowercase ASCII letters, digits or underscores, starting with a letter or underscore. Create an empty RowVane table with the projected column names, order, types, nullability and primary key.
+Use a fresh outbox installation to follow an existing table such as `warehouse.stock`. Choose up to eight columns and put the nondeferrable integer primary key first. PostgreSQL `SMALLINT`, `INTEGER` and `BIGINT` map to RowVane `INT64`. Non-key `BOOLEAN` and `TIMESTAMPTZ` columns map to `BOOL` and `TIMESTAMP_UTC`. The projection can skip columns and rename fields. Use target names of up to 63 lowercase ASCII letters, digits or underscores, starting with a letter or underscore.
 
 Timestamp capture requires PostgreSQL 14 or later. The adapter captures the instant as exact Unix microseconds regardless of the session time zone. It rejects timestamps without a time zone, infinities, and instants outside the signed 64-bit microsecond range. Changing a mapped timestamp's precision invalidates its capture mapping. [PostgreSQL timestamp conversion](https://www.postgresql.org/docs/14/functions-datetime.html#FUNCTIONS-DATETIME-EXTRACT)
 
@@ -383,12 +383,26 @@ Mapped text requires a PostgreSQL database encoding that can convert to UTF-8. [
 psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
   --set=capture_mapping='{"schema":"warehouse","table":"stock","key":"sku_id","columns":[{"source":"sku_id","target":"sku"},{"source":"quantity","target":"on_hand"},{"source":"active","target":"active"}]}' \
   --file=examples/postgres_outbox.sql
-
-python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \
-  --table-id ROWVANE_TABLE_ID --mapped --once
 ```
 
-The same starting-copy, transaction and table restrictions apply. Replace `WORKSPACE` and `ROWVANE_TABLE_ID` with your runtime location and the target UUID, then omit `--once` to follow new transactions. Keep the projected PostgreSQL columns and capture triggers in place. Use ordinary row updates for corrections. For a schema change or table rewrite that bypasses row triggers, install a fresh feed and bootstrap a fresh target.
+Generate the matching RowVane table manifest from the installed mapping. Keep the generated file for retries, since it contains the column IDs that RowVane uses to identify this table's schema.
+
+```sh
+ROWVANE_TABLE_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+python3 examples/postgres_outbox.py --mapped --table-id "$ROWVANE_TABLE_ID" \
+  --prepare-catalog warehouse_stock > warehouse-stock.json
+rowvane-daemon check-catalog --runtime-dir WORKSPACE/runtime --manifest warehouse-stock.json
+rowvane-daemon apply-catalog --runtime-dir WORKSPACE/runtime --manifest warehouse-stock.json
+```
+
+Start the watcher with the same table ID. It registers the source and loads the starting rows into the empty table.
+
+```sh
+python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \
+  --table-id "$ROWVANE_TABLE_ID" --mapped --once
+```
+
+The same starting-copy, transaction and table restrictions apply. Replace `WORKSPACE` with your workspace location and omit `--once` to follow new transactions. Keep the projected PostgreSQL columns and capture triggers in place. Use ordinary row updates for corrections. For a schema change or table rewrite that bypasses row triggers, install a fresh feed and bootstrap a fresh target.
 
 #### Clean up confirmed outbox history
 

@@ -7,11 +7,12 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from testkit.test_postgres_outbox import PSQL, ROOT, postgres_query, sql
 import postgres_outbox
@@ -101,7 +102,7 @@ class MappedPostgresCaptureTest(unittest.TestCase):
     def test_outbox_inspection_rechecks_trigger_after_the_ddl_lock(self):
         self.install()
         command = [PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--file=-"]
-        with (ThreadPoolExecutor(max_workers=1) as readers,
+        with (ThreadPoolExecutor(max_workers=2) as readers,
               subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as ddl):
             try:
                 ddl.stdin.write('BEGIN;\nALTER TABLE "Warehouse Read"."Stock Items" '
@@ -110,20 +111,29 @@ class MappedPostgresCaptureTest(unittest.TestCase):
                 self.assertTrue(select.select([ddl.stdout], [], [], 5)[0], "DDL did not acquire its lock")
                 self.assertEqual(ddl.stdout.readline().strip(), "locked")
                 inspection = readers.submit(postgres_outbox.read_outbox, self.pg, inspection=True, mapped=True)
+                preparation = readers.submit(subprocess.run, [
+                    sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--psql", PSQL,
+                    "--mapped", "--table-id", str(uuid4()), "--prepare-catalog", "inventory",
+                ], capture_output=True, timeout=20)
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
-                    if self.pg("""SELECT to_json(EXISTS (SELECT FROM pg_locks
+                    waiting = self.pg("""SELECT to_json(COUNT(*)) FROM pg_locks
                         WHERE relation = '"Warehouse Read"."Stock Items"'::regclass
-                          AND mode = 'ShareUpdateExclusiveLock' AND NOT granted))"""):
+                          AND mode = 'ShareUpdateExclusiveLock' AND NOT granted""")
+                    if waiting == 2:
                         break
                     time.sleep(.025)
                 else:
-                    self.fail("inspection did not wait on the DDL lock")
+                    self.fail("inspection and catalog preparation did not both wait on the DDL lock")
                 ddl.stdin.write("COMMIT;\n")
                 ddl.stdin.close()
                 self.assertEqual(ddl.wait(timeout=5), 0)
                 with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
                     inspection.result(timeout=5)
+                refused = preparation.result(timeout=5)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, b"")
+                self.assertIn(b"PostgreSQL outbox query failed", refused.stderr)
             finally:
                 if ddl.poll() is None:
                     ddl.kill()
@@ -136,11 +146,11 @@ class MappedPostgresCaptureTest(unittest.TestCase):
             self.check_drift(restart(), restart)
 
     @contextmanager
-    def fresh_daemon(self):
+    def fresh_daemon(self, runtime=None):
         daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
         with tempfile.TemporaryDirectory(prefix="rowvane-mapped-capture-") as directory:
             root = Path(directory)
-            runtime = root / "runtime"
+            runtime = runtime if runtime is not None else root / "runtime"
             runtime.mkdir(mode=0o700)
             daemon_command(daemon, "init", "--data-dir", root / "data")
             process = None
@@ -164,6 +174,117 @@ class MappedPostgresCaptureTest(unittest.TestCase):
                 if process is not None:
                     process.terminate()
                     process.wait(timeout=10)
+
+    def test_prepared_catalog_bootstraps_a_mapped_report(self):
+        sql(PSQL, """
+            ALTER TABLE "Warehouse Read"."Stock Items"
+                ALTER COLUMN "Unit Cost" TYPE numeric(28,4),
+                ADD COLUMN "Active" boolean, ADD COLUMN "Status" varchar(16);
+            UPDATE "Warehouse Read"."Stock Items"
+            SET "Unit Cost" = 9007199254740993.0001, "Active" = false, "Status" = U&'Caf\\00E9'
+            WHERE "SKU" = 19;
+        """)
+        self.install({**MAPPING, "columns": [
+            *MAPPING["columns"], {"source": "Active", "target": "active"},
+            {"source": "Status", "target": "status"},
+        ]})
+        table, view = str(uuid4()), str(uuid4())
+        table_name = "Warehouse inventory"
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        adapter = [sys.executable, "-B", ROOT / "examples/postgres_outbox.py",
+                   "--psql", PSQL, "--mapped", "--table-id", table]
+        prepare = [*adapter, "--prepare-catalog", table_name]
+        for arguments, expected in [
+            (["--once"], b"separate mode"),
+            (["--table-id", table.upper()], b"canonical lowercase UUIDv4"),
+            (["--prepare-catalog", ""], b"table name must contain"),
+        ]:
+            with self.subTest(arguments=arguments):
+                rejected = subprocess.run([*prepare, "--psql", "/nonexistent", *arguments],
+                                          capture_output=True, timeout=20)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertEqual(rejected.stdout, b"")
+                self.assertIn(expected, rejected.stderr)
+
+        def outbox():
+            return self.pg("""
+                SELECT jsonb_build_object('feed', (SELECT to_jsonb(f) FROM rowvane_orders.feed f),
+                    'cursor', (SELECT to_jsonb(c) FROM rowvane_orders.consumer c),
+                    'rows', (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.position, r.id)
+                             FROM rowvane_orders.change_log r))
+            """)
+
+        before = outbox()
+        result = subprocess.run(prepare, capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outbox(), before)
+        self.assertIsNone(before["cursor"])
+        manifest = json.loads(result.stdout)
+        entry, = manifest["tables"]
+        definition = entry["definition"]
+        columns = definition["columns"]
+        self.assertEqual(manifest, {"format_version": "1", "tables": [entry], "views": []})
+        self.assertEqual(entry["table_id"], table)
+        self.assertEqual(definition["name"], table_name)
+        self.assertEqual(definition["primary_key_column_id"], columns[0]["column_id"])
+        self.assertEqual(len({UUID(column["column_id"]) for column in columns}), 5)
+        self.assertTrue(all(UUID(column["column_id"]).version == 4 for column in columns))
+        self.assertEqual([(c["name"], c["type"], c["nullable"]) for c in columns], [
+            ("sku", "int64", False), ("on_hand", "int64", False), ("unit_cost", "decimal(28,4)", True),
+            ("active", "bool", True), ("status", "text", True),
+        ])
+        self.assertEqual(result.stderr, b"")
+
+        with tempfile.TemporaryDirectory(prefix="rowvane-prepared-catalog-") as directory:
+            root = Path(directory)
+            path, runtime = root / "catalog.json", root / "runtime"
+            path.write_bytes(result.stdout)
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+
+                def send(method, route, payload=None):
+                    code, document = request(session, method, route, payload)
+                    self.assertEqual(code, 200, document)
+                    return document
+
+                catalog_options = ("--runtime-dir", runtime, "--manifest", path)
+                checked = daemon_command(daemon, "check-catalog", *catalog_options)
+                self.assertEqual((checked["published_commit"], checked["would_apply"]), ("0", 1))
+                applied = daemon_command(daemon, "apply-catalog", *catalog_options)
+                repeated = daemon_command(daemon, "apply-catalog", *catalog_options)
+                self.assertEqual((applied["applied"], repeated["applied"], repeated["unchanged"]), (1, 0, 1))
+                self.assertEqual(repeated["published_commit"], applied["published_commit"])
+                self.assertEqual(send("GET", "/sources")["sources"], [])
+                send("POST", "/catalog/views", {"view_id": view, "name": "inventory_report",
+                     "sql": 'SELECT sku, on_hand, unit_cost, active, status FROM "Warehouse inventory"'})
+
+                def follow(position):
+                    watched = subprocess.run([*adapter, "--runtime-dir", runtime, "--once"],
+                                             capture_output=True, timeout=20)
+                    self.assertEqual(watched.returncode, 0, watched.stderr)
+                    self.assertEqual(json.loads(watched.stdout)["confirmed_position"], str(position))
+                    observed = [[cell["value"] for cell in row["values"]]
+                                for row in send("GET", f"/views/{view}/snapshot")["rows"]]
+                    expected = self.pg("""
+                        SELECT jsonb_agg(jsonb_build_array("SKU"::text, "On Hand"::text,
+                            "Unit Cost"::text, "Active", "Status") ORDER BY "SKU")
+                        FROM "Warehouse Read"."Stock Items"
+                    """)
+                    self.assertEqual(observed, expected)
+
+                follow(1)
+                sql(PSQL, """UPDATE "Warehouse Read"."Stock Items"
+                    SET "Unit Cost" = NULL, "Active" = true, "Status" = E'line\\nnew' WHERE "SKU" = 19""")
+                follow(2)
+                self.assertEqual(path.read_bytes(), result.stdout)
+
+        sql(PSQL, 'ALTER TABLE "Warehouse Read"."Stock Items" DISABLE TRIGGER rowvane_orders_capture')
+        after = outbox()
+        refused = subprocess.run(prepare, capture_output=True, timeout=20)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(refused.stdout, b"")
+        self.assertIn(b"PostgreSQL outbox query failed", refused.stderr)
+        self.assertEqual(outbox(), after)
 
     def test_mapped_integer_and_boolean_values_survive_corrections_and_lost_reply(self):
         sql(PSQL, """
