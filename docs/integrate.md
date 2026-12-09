@@ -245,6 +245,23 @@ rowvane-daemon wait-source --runtime-dir ./runtime --requirements feeds.json \
 
 The command checks every requested offset at one published commit and reads only source metadata. A restart of the same workspace can resume the wait within the original deadline. A restored workspace has a different lineage even if it keeps the same instance ID and reaches the same offsets. Update the requirements after checking the restored history. An ended partition below its target or an elapsed deadline causes an error. Use the output only after a successful exit. [Export after the checked cut](operate.md#export-after-sources-reach-a-cut)
 
+### Inspect a source key
+
+For a versioned source, save an exact typed primary key in a local JSON file.
+
+```json
+{"type":"int64","value":"9007199254740993"}
+```
+
+```sh
+rowvane-daemon inspect-source-key --runtime-dir ./runtime \
+  --source SOURCE_ID --key-file key.json
+```
+
+The result reports the checked commit, whether the key is unseen, live, deleted or retired, and the latest accepted revision when it exists. It includes the schema version of that revision, which can be earlier than the current table schema. A retired key also reports the commit, partition and control sequence that retired it. The response contains metadata without key or row values. Arrival-order sources do not retain these revisions.
+
+Clients can check for `source_key_inspection` in status. Send an authenticated `POST /api/v1/sources/{source_id}/keys/inspect` with the typed `key` and an `expected` object containing `instance_id`, `run_id` and `published_commit`. If the cut changed, read status and check again. Use a TEXT key's exact JSON string, including escaped line breaks when needed.
+
 ### Set the clock for a rolling report
 
 Apply a catalog with the table, a source that keeps rows, and an empty `views` array. Save the starting clock in `clock.json` and send it before you register a rolling view.

@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { ApiFailure, validInt64, validText } from "./client.ts";
+import { ApiFailure } from "./client.ts";
 import type { CatalogTable, Cut, LocalClient, TableInspection, TableQuery } from "./client.ts";
 import { CellValue } from "./cell-value.tsx";
+import { ExactKeyForm } from "./exact-key-form.tsx";
 
 type BrowserProps = {
   client: LocalClient;
@@ -33,19 +34,7 @@ export function TableBrowser({ tables, ...connection }: BrowserProps) {
 
 type Read = { kind: TableQuery["kind"]; result: TableInspection };
 
-function textKey(input: string, json: boolean): string | undefined {
-  if (!json) return validText(input) ? input : undefined;
-  try {
-    const value: unknown = JSON.parse(input);
-    return typeof value === "string" && validText(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function TableInspectionPanel({ client, cut, table, encrypted, disk }: Omit<BrowserProps, "tables"> & { table: CatalogTable }) {
-  const [input, setInput] = useState("");
-  const [jsonKey, setJsonKey] = useState(false);
   const [read, setRead] = useState<Read>();
   const [pending, setPending] = useState(false);
   const [problem, setProblem] = useState("");
@@ -59,16 +48,13 @@ function TableInspectionPanel({ client, cut, table, encrypted, disk }: Omit<Brow
   const { definition } = table;
   const primary = definition.columns.find((column) => column.column_id === definition.primary_key_column_id);
   const keyType = primary?.type;
-  const value = keyType === "int64" ? (validInt64(input) ? input : undefined)
-    : keyType === "text" ? textKey(input, jsonKey) : undefined;
 
-  function changeKey(value: string) {
+  function changeKey() {
     active.current?.abort();
     active.current = undefined;
     setPending(false);
     setProblem("");
     setRead((current) => current?.kind === "preview" ? current : undefined);
-    setInput(value);
   }
 
   async function inspect(query: TableQuery) {
@@ -91,12 +77,6 @@ function TableInspectionPanel({ client, cut, table, encrypted, disk }: Omit<Brow
     }
   }
 
-  function lookup() {
-    if (value !== undefined && (keyType === "int64" || keyType === "text")) {
-      void inspect({ kind: "lookup", key: { type: keyType, value } });
-    }
-  }
-
   return <>
     <details className="source-details">
       <summary>Table schema</summary>
@@ -112,33 +92,9 @@ function TableInspectionPanel({ client, cut, table, encrypted, disk }: Omit<Brow
     <button type="button" disabled={pending} onClick={() => void inspect({ kind: "preview" })}>
       {disk ? "Read row count" : "Read first rows"}
     </button>
-    {!disk && <form className="source-key-form" onSubmit={(event) => {
-      event.preventDefault();
-      lookup();
-    }}>
-      <div className="typed-field">
-        <label htmlFor="source-primary-key">Exact primary key</label>
-        {keyType === "text"
-          ? <textarea id="source-primary-key" autoComplete="off" spellCheck={false} rows={2}
-              value={input} onChange={(event) => changeKey(event.target.value)} />
-          : <input id="source-primary-key" autoComplete="off" spellCheck={false} type="text"
-              value={input} onChange={(event) => changeKey(event.target.value)} />}
-      </div>
-      {keyType === "text" && <label className="editor-actions">
-        <input type="checkbox" checked={jsonKey} onChange={(event) => {
-          setJsonKey(event.target.checked);
-          changeKey("");
-        }} />
-        Enter a JSON string
-      </label>}
-      <div className="editor-actions">
-        <button type="submit" disabled={pending || value === undefined}>Find row</button>
-        {value === undefined && input !== "" && <span>{keyType === "int64"
-          ? "Enter an exact signed 64-bit integer."
-          : jsonKey ? "Enter a quoted JSON string with up to 16 KiB of UTF-8 text."
-          : "A text key can use up to 16 KiB of UTF-8."}</span>}
-      </div>
-    </form>}
+    {!disk && (keyType === "int64" || keyType === "text") &&
+      <ExactKeyForm type={keyType} pending={pending} action="Find row" onEdit={changeKey}
+        onKey={(key) => void inspect({ kind: "lookup", key })} />}
     {pending && <p role="status">Reading source table…</p>}
     {problem && <p role="alert">{problem}</p>}
     {read && <InspectedRows read={read} latest={cut} />}

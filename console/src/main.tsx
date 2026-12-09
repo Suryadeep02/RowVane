@@ -411,6 +411,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     if (!writerStatus.capabilities.includes("source_inventory")) return <p className="panel">This daemon does not provide source inventory.</p>;
     return <SourcesPanel client={client} cut={cut} refresh={sourcesRefresh}
       clockDetails={writerStatus.capabilities.includes("source_clock_details")}
+      keyInspection={writerStatus.capabilities.includes("source_key_inspection")}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
       watermark={writerStatus.capabilities.includes("source_watermarks") ? {
         authority: status.authority_epoch, access, session: watermarkSession,

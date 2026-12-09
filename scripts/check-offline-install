@@ -195,6 +195,14 @@ serve_and_check() {
       --input "$runtime/customers.csv" > "$runtime/customers-receipt.json"
     [[ $(field high_water "$runtime/customers-receipt.json") == 2 ]]
     printf '%s\n' 'Installed CSV snapshot preparation grouped three original rows into two checked batches.'
+    printf '%s\n' '{"type":"int64","value":"17"}' > "$runtime/source-key.json"
+    "$daemon" inspect-source-key --runtime-dir "$runtime" --source "$import_source" \
+      --key-file "$runtime/source-key.json" > "$runtime/source-key-result.json"
+    [[ $(field state "$runtime/source-key-result.json") == live ]]
+    [[ $(field revision "$runtime/source-key-result.json") == 1 ]]
+    [[ $(field schema_version "$runtime/source-key-result.json") == 1 ]]
+    [[ $(field table_id "$runtime/source-key-result.json") == "$customers" ]]
+    printf '%s\n' 'Installed source key inspection returned the retained revision.'
 
     local series_table=cc887857-542c-4973-b259-59a0663ccfd4
     local series_key=9a9b29ca-17c1-445a-a099-0cd1d6131b4d

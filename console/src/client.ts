@@ -75,6 +75,17 @@ export type SourceSummary = {
   partitions: SourcePartition[];
 };
 export type SourceInventory = Cut & { sources: SourceSummary[] };
+export type SourceKeyInspection = Cut & {
+  source_id: string;
+  table_id: string;
+  epoch: string;
+  schema_version: string;
+  key_type: TableKey["type"];
+  state: "unseen" | "live" | "deleted" | "retired";
+  revision: string | null;
+  revision_schema_version: string | null;
+  retirement: { commit: string; partition: number; control_sequence: string } | null;
+};
 type ClockTimestamp = { type: "timestamp_utc"; value: string };
 export type WatermarkAdvance = {
   source_id: string;
@@ -233,6 +244,7 @@ const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
 const SOURCE_INVENTORY_BYTES = 128 * 1024;
 const SOURCE_CLOCKS_BYTES = 8 * 1024;
+const SOURCE_KEY_BYTES = 8 * 1024;
 const TABLE_INSPECTION_BYTES = 1_048_576;
 const TABLE_PREVIEW_ROWS = 20;
 const QUERY_PREVIEW_BYTES = 1_048_576;
@@ -542,6 +554,41 @@ function cellMatches(value: unknown, kind: DataType, nullable: boolean): boolean
 
 export function validText(value: string): boolean {
   return value.length <= 16_384 && !/\p{Surrogate}/u.test(value) && new TextEncoder().encode(value).length <= 16_384;
+}
+
+function validTableKey({ type, value }: TableKey): boolean {
+  return type === "int64" ? validInt64(value) : type === "text" && typeof value === "string" && validText(value);
+}
+
+function checkedSourceKey(reply: unknown, source: SourceSummary, key: TableKey, expected: Cut): SourceKeyInspection {
+  const value = cut(reply, expected);
+  const { source_id, table_id, epoch, schema_version, key_type, state, revision, revision_schema_version } = value;
+  if (value.published_commit !== expected.published_commit || source_id !== source.source_id ||
+      table_id !== source.table_id || epoch !== source.epoch ||
+      !integer(schema_version, BigInt(source.schema_version), MAX_U64) || key_type !== key.type ||
+      (state !== "unseen" && state !== "live" && state !== "deleted" && state !== "retired")) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  if (state === "unseen" ? revision !== null || revision_schema_version !== null
+    : !integer(revision, 0n, MAX_U64) || !integer(revision_schema_version, 1n, BigInt(schema_version))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  let retirement: SourceKeyInspection["retirement"] = null;
+  if (state === "retired") {
+    const proof = object(value.retirement);
+    const { commit, partition, control_sequence } = proof;
+    if (source.retention !== "window_only" || !integer(commit, 1n, BigInt(expected.published_commit)) ||
+        typeof partition !== "number" || !source.partitions.some((candidate) => candidate.partition === partition) ||
+        !integer(control_sequence, 1n, MAX_U64)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    retirement = { commit, partition, control_sequence };
+  } else if (value.retirement !== null) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const { instance_id, run_id, published_commit } = expected;
+  return { instance_id, run_id, published_commit, source_id, table_id, epoch, schema_version, key_type,
+    state, revision, revision_schema_version, retirement } as SourceKeyInspection;
 }
 
 function checkedTableInspection(value: Record<string, unknown>, table: string, query: TableQuery, expected: Cut): TableInspection {
@@ -862,16 +909,22 @@ export class LocalClient {
 
   async inspectTable(table: string, query: TableQuery, expected: Cut, signal?: AbortSignal): Promise<TableInspection> {
     if (!id(table)) throw new ApiFailure("PROTOCOL_ERROR");
-    if (query.kind === "lookup") {
-      const { type, value } = query.key;
-      const valid = type === "int64" ? validInt64(value) : type === "text" && typeof value === "string" && validText(value);
-      if (!valid) throw new ApiFailure("TABLE_KEY_TYPE");
-    }
+    if (query.kind === "lookup" && !validTableKey(query.key)) throw new ApiFailure("TABLE_KEY_TYPE");
     const { instance_id, run_id, published_commit } = expected;
     const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, query });
     const response = await this.#fetch(`/tables/${table}/inspect`, signal, body);
     const value = cut(await this.#readJson(response, signal, TABLE_INSPECTION_BYTES), expected);
     return checkedTableInspection(value, table, query, expected);
+  }
+
+  async inspectSourceKey(source: SourceSummary, key: TableKey, expected: Cut, signal?: AbortSignal): Promise<SourceKeyInspection> {
+    if (!id(source.source_id)) throw new ApiFailure("PROTOCOL_ERROR");
+    if (source.mode !== "versioned") throw new ApiFailure("SOURCE_REVISIONS_UNAVAILABLE");
+    if (!validTableKey(key)) throw new ApiFailure("SOURCE_KEY_TYPE");
+    const { instance_id, run_id, published_commit } = expected;
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, key });
+    const response = await this.#fetch(`/sources/${source.source_id}/keys/inspect`, signal, body);
+    return checkedSourceKey(await this.#readJson(response, signal, SOURCE_KEY_BYTES), source, key, expected);
   }
 
   async previewQuery(sql: string, expected: Cut, signal?: AbortSignal): Promise<QueryPreview> {

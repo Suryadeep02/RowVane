@@ -13,6 +13,7 @@ mod snapshot;
 mod snapshot_restore;
 mod source;
 mod source_control;
+mod source_key;
 pub(crate) use snapshot::CheckpointSource;
 pub(crate) use snapshot_restore::SnapshotBuilder;
 mod state;
@@ -45,6 +46,7 @@ pub use source_control::{
     RetirementSummary, SourceClock, SourceClockDetails, SourceControl, SourceControlAction,
     SourceControlPayload,
 };
+pub use source_key::{SourceKeyInspection, SourceKeyRetirement, SourceKeyState};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use view_lifecycle::{
     BuildViewRequest, ReplaceViewRequest, ViewLifecyclePayload, ViewLifecycleReceipt,

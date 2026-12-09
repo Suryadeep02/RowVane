@@ -1,6 +1,5 @@
 use super::*;
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path};
 
 fn cut(document: &Value) -> Value {
     json!({
@@ -24,20 +23,6 @@ async fn get(address: SocketAddr, auth: &str, route: &str) -> Value {
     let (code, reply) = exchange(address, &request).await;
     assert_eq!(code, 200, "{reply}");
     reply
-}
-
-fn persisted_bytes(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut files = BTreeMap::new();
-    for entry in fs::read_dir(path).unwrap() {
-        let entry = entry.unwrap();
-        let file_type = entry.file_type().unwrap();
-        if file_type.is_dir() {
-            files.extend(persisted_bytes(&entry.path()));
-        } else if file_type.is_file() {
-            files.insert(entry.path(), fs::read(entry.path()).unwrap());
-        }
-    }
-    files
 }
 
 #[tokio::test]

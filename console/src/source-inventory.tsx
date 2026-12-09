@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { CatalogTable, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary } from "./client.ts";
+import type { CatalogTable, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary, TableKey } from "./client.ts";
+import { SourceKeyInspector } from "./source-key-inspector.tsx";
 import { SourceWatermark } from "./source-watermark.tsx";
 import type { SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 
@@ -84,18 +85,23 @@ function ClockDetails({ client, source, cut, refresh, label }: {
   </section>;
 }
 
-function SourceDetails({ source, name, client, cut, refresh, clockDetails }: {
+function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType }: {
   source: SourceSummary;
   name?: string;
   client: LocalClient;
   cut: Cut;
   refresh: number;
   clockDetails: boolean;
+  keyType?: TableKey["type"];
 }) {
   const label = name ?? "Source " + source.source_id;
   const [showClocks, setShowClocks] = useState(false);
+  const [showKey, setShowKey] = useState(false);
   return <details className="panel source-details" onToggle={(event) => {
-    if (!event.currentTarget.open) setShowClocks(false);
+    if (!event.currentTarget.open) {
+      setShowClocks(false);
+      setShowKey(false);
+    }
   }}>
     <summary>{label}</summary>
     <dl className="metrics">
@@ -126,15 +132,22 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails }: {
       </button>
       {showClocks && <ClockDetails client={client} source={source} cut={cut} refresh={refresh} label={label} />}
     </>}
+    {keyType && <>
+      <button className="source-key-toggle" type="button" aria-expanded={showKey} onClick={() => setShowKey(!showKey)}>
+        {showKey ? "Hide key inspection" : "Inspect a source key"}
+      </button>
+      {showKey && <SourceKeyInspector client={client} cut={cut} source={source} keyType={keyType} />}
+    </>}
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, watermark }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, watermark }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
   refresh: number;
   clockDetails: boolean;
+  keyInspection: boolean;
   watermark?: {
     authority?: string;
     access?: SourceWriteAccess;
@@ -179,6 +192,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, water
     ? visible?.sources : undefined;
   const detailsCut = visible && BigInt(visible.published_commit) > BigInt(cut.published_commit) ? visible : cut;
   const names = new Map(tables.map((table) => [table.catalog_id, table.definition.name]));
+  const definitions = new Map(tables.map((table) => [table.catalog_id, table.definition]));
   return <>
     <section className="panel source-inventory" aria-label="Source inventory">
       {visible && <p role="status">Source inventory at commit <span className="numeric">{visible.published_commit}</span>.</p>}
@@ -188,7 +202,12 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, water
     </section>
     {watermark && <SourceWatermark client={client} cut={cut} sources={writableSources}
       names={names} {...watermark} />}
-    {visible?.sources.map((source) => <SourceDetails key={source.source_id} source={source} name={names.get(source.table_id)}
-      client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} />)}
+    {visible?.sources.map((source) => {
+      const definition = definitions.get(source.table_id);
+      const kind = definition?.columns.find((column) => column.column_id === definition.primary_key_column_id)?.type;
+      const keyType = keyInspection && source.mode === "versioned" && (kind === "int64" || kind === "text") ? kind : undefined;
+      return <SourceDetails key={source.source_id + ":" + source.epoch} source={source} name={names.get(source.table_id)}
+        client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} keyType={keyType} />;
+    })}
   </>;
 }

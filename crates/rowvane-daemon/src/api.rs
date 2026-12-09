@@ -35,6 +35,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) mod query_preview;
+mod source_key;
 mod table_inspection;
 
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
@@ -66,6 +67,7 @@ pub(crate) enum Route {
     ApplyRollingClock,
     SourceClocks(Id),
     SourceStatus { source_id: Id, partition: u32 },
+    SourceKey(Id),
     ProducerSlots,
     ProducerSlotLifecycle,
     ProducerSlotSubmit,
@@ -144,6 +146,12 @@ impl Route {
                     .strip_prefix("/api/v1/tables/")?
                     .strip_suffix("/inspect")?;
                 Self::TableInspection(Id::new(id).ok()?)
+            }
+            (&Method::POST, path) if path.starts_with("/api/v1/sources/") => {
+                let id = path
+                    .strip_prefix("/api/v1/sources/")?
+                    .strip_suffix("/keys/inspect")?;
+                Self::SourceKey(Id::new(id).ok()?)
             }
             (&Method::POST, path) if path.starts_with("/api/v1/views/") => {
                 let id = path
@@ -1500,6 +1508,7 @@ impl PublishedRead {
                         "ordered_sources",
                         "query_preview",
                         "source_watermarks",
+                        "source_key_inspection",
                         "tumbling_windows",
                         "window_source_retention",
                         "rolling_windows",
@@ -1758,6 +1767,9 @@ impl PublishedRead {
                 let info = self.state.source_status(&source_id, partition)?;
                 self.reply(run, id, info)
             }
+            Route::SourceKey(source_id) => {
+                return self.inspect_source_key(run, id, &source_id, body);
+            }
             Route::RequestFingerprint => {
                 let (producer_id, sequence, request) = transaction_request(body)?;
                 self.reply(
@@ -1921,6 +1933,21 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "TABLE_CUT_CHANGED" => (
             StatusCode::CONFLICT,
             "refresh the workspace to inspect the current published cut",
+            false,
+        ),
+        "SOURCE_KEY_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace before inspecting the source key again",
+            false,
+        ),
+        "SOURCE_REVISIONS_UNAVAILABLE" => (
+            StatusCode::BAD_REQUEST,
+            "per-key revision inspection requires a versioned source",
+            false,
+        ),
+        "SOURCE_KEY_TYPE" => (
+            StatusCode::BAD_REQUEST,
+            "use the source table's exact non-null primary key type",
             false,
         ),
         "QUERY_CUT_CHANGED" => (

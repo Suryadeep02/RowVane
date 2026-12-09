@@ -54,6 +54,8 @@ Open **Source tables** in **Workspace** and choose a table. Open **Table schema*
 
 After a correction, read the row again to check the new commit. If the cut changed while you were requesting rows, use **Refresh** before trying again. Disk-backed tables show the schema and row count. Encrypted workspaces decrypt requested rows for the current tab. [Source table API](integrate.md#inspect-a-source-table)
 
+To check what a versioned source accepted for a key, open that source under **Sources** and choose **Inspect a source key**. **Check key** shows whether the key is unseen, live, deleted, or retired by window retention. The accepted revision can explain why a late update left a row unchanged. [Inspect a source revision from your integration](integrate.md#inspect-a-source-key)
+
 ## Draft a report from a table
 
 In the **Query editor**, open **Draft a report** and choose a table. Show selected columns, count rows or distinct values, or calculate a sum, average, minimum or maximum. For one result per category, choose a column under **Group by**. In a row report, **Show each combination once** keeps one result for each combination of the selected column values.

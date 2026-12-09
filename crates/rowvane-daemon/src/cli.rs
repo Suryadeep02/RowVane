@@ -77,6 +77,7 @@ rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME
 rowvane-daemon check-import --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
+rowvane-daemon inspect-source-key --runtime-dir PATH --source ID --key-file FILE
 rowvane-daemon prepare-source-control --runtime-dir PATH --source ID --partition N (--watermark TIME | --end-partition yes)
 rowvane-daemon source-control --runtime-dir PATH --request FILE
 rowvane-daemon source-clock --runtime-dir PATH --request FILE
@@ -163,6 +164,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--end-partition",
         ],
         "inspect-import" | "source-status" => &["--runtime-dir", "--source", "--partition"],
+        "inspect-source-key" => &["--runtime-dir", "--source", "--key-file"],
         "serve" | "doctor" => &[
             "--data-dir",
             "--runtime-dir",
@@ -337,6 +339,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             server_runtime()?.block_on(source_cli::control(runtime, request))?
         };
         output(serde_json::to_value(receipt)?)?;
+        return Ok(());
+    }
+    if command == "inspect-source-key" {
+        let source = Id::new(get("--source")?.to_str().ok_or("source ID must be UTF-8")?)?;
+        let result = server_runtime()?.block_on(source_cli::inspect_source_key(
+            Path::new(get("--runtime-dir")?),
+            source,
+            Path::new(get("--key-file")?),
+        ))?;
+        output(serde_json::to_value(result)?)?;
         return Ok(());
     }
     if matches!(

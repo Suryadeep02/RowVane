@@ -7,6 +7,8 @@ mod oracle_support;
 mod query_preview;
 #[path = "loopback/source_handoff.rs"]
 mod source_handoff;
+#[path = "loopback/source_key.rs"]
+mod source_key;
 #[path = "loopback/table_inspection.rs"]
 mod table_inspection;
 
@@ -75,6 +77,20 @@ async fn exchange_text(address: SocketAddr, request: &str) -> (u16, String) {
     let (header, body) = response.split_once("\r\n\r\n").unwrap();
     let status = header.split_whitespace().nth(1).unwrap().parse().unwrap();
     (status, body.to_owned())
+}
+
+fn persisted_bytes(path: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        let file_type = entry.file_type().unwrap();
+        if file_type.is_dir() {
+            files.extend(persisted_bytes(&entry.path()));
+        } else if file_type.is_file() {
+            files.insert(entry.path(), fs::read(entry.path()).unwrap());
+        }
+    }
+    files
 }
 
 async fn wait_open(address: SocketAddr, auth: &str) {

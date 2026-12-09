@@ -13,6 +13,9 @@ use rowvane_core::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod key_inspection;
+pub(crate) use key_inspection::inspect_source_key;
+
 #[derive(Deserialize)]
 struct Workspace {
     api_major: u16,
