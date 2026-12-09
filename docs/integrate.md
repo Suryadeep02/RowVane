@@ -207,7 +207,7 @@ rowvane-daemon prepare-source-control --runtime-dir ./runtime --source SOURCE_ID
 rowvane-daemon source-control --runtime-dir ./runtime --request control.json
 ```
 
-Use `--end-partition yes` in place of `--watermark` to prepare an end request. Preparation reads the current source position. Send the file to the same workspace. If the source offset changed and the daemon refused your request, inspect the new position before preparing another. After a lost reply, reconnect and rerun the original request file so the daemon can return its retained receipt.
+Preparation reads the current source position. Send the file to the same workspace. If the source offset changed and the daemon refused your request, inspect the new position before preparing another. After a lost reply, reconnect and rerun the original request file so the daemon can return its retained receipt.
 
 To inspect the partition or compose a control file directly, read the current data offset, control sequence and watermark.
 
@@ -233,7 +233,22 @@ Save the control you want to apply in `control.json`. Use the registered source 
 rowvane-daemon source-control --runtime-dir ./runtime --request control.json
 ```
 
-Use `{"op": "end_partition"}` as the action when the partition has finished. RowVane keeps one effective watermark across active partitions and waits for each active partition to report one.
+### End a partition
+
+End a partition when its input is complete and you have applied the last data offset. Ending is permanent. The effective watermark can advance when a slower partition leaves the active set. If your source keeps only window rows, that change can also retire base rows whose windows expired.
+
+In **Sources**, open **Partition controls**, select the source and partition, and choose **End partition** as the action. **Check end partition** shows the guarded offset, projected effective watermark, whether the source would complete, and the number of window rows that would retire. Review the checked position before choosing **End partition**. If the workspace publishes a new commit before the end takes effect, check the partition again. If the reply is lost, **Retry exact end request** recovers the retained result in the same tab.
+
+```sh
+rowvane-daemon prepare-source-control --runtime-dir ./runtime \
+  --source 59a9b02d-b929-412b-98fc-94e6f07dab15 --partition 0 --end-partition yes > end.json
+rowvane-daemon check-source-control --runtime-dir ./runtime --request end.json > end-check.json
+rowvane-daemon source-control --runtime-dir ./runtime --request end.json --after-check end-check.json
+```
+
+The read-only check reports the result at a specific commit. `--after-check` binds a new end to that commit as well as the request's epoch, sequence and expected offset. Keep both original files to retry. A source's rolling clock remains separately controlled even after every partition ends.
+
+For API clients, status advertises `source_control_check`. Send an authenticated `POST /api/v1/source-controls/check` with `expected` (instance ID, run ID and published commit) and the exact source control `request`. For an `{"op":"end_partition"}` action, send that envelope plus the returned `authority_epoch` to `POST /api/v1/source-controls/finalize`. Include JSON null for an original workspace. After a restart, an exact retry can confirm the receipt at the next commit in the same write authority. The check also accepts an advance-watermark request.
 
 ### Wait for several source partitions
 

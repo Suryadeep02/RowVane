@@ -93,10 +93,48 @@ check_ordered_source_cli() {
   [[ $(field state ordered-retained.json) == already_committed ]]
   [[ $(field receipt_commit ordered-retained.json) == "$(field receipt.commit ordered-receipt.json)" ]]
   [[ $(field published_commit ordered-after.json) == "$(field receipt.commit ordered-receipt.json)" ]]
+  check_partition_completion "$runtime" "$source"
   kill -TERM "$server"
   wait "$server"
   server=
   printf '%s\n' 'Installed source submission published a report row and confirmed the same receipt after restart.'
+}
+
+check_partition_completion() {
+  local runtime=$1 source=$2
+  "$daemon" prepare-source-control --runtime-dir "$runtime" --source "$source" --partition 0 --watermark 120 > partition-watermark.json
+  "$daemon" check-source-control --runtime-dir "$runtime" --request partition-watermark.json > partition-watermark-check.json
+  [[ $(field state partition-watermark-check.json) == would_commit ]]
+  [[ $(field projection.partition_ended partition-watermark-check.json) == false ]]
+  [[ $(field projection.clock.watermark.value partition-watermark-check.json) == 120 ]]
+  "$daemon" source-control --runtime-dir "$runtime" --request partition-watermark.json > partition-watermark-receipt.json
+
+  "$daemon" prepare-source-control --runtime-dir "$runtime" --source "$source" --partition 0 --end-partition yes > partition-end.json
+  [[ $(field expected_offset partition-end.json) == 1 ]]
+  "$daemon" check-source-control --runtime-dir "$runtime" --request partition-end.json > partition-end-check.json
+  [[ $(field published_commit partition-end-check.json) == "$(field commit_id partition-watermark-receipt.json)" ]]
+  [[ $(field state partition-end-check.json) == would_commit ]]
+  [[ $(field projection.partition_ended partition-end-check.json) == true ]]
+  [[ $(field projection.clock.complete partition-end-check.json) == true ]]
+  [[ $(field projection.clock.watermark.value partition-end-check.json) == 120 ]]
+  [[ $(field projection.retired_rows partition-end-check.json) == 0 ]]
+  "$daemon" source-status --runtime-dir "$runtime" --source "$source" --partition 0 > partition-before.json
+  [[ $(field partition_ended partition-before.json) == false ]]
+  "$daemon" source-control --runtime-dir "$runtime" --request partition-end.json --after-check partition-end-check.json > partition-end-receipt.json
+  "$daemon" check-source-control --runtime-dir "$runtime" --request partition-end.json > partition-end-retained.json
+  [[ $(field state partition-end-retained.json) == already_committed ]]
+  [[ $(field receipt_commit partition-end-retained.json) == "$(field commit_id partition-end-receipt.json)" ]]
+  [[ $(field request_sha256 partition-end-retained.json) == "$(field request_sha256 partition-end-check.json)" ]]
+  "$daemon" source-status --runtime-dir "$runtime" --source "$source" --partition 0 > partition-after.json
+  [[ $(field partition_ended partition-after.json) == true ]]
+  [[ $(field clock.complete partition-after.json) == true ]]
+
+  "$daemon" prepare-source-clock --runtime-dir "$runtime" --source "$source" --time 130 > partition-clock.json
+  "$daemon" source-clock --runtime-dir "$runtime" --request partition-clock.json > partition-clock-receipt.json
+  "$daemon" source-status --runtime-dir "$runtime" --source "$source" --partition 0 > partition-final.json
+  [[ $(field clock.watermark.value partition-final.json) == 120 ]]
+  [[ $(field rolling_clock.time.value partition-final.json) == 130 ]]
+  printf '%s\n' 'Installed partition check predicted completion, kept the exact receipt and left rolling time independent.'
 }
 
 check_initialized_workspace() {

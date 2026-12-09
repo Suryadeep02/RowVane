@@ -103,7 +103,7 @@ test("advancing a watermark sends exact typed counters and checks fresh and repl
       assert.equal(init.body, JSON.stringify(advance));
       return Response.json(reply);
     });
-    assert.equal((await client.advanceWatermark(advance, reply.replayed_receipt ? cut : beforeAdvance)).commit_id,
+    assert.equal((await client.applySourceControl(advance, reply.replayed_receipt ? cut : beforeAdvance)).commit_id,
       advanced.commit_id);
   }
 });
@@ -122,7 +122,67 @@ test("watermark changes reject a mismatched run, position, cut or receipt", asyn
     { ...advanced, replayed_receipt: "false" },
   ]) {
     const client = new LocalClient(token, async () => Response.json(reply));
-    await assert.rejects(client.advanceWatermark(advance, beforeAdvance), { code: "PROTOCOL_ERROR" });
+    await assert.rejects(client.applySourceControl(advance, beforeAdvance), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+test("checking partition finalization binds the exact guarded request and published cut", async () => {
+  const request = { ...advance, action: { op: "end_partition" } };
+  const canonical = `{"action":{"op":"end_partition"},"epoch":"1","expected_offset":"${request.expected_offset}","partition":0,"sequence":"${request.sequence}","source_id":"${request.source_id}"}`;
+  const request_sha256 = createHash("sha256").update(canonical).digest("hex");
+  const projection = { partition_ended: true, clock: { watermark: timestamp("140"), complete: false }, retired_rows: "0" };
+  const preview = { ...beforeAdvance, authority_epoch: null, source_id: request.source_id, epoch: request.epoch, sequence: request.sequence,
+    partition: 0, expected_offset: request.expected_offset, request_sha256, state: "would_commit", receipt_commit: null, projection };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/source-controls/check");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.deepEqual(JSON.parse(init.body), { expected: beforeAdvance, request });
+    return Response.json(preview);
+  });
+  assert.deepEqual(await client.checkSourceControl(request, beforeAdvance), preview);
+  const relay = (reply) => new LocalClient(token, async () => Response.json(reply));
+  await assert.rejects(relay(preview).checkSourceControl(advance, beforeAdvance), { code: "PROTOCOL_ERROR" });
+  for (const invalid of [
+    { ...preview, request_sha256: "a".repeat(64) },
+    { ...preview, expected_offset: "0" },
+    { ...preview, partition: 1 },
+    { ...preview, authority_epoch: next.source_id },
+    { ...preview, published_commit: afterAdvance.published_commit },
+    { ...preview, projection: { ...projection, partition_ended: false } },
+    { ...preview, projection: { ...projection, retired_rows: "00" } },
+    { ...preview, projection: { ...projection, clock: { ...projection.clock, malformed: 1 } } },
+    { ...preview, receipt_commit: beforeAdvance.published_commit },
+  ]) await assert.rejects(relay(invalid).checkSourceControl(request, beforeAdvance), { code: "PROTOCOL_ERROR" });
+  const { projection: _removed, ...retained } = preview;
+  const replay = { ...retained, state: "already_committed", receipt_commit: beforeAdvance.published_commit };
+  assert.deepEqual(await relay(replay).checkSourceControl(request, beforeAdvance), replay);
+});
+
+test("confirmed finalization sends a frozen checked cut and only accepts a valid commit or retained retry", async () => {
+  const request = { ...advance, action: { op: "end_partition" } };
+  const checked = { ...beforeAdvance, authority_epoch: null };
+  const initial = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/source-controls/finalize");
+    assert.deepEqual(JSON.parse(init.body), { expected: beforeAdvance, authority_epoch: null, request });
+    return Response.json(advanced);
+  });
+  assert.equal((await initial.applySourceControl(request, beforeAdvance, undefined, checked)).commit_id, advanced.commit_id);
+  await assert.rejects(initial.applySourceControl(request, beforeAdvance), { code: "SOURCE_CONTROL_CHECK_MISMATCH" });
+  await assert.rejects(initial.applySourceControl(request, beforeAdvance, undefined,
+    { ...checked, authority_epoch: next.source_id }), { code: "SOURCE_CONTROL_CHECK_AUTHORITY_CHANGED" });
+  const afterRestart = { ...cut, run_id: next.source_id };
+  const reconnect = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/source-controls/finalize");
+    assert.deepEqual(JSON.parse(init.body), { expected: beforeAdvance, authority_epoch: null, request });
+    return Response.json({ ...advanced, ...afterRestart, replayed_receipt: true });
+  });
+  assert.equal((await reconnect.applySourceControl(request, afterRestart, undefined, checked)).commit_id, advanced.commit_id);
+  for (const replayed_receipt of [false, true]) {
+    const contradictory = new LocalClient(token, async () => Response.json({
+      ...advanced, replayed_receipt, commit_id: "9007199254741003", published_commit: "9007199254741003",
+      receipt: { commit: "9007199254741003" },
+    }));
+    await assert.rejects(contradictory.applySourceControl(request, beforeAdvance, undefined, checked), { code: "PROTOCOL_ERROR" });
   }
 });
 

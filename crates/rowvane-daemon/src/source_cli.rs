@@ -1,6 +1,6 @@
 use crate::{
     api::{
-        ReadCut, decode, rolling_clock_check,
+        ReadCut, decode, rolling_clock_check, source_control_check,
         transaction_check::{CheckState, ReportSelector},
     },
     catalog_apply::SourceInventory,
@@ -12,8 +12,8 @@ use crate::{
 use rowvane_core::{
     Error, Result, Value,
     durable::{
-        CommitReceipt, DecimalU64, Id, RollingClock, RollingClockPosition, RollingClockStatus,
-        SourceControl, SourceControlAction, SourceRetention,
+        CommitReceipt, DecimalU64, Id, MAX_SOURCE_KEYS, RollingClock, RollingClockPosition,
+        RollingClockStatus, SourceControl, SourceControlAction, SourceRetention,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -306,6 +306,83 @@ pub(crate) async fn check_clock(
     Ok(reply)
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ControlCheckReport {
+    #[serde(flatten)]
+    cut: ReadCut,
+    #[serde(flatten)]
+    observation: source_control_check::Observation,
+}
+
+impl ControlCheckReport {
+    fn matches_request(&self, request: &SourceControl) -> Result<bool> {
+        let observed = &self.observation;
+        let ending = matches!(request.action, SourceControlAction::EndPartition);
+        let valid = match observed.state {
+            CheckState::WouldCommit => {
+                observed.receipt_commit.is_none()
+                    && observed.projection.as_ref().is_some_and(|projection| {
+                        projection.partition_ended == ending
+                            && (!projection.clock.complete || ending)
+                            && projection.retired_rows.get() <= MAX_SOURCE_KEYS as u64
+                    })
+            }
+            CheckState::AlreadyCommitted => {
+                observed.projection.is_none()
+                    && observed.receipt_commit.is_some_and(|commit| {
+                        commit >= observed.sequence
+                            && commit > observed.expected_offset
+                            && commit <= self.cut.published_commit
+                    })
+            }
+        };
+        Ok(valid
+            && observed.source_id == request.source_id
+            && observed.epoch == request.epoch
+            && observed.partition == request.partition
+            && observed.sequence == request.sequence
+            && observed.expected_offset == request.expected_offset
+            && observed.request_sha256 == request.fingerprint()?)
+    }
+}
+
+pub(crate) async fn check_control(
+    runtime_path: &Path,
+    request_path: &Path,
+) -> Result<ControlCheckReport> {
+    let request: SourceControl = decode(&input_bytes(request_path, BODY_LIMIT)?)?;
+    let (client, workspace) = open_workspace(runtime_path).await?;
+    if workspace.lifecycle != "ready" || !workspace.supports(source_control_check::CAPABILITY) {
+        return Err(Error::new(
+            "SOURCE_CONTROL_CHECK_UNSUPPORTED",
+            "the daemon cannot check source controls",
+        ));
+    }
+    let runtime = open_private_directory(runtime_path)?;
+    let wire = source_control_check::Request {
+        expected: ReadCut {
+            instance_id: workspace.instance_id,
+            run_id: client.run_id.clone(),
+            published_commit: workspace.published_commit,
+        },
+        request,
+    };
+    let reply: ControlCheckReport = client
+        .checked_post("/api/v1/source-controls/check", &wire)
+        .await?;
+    if reply.cut != wire.expected
+        || !reply.matches_request(&wire.request)?
+        || reply.observation.authority_epoch != workspace.authority_epoch
+        || !same_live_session(runtime_path, &runtime, &client)?
+    {
+        return Err(Error::new(
+            "SOURCE_STATUS_PROTOCOL",
+            "the daemon returned an inconsistent source control check",
+        ));
+    }
+    Ok(reply)
+}
+
 async fn checked_partition(
     client: &Client,
     workspace: &Workspace,
@@ -395,6 +472,7 @@ pub(crate) struct ControlReport {
 #[serde(untagged)]
 enum Command {
     Control(SourceControl),
+    Finalize(source_control_check::Finalization),
     Clock(RollingClock),
 }
 
@@ -412,12 +490,21 @@ struct CommandScope<'a> {
 impl Command {
     fn scope(&self) -> CommandScope<'_> {
         match self {
-            Self::Control(request) => CommandScope {
+            Self::Control(request)
+            | Self::Finalize(source_control_check::Finalization { request, .. }) => CommandScope {
                 source_id: &request.source_id,
                 sequence: request.sequence,
                 partition: Some(request.partition),
-                route: "/api/v1/source-controls",
-                capability: "source_watermarks",
+                route: if matches!(self, Self::Finalize(_)) {
+                    source_control_check::FINALIZE_ROUTE
+                } else {
+                    "/api/v1/source-controls"
+                },
+                capability: if matches!(self, Self::Finalize(_)) {
+                    source_control_check::CAPABILITY
+                } else {
+                    "source_watermarks"
+                },
                 label: "source control",
                 unavailable: "SOURCE_CONTROL_UNAVAILABLE",
                 unknown_outcome: "SOURCE_CONTROL_OUTCOME_UNKNOWN",
@@ -436,9 +523,33 @@ impl Command {
     }
 }
 
-pub(crate) async fn control(runtime_path: &Path, request_path: &Path) -> Result<ControlReport> {
+pub(crate) async fn control(
+    runtime_path: &Path,
+    request_path: &Path,
+    check_path: Option<&Path>,
+) -> Result<ControlReport> {
     let input = input_bytes(request_path, BODY_LIMIT)?;
-    submit(runtime_path, Command::Control(decode(&input)?)).await
+    let request: SourceControl = decode(&input)?;
+    let command = if let Some(path) = check_path {
+        let check: ControlCheckReport = decode(&input_bytes(path, BODY_LIMIT)?)?;
+        if !matches!(request.action, SourceControlAction::EndPartition)
+            || !matches!(check.observation.state, CheckState::WouldCommit)
+            || !check.matches_request(&request)?
+        {
+            return Err(Error::new(
+                "SOURCE_CONTROL_CHECK_MISMATCH",
+                "use the original successful check for this exact end request",
+            ));
+        }
+        Command::Finalize(source_control_check::Finalization {
+            expected: check.cut,
+            authority_epoch: check.observation.authority_epoch,
+            request,
+        })
+    } else {
+        Command::Control(request)
+    };
+    submit(runtime_path, command).await
 }
 
 pub(crate) async fn clock(runtime_path: &Path, request_path: &Path) -> Result<ControlReport> {
@@ -456,6 +567,13 @@ async fn submit(runtime_path: &Path, request: Command) -> Result<ControlReport> 
                 "{} needs a write-ready workspace with {} enabled",
                 scope.label, scope.capability
             ),
+        ));
+    }
+    if matches!(&request, Command::Finalize(wire) if wire.authority_epoch != workspace.authority_epoch)
+    {
+        return Err(Error::new(
+            "SOURCE_CONTROL_CHECK_AUTHORITY_CHANGED",
+            "the saved check belongs to a different write authority",
         ));
     }
     client.write_epoch = workspace.authority_epoch;
@@ -492,6 +610,9 @@ async fn submit(runtime_path: &Path, request: Command) -> Result<ControlReport> 
         || reply.commit_id.get() == 0
         || reply.commit_id > reply.published_commit
         || (!reply.replayed_receipt && reply.commit_id <= workspace.published_commit)
+        || matches!(&request, Command::Finalize(wire)
+            if wire.expected.published_commit.get().checked_add(1) != Some(reply.commit_id.get()) ||
+                (!reply.replayed_receipt && wire.expected.run_id != client.run_id))
     {
         return Err(outcome_unknown());
     }

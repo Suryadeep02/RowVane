@@ -47,7 +47,7 @@ async (page) => {
   await button("Enable writes in this tab").press("Enter");
   await page.getByText(/Confirmed sequence 0(?:\.|$)/).waitFor();
 
-  const panel = page.locator(".source-watermark");
+  const panel = page.locator(".source-partition-control");
   const show = () => panel.locator("summary").press("Enter");
   const sourceChoice = panel.getByLabel("Source", { exact: true });
   const partition = panel.getByLabel("Partition", { exact: true });

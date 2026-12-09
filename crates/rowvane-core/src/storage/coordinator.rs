@@ -37,6 +37,11 @@ pub enum RollingClockCheck {
     AlreadyCommitted(CommitReceipt),
 }
 
+pub enum SourceControlCheck {
+    WouldCommit(SourceControlProjection),
+    AlreadyCommitted(CommitReceipt),
+}
+
 impl Default for StoreOptions {
     fn default() -> Self {
         Self {
@@ -53,6 +58,39 @@ impl Default for StoreOptions {
     }
 }
 impl StoreOptions {
+    pub fn check_source_control(
+        &self,
+        state: &DurableState,
+        request: SourceControl,
+    ) -> Result<SourceControlCheck> {
+        if self.disk_state || state.database().uses_cold_rows() {
+            return Err(Error::new(
+                "SOURCE_CONTROL_CHECK_UNSUPPORTED",
+                "source control checks require memory-backed base rows",
+            ));
+        }
+        let staged_limit = self.limits.max_staged_bytes.min(32 * 1_048_576);
+        match state.prepare_source_control_check(request, staged_limit)? {
+            DurablePreparation::Pending(candidate) => {
+                let payload = self.frame_payload(&candidate, staged_limit)?;
+                if self.workspace_key.is_some() {
+                    Self::check_encrypted_staging(&candidate, payload.capacity(), staged_limit)?;
+                }
+                if let Some(projection) = candidate.source_control_projection() {
+                    return Ok(SourceControlCheck::WouldCommit(projection));
+                }
+            }
+            DurablePreparation::Existing(DurableReceipt::SourceControl(receipt)) => {
+                return Ok(SourceControlCheck::AlreadyCommitted(receipt));
+            }
+            _ => {}
+        }
+        Err(Error::new(
+            "INVARIANT_VIOLATION",
+            "the source control projection is unavailable",
+        ))
+    }
+
     pub fn check_rolling_clock(
         &self,
         state: &DurableState,
@@ -584,13 +622,21 @@ impl<F: StorageFs> EngineStore<F> {
         self.state.source_status(id, partition)
     }
     pub fn apply_source_control(&mut self, request: SourceControl) -> CommitOutcome {
+        self.apply_source_control_at_cut(request, None)
+    }
+
+    pub fn apply_source_control_at_cut(
+        &mut self,
+        request: SourceControl,
+        checked: Option<(DecimalU64, bool)>,
+    ) -> CommitOutcome {
         if self.restore_status.is_some() {
             return CommitOutcome::Rejected(super::restoration::required());
         }
         if self.faulted {
             return faulted();
         }
-        let prepared = self.state.prepare_source_control(request, false);
+        let prepared = self.state.prepare_source_control_at_cut(request, checked);
         self.commit(prepared)
     }
     pub fn source_clock(&self, id: &Id) -> Result<SourceClock> {

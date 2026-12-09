@@ -171,13 +171,20 @@ export type SourceKeyInspection = Cut & {
 };
 type ClockTimestamp = { type: "timestamp_utc"; value: string };
 type RollingClockPosition = { time: ClockTimestamp; sequence: string };
-export type WatermarkAdvance = {
+export type SourceControlRequest = {
   source_id: string;
   epoch: string;
   partition: number;
   sequence: string;
   expected_offset: string;
-  action: { op: "advance_watermark"; watermark: ClockTimestamp };
+  action: { op: "advance_watermark"; watermark: ClockTimestamp } | { op: "end_partition" };
+};
+export type SourceControlFence = Cut & { authority_epoch: string | null };
+export type SourceControlCheck = SourceControlFence & Omit<SourceControlRequest, "action"> & {
+  request_sha256: string;
+  state: "would_commit" | "already_committed";
+  receipt_commit: string | null;
+  projection?: { partition_ended: boolean; clock: SourceClocks["clock"]; retired_rows: string };
 };
 export type RollingClockAdvance = {
   source_id: string;
@@ -574,6 +581,28 @@ function rollingClockRequest(input: RollingClockAdvance): RollingClockAdvance {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
   return { source_id, epoch, sequence, time: clockTimestamp(input.time) };
+}
+
+function sourceControlRequest(input: SourceControlRequest): SourceControlRequest {
+  const { source_id, epoch, partition, sequence, expected_offset } = input;
+  if (!id(source_id) || !integer(epoch, 1n, MAX_U64) || !integer(sequence, 1n, MAX_U64) ||
+      !integer(expected_offset, 0n, MAX_U64) || !Number.isInteger(partition) || partition < 0 || partition >= 32) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const action = object(input.action);
+  if (action.op === "end_partition" && Object.keys(action).length === 1) {
+    return { source_id, epoch, partition, sequence, expected_offset, action: { op: "end_partition" } };
+  }
+  if (action.op === "advance_watermark" && Object.keys(action).length === 2) {
+    return { source_id, epoch, partition, sequence, expected_offset,
+      action: { op: "advance_watermark", watermark: clockTimestamp(action.watermark) } };
+  }
+  throw new ApiFailure("PROTOCOL_ERROR");
+}
+
+async function fingerprintText(canonical: string): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)));
+  return Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function checkedReportImpact(raw: unknown, target: ReportImpactTarget): ReportImpact {
@@ -1303,18 +1332,67 @@ export class LocalClient {
     return checkedSourceClocks(await this.#readJson(response, signal, SOURCE_CLOCKS_BYTES), expected, source);
   }
 
-  async advanceWatermark(input: WatermarkAdvance, expected: Cut, signal?: AbortSignal) {
-    const value = cut(await this.#request("/source-controls", signal, JSON.stringify(input)), expected);
-    const committed = committedCut(value, "source_id", input.source_id);
+  async applySourceControl(
+    input: SourceControlRequest, expected: Cut & Pick<Status, "authority_epoch">, signal?: AbortSignal, checked?: SourceControlFence,
+  ) {
+    if (this.#writeEpoch !== expected.authority_epoch) throw new ApiFailure("WRITE_EPOCH_REQUIRED");
+    const request = sourceControlRequest(input);
+    let path = "/source-controls";
+    let body = JSON.stringify(request);
+    if (request.action.op === "end_partition") {
+      if (!checked || checked.instance_id !== expected.instance_id) throw new ApiFailure("SOURCE_CONTROL_CHECK_MISMATCH");
+      if (checked.authority_epoch !== (expected.authority_epoch ?? null)) throw new ApiFailure("SOURCE_CONTROL_CHECK_AUTHORITY_CHANGED");
+      const { instance_id, run_id, published_commit, authority_epoch } = checked;
+      path = "/source-controls/finalize";
+      body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, authority_epoch, request });
+    }
+    const value = cut(await this.#request(path, signal, body), expected);
+    const committed = committedCut(value, "source_id", request.source_id);
     const receipt = object(value.receipt);
-    if (value.partition !== input.partition || value.sequence !== input.sequence ||
-        receipt.commit !== committed.commit_id || BigInt(committed.commit_id) < BigInt(input.sequence) ||
+    if (value.partition !== request.partition || value.sequence !== request.sequence ||
+        receipt.commit !== committed.commit_id || BigInt(committed.commit_id) < BigInt(request.sequence) ||
+        BigInt(committed.commit_id) <= BigInt(request.expected_offset) ||
         typeof value.replayed_receipt !== "boolean" ||
-        (!value.replayed_receipt && BigInt(committed.commit_id) <= BigInt(expected.published_commit))) {
+        (checked && BigInt(committed.commit_id) !== BigInt(checked.published_commit) + 1n) ||
+        (!value.replayed_receipt && (BigInt(committed.commit_id) <= BigInt(expected.published_commit) ||
+          (checked && checked.run_id !== expected.run_id)))) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
     return { instance_id: committed.instance_id, run_id: committed.run_id,
       published_commit: committed.published_commit, commit_id: committed.commit_id };
+  }
+
+  async checkSourceControl(input: SourceControlRequest, expected: Cut & Pick<Status, "authority_epoch">, signal?: AbortSignal): Promise<SourceControlCheck> {
+    const request = sourceControlRequest(input);
+    const { instance_id, run_id, published_commit } = expected;
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request });
+    const reply = await this.#fetch("/source-controls/check", signal, body);
+    const value = cut(await this.#readJson(reply, signal, SOURCE_CLOCKS_BYTES), expected);
+    const { source_id, epoch, partition, sequence, expected_offset, request_sha256, state, receipt_commit } = value;
+    const authority_epoch = expected.authority_epoch ?? null;
+    if (value.published_commit !== published_commit || value.authority_epoch !== authority_epoch ||
+        source_id !== request.source_id || epoch !== request.epoch ||
+        partition !== request.partition || sequence !== request.sequence || expected_offset !== request.expected_offset ||
+        !digest(request_sha256)) throw new ApiFailure("PROTOCOL_ERROR");
+    const { action } = request;
+    const canonical = JSON.stringify({ action, epoch, expected_offset, partition, sequence, source_id });
+    if (request_sha256 !== await fingerprintText(canonical)) throw new ApiFailure("PROTOCOL_ERROR");
+    const observation = { instance_id, run_id, published_commit, authority_epoch, source_id, epoch, partition, sequence, expected_offset, request_sha256 };
+    if (state === "would_commit" && receipt_commit === null) {
+      const projection = object(value.projection);
+      const clock = object(projection.clock);
+      const { partition_ended, retired_rows } = projection;
+      if (Object.keys(projection).length !== 3 || Object.keys(clock).length !== 2 ||
+          partition_ended !== (action.op === "end_partition") || typeof clock.complete !== "boolean" ||
+          (clock.complete && !partition_ended) || !integer(retired_rows, 0n, 100_000n)) throw new ApiFailure("PROTOCOL_ERROR");
+      const watermark = clock.watermark === null ? null : clockTimestamp(clock.watermark);
+      return { ...observation, state, receipt_commit, projection: { partition_ended, retired_rows, clock: { watermark, complete: clock.complete } } };
+    }
+    if (state === "already_committed" && value.projection === undefined &&
+        integer(receipt_commit, BigInt(sequence), BigInt(published_commit)) && BigInt(receipt_commit) > BigInt(expected_offset)) {
+      return { ...observation, state, receipt_commit };
+    }
+    throw new ApiFailure("PROTOCOL_ERROR");
   }
 
   async advanceRollingClock(input: RollingClockAdvance, expected: Cut & Pick<Status, "authority_epoch">, signal?: AbortSignal) {
@@ -1348,9 +1426,7 @@ export class LocalClient {
     // The durable request fingerprint uses lexically ordered JSON keys. Every
     // field of the normalized clock request contains only canonical ASCII.
     const canonical = JSON.stringify({ epoch, sequence, source_id, time: request.time });
-    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)));
-    const fingerprint = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
-    if (request_sha256 !== fingerprint) throw new ApiFailure("PROTOCOL_ERROR");
+    if (request_sha256 !== await fingerprintText(canonical)) throw new ApiFailure("PROTOCOL_ERROR");
     const observation = { instance_id, run_id, published_commit, source_id, epoch, sequence, request_sha256 };
     if (state === "would_commit" && receipt_commit === null) {
       return { ...observation, state, receipt_commit, report_impact: checkedReportImpact(value.report_impact, target) };

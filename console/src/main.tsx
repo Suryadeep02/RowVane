@@ -492,6 +492,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       } : undefined}
       watermark={writerStatus.capabilities.includes("source_watermarks") ? {
         authority: status.authority_epoch, access: rollingClockSession.pending ? undefined : access, session: watermarkSession,
+        checkAvailable: writerStatus.capabilities.includes("source_control_check"),
         onChanged: onSourceChanged,
       } : undefined}
       rollingClock={writerStatus.capabilities.includes("rolling_windows") && writerStatus.capabilities.includes("source_clock_details") ? {

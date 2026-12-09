@@ -111,7 +111,8 @@ rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes] [--rolling-clo
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon inspect-source-key --runtime-dir PATH --source ID --key-file FILE
 rowvane-daemon prepare-source-control --runtime-dir PATH --source ID --partition N (--watermark TIME | --end-partition yes)
-rowvane-daemon source-control --runtime-dir PATH --request FILE
+rowvane-daemon source-control --runtime-dir PATH --request FILE [--after-check FILE]
+rowvane-daemon check-source-control --runtime-dir PATH --request FILE
 rowvane-daemon source-clock --runtime-dir PATH --request FILE
 rowvane-daemon prepare-source-clock --runtime-dir PATH --source ID --time TIME
 rowvane-daemon check-source-clock --runtime-dir PATH --request FILE --report-view ID --report-generation N
@@ -300,7 +301,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
         "list-sources" => &["--runtime-dir", "--watermarks", "--rolling-clocks"],
         "list-views" | "list-tables" => &["--runtime-dir"],
-        "source-control" | "source-clock" => &["--runtime-dir", "--request"],
+        "source-control" => &["--runtime-dir", "--request", "--after-check"],
+        "source-clock" | "check-source-control" => &["--runtime-dir", "--request"],
         "prepare-source-clock" => &["--runtime-dir", "--source", "--time"],
         "check-source-clock" => &[
             "--runtime-dir",
@@ -759,9 +761,21 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let receipt = if command == "source-clock" {
             server_runtime()?.block_on(source_cli::clock(runtime, request))?
         } else {
-            server_runtime()?.block_on(source_cli::control(runtime, request))?
+            server_runtime()?.block_on(source_cli::control(
+                runtime,
+                request,
+                flags.get("--after-check").map(Path::new),
+            ))?
         };
         output(serde_json::to_value(receipt)?)?;
+        return Ok(());
+    }
+    if command == "check-source-control" {
+        let result = server_runtime()?.block_on(source_cli::check_control(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+        ))?;
+        output(serde_json::to_value(result)?)?;
         return Ok(());
     }
     if command == "prepare-source-clock" {

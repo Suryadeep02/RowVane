@@ -15,9 +15,9 @@ use rowvane_core::{
     durable::{
         AddColumnRequest, CatalogDefinition, DecimalU64, DurableReceipt, DurableState, Id,
         MAX_PRODUCERS, ProducerSlotKey, ProducerSlotRequest, RegistrationDefinition, Request,
-        RollingClock, SourceBatch, SourceClock, SourceControl, SourceDefinition,
-        SourceInventoryEntry, SourceRetention, TableDefinition, Transition, ViewLifecycleReceipt,
-        ViewLifecycleRequest,
+        RollingClock, SourceBatch, SourceClock, SourceControl, SourceControlAction,
+        SourceDefinition, SourceInventoryEntry, SourceRetention, TableDefinition, Transition,
+        ViewLifecycleReceipt, ViewLifecycleRequest,
     },
     journal::{MAX_GROUP_FRAMES, MAX_GROUP_PAYLOAD_BYTES},
     sql,
@@ -42,6 +42,7 @@ pub(crate) mod query_preview;
 pub(crate) mod rolling_clock_check;
 pub(crate) mod schema_migration_check;
 pub(crate) mod source_batch_check;
+pub(crate) mod source_control_check;
 pub(crate) mod source_enrollment;
 mod source_key;
 pub(crate) mod table_inspection;
@@ -80,8 +81,10 @@ pub(crate) enum Route {
     CheckTransaction,
     CheckWriteProof,
     ApplySourceControl,
+    FinalizeSourcePartition,
     ApplyRollingClock,
     CheckRollingClock,
+    CheckSourceControl,
     SourceClocks(Id),
     SourceStatus { source_id: Id, partition: u32 },
     SourceKey(Id),
@@ -169,6 +172,8 @@ impl Route {
             (&Method::POST, "/api/v1/transactions/check") => Self::CheckTransaction,
             (&Method::POST, crate::write_proof::CHECK_ROUTE) => Self::CheckWriteProof,
             (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
+            (&Method::POST, source_control_check::FINALIZE_ROUTE) => Self::FinalizeSourcePartition,
+            (&Method::POST, "/api/v1/source-controls/check") => Self::CheckSourceControl,
             (&Method::POST, "/api/v1/source-clocks") => Self::ApplyRollingClock,
             (&Method::POST, "/api/v1/source-clocks/check") => Self::CheckRollingClock,
             (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
@@ -279,6 +284,7 @@ impl Route {
             | Self::RegisterSource
             | Self::SubmitSource
             | Self::ApplySourceControl
+            | Self::FinalizeSourcePartition
             | Self::ApplyRollingClock
             | Self::AddColumn
             | Self::Submit
@@ -606,6 +612,7 @@ impl EngineAccess {
                     | Route::CheckSourceBatch
                     | Route::CheckTransaction
                     | Route::CheckRollingClock
+                    | Route::CheckSourceControl
                     | Route::CheckSourceProgress
                     | Route::CheckSourceEnrollment
                     | Route::CheckWriteProof
@@ -732,12 +739,14 @@ impl EngineAccess {
                 | Route::CheckSourceBatch
                 | Route::CheckTransaction
                 | Route::CheckRollingClock
+                | Route::CheckSourceControl
                 | Route::CheckAddColumn
         ) {
             let reply = match command.route {
                 Route::CheckSourceBatch => self.check_source_batch(&command),
                 Route::CheckTransaction => self.check_transaction(&command),
                 Route::CheckRollingClock => self.check_rolling_clock(&command),
+                Route::CheckSourceControl => self.check_source_control(&command),
                 Route::CheckAddColumn => self.check_schema_migration(&command),
                 _ => self.preview_query(&command),
             }
@@ -1470,11 +1479,43 @@ fn execute_inner(
             let result = store.submit_source(input);
             committed(store, run, id, before, result, fields)
         }
-        Route::ApplySourceControl => {
-            let input: SourceControl = decode(body)?;
+        Route::ApplySourceControl | Route::FinalizeSourcePartition => {
             let before = store.published_commit();
+            let (input, checked) = if matches!(route, Route::FinalizeSourcePartition) {
+                let source_control_check::Finalization {
+                    expected,
+                    authority_epoch,
+                    request,
+                } = decode(body)?;
+                if !matches!(request.action, SourceControlAction::EndPartition) {
+                    return Err(Error::new(
+                        "INVALID_BODY",
+                        "checked partition finalization needs an end request",
+                    ));
+                }
+                if &expected.instance_id != store.instance_id() {
+                    return Err(Error::new(
+                        "SOURCE_CONTROL_CHECK_CUT_CHANGED",
+                        "the checked request belongs to a different instance",
+                    ));
+                }
+                if authority_epoch.as_ref()
+                    != store.write_authority().map(|authority| &authority.epoch)
+                {
+                    return Err(Error::new(
+                        "SOURCE_CONTROL_CHECK_AUTHORITY_CHANGED",
+                        "the checked request belongs to a different write authority",
+                    ));
+                }
+                (
+                    request,
+                    Some((expected.published_commit, expected.run_id.as_str() == run)),
+                )
+            } else {
+                (decode::<SourceControl>(body)?, None)
+            };
             let fields = json!({"source_id":input.source_id,"partition":input.partition,"sequence":input.sequence});
-            let result = store.apply_source_control(input);
+            let result = store.apply_source_control_at_cut(input, checked);
             committed(store, run, id, before, result, fields)
         }
         Route::ApplyRollingClock => {
@@ -1764,6 +1805,7 @@ impl PublishedRead {
                         transaction_check::SLOT_CAPABILITY,
                         transaction_check::REPORT_CAPABILITY,
                         "source_watermarks",
+                        source_control_check::CAPABILITY,
                         "source_key_inspection",
                         "tumbling_windows",
                         "window_source_retention",
@@ -2326,7 +2368,8 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "SOURCE_BATCH_CHECK_BUSY"
         | "TRANSACTION_CHECK_BUSY"
         | "SCHEMA_MIGRATION_CHECK_BUSY"
-        | "ROLLING_CLOCK_CHECK_BUSY" => (
+        | "ROLLING_CLOCK_CHECK_BUSY"
+        | "SOURCE_CONTROL_CHECK_BUSY" => (
             StatusCode::SERVICE_UNAVAILABLE,
             "another bounded evaluation is running",
             true,
@@ -2351,7 +2394,14 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "rolling clock exceeds the check budget",
             false,
         ),
-        "ROLLING_CLOCK_CHECK_CUT_CHANGED" => (
+        "SOURCE_CONTROL_CHECK_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "source control exceeds the check budget",
+            false,
+        ),
+        "ROLLING_CLOCK_CHECK_CUT_CHANGED"
+        | "SOURCE_CONTROL_CHECK_CUT_CHANGED"
+        | "SOURCE_CONTROL_CHECK_AUTHORITY_CHANGED" => (
             StatusCode::CONFLICT,
             "refresh the workspace to check the current published cut",
             false,

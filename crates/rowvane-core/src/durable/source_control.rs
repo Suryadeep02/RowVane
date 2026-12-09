@@ -9,7 +9,7 @@ use super::{
     },
     state::EngineCandidate,
 };
-use crate::{Error, Result, Value};
+use crate::{Error, Result, Value, limits::Limits};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
@@ -109,6 +109,14 @@ pub struct SourceControlPayload {
 pub struct RetirementSummary {
     pub count: DecimalU64,
     pub sha256: String,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceControlProjection {
+    pub partition_ended: bool,
+    pub clock: SourceClock,
+    pub retired_rows: DecimalU64,
 }
 
 pub(super) type SourceControls = BTreeMap<u32, Arc<SourceControlPayload>>;
@@ -296,6 +304,40 @@ impl DurableState {
         request: SourceControl,
         recovery: bool,
     ) -> Result<DurablePreparation> {
+        let limits = if recovery {
+            self.limits.recovery()
+        } else {
+            self.limits.clone()
+        };
+        self.prepare_source_control_limited(request, recovery, limits, None)
+    }
+
+    pub(crate) fn prepare_source_control_check(
+        &self,
+        request: SourceControl,
+        staged_limit: u64,
+    ) -> Result<DurablePreparation> {
+        let mut limits = self.limits.clone();
+        limits.max_work = limits.max_work.min(250_000);
+        limits.max_staged_bytes = limits.max_staged_bytes.min(staged_limit);
+        self.prepare_source_control_limited(request, false, limits, None)
+    }
+
+    pub(crate) fn prepare_source_control_at_cut(
+        &self,
+        request: SourceControl,
+        checked: Option<(DecimalU64, bool)>,
+    ) -> Result<DurablePreparation> {
+        self.prepare_source_control_limited(request, false, self.limits.clone(), checked)
+    }
+
+    fn prepare_source_control_limited(
+        &self,
+        request: SourceControl,
+        recovery: bool,
+        limits: Limits,
+        checked: Option<(DecimalU64, bool)>,
+    ) -> Result<DurablePreparation> {
         let source = self.get_source(&request.source_id)?;
         if request.epoch != source.registration.epoch {
             return Err(Error::new(
@@ -311,6 +353,11 @@ impl DurableState {
         let last = previous.map_or(0, |prior| prior.request.sequence.get());
         if let Some(prior) = previous.filter(|_| sequence == last) {
             return if prior.request == request {
+                if checked.is_some_and(|(commit, _)| {
+                    commit.get().checked_add(1) != Some(prior.receipt.commit.get())
+                }) {
+                    return Err(checked_cut_moved());
+                }
                 Ok(DurablePreparation::Existing(DurableReceipt::SourceControl(
                     prior.receipt.clone(),
                 )))
@@ -320,6 +367,9 @@ impl DurableState {
                     "control sequence already has a different request",
                 ))
             };
+        }
+        if checked.is_some_and(|(commit, same_run)| !same_run || commit.get() != self.commit()) {
+            return Err(checked_cut_moved());
         }
         if sequence <= last {
             return Err(Error::new(
@@ -366,7 +416,7 @@ impl DurableState {
             }
             SourceControlAction::EndPartition => previous_watermark,
         };
-        let mut budget = self.budget(recovery)?;
+        let mut budget = self.budget_with_limits(&limits)?;
         budget
             .charge((self.sources.len() + source.positions.len() + source.controls.len()) as u64)?;
         budget.reserve_bytes(
@@ -410,7 +460,7 @@ impl DurableState {
             source.registration.definition.table_id.as_str(),
             next.clock().watermark,
             retain,
-            &self.core_limits(&budget, recovery),
+            &Self::remaining_limits(&budget, limits),
             recovery,
         )?;
         budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
@@ -510,6 +560,13 @@ impl DurableState {
     }
 }
 
+fn checked_cut_moved() -> Error {
+    Error::new(
+        "SOURCE_CONTROL_CHECK_CUT_CHANGED",
+        "the checked control does not match this cut or retained receipt",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +632,24 @@ mod tests {
         else {
             panic!("expected new control");
         };
+        let candidate_bytes = small.staged_bytes_estimate();
+        assert_eq!(
+            state
+                .prepare_source_control_check(request(0), candidate_bytes - 1)
+                .unwrap_err()
+                .code,
+            "MEMORY_LIMIT"
+        );
+        let DurablePreparation::Pending(checked) = state
+            .prepare_source_control_check(request(0), candidate_bytes)
+            .unwrap()
+        else {
+            panic!("expected staged source control");
+        };
+        let projection = checked.source_control_projection().unwrap();
+        assert_eq!(projection.clock.watermark, Some(0));
+        assert_eq!(projection.retired_rows.get(), 0);
+        assert_eq!(state.source_clock(&source).unwrap().watermark, None);
         state.limits.max_staged_bytes = small.staged_bytes_estimate();
         assert_eq!(
             state

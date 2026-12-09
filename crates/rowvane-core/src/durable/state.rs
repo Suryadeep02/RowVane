@@ -111,6 +111,20 @@ impl PreparedTransition {
     pub fn receipt(&self) -> &DurableReceipt {
         &self.receipt
     }
+    pub(crate) fn source_control_projection(&self) -> Option<SourceControlProjection> {
+        let Transition::SourceControl(payload) = self.transition() else {
+            return None;
+        };
+        let source = self.sources.get(&payload.request.source_id)?;
+        Some(SourceControlProjection {
+            partition_ended: payload.ended(),
+            clock: source.clock(),
+            retired_rows: payload
+                .retirement
+                .as_ref()
+                .map_or(DecimalU64::new(0), |summary| summary.count),
+        })
+    }
     pub fn staged_bytes_estimate(&self) -> u64 {
         self.staged_bytes
     }

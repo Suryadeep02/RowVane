@@ -173,6 +173,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
     authority?: string;
     access?: SourceWriteAccess;
     session: WatermarkSession;
+    checkAvailable: boolean;
     onChanged: (cut?: Cut) => void;
   };
   rollingClock?: {
@@ -231,7 +232,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
     {batchDelivery && <PendingSourceBatch client={client} cut={detailsCut} delivery={batchDelivery} />}
     {reportRequirements && <SourceRequirementsPanel client={client} cut={detailsCut} names={names}
       readinessAvailable={readinessAvailable} rollingAvailable={rollingReadiness} />}
-    {watermark && <SourceWatermark client={client} cut={cut} sources={writableSources}
+    {watermark && <SourceWatermark client={client} cut={detailsCut} sources={writableSources}
       names={names} {...watermark} />}
     {rollingClock && <SourceRollingClock client={client} cut={detailsCut} sources={writableSources}
       names={names} {...rollingClock} />}
