@@ -3,7 +3,10 @@ use super::{
     spool::Publication,
     verification::{FOOTER_LIMIT, Verification, parse},
 };
-use crate::client_submit::{Client, open_private_directory, read_session};
+use crate::client_submit::{
+    Client, check_runtime_path, open_private_directory, read_session, same_live_session,
+};
+use crate::source_handoff::SourceProof;
 use crate::view_cli::Selector;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
@@ -58,7 +61,9 @@ pub(crate) async fn export_live(
     selector: &Selector,
     name: &OsStr,
     consent: bool,
+    after: Option<&Path>,
 ) -> Result<Completion> {
+    let proof = after.map(SourceProof::read).transpose()?;
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
@@ -86,8 +91,23 @@ pub(crate) async fn export_live(
         .snapshot_export_bytes
         .get()
         .min(MAX_EXPORT_BYTES as u64) as usize;
+    let minimum = match &proof {
+        Some(proof) => {
+            let cut = proof
+                .verify(&client, &status.instance_id, status.published_commit)
+                .await?;
+            if !same_live_session(runtime_path, &runtime, &client)? {
+                return Err(Error::new(
+                    "WORKSPACE_CHANGED",
+                    "the live session changed before opening the export",
+                ));
+            }
+            cut
+        }
+        None => status.published_commit,
+    };
     let view = selector
-        .resolve(&client, &status.instance_id, status.published_commit)
+        .resolve(&client, &status.instance_id, minimum)
         .await?;
     let mut publication = Publication::in_runtime(&runtime.folder, name).map_err(destination)?;
     let snapshot = client
@@ -104,7 +124,7 @@ pub(crate) async fn export_live(
         if snapshot.cut.run_id.as_deref() != Some(client.run_id.as_str())
             || snapshot.cut.instance_id != status.instance_id
             || snapshot.cut.view_id != view.id
-            || snapshot.cut.published_commit < status.published_commit
+            || snapshot.cut.published_commit < minimum
             || !view.includes(snapshot.cut.published_commit, snapshot.cut.generation)
         {
             return Err(incomplete());
@@ -131,6 +151,9 @@ pub(crate) async fn export_live(
         .map_err(destination)?;
     manifest.write_all(b"\n").map_err(destination)?;
     manifest.sync_all().map_err(destination)?;
+    if proof.is_some() {
+        check_runtime_path(runtime_path, &runtime)?;
+    }
     publication.publish(&data, &manifest).map_err(destination)?;
     Ok(completion)
 }

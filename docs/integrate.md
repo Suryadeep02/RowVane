@@ -222,6 +222,29 @@ rowvane-daemon source-control --runtime-dir ./runtime --request control.json
 
 Use `{"op": "end_partition"}` as the action when the partition has finished. RowVane keeps one effective watermark across active partitions and waits for each active partition to report one.
 
+### Wait for several source partitions
+
+For a scheduled report, record the source offsets the report needs. Read `list-sources` and copy its workspace instance ID, `lineage` object, and the target source IDs, epochs and partitions. Each source and partition pair can appear once in the requirements file.
+
+```json
+{
+  "format_version": "1",
+  "instance_id": "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+  "lineage": {"kind":"original"},
+  "positions": [
+    {"source_id":"59a9b02d-b929-412b-98fc-94e6f07dab15","epoch":"1","partition":0,"min_offset":"125"},
+    {"source_id":"59a9b02d-b929-412b-98fc-94e6f07dab15","epoch":"1","partition":1,"min_offset":"90"}
+  ]
+}
+```
+
+```sh
+rowvane-daemon wait-source --runtime-dir ./runtime --requirements feeds.json \
+  --timeout 60 > source-proof.json
+```
+
+The command checks every requested offset at one published commit and reads only source metadata. A restart of the same workspace can resume the wait within the original deadline. A restored workspace has a different lineage even if it keeps the same instance ID and reaches the same offsets. Update the requirements after checking the restored history. An ended partition below its target or an elapsed deadline causes an error. Use the output only after a successful exit. [Export after the checked cut](operate.md#export-after-sources-reach-a-cut)
+
 ### Set the clock for a rolling report
 
 Apply a catalog with the table, a source that keeps rows, and an empty `views` array. Save the starting clock in `clock.json` and send it before you register a rolling view.

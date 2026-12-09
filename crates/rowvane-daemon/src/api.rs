@@ -1,3 +1,4 @@
+use crate::catalog_apply::SourceLineage;
 use crate::events::{Cursor, Events};
 use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
 use crate::relationships::Relationship;
@@ -1403,6 +1404,7 @@ struct PublishedRead {
     wal_generation: DecimalU64,
     restore_base_commit: Option<DecimalU64>,
     authority_epoch: Option<Id>,
+    source_lineage: SourceLineage,
     gateway: Option<GatewayStatus>,
 }
 
@@ -1432,6 +1434,17 @@ impl PublishedRead {
             authority_epoch: store
                 .write_authority()
                 .map(|authority| authority.epoch.clone()),
+            source_lineage: if let Some(restored) = store.restore_status() {
+                SourceLineage::Guarded {
+                    backup_index_sha256: restored.backup_index_sha256.clone(),
+                }
+            } else if let Some(authority) = store.write_authority() {
+                SourceLineage::Released {
+                    authority_epoch: authority.epoch.clone(),
+                }
+            } else {
+                SourceLineage::Original
+            },
             gateway: gateway.map(|gateway| gateway.status(lifecycle)),
         }
     }
@@ -1723,12 +1736,14 @@ impl PublishedRead {
             Route::Sources => {
                 #[derive(Serialize)]
                 struct Inventory<'a> {
+                    lineage: &'a SourceLineage,
                     sources: Vec<SourceInventoryEntry<'a>>,
                 }
                 self.reply(
                     run,
                     id,
                     Inventory {
+                        lineage: &self.source_lineage,
                         sources: self.state.source_inventory()?,
                     },
                 )

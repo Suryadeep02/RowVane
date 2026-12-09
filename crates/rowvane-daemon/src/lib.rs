@@ -20,6 +20,7 @@ mod session;
 mod snapshot_export;
 mod snapshot_leases;
 mod source_cli;
+mod source_handoff;
 mod transport;
 mod view_cli;
 mod watch_view;

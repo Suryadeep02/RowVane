@@ -159,7 +159,27 @@ struct CurrentView {
 pub(crate) struct SourceInventory {
     instance_id: Id,
     published_commit: DecimalU64,
+    pub(crate) lineage: Option<SourceLineage>,
     sources: Vec<PublishedSource>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SourceLineage {
+    Original,
+    Guarded { backup_index_sha256: String },
+    Released { authority_epoch: Id },
+}
+
+impl SourceLineage {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Guarded {
+                backup_index_sha256,
+            } => crate::client_submit::is_digest(backup_index_sha256),
+            Self::Original | Self::Released { .. } => true,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -196,10 +216,23 @@ impl PublishedSource {
             retention: self.retention,
         }
     }
+
+    fn position(&self, part: &PublishedPartition) -> Result<InventoryPosition> {
+        Ok(InventoryPosition {
+            epoch: self.epoch.ok_or_else(incompatible)?,
+            schema_version: self.schema_version.ok_or_else(incompatible)?,
+            high_water: part.high_water.ok_or_else(incompatible)?,
+            partition_ended: part.partition_ended.ok_or_else(incompatible)?,
+        })
+    }
 }
 
 impl SourceInventory {
-    fn check(&self, instance: &Id, minimum: DecimalU64) -> Result<()> {
+    pub(crate) fn cut(&self) -> (&Id, DecimalU64) {
+        (&self.instance_id, self.published_commit)
+    }
+
+    pub(crate) fn check(&self, instance: &Id, minimum: DecimalU64) -> Result<()> {
         if &self.instance_id != instance
             || self.published_commit < minimum
             || self.sources.len() > MAX_SOURCES
@@ -241,12 +274,27 @@ impl SourceInventory {
             .partitions
             .get(partition as usize)
             .ok_or_else(incompatible)?;
-        Ok(Some(InventoryPosition {
-            epoch: source.epoch.ok_or_else(incompatible)?,
-            schema_version: source.schema_version.ok_or_else(incompatible)?,
-            high_water: part.high_water.ok_or_else(incompatible)?,
-            partition_ended: part.partition_ended.ok_or_else(incompatible)?,
-        }))
+        source.position(part).map(Some)
+    }
+
+    pub(crate) fn progress(&self, id: &Id, partition: u32) -> Result<(&Id, InventoryPosition)> {
+        let source = self
+            .sources
+            .iter()
+            .find(|entry| &entry.source_id == id)
+            .ok_or_else(|| {
+                Error::new(
+                    "UNKNOWN_SOURCE",
+                    format!("source {} is not registered", id.as_str()),
+                )
+            })?;
+        let part = source.partitions.get(partition as usize).ok_or_else(|| {
+            Error::new(
+                "SOURCE_PARTITION",
+                format!("source {} has no partition {partition}", id.as_str()),
+            )
+        })?;
+        Ok((&source.table_id, source.position(part)?))
     }
 
     fn matching_source(

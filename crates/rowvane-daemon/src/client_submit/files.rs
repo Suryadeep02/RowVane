@@ -1,4 +1,4 @@
-use super::{State, http::Session, reconcile};
+use super::{Client, State, http::Session, reconcile};
 use crate::{
     gateway::{GatewayDirectory, contains_directory},
     session::{private, require_no_extended_acl},
@@ -132,6 +132,18 @@ pub(crate) fn check_runtime_path(path: &Path, runtime: &GatewayDirectory) -> Res
         "WORKSPACE_CHANGED",
         "the runtime path changed during the request",
     ))
+}
+
+pub(crate) fn same_live_session(
+    path: &Path,
+    runtime: &GatewayDirectory,
+    client: &Client,
+) -> Result<bool> {
+    let current = read_session_if_present(runtime)?
+        .map(Client::new)
+        .transpose()?;
+    check_runtime_path(path, runtime)?;
+    Ok(current.is_some_and(|current| current.same_session(client)))
 }
 
 fn check_private_directory(directory: &GatewayDirectory) -> Result<()> {

@@ -213,6 +213,18 @@ serve_and_check() {
         --input "$runtime/segment.csv" > "$runtime/segment-receipt.json"
       [[ $(field high_water "$runtime/segment-receipt.json") == "$segment" ]]
     done
+    printf '{"format_version":"1","instance_id":"%s","lineage":{"kind":"original"},"positions":[{"source_id":"%s","epoch":"1","partition":0,"min_offset":"2"},{"source_id":"%s","epoch":"1","partition":0,"min_offset":"2"}]}\n' \
+      "$(field instance_id "$runtime/operator-status.json")" "$import_source" "$series_source" > "$runtime/requirements.json"
+    "$daemon" wait-source --runtime-dir "$runtime" --requirements "$runtime/requirements.json" \
+      --timeout 5 > "$runtime/source-proof.json"
+    [[ $(field positions.0.high_water "$runtime/source-proof.json") == 2 ]]
+    [[ $(field positions.1.high_water "$runtime/source-proof.json") == 2 ]]
+    "$daemon" export-live-results --runtime-dir "$runtime" --view-name "$view_name" \
+      --name checked.ndjson --after "$runtime/source-proof.json" > "$runtime/checked-export.json"
+    [[ $(field published_commit "$runtime/checked-export.json") == "$(field published_commit "$runtime/source-proof.json")" ]]
+    "$daemon" verify-results --input "$runtime/exports/checked.ndjson" > "$runtime/verified-handoff.json"
+    /usr/bin/cmp "$runtime/checked-export.json" "$runtime/verified-handoff.json"
+    printf '%s\n' 'Installed source wait and guarded export passed at one checked cut.'
   fi
   kill -TERM "$server"
   wait "$server"

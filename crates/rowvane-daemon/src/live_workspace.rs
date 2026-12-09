@@ -2,8 +2,8 @@ use crate::{
     api::CHECKPOINT_UNKNOWN,
     client_submit::{
         Client, check_runtime_path, open_private_directory, read_session, read_session_if_present,
+        same_live_session,
     },
-    gateway::GatewayDirectory,
 };
 use rowvane_core::{
     Error, Result,
@@ -144,14 +144,6 @@ pub(crate) async fn wait_ready(runtime_path: &Path, wait: Duration) -> Result<St
     })
     .await
     .map_err(|_| ready_timeout())?
-}
-
-fn same_live_session(path: &Path, runtime: &GatewayDirectory, client: &Client) -> Result<bool> {
-    let current = read_session_if_present(runtime)?
-        .map(Client::new)
-        .transpose()?;
-    check_runtime_path(path, runtime)?;
-    Ok(current.is_some_and(|current| current.same_session(client)))
 }
 
 fn ready_timeout() -> Error {

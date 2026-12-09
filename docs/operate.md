@@ -66,6 +66,15 @@ The command reads one published result while writes continue. It verifies the st
 
 An encrypted workspace requires `--confirm-plaintext yes`. Consume an export only when both files exist and the data matches the manifest. A killed process can leave a partial file with no manifest. Copy completed pairs to private storage before clearing the runtime directory. Workspace backups do not include this directory. For Linux, use the [qualified ext4 workspace](#build-on-arm64-linux).
 
+### Export after sources reach a cut
+
+Use the successful output from `wait-source` to make the export check the workspace's write history, source bindings, epochs and offsets before it opens a snapshot. A proof stays valid across a restart of that history. The export runs at or after the checked commit and can include later corrections. The completion manifest reports the actual exported commit. [Prepare the source requirements](integrate.md#wait-for-several-source-partitions)
+
+```sh
+rowvane-daemon export-live-results --runtime-dir ./runtime \
+  --view-name 'Daily revenue' --name revenue.ndjson --after source-proof.json
+```
+
 ## Verify a received export
 
 Keep the NDJSON and its sibling `.manifest.json` together. Verification checks both files and prints the completion metadata. It runs offline and makes no new files.

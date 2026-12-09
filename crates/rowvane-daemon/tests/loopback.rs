@@ -5,6 +5,8 @@ mod oracle_support;
 
 #[path = "loopback/query_preview.rs"]
 mod query_preview;
+#[path = "loopback/source_handoff.rs"]
+mod source_handoff;
 #[path = "loopback/table_inspection.rs"]
 mod table_inspection;
 

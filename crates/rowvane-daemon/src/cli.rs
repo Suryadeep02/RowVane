@@ -54,7 +54,8 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
-rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--confirm-plaintext yes]
+rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--after FILE] [--confirm-plaintext yes]
+rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST]
@@ -116,8 +117,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--view",
             "--view-name",
             "--name",
+            "--after",
             "--confirm-plaintext",
         ],
+        "wait-source" => &["--runtime-dir", "--requirements", "--timeout"],
         "watch-view" => &[
             "--runtime-dir",
             "--view",
@@ -322,7 +325,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     if command == "list-sources" {
         let runtime = client_submit::open_private_directory(Path::new(get("--runtime-dir")?))?;
         let client = client_submit::Client::new(client_submit::read_session(&runtime)?)?;
-        output(server_runtime()?.block_on(client.checked_get("/api/v1/sources"))?)?;
+        output(server_runtime()?.block_on(client.checked_get_large("/api/v1/sources"))?)?;
         return Ok(());
     }
     if matches!(command, "source-control" | "source-clock") {
@@ -589,8 +592,23 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             &view,
             get("--name")?,
             plaintext_consent(flags.get("--confirm-plaintext"))?,
+            flags.get("--after").map(Path::new),
         ))?;
         output(serde_json::to_value(manifest)?)?;
+        return Ok(());
+    }
+    if command == "wait-source" {
+        let seconds = get("--timeout")?
+            .to_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|&seconds| seconds > 0)
+            .ok_or("--timeout needs a positive number of whole seconds")?;
+        let proof = server_runtime()?.block_on(crate::source_handoff::wait(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--requirements")?),
+            Duration::from_secs(seconds),
+        ))?;
+        output(serde_json::to_value(proof)?)?;
         return Ok(());
     }
     if matches!(command, "submit" | "register-client") {
