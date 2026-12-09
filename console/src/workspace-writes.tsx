@@ -40,6 +40,7 @@ const writerMessages: Record<string, string> = {
   REAPPLICATION_UNAVAILABLE: "This review is no longer available. Check the current review list.",
   WRITE_EPOCH_REQUIRED: "Reconnect to the current workspace before submitting.",
   GATEWAY_FAULTED: "The gateway needs recovery before it can deliver more submissions.",
+  GATEWAY_RECEIPT_UNAVAILABLE: "The gateway does not retain a committed receipt for this delivery.",
   OUTCOME_UNKNOWN: "The submission outcome is unknown. Check the gateway before sending another batch.",
 };
 

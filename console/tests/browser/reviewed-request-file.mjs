@@ -3,7 +3,7 @@ async (page) => {
   if (new URL(origin).hostname !== "127.0.0.1") throw new Error("Use a disposable loopback gateway.");
   page.setDefaultTimeout(8_000);
   const fixture = await page.locator("body").getAttribute("data-view-recovery");
-  const { view, archived, other, request, inspect: hasReviewInspection } = JSON.parse(fixture);
+  const { view, archived, other, request, inspect: hasReviewInspection, receipt_path } = JSON.parse(fixture);
   const existing = page.getByRole("button", { name: "Open workspace", exact: true });
   if (await existing.isVisible()) await existing.click();
   const button = (name) => page.getByRole("button", { name, exact: true });
@@ -11,7 +11,6 @@ async (page) => {
   await button("Enable writes in this tab").click();
   await writer.getByText("Client Browser · Slot 1 · Confirmed sequence 0", { exact: true }).waitFor();
   const intent = page.getByLabel("Submission intent");
-  await intent.selectOption({ label: `Reapply ${archived}` });
   const panel = page.getByRole("region", { name: "Reviewed request file" });
   const chooser = panel.getByLabel("Replacement JSON file");
   const submit = panel.getByRole("button", { name: "Submit reviewed request" });
@@ -28,6 +27,31 @@ async (page) => {
     if (/\/clients\/\d+\/submissions$/.test(exchange.url())) ordinary++;
   };
   page.on("request", observe);
+
+  const ordinaryPanel = page.getByRole("region", { name: "Prepared transaction file", exact: true });
+  let ordinaryChecked;
+  const heldOrdinary = new Promise((resolve) => { ordinaryChecked = resolve; });
+  let releaseOrdinary;
+  const waitForReview = new Promise((resolve) => { releaseOrdinary = resolve; });
+  await page.route("**/api/v1/transactions/fingerprint", async (route) => {
+    const response = await route.fetch({ maxRedirects: 0 });
+    ordinaryChecked(response.ok());
+    await waitForReview;
+    await route.fulfill({ response }).catch(() => {});
+  }, { times: 1 });
+  await ordinaryPanel.getByLabel("Transaction JSON file").setInputFiles({
+    name: "ordinary.json", mimeType: "application/json", buffer: Buffer.from(text),
+  });
+  await ordinaryPanel.getByRole("button", { name: "Check transaction file", exact: true }).click();
+  try {
+    if (!await heldOrdinary) throw new Error("The ordinary file did not reach its checked gateway authority.");
+    await intent.selectOption({ label: `Reapply ${archived}` });
+    await ordinaryPanel.waitFor({ state: "hidden" });
+  } finally {
+    releaseOrdinary();
+  }
+  if (await submit.isEnabled() || ordinary || writes) throw new Error("Changing the review intent transferred a prepared file into a write.");
+
   const authenticated = page.waitForRequest((req) => req.url() === origin + "/api/v1/status");
   await set(JSON.stringify(changed));
   await check.click();
@@ -92,6 +116,18 @@ async (page) => {
   await existing.click();
   const cut = (BigInt(request.expected_commit) + 1n).toString();
   await writer.getByText(`Submission 1 committed at ${cut}.`, { exact: true }).waitFor();
+  const receiptDownload = page.waitForEvent("download");
+  await button("Download gateway receipt").click();
+  const receiptFile = await receiptDownload;
+  const receiptParts = [];
+  for await (const part of await receiptFile.createReadStream()) receiptParts.push(part);
+  const receiptBytes = Buffer.concat(receiptParts).toString("utf-8");
+  const portable = JSON.parse(receiptBytes);
+  if (typeof portable.authority_epoch !== "string" || portable.submission_id !== delivery.sent.submission.submission_id ||
+      portable.receipt.commit !== cut || portable.sha256 !== delivery.sent.submission.sha256 || receiptBytes.includes("reviewed body")) {
+    throw new Error("The committed receipt did not bind the released authority and exact replacement delivery.");
+  }
+  if (receipt_path) await receiptFile.saveAs(receipt_path);
   await button("Acknowledge result").click();
   await writer.getByText("Client Browser · Slot 1 · Confirmed sequence 1", { exact: true }).waitFor();
   const snapshot = await page.request.get(`${origin}/api/v1/views/${view}/snapshot`, { headers: { authorization } });
@@ -149,5 +185,5 @@ async (page) => {
     await observerContext.close();
   }
   page.off("request", observe);
-  return "Preserved schema version 1 and CRLF, recovered one lost acceptance, and distinguished equal-digest reviews in a fresh browser";
+  return "Canceled an ordinary check on review selection, recovered one reviewed acceptance loss, and distinguished equal-digest reviews";
 }

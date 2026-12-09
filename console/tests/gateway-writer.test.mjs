@@ -80,6 +80,180 @@ test("a lost response reconnects the same client and reads the durable receipt w
   await resumed.close();
 });
 
+function gatewayFileFixture() {
+  const context = fixture(false);
+  const request = { expected_commit: "7", mutations: [change], schema_versions: { [change.table_id]: "2" } };
+  const json = JSON.stringify(request);
+  const digest = "c".repeat(64);
+  const sent = [];
+  const { client } = context;
+  client.fingerprintRequestFile = async (input, producer, sequence, expected) => {
+    assert.equal(input, json);
+    assert.equal(producer, gateway.producer_id);
+    assert.equal(sequence, "1");
+    return { ...expected, request_sha256: digest, request: structuredClone(request) };
+  };
+  const submission = client.submitGateway;
+  client.submitGateway = async (key, guard, rows, cut, signal, versions) => {
+    sent.push({ key, guard, rows, cut, versions });
+    return submission(key, guard, rows, cut, signal, versions);
+  };
+  client.reapplyGateway = () => assert.fail("An ordinary file cannot enter the reviewed reapplication route");
+  return { ...context, request, json, digest, sent };
+}
+
+test("a prepared gateway file binds the exact guarded request to one durable delivery", async () => {
+  const { client, storage, locks, json, digest, request, sent } = gatewayFileFixture();
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const check = await writer.checkRequestFile(json);
+  assert.equal(check.slot, "1");
+  assert.equal(check.generation, "1");
+  assert.equal(check.sequence, "1");
+  assert.equal(check.request_sha256, digest);
+  assert.equal(check.operation_count, "1");
+  assert.equal(writer.pending, null);
+  assert.equal(sent.length, 0);
+  await assert.rejects(writer.submitCheckedFile(check), { code: "OUTCOME_UNKNOWN" });
+  assert.equal(writer.pending.sha256, digest);
+  assert.equal(sent[0].guard, request.expected_commit);
+  assert.deepEqual(sent[0].versions, request.schema_versions);
+  assert.deepEqual(sent[0].rows, request.mutations);
+  await writer.close();
+
+  const resumed = await GatewayWriter.open(client, status, storage, locks);
+  assert.equal(resumed.delivery.state, "engine_committed");
+  assert.deepEqual(resumed.pending, sent[0].key);
+  assert.equal(sent.length, 1);
+  await resumed.close();
+});
+
+test("a prepared gateway file cannot send after the attached slot generation advances", async () => {
+  const { client, storage, locks, json, sent } = gatewayFileFixture();
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const check = await writer.checkRequestFile(json);
+  const getClient = client.gatewayClient;
+  client.gatewayClient = async (...args) => ({ ...await getClient(...args), generation: "2" });
+  await assert.rejects(writer.submitCheckedFile(check), { code: "CLIENT_GENERATION_STALE" });
+  assert.equal(writer.pending, null);
+  assert.equal(sent.length, 0);
+  await writer.close();
+});
+
+test("a prepared gateway file rejects a changed canonical fingerprint without reserving a submission", async () => {
+  const { client, storage, locks, entries, json, sent } = gatewayFileFixture();
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const original = [...entries];
+  const fingerprint = client.fingerprint;
+  client.fingerprint = async (_input, cut) => ({ ...cut, request_sha256: "b".repeat(64) });
+  await assert.rejects(writer.checkRequestFile(json), { code: "REQUEST_FILE_MISMATCH" });
+  client.fingerprint = fingerprint;
+  const checked = await writer.checkRequestFile(json);
+  assert.deepEqual([...entries], original);
+  assert.deepEqual(Object.keys(checked).sort(), ["authority_epoch", "generation", "instance_id", "operation_count",
+    "producer_id", "published_commit", "request_sha256", "run_id", "sequence", "slot"]);
+  assert.equal(JSON.stringify(checked).includes(sentinel), false);
+  await assert.rejects(writer.submitCheckedFile({ ...checked }), { code: "REQUEST_FILE_CHECK_REQUIRED" });
+  client.fingerprint = async (_input, cut) => ({ ...cut, request_sha256: "b".repeat(64) });
+  await assert.rejects(writer.submitCheckedFile(checked), { code: "REQUEST_FILE_MISMATCH" });
+  assert.equal(sent.length, 0);
+  assert.equal(writer.pending, null);
+  assert.deepEqual([...entries], original);
+  await writer.close();
+});
+
+test("a prepared gateway file cannot send after its checked cut is overtaken during final fingerprinting", async () => {
+  const { client, storage, locks, json, digest, sent } = gatewayFileFixture();
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const checked = await writer.checkRequestFile(json);
+  let latest = status;
+  client.fingerprint = async (_input, cut) => {
+    latest = { ...status, published_commit: "8" };
+    return { ...cut, request_sha256: digest };
+  };
+  await assert.rejects(writer.submitCheckedFile(checked, { signal: new AbortController().signal, latest: () => latest }),
+    { code: "STALE_PREVIEW" });
+  assert.equal(writer.pending, null);
+  assert.equal(sent.length, 0);
+  await writer.close();
+});
+
+test("canceling a gateway file delivery before saving its identity does not send it", async () => {
+  const { client, storage, locks, json, digest, sent } = gatewayFileFixture();
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const checked = await writer.checkRequestFile(json);
+  const operation = new AbortController();
+  client.fingerprint = async (_input, cut) => {
+    operation.abort();
+    return { ...cut, request_sha256: digest };
+  };
+  await assert.rejects(writer.submitCheckedFile(checked, { signal: operation.signal, latest: () => status }), { name: "AbortError" });
+  assert.equal(writer.pending, null);
+  assert.equal(sent.length, 0);
+  await writer.close();
+});
+
+test("prepared gateway files cannot carry a checked proof past a same-run reconnect", async () => {
+  const { client, storage, locks, json, sent } = gatewayFileFixture();
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const proof = await writer.checkRequestFile(json);
+  await writer.reconnect({ ...client }, status);
+  await assert.rejects(writer.submitCheckedFile(proof), { code: "REQUEST_FILE_CHECK_REQUIRED" });
+  assert.equal(writer.pending, null);
+  assert.equal(sent.length, 0);
+  await writer.close();
+});
+
+test("a portable gateway receipt contains the same committed delivery before and after acknowledgment", async () => {
+  const { client, storage, locks, json, sent } = gatewayFileFixture();
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const post = await writer.checkRequestFile(json);
+  await assert.rejects(writer.submitCheckedFile(post), { code: "OUTCOME_UNKNOWN" });
+  await writer.inspect();
+  const delivered = writer.pending;
+  const file = await writer.prepareReceiptFile();
+  assert.deepEqual(file, {
+    format_version: "1", instance_id: status.instance_id, authority_epoch: null, gateway_producer_id: gateway.producer_id,
+    ...delivered, engine_sequence: "1",
+    receipt: { commit: "7", operation_count: "1", changed_key_count: "1" },
+  });
+  assert.equal(JSON.stringify(file).includes(sentinel), false);
+  assert.equal(writer.delivery.state, "engine_committed");
+  await writer.acknowledge();
+  assert.deepEqual(await writer.prepareReceiptFile(), file);
+  assert.equal(writer.delivery.state, "acknowledged");
+  assert.equal(sent.length, 1);
+  await writer.close();
+});
+
+test("a delivery can commit between the slot read and the exact receipt lookup", async () => {
+  const { client, storage, locks, json } = gatewayFileFixture();
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const checked = await writer.checkRequestFile(json);
+  await assert.rejects(writer.submitCheckedFile(checked), { code: "OUTCOME_UNKNOWN" });
+  const getSlot = client.gatewayClient;
+  client.gatewayClient = async (...args) => ({ ...await getSlot(...args), published_commit: "7" });
+  const lookup = client.gatewaySubmission;
+  client.gatewaySubmission = async (...args) => {
+    const delivery = await lookup(...args);
+    return { ...delivery, receipt: { ...delivery.receipt, commit: "8" } };
+  };
+  const portable = await writer.prepareReceiptFile();
+  assert.equal(portable.receipt.commit, "8");
+  assert.equal(Object.hasOwn(portable, "published_commit"), false);
+  await writer.close();
+});
+
+test("an unresolved or unaccepted gateway delivery cannot produce a committed receipt file", async () => {
+  const { client, storage, locks } = fixture(true);
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  await assert.rejects(writer.prepareReceiptFile(), { code: "GATEWAY_RECEIPT_UNAVAILABLE" });
+  await assert.rejects(writer.submit([change], "7"), { code: "OUTCOME_UNKNOWN" });
+  await assert.rejects(writer.prepareReceiptFile(), { code: "GATEWAY_RECEIPT_UNAVAILABLE" });
+  assert.equal(writer.delivery.state, "not_found_at_read");
+  assert.ok(writer.pending);
+  await writer.close();
+});
+
 test("guarded reconnect and inspection keep the original browser evidence", async () => {
   const { client, storage, locks, entries } = fixture(true);
   const original = await GatewayWriter.open(client, status, storage, locks, "new");

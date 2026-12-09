@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure, catalogTables, catalogViews } from "./client.ts";
 import type { GatewayClientSlot, GatewayClientStatus, GatewayDelivery, LocalClient, ReviewedReapplication, Status, TransactionBatch } from "./client.ts";
 import { GatewayWriter, hasGatewayHistory } from "./gateway-writer.ts";
 import type { GatewayChoice } from "./gateway-writer.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
+import { GatewayPreparedTransactionFile } from "./gateway-prepared-transaction-file.tsx";
+import { downloadJson } from "./download-json.ts";
 import { QueryEditor } from "./query-editor.tsx";
 import { ReviewOutcomes } from "./review-outcomes.tsx";
 import { ReviewedRequestFile } from "./reviewed-request-file.tsx";
@@ -67,6 +69,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
   const [reviews, setReviews] = useState<ReviewedReapplication[]>([]);
   const [selectedReview, setSelectedReview] = useState("");
   const [registering, setRegistering] = useState(false);
+  const [checkingFile, setCheckingFile] = useState(false);
   const catalogPending = viewOperation.pending !== null || watermarkPending;
   const [paused, setPaused] = useState(false);
   const active = useRef(false);
@@ -74,6 +77,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
   const writerRef = useRef<GatewayWriter | null>(null);
   const opening = useRef<AbortController | null>(null);
   const attached = useRef<LocalClient | null>(null);
+  const receiptRead = useRef<AbortController | undefined>(undefined);
   const retirement = useRef<{ identity: string; operation: string } | null>(null);
 
   async function run(label: string, work: () => Promise<void>, allowPendingView = false) {
@@ -181,7 +185,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
     setSlotsLoaded(false);
     setSlots([]);
     void run("Checking delivery gateway", () => open(), true);
-  }, [client, view.busy, registering]);
+  }, [client, view.busy, registering, checkingFile]);
 
   const acknowledged = view.writer?.delivery?.state === "acknowledged" ? view.writer.delivery.sequence : undefined;
   useEffect(() => {
@@ -195,11 +199,14 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
     return () => pending.abort();
   }, [client, session, acknowledged]);
 
-  const { writer, busy, error } = view;
+  const { writer, error } = view;
+  const busy = view.busy || (checkingFile ? "Checking transaction file" : "");
   const pending = writer?.pending;
   const columnBusy = !!columnMigration.pending || columnMigration.active;
   const delivery = writer?.delivery;
   const delivering = delivery?.state === "accepted" || delivery?.state === "assigned";
+
+  useLayoutEffect(() => () => receiptRead.current?.abort(), [client, session.instance_id, session.run_id, session.authority_epoch, writer]);
 
   useEffect(() => {
     if (!writer || !pending || !delivering || paused || busy || attached.current !== client) return;
@@ -222,6 +229,38 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
   const currentReview = availableReviews.find((review) => String(review.review) === selectedReview);
   const reviewUnavailable = selectedReview !== "" && !currentReview;
   const batchReady = ready && !catalogPending && !reviewUnavailable && !columnBusy;
+  const fileCheckReady = !!writer?.client && !writer.recoveryOnly && !pending && attached.current === client &&
+    status.lifecycle === "ready" && status.delivery_gateway?.health === "ready" && !catalogPending && !columnBusy;
+
+  async function reviewFile(contents: string, signal: AbortSignal) {
+    const writer = writerRef.current;
+    if (!writer || active.current || registering || selectedReview || !fileCheckReady) {
+      throw new ApiFailure("WRITER_NOT_READY");
+    }
+    active.current = true;
+    setCheckingFile(true);
+    try {
+      return await writer.checkRequestFile(contents, signal);
+    } finally {
+      active.current = false;
+      if (alive.current) setCheckingFile(false);
+    }
+  }
+
+  function downloadReceipt() {
+    if (!writer || attached.current !== client || delivery?.receipt?.outcome !== "committed") return;
+    return run("Checking gateway receipt", async () => {
+      const read = new AbortController();
+      receiptRead.current = read;
+      try {
+        const file = await writer.prepareReceiptFile(read.signal);
+        read.signal.throwIfAborted();
+        downloadJson(`gateway-receipt-${file.slot}-${file.generation}-${file.sequence}.json`, file);
+      } finally {
+        if (receiptRead.current === read) receiptRead.current = undefined;
+      }
+    }, true);
+  }
 
   function submitBatch(request: TransactionBatch) {
     setPaused(false);
@@ -267,8 +306,10 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
           if (writer) await writer.inspect();
           else await open();
         }, true)}>Check writer</button>}
-      {busy && <p role="status">{busy}…</p>}
+      {view.busy && <p role="status">{view.busy}…</p>}
       {statusText && <p role="status">{statusText}</p>}
+      {writer && attached.current === client && delivery?.receipt?.outcome === "committed" &&
+        <button type="button" disabled={!!busy || registering} onClick={() => void downloadReceipt()}>Download gateway receipt</button>}
       {writer && pending && <div className="editor-actions">
         {(busy || (delivering && !paused)) && <button type="button" onClick={() => {
           setPaused(true);
@@ -345,7 +386,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
       <ReviewOutcomes client={client} session={session} cut={cut} reviews={reviews} />}
     {(availableReviews.length > 0 || selectedReview) && <section className="panel editor review-intent">
       <label htmlFor="reviewed-reapplication">Submission intent</label>
-      <select id="reviewed-reapplication" value={selectedReview} disabled={!ready || !!busy}
+      <select id="reviewed-reapplication" value={selectedReview} disabled={(!ready && !checkingFile) || !!view.busy}
         onChange={(event) => setSelectedReview(event.target.value)}>
         <option value="">New batch</option>
         {reviewUnavailable && <option value={selectedReview} disabled>Selected review is unavailable</option>}
@@ -362,6 +403,16 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
       confirmedSequence={delivery?.state === "acknowledged" && delivery.receipt?.outcome === "committed" ? delivery.sequence : undefined}
       canSubmit={batchReady} busy={!!busy || registering || !!pending || !!catalogPending || columnBusy}
       submit={(mutations, expected_commit, schema_versions) => submitBatch({ mutations, expected_commit, schema_versions })} />
+    {!selectedReview && status.capabilities.includes("request_fingerprint") && <GatewayPreparedTransactionFile
+      client={client} cut={observedCut} session={session} writer={writer} ready={batchReady && !pending}
+      canCheck={fileCheckReady && !checkingFile} busy={!!view.busy || registering} review={reviewFile}
+      deliver={(proof, scope) => {
+        setPaused(false);
+        return run("Submitting transaction file", async () => {
+          if (!writer || selectedReview) throw new ApiFailure("WRITER_NOT_READY");
+          await writer.submitCheckedFile(proof, scope);
+        });
+      }} />}
     </div>
     {sourceActions?.({
       ready: ready && status.lifecycle === "ready" && !pending && !viewOperation.pending && !tableCreation.pending && !columnBusy,

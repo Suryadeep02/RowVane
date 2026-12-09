@@ -63,6 +63,7 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon list-workspace-reapplications --runtime-dir PATH
 rowvane-daemon inspect-workspace-reapplication --runtime-dir PATH --review N
+rowvane-daemon check-gateway-receipt --runtime-dir PATH --receipt FILE
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
 rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
@@ -343,6 +344,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "release-workspace" => &["--workspace-dir", "--receipt-sha256", "--config"],
         "list-workspace-reapplications" => &["--runtime-dir"],
         "inspect-workspace-reapplication" => &["--runtime-dir", "--review"],
+        "check-gateway-receipt" => &["--runtime-dir", "--receipt"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "fingerprint-request" => &["--request"],
         "prepare-transaction" => &["--runtime-dir", "--input", "--output"],
@@ -459,6 +461,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let report = server_runtime()?.block_on(live_workspace::inspect_reapplication(
             Path::new(get("--runtime-dir")?),
             get("--review")?,
+        ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "check-gateway-receipt" {
+        let report = server_runtime()?.block_on(crate::gateway::receipt_file::check(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--receipt")?),
         ))?;
         output(serde_json::to_value(report)?)?;
         return Ok(());

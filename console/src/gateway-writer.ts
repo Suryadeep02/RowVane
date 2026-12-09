@@ -1,12 +1,30 @@
 import { ApiFailure, gatewayIdentity, gatewaySubmissionBody, hasAvailableReview } from "./client.ts";
-import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, ReviewedReapplication, SchemaVersions, Status } from "./client.ts";
+import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, ReviewedReapplication, SchemaVersions, Status, Transaction, TransactionBatch } from "./client.ts";
 import { claimExclusiveWriter } from "./writer-storage.ts";
+import type { Receipt } from "./write-resolution.ts";
 
 type GatewayApi = Pick<LocalClient, "status" | "registerGatewayClient" | "gatewayClient" | "gatewayClients" | "gatewaySlots" |
-  "activateGatewayClient" | "fingerprint" | "submitGateway" | "reapplyGateway" | "gatewaySubmission" | "gatewayReviewInventory">;
+  "activateGatewayClient" | "fingerprint" | "fingerprintRequestFile" | "submitGateway" | "reapplyGateway" |
+  "gatewaySubmission" | "gatewayReviewInventory">;
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 type SlotIdentity = { slot: string; generation: string };
 export type GatewayChoice = "new" | { slot: string; generation?: string } | { reuse: SlotIdentity };
+export type GatewayFileCheck = Cut & SlotIdentity & {
+  authority_epoch?: string;
+  producer_id: string;
+  sequence: string;
+  request_sha256: string;
+  operation_count: string;
+};
+export type GatewayFileScope = { signal: AbortSignal; latest: () => Cut };
+type GatewayReceiptFile = GatewayIdentity & {
+  format_version: "1";
+  instance_id: string;
+  authority_epoch: string | null;
+  gateway_producer_id: string;
+  engine_sequence: string;
+  receipt: Receipt;
+};
 
 type Metadata = {
   version: 1;
@@ -40,6 +58,10 @@ export function hasGatewayHistory(instance: string): boolean {
 
 function counter(value: unknown, minimum = 0n): value is string {
   return typeof value === "string" && /^(?:0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) >= minimum && BigInt(value) <= MAX_U64;
+}
+
+function sameCut(left: Cut, right: Cut) {
+  return left.instance_id === right.instance_id && left.run_id === right.run_id && left.published_commit === right.published_commit;
 }
 
 function readMetadata(storage: Store, instance: string, epoch?: string): Metadata | null {
@@ -102,6 +124,7 @@ function initialMetadata(session: Status, producer_id: string): Metadata {
 }
 
 export class GatewayWriter {
+  #checkedFiles = new WeakMap<GatewayFileCheck, TransactionBatch>();
   #client: GatewayApi;
   #session: Status;
   #storage: Store;
@@ -276,6 +299,7 @@ export class GatewayWriter {
       }
       this.#client = client;
       this.#session = session;
+      this.#checkedFiles = new WeakMap();
       return this.#observe(signal);
     });
   }
@@ -295,11 +319,7 @@ export class GatewayWriter {
     const rows = structuredClone(mutations);
     const guardedVersions = schemaVersions && { ...schemaVersions };
     return this.#run(async (signal) => {
-      const cut = await this.#observe(signal);
-      const client = this.#metadata.client;
-      if (!this.ready || !client) throw new ApiFailure("WRITER_NOT_READY");
-      const sequence = this.nextSequence;
-      if (!sequence) throw new ApiFailure("CLIENT_SEQUENCE_EXHAUSTED");
+      const { cut, client, sequence } = await this.#readySlot(signal);
       if (expectedCommit !== null && expectedCommit !== cut.published_commit) throw new ApiFailure("STALE_PREVIEW");
       const preview = await this.#client.fingerprint({ producer_id: this.#metadata.producer_id, sequence,
         expected_commit: expectedCommit, mutations: rows,
@@ -318,14 +338,107 @@ export class GatewayWriter {
         checked = inventory;
       }
       signal.throwIfAborted();
-      this.#save({ ...this.#metadata, pending, published_commit: checked.published_commit });
-      this.#delivery = undefined;
-      const result = review
-        ? await this.#client.reapplyGateway(review.review, pending, expectedCommit, rows, checked, signal, guardedVersions)
-        : await this.#client.submitGateway(pending, expectedCommit, rows, checked, signal, guardedVersions);
-      signal.throwIfAborted();
-      this.#apply(result);
+      await this.#deliver(pending, { expected_commit: expectedCommit, mutations: rows, schema_versions: guardedVersions },
+        checked, signal, review?.review);
     });
+  }
+
+  checkRequestFile(contents: string, stop?: AbortSignal) {
+    return this.#run(async (observation) => {
+      const signal = stop ? AbortSignal.any([observation, stop]) : observation;
+      signal.throwIfAborted();
+      const { cut, client, sequence } = await this.#readySlot(signal);
+      const producer_id = this.#metadata.producer_id;
+      const raw = await this.#client.fingerprintRequestFile(contents, producer_id, sequence, cut, signal);
+      signal.throwIfAborted();
+      if (!sameCut(raw, cut) || (raw.request.expected_commit !== null && raw.request.expected_commit !== cut.published_commit)) {
+        throw new ApiFailure("STALE_PREVIEW");
+      }
+      const input: Transaction = { producer_id, sequence, ...raw.request };
+      const fingerprint = await this.#client.fingerprint(input, cut, signal);
+      signal.throwIfAborted();
+      if (!sameCut(fingerprint, cut)) throw new ApiFailure("STALE_PREVIEW");
+      if (fingerprint.request_sha256 !== raw.request_sha256) throw new ApiFailure("REQUEST_FILE_MISMATCH");
+      const identity = { ...client, sequence, submission_id: crypto.randomUUID(), sha256: raw.request_sha256 };
+      gatewaySubmissionBody(identity, raw.request);
+      const { instance_id, run_id, published_commit } = cut;
+      const { slot, generation } = client;
+      const report = Object.freeze({
+        instance_id, run_id, published_commit, slot, generation, sequence, producer_id, authority_epoch: this.#metadata.authority_epoch,
+        request_sha256: raw.request_sha256, operation_count: raw.request.mutations.length.toString(),
+      });
+      this.#checkedFiles.set(report, raw.request);
+      return report;
+    });
+  }
+
+  submitCheckedFile(report: GatewayFileCheck, scope?: GatewayFileScope) {
+    return this.#run(async (observation) => {
+      const signal = scope ? AbortSignal.any([observation, scope.signal]) : observation;
+      signal.throwIfAborted();
+      const request = this.#checkedFiles.get(report);
+      if (!request) throw new ApiFailure("REQUEST_FILE_CHECK_REQUIRED");
+      const { cut, client, sequence } = await this.#readySlot(signal);
+      const producer_id = this.#metadata.producer_id;
+      if (!sameCut(cut, report) || client.slot !== report.slot || client.generation !== report.generation ||
+          sequence !== report.sequence || producer_id !== report.producer_id || this.#metadata.authority_epoch !== report.authority_epoch) {
+        throw new ApiFailure("STALE_PREVIEW");
+      }
+      const fingerprint = await this.#client.fingerprint({ producer_id, sequence, ...request }, cut, signal);
+      signal.throwIfAborted();
+      if (!sameCut(fingerprint, report)) throw new ApiFailure("STALE_PREVIEW");
+      if (fingerprint.request_sha256 !== report.request_sha256) throw new ApiFailure("REQUEST_FILE_MISMATCH");
+      const latest = scope?.latest();
+      if (latest && (latest.instance_id !== report.instance_id || latest.run_id !== report.run_id ||
+          BigInt(latest.published_commit) > BigInt(report.published_commit))) throw new ApiFailure("STALE_PREVIEW");
+      const pending = { ...client, sequence, submission_id: crypto.randomUUID(), sha256: report.request_sha256 };
+      gatewaySubmissionBody(pending, request);
+      this.#checkedFiles.delete(report);
+      await this.#deliver(pending, request, cut, signal);
+    });
+  }
+
+  prepareReceiptFile(stop?: AbortSignal): Promise<GatewayReceiptFile> {
+    return this.#run(async (observation) => {
+      const signal = stop ? AbortSignal.any([observation, stop]) : observation;
+      signal.throwIfAborted();
+      const cut = await this.#observe(signal);
+      signal.throwIfAborted();
+      const delivery = this.#delivery;
+      if (!delivery?.engine_sequence || delivery.receipt?.outcome !== "committed" ||
+          (delivery.state !== "engine_committed" && delivery.state !== "acknowledged")) {
+        throw new ApiFailure("GATEWAY_RECEIPT_UNAVAILABLE");
+      }
+      const { slot, generation, sequence, submission_id, sha256, engine_sequence } = delivery;
+      const { commit, operation_count, changed_key_count } = delivery.receipt;
+      return {
+        format_version: "1", instance_id: cut.instance_id,
+        authority_epoch: this.#metadata.authority_epoch ?? null, gateway_producer_id: this.#metadata.producer_id,
+        slot, generation, sequence, submission_id, sha256, engine_sequence,
+        receipt: { commit, operation_count, changed_key_count },
+      };
+    });
+  }
+
+  async #readySlot(signal: AbortSignal) {
+    const cut = await this.#observe(signal);
+    signal.throwIfAborted();
+    const client = this.#metadata.client;
+    if (!this.ready || !client) throw new ApiFailure("WRITER_NOT_READY");
+    const sequence = this.nextSequence;
+    if (!sequence) throw new ApiFailure("CLIENT_SEQUENCE_EXHAUSTED");
+    return { cut, client, sequence };
+  }
+
+  async #deliver(pending: GatewayIdentity, request: TransactionBatch, cut: Cut, signal: AbortSignal, review?: number) {
+    this.#save({ ...this.#metadata, pending, published_commit: cut.published_commit });
+    this.#delivery = undefined;
+    const { expected_commit, mutations, schema_versions } = request;
+    const result = review === undefined
+      ? await this.#client.submitGateway(pending, expected_commit, mutations, cut, signal, schema_versions)
+      : await this.#client.reapplyGateway(review, pending, expected_commit, mutations, cut, signal, schema_versions);
+    signal.throwIfAborted();
+    this.#apply(result);
   }
 
   resolveOrFence() { return this.#resolve("resolve-or-fence"); }

@@ -1,5 +1,6 @@
 mod cold;
 mod ledger;
+pub(crate) mod receipt_file;
 mod runtime;
 mod workspace_backup;
 mod workspace_decisions;

@@ -396,7 +396,15 @@ Use the resulting `batch.json` with [the native writer](#write-explicit-row-chan
 
 For a batch built in Workspace, use **Check batch** and then **Download checked transaction** to save the typed request. Keep the file if the rows are hard to recreate. If the console still shows an unresolved batch after a reload, select the original file and choose **Attach original file**. The console checks the stored request fingerprint. Use **Retry exact batch** to send it.
 
-This file workflow uses the direct browser writer in an original workspace. For a released paired restore, follow the [gateway's reviewed request workflow](operate.md#back-up-and-restore).
+With the delivery gateway enabled, open **Prepared transaction file** for a new batch. **Check transaction file** verifies the typed file, fingerprint, and current client slot. **Deliver checked file** sends it to the gateway. The engine can accept or reject the batch after the gateway stores it. Use **Check outcome** if the delivery reply is lost. For a reviewed replacement after restoring a workspace, follow the [gateway's reviewed request workflow](operate.md#back-up-and-restore).
+
+After the engine commits, choose **Download gateway receipt** to pass the committed delivery to a script. Verify the file against the original workspace or the released authority that committed it.
+
+```sh
+rowvane-daemon check-gateway-receipt --runtime-dir ./runtime --receipt gateway-receipt-1-1-1.json
+```
+
+The check reads the retained delivery and reports its current state. An acknowledgment or daemon restart keeps the same receipt available. A newer delivery at that slot or retirement can remove the receipt from live lookup. The file contains metadata and the request fingerprint, and can be checked while the gateway still retains it.
 
 To require that a write applies to a specific cut, enable the intended writer first and put the current `published_commit` from `status` in the input document's optional `expected_commit`. That guard still applies when you submit the prepared file from the console. If the catalog changes after preparation, read the new schema, prepare a new file, and check it before submitting.
 
