@@ -771,6 +771,8 @@ The same starting-copy, transaction and table restrictions apply. Replace `WORKS
 
 Give each mapping its own outbox schema. For example, use `inventory_feed` for stock and `supplier_feed` for availability from suppliers. Each schema has a separate feed ID, change history and cursor. A source table can have one capture installation. Choose an unused schema name of up to 63 lowercase ASCII letters, digits or underscores, beginning with a letter or underscore. With no schema option, the installer and watcher use `rowvane_orders`.
 
+Use a fresh named feed for native PostgreSQL UUID keys or projected UUID columns. A UUID primary key uses PostgreSQL's built-in B-tree operator class, and the prepared RowVane table stores UUIDs as canonical lowercase TEXT. The projection can use up to 384 bytes of combined UUID and VARCHAR capacity per row. Count 36 bytes for each UUID and 12 bytes for each declared VARCHAR character, up to 32 VARCHAR characters in total. A UUID key and `VARCHAR(29)` fit that limit. [PostgreSQL UUID type](https://www.postgresql.org/docs/current/datatype-uuid.html)
+
 In this example, `warehouse.stock` and `warehouse.supplier_stock` have a `sku VARCHAR(16) COLLATE pg_catalog."C" PRIMARY KEY` and a non-null integer `quantity`. Use a UTF-8 PostgreSQL database. RowVane will join the two tables by their TEXT `sku` columns. If your tables have integer keys, use the same setup with your key column in each mapping.
 
 ```sh
@@ -787,30 +789,51 @@ psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
 
 A named mapping can have a nondeferrable, bounded `VARCHAR(n)` primary key with the built-in B-tree operator class and `pg_catalog."C"` on both the key column and its primary index. Declare `COLLATE pg_catalog."C"` on the column before creating a regular primary key. The key counts toward the same 32-character total for the projected `VARCHAR` columns. A 16-character SKU leaves up to 16 characters for labels. Text keys preserve case, spaces and Unicode exactly. For example, `SKU-1` and `sku-1` identify two distinct rows. Change the data for an existing key with `UPDATE` or represent a key change with `DELETE` followed by `INSERT`. [PostgreSQL collations](https://www.postgresql.org/docs/18/collation.html)
 
-Generate and save one manifest per feed. The manifest records the PostgreSQL feed ID and the RowVane table ID together, so identical column layouts cannot accidentally enroll the other feed. Use a new UUID for each empty target table. Keep the same IDs and saved files when retrying.
+Use one grouped catalog to set up several named feeds in the same PostgreSQL database. Give each target an unused RowVane table ID and name. The generated catalog binds each PostgreSQL feed ID to its target table, so matching column layouts stay independent.
 
 ```sh
 INVENTORY_TABLE_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
 SUPPLIER_TABLE_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
-python3 examples/postgres_outbox.py --mapped --outbox-schema inventory_feed \
-  --table-id "$INVENTORY_TABLE_ID" --prepare-catalog inventory > inventory-feed.json
-python3 examples/postgres_outbox.py --mapped --outbox-schema supplier_feed \
-  --table-id "$SUPPLIER_TABLE_ID" --prepare-catalog supplier_stock > supplier-feed.json
-
-rowvane-daemon check-catalog --runtime-dir WORKSPACE/runtime --manifest inventory-feed.json
-rowvane-daemon apply-catalog --runtime-dir WORKSPACE/runtime --manifest inventory-feed.json
-rowvane-daemon check-catalog --runtime-dir WORKSPACE/runtime --manifest supplier-feed.json
-rowvane-daemon apply-catalog --runtime-dir WORKSPACE/runtime --manifest supplier-feed.json
+cat > feed-plan.json <<JSON
+{
+  "format_version": "1",
+  "feeds": [
+    {"schema": "inventory_feed", "table_id": "$INVENTORY_TABLE_ID", "table_name": "inventory"},
+    {"schema": "supplier_feed", "table_id": "$SUPPLIER_TABLE_ID", "table_name": "supplier_stock"}
+  ]
+}
+JSON
+python3 examples/postgres_outbox.py --prepare-catalog-group feed-plan.json --output feeds-catalog.json
+rowvane-daemon check-catalog --runtime-dir WORKSPACE/runtime --manifest feeds-catalog.json
+rowvane-daemon apply-catalog --runtime-dir WORKSPACE/runtime --manifest feeds-catalog.json
 ```
 
-Apply both manifests before starting delivery. Pass each watcher's own schema and table ID on every run, including inspection and cleanup. Use `--once` to load the available data, then run the same command without `--once` in a separate terminal for each feed.
+Reuse `feeds-catalog.json` for retries. A plan can list up to eight named feeds. Catalog preparation reads their installed PostgreSQL projections and writes the private manifest file. It does not require a running RowVane workspace.
+
+Apply the catalog before starting delivery. For an initial catch-up, drain the plan once.
+
+```sh
+python3 examples/postgres_outbox.py --drain-group feed-plan.json --runtime-dir WORKSPACE/runtime
+```
+
+The command checks every feed before writing and processes each to the head captured during that check. It reports those targets and the latest observed positions. Changes arriving after the check can still be pending. If the command stops during delivery, rerun it with the same plan. Each feed recovers from its own retained RowVane receipt and PostgreSQL cursor.
+
+For continuous delivery, run a separate watcher for each feed and pass its schema and table ID.
 
 ```sh
 python3 examples/postgres_outbox.py --mapped --outbox-schema inventory_feed \
-  --runtime-dir WORKSPACE/runtime --table-id "$INVENTORY_TABLE_ID" --once
+  --runtime-dir WORKSPACE/runtime --table-id "$INVENTORY_TABLE_ID"
 python3 examples/postgres_outbox.py --mapped --outbox-schema supplier_feed \
-  --runtime-dir WORKSPACE/runtime --table-id "$SUPPLIER_TABLE_ID" --once
+  --runtime-dir WORKSPACE/runtime --table-id "$SUPPLIER_TABLE_ID"
 ```
+
+Check all the named feeds together using the original plan.
+
+```sh
+python3 examples/postgres_outbox.py --inspect-group feed-plan.json --runtime-dir WORKSPACE/runtime
+```
+
+The check reads the PostgreSQL heads and cursors in one snapshot and reports every feed at the same checked RowVane commit. See [outbox delivery states](#check-outbox-delivery).
 
 Save this view as `stock_report` in the console to see each SKU's quantities side by side.
 
@@ -823,9 +846,8 @@ LEFT JOIN supplier_stock s ON i.sku = s.sku
 If one PostgreSQL transaction changes both captured tables, the watchers deliver the two feed positions independently. The view can briefly show one side's update before the other. For a scheduled export, capture the head of each named feed in the same PostgreSQL database, then wait for both offsets at one RowVane cut.
 
 ```sh
-python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime --prepare-requirements \
-  --feed "inventory_feed=$INVENTORY_TABLE_ID" --feed "supplier_feed=$SUPPLIER_TABLE_ID" \
-  --output feeds.json
+python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \
+  --prepare-requirements-group feed-plan.json --output feeds.json
 rowvane-daemon export-live-results --runtime-dir WORKSPACE/runtime --view-name stock_report \
   --wait-for feeds.json --timeout 60 --name stock-report.ndjson
 ```

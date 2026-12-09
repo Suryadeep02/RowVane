@@ -19,8 +19,12 @@ from revenue_integration import request
 
 ORDERS_COLUMNS = (("id", "int64", False), ("customer_id", "int64", False), ("amount_minor", "int64", True))
 MAX_CAPTURE_TEXT_CHARS = 32
+MAX_CAPTURE_TEXT_BYTES = 12 * MAX_CAPTURE_TEXT_CHARS
+UUID_TEXT_BYTES = 36
+UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 DEFAULT_OUTBOX_SCHEMA = "rowvane_orders"
 MAX_REQUIREMENT_FEEDS = 8
+MAX_FEED_DOCUMENT_BYTES = 1_048_576
 
 
 class OutboxCutMoved(RuntimeError):
@@ -98,17 +102,30 @@ def outbox_select(schema, *, inspection, mapped):
     """
 
 
-def read_requirement_feeds(pg, feeds):
+def read_named_feeds(pg, feeds, *, positions):
     schemas = [schema_identifier(name) for name, _ in feeds]
-    # Pin every projection before reading all mutable outbox data in one statement.
+    # Pin every projection before reading all selected feeds in one statement.
     pins = " ".join(pin_mapped_projection(schema) for schema in sorted(schemas))
-    reads = ", ".join(f"({outbox_select(schema, inspection=True, mapped=True)})" for schema in schemas)
+    if positions:
+        reads = ", ".join(f"({outbox_select(schema, inspection=True, mapped=True)})" for schema in schemas)
+    else:
+        reads = ", ".join(f"(SELECT jsonb_build_object('feed_id', feed_id, 'projection', {schema}.checked_projection()) "
+                          f"FROM {schema}.feed)" for schema in schemas)
     snapshots = pg(f"BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; {pins} "
                    f"SELECT jsonb_build_array({reads}); COMMIT;")
     if (not isinstance(snapshots, list) or len(snapshots) != len(schemas)
             or any(not isinstance(outbox, dict) for outbox in snapshots)):
         raise RuntimeError("PostgreSQL did not return an outbox record for every selected feed")
     return snapshots
+
+
+def feed_identities(outboxes):
+    ids = [outbox.get("feed_id") for outbox in outboxes]
+    if any(not canonical_uuid4(feed) for feed in ids):
+        raise RuntimeError("PostgreSQL returned an invalid named feed ID")
+    if len(set(ids)) != len(ids):
+        raise RuntimeError("Selected outbox schemas share the same PostgreSQL feed ID")
+    return ids
 
 
 def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
@@ -129,6 +146,10 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
         if kind == "text":
             if value is not None and (type(value) is not str or "\0" in value):
                 raise RuntimeError("PostgreSQL outbox row contains an invalid VARCHAR")
+            return {"type": "text", "value": value}
+        if kind == "uuid":
+            if value is not None and (type(value) is not str or UUID_TEXT.fullmatch(value) is None):
+                raise RuntimeError("PostgreSQL outbox row contains an invalid UUID")
             return {"type": "text", "value": value}
         if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
             sql_type = "TIMESTAMPTZ" if kind == "timestamp_utc" else "BIGINT"
@@ -152,10 +173,12 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
                     or any(row[name] is None and not nullable for name, _, nullable in columns)):
                 raise RuntimeError("PostgreSQL outbox row does not match the configured projection")
             values = [scalar(row[name], kind) for name, kind, _ in columns]
-            text_width = sum(len(cell["value"]) for cell in values
-                             if cell["type"] == "text" and cell["value"] is not None)
+            text_width = sum(len(row[name]) for name, kind, _ in columns if kind == "text" and row[name] is not None)
             if text_width > MAX_CAPTURE_TEXT_CHARS:
                 raise RuntimeError("PostgreSQL outbox row exceeds the mapped VARCHAR character limit")
+            uuid_count = sum(kind == "uuid" and row[name] is not None for name, kind, _ in columns)
+            if 12 * text_width + UUID_TEXT_BYTES * uuid_count > MAX_CAPTURE_TEXT_BYTES:
+                raise RuntimeError("PostgreSQL outbox row exceeds the combined UUID and VARCHAR wire budget")
             change = {"op": "upsert", "row": values}
         events.append({"revision": str(position), "change": change})
 
@@ -183,15 +206,34 @@ def mapped_columns(pg):
     """))
 
 
-def prepare_catalog(pg, table_id, table_name, *, outbox_schema=DEFAULT_OUTBOX_SCHEMA):
-    try:
-        identity = UUID(table_id)
-    except ValueError:
-        raise ValueError("table ID must be a canonical lowercase UUIDv4") from None
-    if identity.version != 4 or str(identity) != table_id:
+def canonical_uuid4(value):
+    return isinstance(value, str) and UUID_TEXT.fullmatch(value) is not None and UUID(value).version == 4
+
+
+def check_catalog_target(table_id, table_name):
+    if not canonical_uuid4(table_id):
         raise ValueError("table ID must be a canonical lowercase UUIDv4")
-    if not table_name or "\0" in table_name or len(table_name.encode("utf-8")) > 16_384:
+    if (not isinstance(table_name, str) or not table_name or "\0" in table_name
+            or len(table_name.encode("utf-8")) > 16_384):
         raise ValueError("table name must contain 1 through 16384 UTF-8 bytes without NUL")
+
+
+def table_entry(table_id, table_name, projection):
+    columns = [{"column_id": str(uuid4()), "name": name, "type": rowvane_type(kind), "nullable": nullable}
+               for name, kind, nullable in projection]
+    return {"table_id": table_id, "definition": {
+        "name": table_name, "primary_key_column_id": columns[0]["column_id"], "columns": columns,
+    }}
+
+
+def source_entry(source_id, table_id):
+    return {"source_id": source_id, "definition": {
+        "table_id": table_id, "mode": "versioned", "partitions": 1, "retention": "keep_rows",
+    }}
+
+
+def prepare_catalog(pg, table_id, table_name, *, outbox_schema=DEFAULT_OUTBOX_SCHEMA):
+    check_catalog_target(table_id, table_name)
     schema = schema_identifier(outbox_schema)
     sources = []
     if outbox_schema == DEFAULT_OUTBOX_SCHEMA:
@@ -205,17 +247,58 @@ def prepare_catalog(pg, table_id, table_name, *, outbox_schema=DEFAULT_OUTBOX_SC
             COMMIT;
         """)
         projection = projection_columns(outbox["projection"])
-        sources.append({"source_id": str(UUID(outbox["feed_id"])), "definition": {
-            "table_id": table_id, "mode": "versioned", "partitions": 1, "retention": "keep_rows",
-        }})
-    columns = [{"column_id": str(uuid4()), "name": name, "type": kind, "nullable": nullable}
-               for name, kind, nullable in projection]
-    manifest = {"format_version": "1", "tables": [{"table_id": table_id, "definition": {
-        "name": table_name, "primary_key_column_id": columns[0]["column_id"], "columns": columns,
-    }}], "views": []}
+        sources.append(source_entry(str(UUID(outbox["feed_id"])), table_id))
+    manifest = {"format_version": "1", "tables": [table_entry(table_id, table_name, projection)], "views": []}
     if sources:
         manifest.update(format_version="2", sources=sources)
     return manifest
+
+
+def read_feed_plan(path):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("the feed plan repeats a JSON field")
+        return fields
+
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as plan:
+        if not stat.S_ISREG(os.fstat(plan.fileno()).st_mode):
+            raise ValueError("the feed plan must be a regular file")
+        contents = plan.read(MAX_FEED_DOCUMENT_BYTES + 1)
+    if len(contents) > MAX_FEED_DOCUMENT_BYTES:
+        raise ValueError("the feed plan exceeds 1 MiB")
+    try:
+        document = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        raise ValueError("provide a UTF-8 JSON named feed plan") from None
+    if (not isinstance(document, dict) or set(document) != {"format_version", "feeds"}
+            or document["format_version"] != "1" or not isinstance(document["feeds"], list)):
+        raise ValueError("the feed plan must have format_version 1 and a feeds array")
+    targets = document["feeds"]
+    if not 1 <= len(targets) <= MAX_REQUIREMENT_FEEDS:
+        raise ValueError(f"select between 1 and {MAX_REQUIREMENT_FEEDS} named feeds")
+    for target in targets:
+        if not isinstance(target, dict) or set(target) != {"schema", "table_id", "table_name"}:
+            raise ValueError("each feed needs schema, table_id and table_name")
+        name = target["schema"]
+        if not isinstance(name, str) or name == DEFAULT_OUTBOX_SCHEMA:
+            raise ValueError("each feed needs a named PostgreSQL outbox schema")
+        schema_identifier(name)
+        check_catalog_target(target["table_id"], target["table_name"])
+    check_requirements_selection([(target["schema"], target["table_id"]) for target in targets])
+    if len({target["table_name"] for target in targets}) != len(targets):
+        raise ValueError("choose a distinct RowVane table name for each feed")
+    return targets
+
+
+def prepare_catalog_group(pg, targets):
+    feeds = [(target["schema"], target["table_id"]) for target in targets]
+    outboxes = read_named_feeds(pg, feeds, positions=False)
+    ids = feed_identities(outboxes)
+    tables = [table_entry(target["table_id"], target["table_name"], projection_columns(outbox.get("projection")))
+              for target, outbox in zip(targets, outboxes)]
+    sources = [source_entry(source_id, target["table_id"]) for source_id, target in zip(ids, targets)]
+    return {"format_version": "2", "tables": tables, "sources": sources, "views": []}
 
 
 def decimal_type(kind):
@@ -243,7 +326,10 @@ def decimal_text(value, precision, scale):
 def projection_columns(projection):
     if not isinstance(projection, list) or not 1 <= len(projection) <= 8:
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
-    if any(not isinstance(column, dict) or set(column) != {"name", "type", "nullable"}
+    fields = {"name", "type", "nullable"}
+    if any(not isinstance(column, dict)
+           or (set(column) != fields and (set(column) != fields | {"encoding"}
+                                         or column["encoding"] != "uuid" or column["type"] != "text"))
            or not isinstance(column["name"], str) or not column["name"]
            or (column["type"] not in ("int64", "bool", "timestamp_utc", "text") and decimal_type(column["type"]) is None)
            or type(column["nullable"]) is not bool for column in projection):
@@ -251,14 +337,19 @@ def projection_columns(projection):
     if (projection[0]["type"] not in ("int64", "text") or projection[0]["nullable"]
             or len({column["name"] for column in projection}) != len(projection)):
         raise RuntimeError("PostgreSQL capture requires an integer or bounded VARCHAR primary key first and unique column names")
-    return tuple((column["name"], column["type"], column["nullable"]) for column in projection)
+    return tuple((column["name"], column.get("encoding", column["type"]), column["nullable"]) for column in projection)
+
+
+def rowvane_type(kind):
+    return "text" if kind == "uuid" else kind
 
 
 def check_table_projection(catalog, table_id, expected, mapped):
     definition = next((entry["definition"] for entry in catalog["operations"]
                        if entry["operation"] == "create_table" and entry["catalog_id"] == table_id), {})
     columns = tuple((column["name"], column["type"], column["nullable"]) for column in definition.get("columns", []))
-    if (columns != expected or definition["primary_key_column_id"] != definition["columns"][0]["column_id"]
+    wire_columns = tuple((name, rowvane_type(kind), nullable) for name, kind, nullable in expected)
+    if (columns != wire_columns or definition["primary_key_column_id"] != definition["columns"][0]["column_id"]
             or any(item["table_id"] == table_id for item in catalog["tables"])):
         if mapped:
             raise RuntimeError("Choose the original RowVane table matching the ordered PostgreSQL capture projection")
@@ -271,13 +362,15 @@ def inspect_outbox(pg, send, table_id, *, mapped=False, outbox_schema=DEFAULT_OU
     return report
 
 
-def observe_outbox(pg, send, table_id, status, *, mapped, outbox_schema):
+def observe_outbox(pg, send, table_id, status, *, mapped, outbox_schema, expected_name=None):
     read = outbox_metadata_reader(send, status)
     outbox = read_outbox(pg, inspection=True, mapped=mapped, outbox_schema=outbox_schema)
     for _ in range(4):
         catalog, inventory = read("/catalog"), read("/sources")
         if catalog["published_commit"] != inventory["published_commit"]:
             continue
+        if expected_name is not None:
+            check_grouped_tables(catalog, {table_id: expected_name})
         try:
             return observe_outbox_at_cut(outbox, read, table_id, catalog, inventory,
                                          mapped=mapped, named=outbox_schema != DEFAULT_OUTBOX_SCHEMA)
@@ -401,46 +494,96 @@ def check_requirements_selection(feeds):
         raise ValueError("choose a distinct outbox schema and RowVane table for each feed")
 
 
-def check_requirements_authority(status):
+def check_requirements_authority(status, operation="PostgreSQL report requirements"):
     if status["lifecycle"] != "ready" or status.get("authority_epoch") is not None:
-        raise RuntimeError("PostgreSQL report requirements need a ready RowVane workspace with original write authority")
+        raise RuntimeError(f"{operation} need a ready RowVane workspace with original write authority")
 
 
-def report_requirements(pg, send, feeds):
+def check_grouped_tables(catalog, expected_names):
+    tables = {entry["catalog_id"]: entry["definition"]["name"] for entry in catalog["operations"]
+              if entry["operation"] == "create_table"}
+    if any(tables.get(table_id) != name for table_id, name in expected_names.items()):
+        raise RuntimeError("Apply the grouped catalog before checking its named RowVane tables")
+
+
+def observe_named_feeds(pg, send, feeds, *, expected_names=None, require_sources=False):
     check_requirements_selection(feeds)
     status = send("GET", "/status")
-    check_requirements_authority(status)
+    operation = "PostgreSQL report requirements" if require_sources else "Grouped PostgreSQL feed checks"
+    check_requirements_authority(status, operation)
     read = outbox_metadata_reader(send, status)
     lineage = {"kind": "original"}
     for _ in range(4):
-        outboxes = read_requirement_feeds(pg, feeds)
+        outboxes = read_named_feeds(pg, feeds, positions=True)
+        feed_identities(outboxes)
         catalog, inventory = read("/catalog"), read("/sources")
         if catalog["published_commit"] != inventory["published_commit"]:
             continue
         if inventory.get("lineage") != lineage:
             raise RuntimeError("RowVane source inventory does not match the workspace lineage")
+        if expected_names is not None:
+            check_grouped_tables(catalog, expected_names)
         try:
             reports = [observe_outbox_at_cut(outbox, read, table, catalog, inventory, mapped=True, named=True)[0]
                        for (_, table), outbox in zip(feeds, outboxes)]
         except (OutboxCutMoved, OutboxCursorAdvanced):
             continue
-        if any(report["rowvane_offset"] is None for report in reports):
+        if require_sources and any(report["rowvane_offset"] is None for report in reports):
             raise RuntimeError("Apply each selected named feed's catalog manifest before preparing requirements")
         final_status = read("/status")
-        check_requirements_authority(final_status)
+        check_requirements_authority(final_status, operation)
         if final_status["published_commit"] != inventory["published_commit"]:
             continue
-        return {"format_version": "1", "instance_id": inventory["instance_id"], "lineage": lineage, "positions": [
-            {"source_id": report["feed_id"], "epoch": "1", "partition": 0, "min_offset": report["outbox_head"]}
-            for report in reports
-        ]}
-    raise OutboxCutMoved("RowVane metadata moved while preparing report requirements; rerun the same command")
+        return final_status, reports
+    activity = "preparing report requirements" if require_sources else "checking the named feeds"
+    raise OutboxCutMoved(f"RowVane metadata moved while {activity}; rerun the same command")
+
+
+def report_requirements(pg, send, feeds, *, expected_names=None):
+    status, reports = observe_named_feeds(pg, send, feeds, expected_names=expected_names, require_sources=True)
+    return {"format_version": "1", "instance_id": status["instance_id"], "lineage": {"kind": "original"}, "positions": [
+        {"source_id": report["feed_id"], "epoch": "1", "partition": 0, "min_offset": report["outbox_head"]}
+        for report in reports
+    ]}
+
+
+def inspect_group(pg, send, targets):
+    feeds = [(target["schema"], target["table_id"]) for target in targets]
+    names = {target["table_id"]: target["table_name"] for target in targets}
+    status, reports = observe_named_feeds(pg, send, feeds, expected_names=names)
+    return {"format_version": "1", **{key: status[key] for key in ("instance_id", "run_id", "published_commit")}, "feeds": [
+        {"schema": target["schema"], "table_name": target["table_name"],
+         **{key: value for key, value in report.items() if key not in ("instance_id", "rowvane_commit")}}
+        for target, report in zip(targets, reports)
+    ]}
+
+
+def drain_group(pg, send, targets):
+    before = inspect_group(pg, send, targets)
+    if any(feed["rowvane_offset"] is None for feed in before["feeds"]):
+        raise RuntimeError("Apply the grouped catalog and register every selected source before draining feeds")
+    for feed in before["feeds"]:
+        try:
+            drain(pg, send, feed["table_id"], mapped=True, outbox_schema=feed["schema"], target=feed)
+        except (ValueError, RuntimeError, OSError, http.client.HTTPException) as error:
+            raise RuntimeError(f"Grouped drain stopped at {feed['schema']}: {error}") from None
+    after = inspect_group(pg, send, targets)
+    if any(after[key] != before[key] for key in ("instance_id", "run_id")):
+        raise RuntimeError("The RowVane session changed during grouped delivery; rerun the same command")
+    for planned, feed in zip(before["feeds"], after["feeds"]):
+        if feed["feed_id"] != planned["feed_id"]:
+            raise RuntimeError("A PostgreSQL feed changed during grouped delivery")
+        target = int(planned["outbox_head"])
+        if int(feed["confirmed_position"] or "0") < target or int(feed["rowvane_offset"] or "0") < target:
+            raise RuntimeError(f"{feed['schema']} confirmation fell below grouped drain target; rerun the same command")
+        feed["target_position"] = planned["outbox_head"]
+    return after
 
 
 def check_private_output(descriptor, mode):
     info = os.fstat(descriptor)
     if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
-        raise RuntimeError("Requirements need owner-only output permissions")
+        raise RuntimeError("Feed documents need owner-only output permissions")
     if sys.platform == "darwin":
         import ctypes
 
@@ -452,9 +595,9 @@ def check_private_output(descriptor, mode):
         acl = system.acl_get_fd_np(descriptor, 0x00000100)
         if acl:
             system.acl_free(acl)
-            raise RuntimeError("Private requirements paths must have no extended ACL")
+            raise RuntimeError("Private feed document paths must have no extended ACL")
         if ctypes.get_errno() != errno.ENOENT:
-            raise RuntimeError("Could not verify that private requirements paths have no extended ACL")
+            raise RuntimeError("Could not verify that private feed document paths have no extended ACL")
 
 
 def save_requirements(path, line):
@@ -493,23 +636,34 @@ def save_requirements(path, line):
 
 
 def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False, mapped=False,
-          outbox_schema=DEFAULT_OUTBOX_SCHEMA):
+          outbox_schema=DEFAULT_OUTBOX_SCHEMA, target=None):
     table_id = str(UUID(table_id))
     schema = schema_identifier(outbox_schema)
     named = outbox_schema != DEFAULT_OUTBOX_SCHEMA
     if named and not mapped:
         raise ValueError("a custom --outbox-schema requires --mapped")
+    if target is not None and (not named or prune_confirmed):
+        raise ValueError("a bounded drain needs a named feed without pruning")
     status = send("GET", "/status")
     instance_id = str(UUID(status["instance_id"]))
     if (status["lifecycle"] != "ready" or "ordered_sources" not in status["capabilities"]
             or status.get("authority_epoch") is not None):
         raise RuntimeError("Live PostgreSQL requires a ready ordered-source workspace with original write authority")
     feed_guard = ""
+    target_position = None
     if named:
-        binding, expected = observe_outbox(pg, send, table_id, status, mapped=mapped, outbox_schema=outbox_schema)
+        binding, expected = observe_outbox(pg, send, table_id, status, mapped=mapped, outbox_schema=outbox_schema,
+                                           expected_name=target["table_name"] if target else None)
         if binding["state"] in ("unbound", "awaiting_source"):
             raise RuntimeError("Prepare and apply the named outbox catalog before following this feed")
         source_id = binding["feed_id"]
+        if target is not None:
+            target_position = int(target["outbox_head"])
+            if source_id != target["feed_id"] or int(binding["outbox_head"]) < target_position:
+                raise RuntimeError("The PostgreSQL feed no longer matches the grouped drain target")
+            confirmed = binding["confirmed_position"] or "0"
+            if int(confirmed) >= target_position:
+                return {"source_id": source_id, "confirmed_position": confirmed, "rowvane_offset": binding["rowvane_offset"]}
         feed_guard = f"AND EXISTS (SELECT FROM {schema}.feed WHERE feed_id = '{source_id}')"
     else:
         catalog = send("GET", "/catalog")
@@ -562,6 +716,9 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False,
             or not offset <= high_water <= min(offset + 1, outbox["position"])):
         raise RuntimeError("RowVane source position does not match the PostgreSQL outbox cursor")
 
+    if target_position is not None and position >= target_position:
+        return {"source_id": source_id, "confirmed_position": str(position), "rowvane_offset": str(high_water)}
+
     def submit(payload, previous):
         reply = send("POST", "/source-batches", payload)
         receipt = reply["receipt"]
@@ -573,7 +730,7 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False,
     if offset and high_water == offset:
         submit(batch(source_id, position, offset, outbox["previous"], status["limits"], expected), True)
 
-    while position < outbox["position"]:
+    while position < (outbox["position"] if target_position is None else target_position):
         next_position, next_offset = position + 1, offset + 1
         payload = batch(source_id, next_position, next_offset, outbox["next"], status["limits"], expected)
         submit(payload, next_offset == high_water)
@@ -634,14 +791,37 @@ def main():
                         help="Print a catalog manifest from the checked PostgreSQL mapping")
     parser.add_argument("--prepare-requirements", action="store_true",
                         help="Print wait-source requirements for the selected named feeds")
+    grouped = parser.add_mutually_exclusive_group()
+    grouped.add_argument("--prepare-catalog-group", type=Path, metavar="FEEDS_JSON",
+                         help="Prepare one catalog from a JSON plan of named PostgreSQL feeds")
+    grouped.add_argument("--inspect-group", type=Path, metavar="FEEDS_JSON",
+                         help="Inspect the same named feeds at one checked RowVane cut")
+    grouped.add_argument("--prepare-requirements-group", type=Path, metavar="FEEDS_JSON",
+                         help="Prepare wait-source requirements from the grouped feed plan")
+    grouped.add_argument("--drain-group", type=Path, metavar="FEEDS_JSON",
+                         help="Drain each named feed once through its checked position")
     parser.add_argument("--feed", action="append", default=[], type=requirement_feed, metavar="SCHEMA=TABLE_UUID",
                         help="Named feed and RowVane table for --prepare-requirements (repeat for each feed)")
     parser.add_argument("--output", type=Path, metavar="NEW_PATH",
-                        help="Also save the prepared requirements to a new owner-only file")
+                        help="Save grouped output or requirements to a new owner-only file")
     parser.add_argument("--prune-confirmed", action="store_true",
                         help="Remove up to 1000 older confirmed rows after verifying the latest receipt")
     options = parser.parse_args()
-    if options.prepare_requirements:
+    plan_path = options.prepare_catalog_group or options.inspect_group or options.prepare_requirements_group or options.drain_group
+    targets = None
+    if plan_path is not None:
+        if (options.table_id is not None or options.mapped or options.outbox_schema is not None or options.feed
+                or options.once or options.inspect or options.prune_confirmed or options.prepare_catalog is not None
+                or options.prepare_requirements):
+            parser.error("use the grouped feed plan without single-feed selectors or other modes")
+        if options.prepare_catalog_group is not None and options.runtime_dir is not None:
+            parser.error("--prepare-catalog-group reads PostgreSQL only and uses no --runtime-dir")
+        if options.prepare_catalog_group is None and options.runtime_dir is None:
+            parser.error("grouped inspection, report requirements and delivery need --runtime-dir")
+        if options.drain_group is not None and options.output is not None:
+            parser.error("--drain-group reports delivery to stdout; use --inspect-group to save a report")
+        targets = read_feed_plan(plan_path)
+    elif options.prepare_requirements:
         if (options.table_id is not None or options.mapped or options.outbox_schema is not None
                 or options.once or options.inspect or options.prune_confirmed or options.prepare_catalog is not None):
             parser.error("--prepare-requirements uses --feed without other outbox modes or selectors")
@@ -664,17 +844,22 @@ def main():
         parser.error("a custom --outbox-schema requires --mapped")
     if options.inspect and options.prune_confirmed:
         parser.error("choose inspection or history pruning")
-    one_shot = options.once or options.inspect or options.prepare_requirements
+    one_shot = options.once or options.inspect or options.prepare_requirements or plan_path is not None
 
     def pg(statement):
         return postgres_query(options.psql, statement)
 
-    def emit(result, destination=None):
+    def emit(result, destination=None, *, bounded=False):
         line = json.dumps(result) + "\n"
+        if bounded and len(line) > MAX_FEED_DOCUMENT_BYTES:
+            raise RuntimeError("the grouped feed document exceeds 1 MiB")
         if destination is not None:
             save_requirements(destination, line)
         print(line, end="", flush=True)
 
+    if options.prepare_catalog_group is not None:
+        emit(prepare_catalog_group(pg, targets), options.output, bounded=True)
+        return
     if options.prepare_catalog is not None:
         if not options.mapped:
             parser.error("--prepare-catalog requires --mapped")
@@ -705,6 +890,17 @@ def main():
 
             if options.prepare_requirements:
                 emit(report_requirements(pg, send, options.feed), options.output)
+                return
+            if options.prepare_requirements_group is not None:
+                feeds = [(target["schema"], target["table_id"]) for target in targets]
+                names = {target["table_id"]: target["table_name"] for target in targets}
+                emit(report_requirements(pg, send, feeds, expected_names=names), options.output, bounded=True)
+                return
+            if options.inspect_group is not None:
+                emit(inspect_group(pg, send, targets), options.output, bounded=True)
+                return
+            if options.drain_group is not None:
+                emit(drain_group(pg, send, targets), bounded=True)
                 return
             if options.inspect:
                 emit(inspect_outbox(pg, send, options.table_id, mapped=options.mapped, outbox_schema=options.outbox_schema))

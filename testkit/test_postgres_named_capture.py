@@ -34,9 +34,273 @@ class RequirementsOutputTest(unittest.TestCase):
                 postgres_outbox.save_requirements(root / "required.json", "{}\n")
             self.assertEqual(list(root.iterdir()), [])
 
+    def test_group_plan_validates_duplicate_and_unbounded_input_before_reading_postgres(self):
+        first = {"schema": "uuid_feed", "table_name": "UUID items", "table_id": str(uuid4())}
+        second = {"schema": "inventory_feed", "table_name": "stock — current", "table_id": str(uuid4())}
+        with tempfile.TemporaryDirectory(prefix="rowvane-named-plan-") as directory:
+            plan = Path(directory) / "feeds.json"
+
+            def write(feeds, version="1"):
+                plan.write_text(json.dumps({"format_version": version, "feeds": feeds}), encoding="utf-8")
+
+            write([first, second])
+            self.assertEqual(postgres_outbox.read_feed_plan(plan), [first, second])
+            cases = [
+                ([first, {**second, "schema": first["schema"]}], "distinct outbox schema"),
+                ([first, {**second, "table_id": first["table_id"]}], "distinct outbox schema"),
+                ([first, {**second, "table_name": first["table_name"]}], "distinct RowVane table name"),
+                ([{**first, "schema": "rowvane_orders"}], "named PostgreSQL outbox schema"),
+                ([{**first, "schema": "inventory;SELECT"}], "lowercase PostgreSQL identifier"),
+                ([{**first, "table_id": first["table_id"].upper()}], "lowercase UUIDv4"),
+                ([{**first, "table_name": "a\0b"}], "UTF-8 bytes without NUL"),
+                ([{**first, "unexpected": "field"}], "schema, table_id and table_name"),
+                ([], "between 1 and 8"),
+                ([first] * 9, "between 1 and 8"),
+            ]
+            for feeds, problem in cases:
+                with self.subTest(problem=problem):
+                    write(feeds)
+                    with self.assertRaisesRegex(ValueError, problem):
+                        postgres_outbox.read_feed_plan(plan)
+
+            for contents, problem in (
+                (b'{"format_version":"1","format_version":"1","feeds":[]}', "repeats a JSON field"),
+                (b'{"format_version":"2","feeds":[]}', "must have format_version 1"),
+                (b'{"format_version":"1","feeds":[{"schema":"x","schema":"y"}]}', "repeats a JSON field"),
+                (b"\xff", "UTF-8 JSON"),
+                (b" " * (postgres_outbox.MAX_FEED_DOCUMENT_BYTES + 1), "exceeds 1 MiB"),
+            ):
+                with self.subTest(problem=problem):
+                    plan.write_bytes(contents)
+                    with self.assertRaisesRegex(ValueError, problem):
+                        postgres_outbox.read_feed_plan(plan)
+
+    def test_group_plan_refuses_a_fifo_without_waiting_for_another_process(self):
+        with tempfile.TemporaryDirectory(prefix="rowvane-plan-fifo-") as directory:
+            fifo = Path(directory) / "feeds.json"
+            os.mkfifo(fifo, 0o600)
+            result = subprocess.run([sys.executable, "-B", ROOT / "examples/postgres_outbox.py",
+                                     "--prepare-catalog-group", fifo], text=True, capture_output=True, timeout=2)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("regular file", result.stderr)
+
 
 @unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
 class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
+    def install_uuid_feed(self):
+        self.addCleanup(sql, PSQL, 'DROP SCHEMA IF EXISTS uuid_feed CASCADE;')
+        sql(PSQL, """
+            CREATE TABLE "Warehouse Read"."UUID Items" (
+                "Item ID" uuid PRIMARY KEY, "Linked Item" uuid, "Quantity" integer NOT NULL
+            );
+            INSERT INTO "Warehouse Read"."UUID Items" VALUES
+              ('AAAAAAAA-0000-0000-0000-000000000010', 'f0000000-0000-0000-0000-000000000002', 7),
+              ('10000000-0000-0000-0000-000000000020', NULL, 2);
+        """)
+        mapping = {"schema": "Warehouse Read", "table": "UUID Items", "key": "Item ID", "columns": [
+            {"source": "Item ID", "target": "item_id"}, {"source": "Linked Item", "target": "linked_item"},
+            {"source": "Quantity", "target": "quantity"},
+        ]}
+        self.install(mapping, outbox_schema="uuid_feed")
+
+    def test_named_uuid_capture_bootstraps_exact_native_keys_and_nullable_values(self):
+        self.install_uuid_feed()
+        self.assertEqual(self.pg("SELECT to_json(pg_typeof(id)::text) FROM uuid_feed.change_log LIMIT 1"), "uuid")
+        self.assertEqual(self.pg("SELECT uuid_feed.checked_projection()"), [
+            {"name": "item_id", "type": "text", "nullable": False, "encoding": "uuid"},
+            {"name": "linked_item", "type": "text", "nullable": True, "encoding": "uuid"},
+            {"name": "quantity", "type": "int64", "nullable": False},
+        ])
+        self.assertEqual(self.pg("SELECT json_agg(id ORDER BY id) FROM uuid_feed.change_log"), [
+            "10000000-0000-0000-0000-000000000020", "aaaaaaaa-0000-0000-0000-000000000010",
+        ])
+        manifest = postgres_outbox.prepare_catalog(self.pg, str(uuid4()), "Inventory UUIDs", outbox_schema="uuid_feed")
+        self.assertEqual([column["type"] for column in manifest["tables"][0]["definition"]["columns"]],
+                         ["text", "text", "int64"])
+        table_id = manifest["tables"][0]["table_id"]
+        source_id = manifest["sources"][0]["source_id"]
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        selector = {"mapped": True, "outbox_schema": "uuid_feed"}
+        with tempfile.TemporaryDirectory(prefix="rowvane-uuid-capture-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+
+                def send(method, route, payload=None):
+                    code, document = request(session, method, route, payload)
+                    self.assertEqual(code, 200, document)
+                    return document
+
+                def live_rows():
+                    status = send("GET", "/status")
+                    cut = {key: status[key] for key in ("instance_id", "run_id", "published_commit")}
+                    observed = send("POST", f"/tables/{table_id}/inspect", {"expected": cut, "query": {"kind": "preview"}})
+                    return [[cell["value"] for cell in row] for row in observed["rows"]]
+
+                lower = "10000000-0000-0000-0000-000000000020"
+                upper = "aaaaaaaa-0000-0000-0000-000000000010"
+                linked = "f0000000-0000-0000-0000-000000000002"
+                self.assertEqual(drain(self.pg, send, table_id, **selector)["confirmed_position"], "1")
+                self.assertEqual(live_rows(), [[lower, None, "2"], [upper, linked, "7"]])
+                sql(PSQL, f"""
+                    BEGIN;
+                    UPDATE "Warehouse Read"."UUID Items" SET "Linked Item" = '{linked}', "Quantity" = 9 WHERE "Item ID" = '{lower}';
+                    DELETE FROM "Warehouse Read"."UUID Items" WHERE "Item ID" = '{upper}';
+                    COMMIT;
+                """)
+
+                def drop_after_commit(method, route, payload=None):
+                    outcome = send(method, route, payload)
+                    if method == "POST" and route == "/source-batches" and payload["offset"] == "2":
+                        self.assertEqual(outcome["receipt"]["outcomes"], ["applied", "applied"])
+                        raise ConnectionError("lost UUID correction reply")
+                    return outcome
+
+                with self.assertRaisesRegex(ConnectionError, "lost UUID correction reply"):
+                    drain(self.pg, drop_after_commit, table_id, **selector)
+                pending = postgres_outbox.inspect_outbox(self.pg, send, table_id, **selector)
+                self.assertEqual((pending["state"], pending["confirmed_position"], pending["rowvane_offset"],
+                                  pending["receipt_verified"]), ("one_ahead", "1", "2", True))
+                self.assertEqual(live_rows(), [[lower, linked, "9"]])
+                committed = send("GET", f"/sources/{source_id}/partitions/0")["latest_receipt"]["commit"]
+                session = restart()
+                self.assertEqual(drain(self.pg, send, table_id, **selector)["confirmed_position"], "2")
+                self.assertEqual(send("GET", f"/sources/{source_id}/partitions/0")["latest_receipt"]["commit"], committed)
+
+                sql(PSQL, f"""INSERT INTO "Warehouse Read"."UUID Items" VALUES ('{upper.upper()}', NULL, 11);""")
+                self.assertEqual(drain(self.pg, send, table_id, **selector)["confirmed_position"], "3")
+                self.assertEqual(live_rows(), [[lower, linked, "9"], [upper, None, "11"]])
+                check = postgres_outbox.inspect_outbox(self.pg, send, table_id, **selector)
+                self.assertEqual((check["state"], check["rowvane_offset"], check["receipt_verified"]), ("caught_up", "3", True))
+
+    def test_named_uuid_capture_fits_a_thousand_rows_at_the_mixed_text_budget(self):
+        self.addCleanup(sql, PSQL, 'DROP SCHEMA IF EXISTS uuid_feed CASCADE;')
+        sql(PSQL, """
+            CREATE TABLE "Warehouse Read"."Wide UUID Items" (
+                item_id uuid PRIMARY KEY, linked_id uuid, label varchar(27) NOT NULL,
+                balance numeric(28,9) NOT NULL, checked_at timestamptz NOT NULL,
+                on_hand bigint NOT NULL, reserved bigint, active boolean NOT NULL
+            );
+        """)
+        mapping = {"schema": "Warehouse Read", "table": "Wide UUID Items", "key": "item_id", "columns": [
+            {"source": column, "target": column} for column in
+            ("item_id", "linked_id", "label", "balance", "checked_at", "on_hand", "reserved", "active")
+        ]}
+        self.install(mapping, outbox_schema="uuid_feed", error="combined UUID and VARCHAR wire budget")
+        self.assertTrue(self.pg("SELECT to_json(to_regnamespace('uuid_feed') IS NULL)"))
+        sql(PSQL, """
+            ALTER TABLE "Warehouse Read"."Wide UUID Items" ALTER COLUMN label TYPE varchar(26);
+            INSERT INTO "Warehouse Read"."Wide UUID Items"
+            SELECT md5(n::text)::uuid, md5((n+1000)::text)::uuid, repeat('📦', 26),
+                   -9999999999999999999.999999999, TIMESTAMPTZ '2023-11-14 22:13:20.123456+00',
+                   -9223372036854775808, 9223372036854775807, true
+            FROM generate_series(1, 1000) AS n;
+        """)
+        self.install(mapping, outbox_schema="uuid_feed")
+        self.assertEqual(self.pg("SELECT to_json(count(*)) FROM uuid_feed.change_log WHERE position = 1"), 1000)
+        table_id = str(uuid4())
+        settings = {"mapped": True, "outbox_schema": "uuid_feed"}
+        manifest = postgres_outbox.prepare_catalog(self.pg, table_id, "Wide UUID inventory", outbox_schema="uuid_feed")
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-wide-uuid-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+
+                def send(method, route, payload=None):
+                    code, document = request(session, method, route, payload)
+                    self.assertEqual(code, 200, document)
+                    return document
+
+                limits = send("GET", "/status")["limits"]
+                measured = []
+
+                def capture_size(method, route, payload=None):
+                    if method == "POST" and route == "/source-batches":
+                        self.assertEqual(len(payload["events"]), 1000)
+                        row = payload["events"][0]["change"]["row"]
+                        self.assertEqual(len(row[2]["value"]), 26)
+                        self.assertEqual(row[3]["value"], "-9999999999999999999.999999999")
+                        self.assertEqual(row[4]["value"], "1700000000123456")
+                        measured.append(len(json.dumps(payload)))
+                    response = send(method, route, payload)
+                    if method == "POST" and route == "/source-batches":
+                        self.assertEqual(len(response["receipt"]["outcomes"]), 1000)
+                    return response
+
+                self.assertEqual(drain(self.pg, capture_size, table_id, **settings)["confirmed_position"], "1")
+                self.assertEqual(len(measured), 1)
+                self.assertLessEqual(measured[0], limits["request_bytes"])
+                current = send("GET", "/status")
+                cut = {key: current[key] for key in ("instance_id", "run_id", "published_commit")}
+                observed = send("POST", f"/tables/{table_id}/inspect", {"expected": cut, "query": {"kind": "preview"}})
+                self.assertEqual(observed["total_rows"], "1000")
+
+    def test_uuid_capture_checks_native_source_types_and_live_log_identity(self):
+        self.addCleanup(sql, PSQL, 'DROP SCHEMA IF EXISTS uuid_feed CASCADE;')
+        sql(PSQL, """
+            CREATE DOMAIN "Warehouse Read"."Domain UUID" AS uuid;
+            CREATE TABLE "Warehouse Read"."UUID Drift" (
+                id uuid PRIMARY KEY, linked "Warehouse Read"."Domain UUID"
+            );
+            INSERT INTO "Warehouse Read"."UUID Drift" VALUES ('00000000-0000-0000-0000-000000000001', NULL);
+        """)
+        mapping = {"schema": "Warehouse Read", "table": "UUID Drift", "key": "id",
+                   "columns": [{"source": name, "target": name} for name in ("id", "linked")]}
+        self.install(mapping, outbox_schema="uuid_feed", error="native UUID columns")
+        self.assertTrue(self.pg("SELECT to_json(to_regnamespace('uuid_feed') IS NULL)"))
+        sql(PSQL, 'ALTER TABLE "Warehouse Read"."UUID Drift" ALTER COLUMN linked TYPE uuid;')
+        self.install(mapping, error="UUID capture requires a custom outbox_schema")
+        self.assertTrue(self.pg("SELECT to_json(to_regnamespace('rowvane_orders') IS NULL)"))
+
+        self.install(mapping, outbox_schema="uuid_feed")
+        self.assertEqual(self.pg("""
+            SELECT to_json(op.opcname) FROM pg_index i JOIN pg_opclass op ON op.oid = i.indclass[1]
+            WHERE i.indrelid = 'uuid_feed.change_log'::regclass AND i.indisprimary
+        """), "uuid_ops")
+        self.assertEqual(self.pg("SELECT to_json(position) FROM uuid_feed.feed"), 1)
+        sql(PSQL, """
+            ALTER TABLE uuid_feed.change_log ADD COLUMN sentinel bigint NOT NULL DEFAULT 0;
+            ALTER TABLE uuid_feed.change_log DROP CONSTRAINT change_log_pkey;
+            ALTER TABLE uuid_feed.change_log ADD CONSTRAINT change_log_pkey PRIMARY KEY (sentinel, id);
+        """)
+        partial = subprocess.run([PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--command", """
+            BEGIN;
+            UPDATE "Warehouse Read"."UUID Drift" SET linked = '00000000-0000-0000-0000-000000000002';
+            INSERT INTO "Warehouse Read"."UUID Drift" VALUES ('00000000-0000-0000-0000-000000000003', NULL);
+            COMMIT;
+        """], text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(partial.returncode, 0, "a mis-keyed outbox accepted a partial correction")
+        self.assertIn("RowVane UUID outbox key type or ordering changed", partial.stderr)
+        self.assertEqual(self.pg("SELECT to_json(position) FROM uuid_feed.feed"), 1)
+        self.assertTrue(self.pg('SELECT to_json(count(*) = 1 AND bool_and(linked IS NULL)) FROM "Warehouse Read"."UUID Drift"'))
+        sql(PSQL, """
+            ALTER TABLE uuid_feed.change_log DROP CONSTRAINT change_log_pkey;
+            ALTER TABLE uuid_feed.change_log DROP COLUMN sentinel;
+            ALTER TABLE uuid_feed.change_log ADD CONSTRAINT change_log_pkey PRIMARY KEY (position, id);
+        """)
+        sql(PSQL, 'ALTER TABLE uuid_feed.change_log ALTER COLUMN id TYPE text COLLATE "C" USING id::text;')
+
+        for statement in (
+            "SELECT uuid_feed.checked_projection();",
+            """UPDATE "Warehouse Read"."UUID Drift" SET linked = '00000000-0000-0000-0000-000000000002';""",
+        ):
+            rejected = subprocess.run([PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--command", statement],
+                                      text=True, capture_output=True, timeout=15)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("RowVane UUID outbox key type or ordering changed", rejected.stderr)
+        self.assertEqual(self.pg("SELECT to_json(position) FROM uuid_feed.feed"), 1)
+        self.assertTrue(self.pg('SELECT to_json(linked IS NULL) FROM "Warehouse Read"."UUID Drift"'))
+
     def install_named_feeds(self):
         self.assertTrue(self.pg("""
             SELECT to_json(to_regnamespace('inventory_feed') IS NULL
@@ -52,6 +316,438 @@ class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
         """)
         self.install(outbox_schema="inventory_feed")
         self.install({**MAPPING, "table": "Vendor Items"}, outbox_schema="supplier_feed")
+
+    def test_grouped_named_catalog_and_inspection_share_feed_bindings_and_a_cut(self):
+        self.install_uuid_feed()
+        self.addCleanup(sql, PSQL, 'DROP SCHEMA IF EXISTS inventory_feed CASCADE;')
+        self.install(outbox_schema="inventory_feed")
+        targets = [
+            {"schema": "uuid_feed", "table_id": str(uuid4()), "table_name": "UUID inventory"},
+            {"schema": "inventory_feed", "table_id": str(uuid4()), "table_name": "Integer inventory"},
+        ]
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-grouped-feeds-") as directory:
+            root = Path(directory)
+            plan = root / "feed targets.json"
+            runtime = root / "runtime"
+            catalog_path = root / "combined catalog.json"
+            requirements_path = root / "required positions.json"
+            plan.write_text(json.dumps({"format_version": "1", "feeds": targets}), encoding="utf-8")
+
+            def command(*args):
+                return subprocess.run([sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--psql", PSQL,
+                                       *args], text=True, capture_output=True, timeout=25)
+
+            prepared = command("--prepare-catalog-group", plan, "--output", catalog_path)
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            self.assertEqual(catalog_path.read_text(encoding="utf-8"), prepared.stdout)
+            self.assertEqual(catalog_path.stat().st_mode & 0o777, 0o600)
+            manifest = json.loads(prepared.stdout)
+            self.assertEqual(manifest["format_version"], "2")
+            self.assertEqual([table["table_id"] for table in manifest["tables"]], [target["table_id"] for target in targets])
+            self.assertEqual([table["definition"]["name"] for table in manifest["tables"]],
+                             [target["table_name"] for target in targets])
+            self.assertEqual([source["source_id"] for source in manifest["sources"]], [
+                self.pg("SELECT to_json(feed_id) FROM uuid_feed.feed"), self.pg("SELECT to_json(feed_id) FROM inventory_feed.feed"),
+            ])
+            self.assertEqual(self.pg("SELECT to_json(count(*)) FROM uuid_feed.consumer"), 0)
+            self.assertEqual(self.pg("SELECT to_json(count(*)) FROM inventory_feed.consumer"), 0)
+            occupied = command("--prepare-catalog-group", plan, "--output", catalog_path)
+            self.assertNotEqual(occupied.returncode, 0)
+            self.assertEqual(occupied.stdout, "")
+            self.assertEqual(catalog_path.read_text(encoding="utf-8"), prepared.stdout)
+
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+
+                def send(method, route, payload=None):
+                    code, report = request(session, method, route, payload)
+                    self.assertEqual(code, 200, report)
+                    return report
+
+                def inspect():
+                    read = command("--inspect-group", plan, "--runtime-dir", runtime)
+                    self.assertEqual(read.returncode, 0, read.stderr)
+                    return json.loads(read.stdout)
+
+                options = ("--runtime-dir", runtime, "--manifest", catalog_path)
+                missing = command("--prepare-requirements-group", plan, "--runtime-dir", runtime, "--output", requirements_path)
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertNotIn("unrecognized arguments", missing.stderr)
+                self.assertFalse(requirements_path.exists())
+
+                partial_file = root / "incomplete registration.json"
+                partial_file.write_text(json.dumps({**manifest, "sources": manifest["sources"][:1]}), encoding="utf-8")
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", partial_file)
+                partial_cut = send("GET", "/status")["published_commit"]
+                self.assertEqual([feed["state"] for feed in inspect()["feeds"]], ["prepared", "unbound"])
+                refused = command("--drain-group", plan, "--runtime-dir", runtime)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn("register every selected source", refused.stderr)
+                position = send("GET", f"/sources/{manifest['sources'][0]['source_id']}/partitions/0")
+                self.assertEqual(position["high_water"], "0")
+                self.assertEqual(send("GET", "/status")["published_commit"], partial_cut)
+                self.assertEqual(self.pg("SELECT to_json(count(*)) FROM uuid_feed.consumer"), 0)
+
+                rejected_output = root / "unexpected drain output.json"
+                refused = command("--drain-group", plan, "--runtime-dir", runtime, "--output", rejected_output)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertFalse(rejected_output.exists())
+                self.assertIn("reports delivery to stdout", refused.stderr)
+                daemon_command(daemon, "check-catalog", *options)
+                daemon_command(daemon, "apply-catalog", *options)
+                cut = send("GET", "/status")["published_commit"]
+                daemon_command(daemon, "apply-catalog", *options)
+                self.assertEqual(send("GET", "/status")["published_commit"], cut)
+
+                report = inspect()
+                self.assertEqual(report["published_commit"], cut)
+                self.assertEqual([feed["state"] for feed in report["feeds"]], ["prepared", "prepared"])
+                self.assertEqual([feed["schema"] for feed in report["feeds"]], [target["schema"] for target in targets])
+                self.assertEqual(self.pg("SELECT to_json(count(*)) FROM uuid_feed.consumer"), 0)
+                incorrect = root / "wrong target.json"
+                incorrect.write_text(json.dumps({"format_version": "1", "feeds": [
+                    {**targets[0], "table_name": "Unrelated table"}, targets[1],
+                ]}), encoding="utf-8")
+                refused = command("--inspect-group", incorrect, "--runtime-dir", runtime)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn("Apply the grouped catalog", refused.stderr)
+                self.assertEqual(send("GET", "/status")["published_commit"], cut)
+
+                advanced = []
+
+                def move_cut_once(method, route, payload=None):
+                    result = send(method, route, payload)
+                    if route == "/catalog" and not advanced:
+                        receipt = send("POST", "/producers", {
+                            "producer_id": str(uuid4()), "definition": {"label": "Fixture cut advance"},
+                        })
+                        advanced.append(receipt["published_commit"])
+                    return result
+
+                moved = postgres_outbox.inspect_group(self.pg, move_cut_once, targets)
+                self.assertEqual(advanced, [moved["published_commit"]])
+                self.assertGreater(int(moved["published_commit"]), int(cut))
+                self.assertEqual([feed["state"] for feed in moved["feeds"]], ["prepared", "prepared"])
+
+                self.assertEqual(drain(self.pg, send, targets[0]["table_id"], mapped=True,
+                                       outbox_schema="uuid_feed")["confirmed_position"], "1")
+
+                def drop(method, route, payload=None):
+                    reply = send(method, route, payload)
+                    if method == "POST" and route == "/source-batches":
+                        self.assertEqual(reply["receipt"]["offset"], "1")
+                        raise ConnectionError("committed inventory reply lost")
+                    return reply
+
+                with self.assertRaisesRegex(ConnectionError, "committed inventory reply lost"):
+                    drain(self.pg, drop, targets[1]["table_id"], mapped=True, outbox_schema="inventory_feed")
+                observed = inspect()
+                self.assertEqual(observed["published_commit"], send("GET", "/status")["published_commit"])
+                self.assertEqual([feed["state"] for feed in observed["feeds"]], ["caught_up", "one_ahead"])
+                self.assertTrue(all(feed["receipt_verified"] for feed in observed["feeds"]))
+                self.assertNotIn("mutations", json.dumps(observed))
+                self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM inventory_feed.consumer"), 0)
+
+                sql(PSQL, """
+                    BEGIN;
+                    UPDATE "Warehouse Read"."UUID Items" SET "Quantity" = 23 WHERE "Linked Item" IS NULL;
+                    UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 29 WHERE "SKU" = -3;
+                    COMMIT;
+                """)
+                prepared = command("--prepare-requirements-group", plan, "--runtime-dir", runtime, "--output", requirements_path)
+                self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                requirement = json.loads(requirements_path.read_text(encoding="utf-8"))
+                self.assertEqual(requirement, json.loads(prepared.stdout))
+                self.assertEqual(requirement["positions"], [
+                    {"source_id": source["source_id"], "epoch": "1", "partition": 0, "min_offset": "2"}
+                    for source in manifest["sources"]
+                ])
+
+                def progress():
+                    return daemon_command(daemon, "check-source-progress", "--runtime-dir", runtime,
+                                          "--requirements", requirements_path)
+
+                self.assertEqual(progress()["status"], "waiting")
+                drain(self.pg, send, targets[0]["table_id"], mapped=True, outbox_schema="uuid_feed")
+                halfway = progress()
+                self.assertEqual(halfway["status"], "waiting")
+                self.assertEqual({item["source_id"]: item["state"] for item in halfway["positions"]}, {
+                    manifest["sources"][0]["source_id"]: "reached", manifest["sources"][1]["source_id"]: "waiting",
+                })
+                drain(self.pg, send, targets[1]["table_id"], mapped=True, outbox_schema="inventory_feed")
+                self.assertEqual(progress()["status"], "ready")
+
+    def test_grouped_catalog_only_reads_metadata_and_refuses_duplicate_feed_ids(self):
+        if not self.pg("SELECT to_json(rolsuper OR rolcreaterole) FROM pg_roles WHERE rolname = current_user"):
+            self.skipTest("disposable PostgreSQL test role lacks CREATEROLE")
+        self.install_named_feeds()
+        role = f"rv_group_catalog_{uuid4().hex}"
+        sql(PSQL, f"CREATE ROLE {role} NOLOGIN; GRANT {role} TO CURRENT_USER;")
+        self.addCleanup(sql, PSQL, f"DROP OWNED BY {role}; DROP ROLE {role};")
+        sql(PSQL, f"""
+            GRANT USAGE ON SCHEMA inventory_feed, supplier_feed TO {role};
+            GRANT SELECT ON inventory_feed.feed, supplier_feed.feed TO {role};
+            GRANT EXECUTE ON FUNCTION inventory_feed.checked_projection(boolean), supplier_feed.checked_projection(boolean) TO {role};
+        """)
+
+        def read_as_operator(statement):
+            return self.pg(f"SET ROLE {role}; {statement}")
+
+        self.assertEqual(read_as_operator("""
+            SELECT json_build_array(has_schema_privilege(current_user, 'Warehouse Read', 'USAGE'),
+                has_table_privilege(current_user, 'inventory_feed.change_log', 'SELECT'),
+                has_table_privilege(current_user, 'supplier_feed.consumer', 'SELECT'),
+                has_table_privilege(current_user, 'supplier_feed.feed', 'UPDATE'))
+        """), [False, False, False, False])
+        targets = [{"schema": schema, "table_name": name, "table_id": str(uuid4())} for schema, name in (
+            ("supplier_feed", "supplier_stock"), ("inventory_feed", "inventory"),
+        )]
+        prepared = postgres_outbox.prepare_catalog_group(read_as_operator, targets)
+        self.assertEqual(len(prepared["sources"]), 2)
+        self.assertEqual(self.pg("SELECT to_json(count(*)) FROM inventory_feed.consumer"), 0)
+
+        sql(PSQL, "UPDATE supplier_feed.feed SET feed_id = (SELECT feed_id FROM inventory_feed.feed);")
+        with self.assertRaisesRegex(RuntimeError, "same PostgreSQL feed ID"):
+            postgres_outbox.prepare_catalog_group(read_as_operator, targets)
+        sql(PSQL, "UPDATE supplier_feed.feed SET feed_id = '01890a4a-12de-747e-a85b-c6720dc22900';")
+        with self.assertRaisesRegex(RuntimeError, "invalid named feed ID"):
+            postgres_outbox.prepare_catalog_group(read_as_operator, targets)
+
+    def test_grouped_drain_finishes_only_planned_heads_and_recovers_partial_progress(self):
+        self.install_uuid_feed()
+        self.addCleanup(sql, PSQL, 'DROP SCHEMA IF EXISTS inventory_feed CASCADE;')
+        self.install(outbox_schema="inventory_feed")
+        targets = [{"schema": schema, "table_name": name, "table_id": str(uuid4())} for schema, name in (
+            ("uuid_feed", "UUID inventory"), ("inventory_feed", "Integer inventory"),
+        )]
+        manifest = postgres_outbox.prepare_catalog_group(self.pg, targets)
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        first, second = (source["source_id"] for source in manifest["sources"])
+        with tempfile.TemporaryDirectory(prefix="rowvane-grouped-drain-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            path = root / "manifest.json"
+            plan = root / "feeds.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            plan.write_text(json.dumps({"format_version": "1", "feeds": targets}), encoding="utf-8")
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+                published = []
+
+                def send(method, route, payload=None):
+                    code, reply = request(session, method, route, payload)
+                    self.assertEqual(code, 200, reply)
+                    if method == "POST" and route == "/source-batches":
+                        published.append((payload["source_id"], payload["offset"], reply["replayed_receipt"]))
+                    return reply
+
+                def interrupt(method, route, payload=None):
+                    result = send(method, route, payload)
+                    if method == "POST" and route == "/source-batches":
+                        if payload["source_id"] == first and payload["offset"] == "1":
+                            sql(PSQL, 'UPDATE "Warehouse Read"."UUID Items" SET "Quantity" = 42 WHERE "Linked Item" IS NULL;')
+                        if payload["source_id"] == second:
+                            raise ConnectionError("fixture lost the accepted second feed reply")
+                    return result
+
+                with self.assertRaisesRegex(RuntimeError, "inventory_feed.*lost the accepted second feed reply"):
+                    postgres_outbox.drain_group(self.pg, interrupt, targets)
+                self.assertEqual(published, [(first, "1", False), (second, "1", False)])
+                partial = postgres_outbox.inspect_group(self.pg, send, targets)
+                self.assertEqual([(feed["state"], feed["outbox_head"], feed["confirmed_position"], feed["rowvane_offset"])
+                                  for feed in partial["feeds"]], [("pending", "2", "1", "1"), ("one_ahead", "1", "0", "1")])
+                second_commit = send("GET", f"/sources/{second}/partitions/0")["latest_receipt"]["commit"]
+
+                published.clear()
+                session = restart()
+                complete = postgres_outbox.drain_group(self.pg, send, targets)
+                self.assertEqual(published, [(first, "1", True), (first, "2", False), (second, "1", True)])
+                self.assertEqual([(feed["state"], feed["target_position"]) for feed in complete["feeds"]],
+                                 [("caught_up", "2"), ("caught_up", "1")])
+                self.assertEqual(send("GET", f"/sources/{second}/partitions/0")["latest_receipt"]["commit"], second_commit)
+                self.assertEqual(int(complete["published_commit"]), int(partial["published_commit"]) + 1)
+
+                finished = subprocess.run([sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--psql", PSQL,
+                                           "--drain-group", plan, "--runtime-dir", runtime],
+                                          text=True, capture_output=True, timeout=20)
+                self.assertEqual(finished.returncode, 0, finished.stderr)
+                self.assertEqual(json.loads(finished.stdout)["published_commit"], complete["published_commit"])
+
+                sql(PSQL, """
+                    BEGIN;
+                    UPDATE "Warehouse Read"."UUID Items" SET "Quantity" = 17 WHERE "Linked Item" IS NULL;
+                    UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 32 WHERE "SKU" = -3;
+                    COMMIT;
+                """)
+                published.clear()
+
+                def advance_first(method, route, payload=None):
+                    reply = send(method, route, payload)
+                    if (method == "POST" and route == "/source-batches"
+                            and payload["source_id"] == first and payload["offset"] == "3"):
+                        sql(PSQL, 'UPDATE "Warehouse Read"."UUID Items" SET "Quantity" = 18 WHERE "Linked Item" IS NULL;')
+                    return reply
+
+                bounded = postgres_outbox.drain_group(self.pg, advance_first, targets)
+                self.assertEqual([(feed["target_position"], feed["outbox_head"], feed["state"]) for feed in bounded["feeds"]],
+                                 [("3", "4", "pending"), ("2", "2", "caught_up")])
+                self.assertNotIn((first, "4", False), published)
+                self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM uuid_feed.consumer"), 3)
+
+    def test_grouped_drain_requires_final_confirmation_through_target(self):
+        self.install(outbox_schema="inventory_feed")
+        self.addCleanup(sql, PSQL, "DROP SCHEMA IF EXISTS inventory_feed CASCADE;")
+        targets = [{"schema": "inventory_feed", "table_name": "Inventory", "table_id": str(uuid4())}]
+        manifest = postgres_outbox.prepare_catalog_group(self.pg, targets)
+        source = manifest["sources"][0]["source_id"]
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+
+        with tempfile.TemporaryDirectory(prefix="rowvane-grouped-final-confirmation-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            path = root / "catalog.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+                delivered = []
+                rewound = False
+
+                def send(method, route, payload=None):
+                    code, reply = request(session, method, route, payload)
+                    self.assertEqual(code, 200, reply)
+                    if method == "POST" and route == "/source-batches":
+                        delivered.append(reply["replayed_receipt"])
+                    return reply
+
+                def rewind_before_final_inspection(method, route, payload=None):
+                    nonlocal rewound
+                    if route == "/status" and delivered and not rewound:
+                        self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM inventory_feed.consumer"), 1)
+                        sql(PSQL, "UPDATE inventory_feed.consumer SET confirmed_position = 0, rowvane_offset = 0")
+                        rewound = True
+                    return send(method, route, payload)
+
+                with self.assertRaisesRegex(RuntimeError, "inventory_feed.*confirmation fell below grouped drain target"):
+                    postgres_outbox.drain_group(self.pg, rewind_before_final_inspection, targets)
+                self.assertEqual(delivered, [False])
+                remote_commit = send("GET", f"/sources/{source}/partitions/0")["latest_receipt"]["commit"]
+                retry = postgres_outbox.drain_group(self.pg, send, targets)
+                self.assertEqual(delivered, [False, True])
+                self.assertEqual(retry["published_commit"], remote_commit)
+                self.assertEqual(retry["feeds"][0]["confirmed_position"], "1")
+
+    def test_grouped_drain_refuses_a_feed_identity_changed_after_preflight(self):
+        self.install_named_feeds()
+        targets = [{"schema": schema, "table_name": name, "table_id": str(uuid4())} for schema, name in (
+            ("inventory_feed", "Inventory"), ("supplier_feed", "Supplier stock"),
+        )]
+        manifest = postgres_outbox.prepare_catalog_group(self.pg, targets)
+        first, second = (item["source_id"] for item in manifest["sources"])
+        displaced = str(uuid4())
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+
+        with tempfile.TemporaryDirectory(prefix="rowvane-grouped-feed-replaced-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            path = root / "catalog.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+                attempted = []
+
+                def send(method, route, payload=None):
+                    code, reply = request(session, method, route, payload)
+                    self.assertEqual(code, 200, reply)
+                    if method == "POST" and route == "/source-batches":
+                        attempted.append((payload["source_id"], reply["replayed_receipt"]))
+                    return reply
+
+                def replace_second_feed(method, route, payload=None):
+                    reply = send(method, route, payload)
+                    if method == "POST" and route == "/source-batches" and payload["source_id"] == first:
+                        sql(PSQL, f"UPDATE supplier_feed.feed SET feed_id = '{displaced}'")
+                    return reply
+
+                before = postgres_outbox.inspect_group(self.pg, send, targets)
+                with self.assertRaisesRegex(RuntimeError, "Grouped drain stopped at supplier_feed"):
+                    postgres_outbox.drain_group(self.pg, replace_second_feed, targets)
+                self.assertEqual(attempted, [(first, False)])
+                self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM inventory_feed.consumer"), 1)
+                self.assertEqual(self.pg("SELECT to_json(count(*)) FROM supplier_feed.consumer"), 0)
+                displaced_state = send("GET", f"/sources/{second}/partitions/0")
+                self.assertEqual(displaced_state["high_water"], "0")
+                self.assertIsNone(displaced_state["latest_receipt"])
+
+                sql(PSQL, f"UPDATE supplier_feed.feed SET feed_id = '{second}'")
+                complete = postgres_outbox.drain_group(self.pg, send, targets)
+                self.assertEqual(attempted, [(first, False), (second, False)])
+                self.assertEqual(int(complete["published_commit"]), int(before["published_commit"]) + 2)
+                self.assertEqual(
+                    [(feed["feed_id"], feed["target_position"], feed["confirmed_position"], feed["state"])
+                     for feed in complete["feeds"]],
+                    [(first, "1", "1", "caught_up"), (second, "1", "1", "caught_up")],
+                )
+
+    def test_grouped_catalog_waits_for_projection_ddl_and_leaves_no_partial_file(self):
+        self.install_uuid_feed()
+        self.addCleanup(sql, PSQL, 'DROP SCHEMA IF EXISTS inventory_feed CASCADE;')
+        self.install(outbox_schema="inventory_feed")
+        targets = [{"schema": schema, "table_name": name, "table_id": str(uuid4())} for schema, name in (
+            ("uuid_feed", "UUID stock"), ("inventory_feed", "Current stock"),
+        )]
+        with tempfile.TemporaryDirectory(prefix="rowvane-grouped-ddl-") as directory:
+            root = Path(directory)
+            plan = root / "targets.json"
+            output = root / "catalog.json"
+            plan.write_text(json.dumps({"format_version": "1", "feeds": targets}), encoding="utf-8")
+            change = subprocess.Popen([PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            prepare = None
+            try:
+                change.stdin.write('BEGIN;\nALTER TABLE "Warehouse Read"."UUID Items" '
+                                   'ALTER COLUMN "Linked Item" TYPE varchar(12) USING NULL::varchar;\n'
+                                   "SELECT 'projection locked';\n")
+                change.stdin.flush()
+                self.assertTrue(select.select([change.stdout], [], [], 5)[0], "projection DDL did not get its lock")
+                self.assertEqual(change.stdout.readline().strip(), "projection locked")
+                prepare = subprocess.Popen([sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--psql", PSQL,
+                                            "--prepare-catalog-group", plan, "--output", output],
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if self.pg("""
+                        SELECT to_json(count(*) = 1) FROM pg_stat_activity
+                        WHERE wait_event_type = 'Lock' AND query LIKE '%SELECT jsonb_build_array%'
+                            AND position('"uuid_feed".checked_projection()' in query) > 0
+                    """):
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("group preparation did not wait for the locked projection")
+                self.assertFalse(output.exists())
+                change.stdin.write("COMMIT;\n")
+                change.stdin.close()
+                self.assertEqual(change.wait(timeout=10), 0)
+                stdout, stderr = prepare.communicate(timeout=15)
+                self.assertNotEqual(prepare.returncode, 0)
+                self.assertEqual(stdout, "")
+                self.assertIn("PostgreSQL outbox query failed", stderr)
+                self.assertFalse(output.exists())
+                self.assertEqual(sorted(path.name for path in root.iterdir()), ["targets.json"])
+            finally:
+                for child in (prepare, change):
+                    if child is not None and child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=5)
+                if change.stdin is not None:
+                    change.stdin.close()
+                change.stdout.close()
 
     def test_two_mapped_schemas_track_independent_tables_in_one_database(self):
         self.install_named_feeds()

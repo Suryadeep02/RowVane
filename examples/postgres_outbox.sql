@@ -164,6 +164,9 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     primary_key_id oid;
     attributes jsonb;
+    varchar_width bigint;
+    invalid_varchar boolean;
+    uuid_columns bigint;
 BEGIN
     IF NOT EXISTS (
         SELECT FROM pg_class WHERE oid = relation_id AND relkind = 'r' AND relpersistence = 'p'
@@ -180,6 +183,12 @@ BEGIN
     WHERE c.conrelid = relation_id AND c.contype = 'p' AND NOT c.condeferrable AND c.convalidated
       AND c.conkey = ARRAY[a.attnum] AND a.attname::text = mapping->>'key' AND a.attnotnull
       AND (a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
+        OR (a.atttypid = 'uuid'::regtype AND i.indcollation[0] = 0
+          AND EXISTS (
+              SELECT FROM pg_opclass op JOIN pg_am am ON am.oid = op.opcmethod
+              WHERE op.oid = i.indclass[0] AND op.opcnamespace = 'pg_catalog'::regnamespace
+                AND op.opcname = 'uuid_ops' AND op.opcintype = 'uuid'::regtype AND am.amname = 'btree'
+          ))
         OR (a.atttypid = 'varchar'::regtype AND current_setting('server_encoding') = 'UTF8'
           AND a.attcollation = 'pg_catalog."C"'::regcollation AND i.indcollation[0] = a.attcollation
           AND EXISTS (
@@ -188,7 +197,7 @@ BEGIN
                 AND op.opcname = 'text_ops' AND op.opcintype = 'text'::regtype AND am.amname = 'btree'
           )));
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'RowVane mapped capture requires a nondeferrable SMALLINT, INTEGER or BIGINT primary key, or a bounded VARCHAR primary key with COLLATE "C" on its column and built-in btree index in a UTF8 database';
+        RAISE EXCEPTION 'RowVane mapped capture requires a nondeferrable SMALLINT, INTEGER or BIGINT primary key, or a bounded VARCHAR primary key with COLLATE "C" on its column and built-in btree index in a UTF8 database, or a native UUID primary key with the built-in uuid_ops btree index';
     END IF;
 
     SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('source', a.attname, 'target', col.entry->>'target',
@@ -202,20 +211,25 @@ BEGIN
     JOIN pg_attribute a ON a.attrelid = relation_id AND a.attname::text = col.entry->>'source'
       AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
       AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype,
-                        'boolean'::regtype, 'timestamptz'::regtype, 'numeric'::regtype, 'varchar'::regtype);
+                        'boolean'::regtype, 'timestamptz'::regtype, 'numeric'::regtype, 'varchar'::regtype, 'uuid'::regtype);
     IF jsonb_array_length(attributes) IS DISTINCT FROM jsonb_array_length(mapping->'columns') THEN
-        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN, TIMESTAMPTZ, fixed NUMERIC or bounded VARCHAR columns';
+        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN, TIMESTAMPTZ, fixed NUMERIC or bounded VARCHAR columns, or native UUID columns';
     END IF;
     -- Keep a 1000-row position within the request budget even when JSON escapes supplementary Unicode.
-    IF EXISTS (
-        SELECT FROM jsonb_array_elements(attributes) AS col(entry)
-        CROSS JOIN LATERAL (SELECT (regexp_match(
-            format_type('varchar'::regtype, (entry->>'type_modifier')::integer),
-            '^character varying[(]([1-9][0-9]*)[)]$'))[1]::integer AS width) AS declared
-        WHERE (entry->>'type_id')::oid = 'varchar'::regtype
-        HAVING bool_or(width IS NULL) OR sum(width) > 32
-    ) THEN
+    SELECT COALESCE(sum(width), 0),
+           COALESCE(bool_or(width IS NULL) FILTER (WHERE kind = 'varchar'::regtype), false),
+           count(*) FILTER (WHERE kind = 'uuid'::regtype)
+    INTO varchar_width, invalid_varchar, uuid_columns
+    FROM jsonb_array_elements(attributes) AS col(entry)
+    CROSS JOIN LATERAL (SELECT (entry->>'type_id')::oid AS kind) AS column_type
+    CROSS JOIN LATERAL (SELECT CASE WHEN kind = 'varchar'::regtype THEN (regexp_match(
+        format_type('varchar'::regtype, (entry->>'type_modifier')::integer),
+        '^character varying[(]([1-9][0-9]*)[)]$'))[1]::integer END AS width) AS declared;
+    IF invalid_varchar OR varchar_width > 32 THEN
         RAISE EXCEPTION 'RowVane mapped capture requires bounded VARCHAR(n) columns totaling at most 32 declared characters';
+    END IF;
+    IF 12 * varchar_width + 36 * uuid_columns > 384 THEN
+        RAISE EXCEPTION 'RowVane mapped capture exceeds the combined UUID and VARCHAR wire budget';
     END IF;
     IF current_setting('server_encoding') <> 'UTF8' AND EXISTS (
         SELECT FROM jsonb_array_elements(attributes) AS col(entry)
@@ -334,11 +348,19 @@ BEGIN
         RAISE EXCEPTION 'RowVane mapped capture does not support pre-existing user triggers';
     END IF;
     identity := "__rowvane_outbox__".capture_identity(pinned_relation, mapping);
+    IF current_setting('rowvane.outbox_schema') = 'rowvane_orders' AND EXISTS (
+        SELECT FROM jsonb_array_elements(identity->'attributes') AS col(entry)
+        WHERE (entry->>'type_id')::oid = 'uuid'::regtype
+    ) THEN
+        RAISE EXCEPTION 'UUID capture requires a custom outbox_schema';
+    END IF;
     IF (identity->'attributes'->0->>'type_id')::oid = 'varchar'::regtype THEN
         IF current_setting('rowvane.outbox_schema') = 'rowvane_orders' THEN
             RAISE EXCEPTION 'VARCHAR primary keys require a custom outbox_schema';
         END IF;
         ALTER TABLE "__rowvane_outbox__".change_log ALTER COLUMN id TYPE text COLLATE "C" USING id::text;
+    ELSIF (identity->'attributes'->0->>'type_id')::oid = 'uuid'::regtype THEN
+        ALTER TABLE "__rowvane_outbox__".change_log ALTER COLUMN id TYPE uuid USING NULL::uuid;
     END IF;
     INSERT INTO "__rowvane_outbox__".capture_mapping (singleton, relation_id, specification, identity)
     VALUES (true, pinned_relation, mapping, identity);
@@ -373,6 +395,8 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     mapped "__rowvane_outbox__".capture_mapping;
     named_relation text;
+    key_type oid;
+    log_type oid;
 BEGIN
     SELECT * INTO STRICT mapped FROM "__rowvane_outbox__".capture_mapping WHERE singleton;
     named_relation := format('%I.%I', mapped.specification->>'schema', mapped.specification->>'table');
@@ -387,33 +411,46 @@ BEGIN
        OR "__rowvane_outbox__".trigger_identity(mapped.relation_id) IS DISTINCT FROM mapped.triggers THEN
         RAISE EXCEPTION 'RowVane mapped source projection or triggers changed';
     END IF;
-    IF (mapped.identity->'attributes'->0->>'type_id')::oid = 'varchar'::regtype THEN
-        -- The log's equality must match the source even during a concurrent schema change.
-        LOCK TABLE ONLY "__rowvane_outbox__".change_log IN ACCESS SHARE MODE;
-        IF NOT EXISTS (
-            SELECT FROM pg_attribute a
-            JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary
-            JOIN pg_opclass op ON op.oid = i.indclass[1]
-            JOIN pg_am am ON am.oid = op.opcmethod
-            WHERE a.attrelid = '"__rowvane_outbox__".change_log'::regclass
-              AND a.attname = 'id' AND a.atttypid = 'text'::regtype
-              AND a.attcollation = 'pg_catalog."C"'::regcollation
-              AND i.indnkeyatts = 2 AND i.indkey[1] = a.attnum AND i.indcollation[1] = a.attcollation
-              AND op.opcnamespace = 'pg_catalog'::regnamespace AND op.opcname = 'text_ops'
-              AND op.opcintype = 'text'::regtype AND am.amname = 'btree'
-        ) THEN
-            RAISE EXCEPTION 'RowVane text outbox key type or ordering changed';
-        END IF;
+    key_type := (mapped.identity->'attributes'->0->>'type_id')::oid;
+    log_type := CASE key_type WHEN 'uuid'::regtype THEN 'uuid'::regtype
+        WHEN 'varchar'::regtype THEN 'text'::regtype ELSE 'bigint'::regtype END;
+    -- Capture deduplicates by position and key. Pin both columns and their equality while the log is read or written.
+    LOCK TABLE ONLY "__rowvane_outbox__".change_log IN ACCESS SHARE MODE;
+    IF NOT EXISTS (
+        SELECT FROM pg_constraint c
+        JOIN pg_index i ON i.indexrelid = c.conindid AND i.indrelid = c.conrelid
+        JOIN pg_attribute p ON p.attrelid = c.conrelid AND p.attnum = i.indkey[0]
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = i.indkey[1]
+        JOIN pg_opclass pos_op ON pos_op.oid = i.indclass[0]
+        JOIN pg_opclass key_op ON key_op.oid = i.indclass[1] AND key_op.opcmethod = pos_op.opcmethod
+        JOIN pg_am am ON am.oid = key_op.opcmethod
+        WHERE c.conrelid = '"__rowvane_outbox__".change_log'::regclass AND c.conname = 'change_log_pkey'
+          AND c.contype = 'p' AND NOT c.condeferrable AND c.convalidated
+          AND c.conkey = ARRAY[p.attnum, a.attnum]
+          AND i.indisprimary AND i.indisvalid AND i.indnkeyatts = 2 AND am.amname = 'btree'
+          AND p.attname = 'position' AND p.atttypid = 'bigint'::regtype AND i.indcollation[0] = 0
+          AND pos_op.opcnamespace = 'pg_catalog'::regnamespace AND pos_op.opcname = 'int8_ops'
+          AND pos_op.opcintype = p.atttypid
+          AND a.attname = 'id' AND a.atttypid = log_type AND i.indcollation[1] = a.attcollation
+          AND a.attcollation = CASE WHEN log_type = 'text'::regtype THEN 'pg_catalog."C"'::regcollation::oid ELSE 0::oid END
+          AND key_op.opcnamespace = 'pg_catalog'::regnamespace AND key_op.opcintype = a.atttypid
+          AND key_op.opcname = CASE log_type WHEN 'uuid'::regtype THEN 'uuid_ops'
+              WHEN 'text'::regtype THEN 'text_ops' ELSE 'int8_ops' END
+    ) THEN
+        RAISE EXCEPTION 'RowVane % outbox key type or ordering changed', CASE log_type
+            WHEN 'uuid'::regtype THEN 'UUID' WHEN 'text'::regtype THEN 'text' ELSE 'integer' END;
     END IF;
     RETURN (
-        SELECT jsonb_agg(jsonb_build_object('name', entry->>'target',
+        SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('name', entry->>'target',
                     'type', CASE (entry->>'type_id')::oid
                         WHEN 'boolean'::regtype THEN 'bool'
                         WHEN 'timestamptz'::regtype THEN 'timestamp_utc'
                         WHEN 'numeric'::regtype THEN entry->>'decimal_type'
                         WHEN 'varchar'::regtype THEN 'text'
+                        WHEN 'uuid'::regtype THEN 'text'
                         ELSE 'int64' END,
-                    'nullable', entry->'nullable') ORDER BY position)
+                    'nullable', entry->'nullable',
+                    'encoding', CASE WHEN (entry->>'type_id')::oid = 'uuid'::regtype THEN 'uuid' END)) ORDER BY position)
         FROM jsonb_array_elements(mapped.identity->'attributes') WITH ORDINALITY AS col(entry, position)
     );
 END;
@@ -457,6 +494,7 @@ BEGIN
         WHERE singleton RETURNING position INTO capture_position;
     END IF;
 
+    -- Other unique indexes may compare distinct source keys as equal.
     INSERT INTO "__rowvane_outbox__".change_log (position, id, image)
     VALUES (capture_position, captured_id, captured_image)
     ON CONFLICT ON CONSTRAINT change_log_pkey DO NOTHING;
