@@ -26,6 +26,8 @@ pub use segments::BaseReadPin;
 pub(crate) use segments::{RootLimits as SegmentRootLimits, SegmentRoot};
 mod retire;
 pub use native::NativeFs;
+#[cfg(unix)]
+pub use native::native_volume_available_bytes;
 mod metadata_codec;
 mod metadata_validate;
 pub use metadata::*;

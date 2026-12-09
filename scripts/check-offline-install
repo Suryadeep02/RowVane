@@ -52,6 +52,13 @@ serve_and_check() {
     --bind 127.0.0.1:0 --console-dir "$assets")
   "$daemon" doctor "${options[@]}" > "$runtime/doctor.json"
   [[ $(field ok "$runtime/doctor.json") == true ]]
+  if [[ "$platform" == 'Linux aarch64' ]]; then
+    [[ $(field checks.platform.details.architecture "$runtime/doctor.json") == aarch64 ]]
+    [[ $(field checks.platform.details.reason "$runtime/doctor.json") == qualified ]]
+    [[ $(field checks.platform.details.filesystem "$runtime/doctor.json") == ext4 ]]
+    [[ $(field checks.platform.details.mount_writable "$runtime/doctor.json") == true ]]
+    [[ $(field checks.platform.details.filesystem_writable "$runtime/doctor.json") == true ]]
+  fi
   [[ $(field checks.engine.reconciliation_required "$runtime/doctor.json") == "$expected" ]]
   [[ ! -e "$runtime/session.json" && ! -e "$runtime/session.lock" ]]
   "$daemon" serve "${options[@]}" > "$runtime/listen.json" &
@@ -83,7 +90,15 @@ serve_and_check() {
   "$daemon" status --runtime-dir "$runtime" > "$runtime/operator-status.json"
   [[ $(field run_id "$runtime/operator-status.json") == "$(field run_id "$runtime/session.json")" ]]
   [[ $(field published_commit "$runtime/operator-status.json") == "$(field published_commit "$runtime/status.json")" ]]
+  "$daemon" doctor --runtime-dir "$runtime" > "$runtime/live-doctor.json"
+  [[ $(field run_id "$runtime/live-doctor.json") == "$(field run_id "$runtime/status.json")" ]]
+  [[ $(field workspace.published_commit "$runtime/live-doctor.json") == "$(field published_commit "$runtime/status.json")" ]]
+  [[ $(field readable "$runtime/live-doctor.json") == true ]]
+  [[ $(field checks.platform.code "$runtime/live-doctor.json") == OK ]]
+  [[ $(field checks.disk.code "$runtime/live-doctor.json") == OK ]]
   if [[ "$expected" == true ]]; then
+    [[ $(field write_ready "$runtime/live-doctor.json") == false ]]
+    [[ $(field lifecycle "$runtime/live-doctor.json") == reconciliation_required ]]
     [[ $(field lifecycle "$runtime/status.json") == reconciliation_required ]]
     [[ $(field ready "$runtime/operator-status.json") == false ]]
     if "$daemon" status --runtime-dir "$runtime" --require-ready yes > "$runtime/readiness.json" 2> "$runtime/readiness.err"; then
@@ -102,6 +117,8 @@ serve_and_check() {
     [[ ! -s "$runtime/reviews.json" ]]
     /usr/bin/grep -Fq WORKSPACE_REAPPLICATION_UNAVAILABLE "$runtime/reviews.err"
   else
+    [[ $(field write_ready "$runtime/live-doctor.json") == true ]]
+    [[ $(field lifecycle "$runtime/live-doctor.json") == ready ]]
     [[ $(field lifecycle "$runtime/status.json") == ready ]]
     "$daemon" status --runtime-dir "$runtime" --require-ready yes > "$runtime/readiness.json"
     [[ $(field ready "$runtime/readiness.json") == true ]]

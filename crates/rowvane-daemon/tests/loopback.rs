@@ -5,6 +5,8 @@ mod oracle_support;
 
 #[path = "loopback/keyed_result_comparison.rs"]
 mod keyed_result_comparison;
+#[path = "loopback/live_doctor.rs"]
+mod live_doctor;
 #[path = "loopback/managed_client.rs"]
 mod managed_client;
 #[path = "loopback/prepare_csv_snapshot.rs"]

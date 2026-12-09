@@ -1,4 +1,5 @@
 use crate::catalog_apply::{SourceInventory, SourceLineage};
+use crate::doctor::live::{Lifecycle, Sample, Workspace};
 use crate::events::{Cursor, Events};
 use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
 use crate::relationships::Relationship;
@@ -30,7 +31,7 @@ use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     io,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -503,6 +504,7 @@ pub(crate) struct EngineAccess {
     published: RwLock<Option<(PublishedRead, Arc<Events>)>>,
     snapshots: Mutex<SnapshotLeases>,
     read_evaluation: Mutex<()>,
+    live_directory: OnceLock<GatewayDirectory>,
 }
 
 impl Default for EngineAccess {
@@ -512,6 +514,7 @@ impl Default for EngineAccess {
             published: RwLock::new(None),
             snapshots: Mutex::new(SnapshotLeases::new(SNAPSHOT_LEASE_BYTES, LARGE_REPLY_BYTES)),
             read_evaluation: Mutex::new(()),
+            live_directory: OnceLock::new(),
         }
     }
 }
@@ -523,6 +526,28 @@ pub(crate) enum AdmissionError {
 }
 
 impl EngineAccess {
+    pub(crate) fn live_directory(&self) -> Option<&GatewayDirectory> {
+        self.live_directory.get()
+    }
+
+    pub(crate) fn doctor_sample(&self) -> Option<Sample> {
+        let published = self.published.read().expect("published read root");
+        let (root, _) = published.as_ref()?;
+        let writer_paused = self.active.lock().expect("writer admission").is_some();
+        Some(Sample {
+            lifecycle: Lifecycle::from(root.lifecycle),
+            gateway_health: root.gateway.as_ref().map(|gateway| gateway.health),
+            writer_paused,
+            checkpoint_reserve: root.checkpoint_reserve,
+            workspace: Workspace {
+                instance_id: root.instance_id.clone(),
+                published_commit: DecimalU64::new(root.state.commit()),
+                checkpoint_cut: root.checkpoint_cut,
+                checkpoint_generation: root.wal_generation,
+            },
+        })
+    }
+
     pub(crate) fn write_epoch(&self) -> Option<Option<Id>> {
         let published = self.published.read().expect("published write authority");
         published
@@ -939,7 +964,7 @@ pub(crate) struct EngineTask {
 pub(crate) fn start(
     open: impl FnOnce() -> rowvane_core::Result<EngineStore> + Send + 'static,
     run_id: String,
-    gateway_dir: Option<GatewayDirectory>,
+    gateway_dir: Option<Arc<GatewayDirectory>>,
     restored: Option<WorkspaceRestore>,
 ) -> io::Result<EngineTask> {
     let (startup, watcher) = watch::channel(Startup::Recovering);
@@ -956,6 +981,9 @@ pub(crate) fn start(
                     return;
                 }
             };
+            if let Ok((path, folder)) = store.pin_native_root() {
+                let _ = writer.live_directory.set(GatewayDirectory { path, folder });
+            }
             let mut gateway = match gateway_dir
                 .as_ref()
                 .map(|directory| Gateway::open_bound(directory, &mut store, restored.as_ref()))
@@ -1572,6 +1600,7 @@ struct PublishedRead {
     recovery: RecoveryReport,
     producer_count: usize,
     checkpoint_cut: DecimalU64,
+    checkpoint_reserve: u64,
     wal_generation: DecimalU64,
     restore_base_commit: Option<DecimalU64>,
     authority_epoch: Option<Id>,
@@ -1598,6 +1627,7 @@ impl PublishedRead {
             recovery: store.recovery_report().clone(),
             producer_count: store.producer_count(),
             checkpoint_cut: checkpoint.checkpoint.commit,
+            checkpoint_reserve: store.native_checkpoint_reserve_bytes(),
             wal_generation: checkpoint.wal.generation,
             restore_base_commit: store
                 .restore_status()
@@ -1665,6 +1695,7 @@ impl PublishedRead {
                     "source_progress_check",
                     crate::write_proof::CAPABILITY,
                     crate::snapshot_export::REPORT_PAIR_CAPABILITY,
+                    crate::doctor::live::CAPABILITY,
                     source_enrollment::CAPABILITY,
                     "left_join",
                     "counted_aggregates",

@@ -119,6 +119,7 @@ fn otherwise_healthy(output: Output) -> Value {
     let platform = report["checks"]["platform"]["code"].as_str().unwrap();
     if cfg!(target_os = "macos") {
         assert_eq!(platform, "OK", "{report}");
+        assert!(report["checks"]["platform"]["details"].is_null());
     } else if let Ok(expected) = std::env::var("ROWVANE_DOCTOR_EXPECT_PLATFORM") {
         assert_eq!(platform, expected, "{report}");
     } else {
@@ -154,6 +155,44 @@ fn healthy_doctor_checks_startup_inputs_without_creating_session_or_gateway_file
     let available: u64 = disk["available_bytes"].as_str().unwrap().parse().unwrap();
     let reserve: u64 = disk["reserve_bytes"].as_str().unwrap().parse().unwrap();
     assert!(available >= reserve && reserve >= 134_217_728);
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_doctor_reports_mount_details_without_writing_the_workspace() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let before = fixture.snapshot();
+    let report = otherwise_healthy(fixture.doctor("127.0.0.1:0"));
+    let platform = &report["checks"]["platform"];
+    let details = &platform["details"];
+    assert_eq!(details["architecture"], "aarch64");
+    if platform["code"] == "OK" {
+        assert_eq!(details["reason"], "qualified");
+        assert_eq!(details["filesystem"], "ext4");
+        assert_eq!(details["mount_writable"], true);
+        assert_eq!(details["filesystem_writable"], true);
+    } else {
+        assert_ne!(details["reason"], "qualified");
+        assert!(details["reason"].is_string(), "{details}");
+    }
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_doctor_identifies_a_missing_runtime_without_exposing_workspace_paths() {
+    let fixture = Fixture::new();
+    fixture.init();
+    fs::remove_dir(fixture.0.join("runtime")).unwrap();
+    let before = fixture.snapshot();
+    let report = result(fixture.doctor("127.0.0.1:0"), false);
+    let platform = &report["checks"]["platform"];
+    assert_eq!(platform["code"], "PLATFORM_UNTESTED");
+    assert_eq!(platform["details"]["architecture"], "aarch64");
+    assert_eq!(platform["details"]["reason"], "directory_unavailable");
+    assert_eq!(platform["details"]["role"], "runtime");
     assert_eq!(fixture.snapshot(), before);
 }
 

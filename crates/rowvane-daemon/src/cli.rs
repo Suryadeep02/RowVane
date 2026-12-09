@@ -44,6 +44,7 @@ rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--consol
 rowvane-daemon serve --config PATH
 rowvane-daemon doctor --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon doctor --config PATH
+rowvane-daemon doctor --runtime-dir PATH
 rowvane-daemon status --runtime-dir PATH [--require-ready yes | --wait-ready SECONDS]
 rowvane-daemon checkpoint --runtime-dir PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
@@ -1080,6 +1081,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             action,
         ))?;
         output(receipt)?;
+        return Ok(());
+    }
+    if command == "doctor" && flags.len() == 1 && flags.contains_key("--runtime-dir") {
+        let report =
+            server_runtime()?.block_on(doctor::live::read(Path::new(get("--runtime-dir")?)))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if matches!(command, "serve" | "doctor") && flags.contains_key("--config") && flags.len() != 1 {

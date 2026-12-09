@@ -17,6 +17,24 @@ pub struct OwnedDirectory<F: StorageFs = NativeFs> {
     _lock: F::Lock,
 }
 
+#[cfg(unix)]
+impl EngineStore<NativeFs> {
+    /// Pin the root whose named lock is still owned by this engine.
+    pub fn pin_native_root(&self) -> Result<(std::path::PathBuf, std::fs::File)> {
+        let directory = &self.directory;
+        Ok((
+            directory.fs.root_path().to_owned(),
+            directory.fs.pin_root(&directory._lock)?,
+        ))
+    }
+
+    /// Space reserved for a checkpoint of the current stored size and one large frame.
+    pub fn native_checkpoint_reserve_bytes(&self) -> u64 {
+        self.options
+            .checkpoint_disk_reserve(self.directory.checkpoint_bytes)
+    }
+}
+
 /// On-disk compatibility and capacity observations. WAL replay and protected
 /// history authentication require a separate, normally configured open.
 #[cfg(unix)]

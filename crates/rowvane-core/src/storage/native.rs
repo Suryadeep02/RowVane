@@ -46,6 +46,24 @@ fn private(meta: &fs::Metadata) -> Result<()> {
     }
     Ok(())
 }
+
+/// Observe available space on an already pinned native directory.
+#[cfg(unix)]
+pub fn native_volume_available_bytes(directory: &File) -> Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the descriptor and correctly sized writable buffer remain live.
+    if unsafe { libc::fstatvfs(directory.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(io_error());
+    }
+    // SAFETY: successful fstatvfs initialized the complete result.
+    let stats = unsafe { stats.assume_init() };
+    if stats.f_frsize == 0 {
+        return Err(io_error());
+    }
+    let bytes = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
+    Ok(bytes.min(u128::from(u64::MAX)) as u64)
+}
 /// Native handles are constructed only by the lock-owning directory boundary.
 /// A library caller cannot obtain an unlocked writable adapter:
 /// ```compile_fail
@@ -62,6 +80,55 @@ pub struct NativeFile {
 pub struct NativeReadFile {
     file: File,
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        durable::Id,
+        storage::{EngineStore, StoreOptions},
+    };
+
+    struct Roots(PathBuf);
+
+    impl Drop for Roots {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn native_root_pin_rejects_a_substituted_directory_with_a_linked_lock() {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let roots = Roots(std::env::temp_dir().join(format!(
+            "rowvane-native-root-{:032x}",
+            u128::from_be_bytes(nonce)
+        )));
+        fs::DirBuilder::new().mode(0o700).create(&roots.0).unwrap();
+        let data = roots.0.join("data");
+        let store = EngineStore::initialize(
+            &data,
+            Id::new("bfeeedd2-50e5-4ad6-b99e-aeb7e05b80e8").unwrap(),
+            StoreOptions::default(),
+        )
+        .unwrap();
+        let (_, original) = store.pin_native_root().unwrap();
+        assert!(original.metadata().unwrap().is_dir());
+        let moved = roots.0.join("moved");
+        fs::rename(&data, &moved).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+        fs::hard_link(moved.join("LOCK"), data.join("LOCK")).unwrap();
+        let linked = store.pin_native_root();
+        fs::remove_file(moved.join("LOCK")).unwrap();
+        let relocated = store.pin_native_root();
+        fs::rename(data.join("LOCK"), moved.join("LOCK")).unwrap();
+        fs::remove_dir(&data).unwrap();
+        fs::rename(&moved, &data).unwrap();
+        assert!(linked.is_err() && relocated.is_err());
+        assert!(store.pin_native_root().is_ok());
+    }
+}
 impl Read for NativeReadFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.file.read(bytes)
@@ -74,6 +141,8 @@ impl Seek for NativeReadFile {
 }
 pub struct NativeLock {
     _file: File,
+    #[cfg(unix)]
+    root_identity: Option<(u64, u64)>,
 }
 impl Drop for NativeLock {
     fn drop(&mut self) {
@@ -115,6 +184,49 @@ impl JournalIo for NativeFile {
     }
 }
 impl NativeFs {
+    #[cfg(unix)]
+    pub(super) fn pin_root(&self, lock: &NativeLock) -> Result<File> {
+        let root = self.root_for_lock(&lock._file)?;
+        if Some(directory_identity(&root)?) != lock.root_identity {
+            return Err(io_error());
+        }
+        Ok(root)
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)] // POSIX dev_t and ino_t widths differ by target.
+    fn root_for_lock(&self, lock: &File) -> Result<File> {
+        use std::{os::fd::AsRawFd, os::unix::fs::MetadataExt};
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(self.checked_dir(StorageDir::Root)?)
+            .map_err(|_| io_error())?;
+        let owned = lock.metadata().map_err(|_| io_error())?;
+        let mut named = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the descriptor, NUL-terminated fixed name and writable stat buffer remain live.
+        if unsafe {
+            libc::fstatat(
+                root.as_raw_fd(),
+                c"LOCK".as_ptr(),
+                named.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io_error());
+        }
+        // SAFETY: successful fstatat initialized the complete stat record.
+        let named = unsafe { named.assume_init() };
+        if named.st_dev as u64 != owned.dev()
+            || named.st_ino as u64 != owned.ino()
+            || named.st_nlink != 1
+        {
+            return Err(io_error());
+        }
+        Ok(root)
+    }
+
     #[cfg(unix)]
     pub(super) fn for_packaged_read(path: impl AsRef<Path>) -> Result<Self> {
         let mut fs = Self::new(path)?;
@@ -224,9 +336,20 @@ impl NativeFs {
         }
         Ok(())
     }
-    fn acquire(file: NativeFile) -> Result<NativeLock> {
+    fn acquire(&self, file: NativeFile) -> Result<NativeLock> {
         match file.file.try_lock() {
-            Ok(()) => Ok(NativeLock { _file: file.file }),
+            Ok(()) => {
+                #[cfg(unix)]
+                let root_identity = self
+                    .root_for_lock(&file.file)
+                    .and_then(|root| directory_identity(&root))
+                    .ok();
+                Ok(NativeLock {
+                    _file: file.file,
+                    #[cfg(unix)]
+                    root_identity,
+                })
+            }
             Err(TryLockError::WouldBlock) => Err(Error::new(
                 "DATA_DIRECTORY_LOCKED",
                 "another process holds the data directory lock",
@@ -235,6 +358,14 @@ impl NativeFs {
         }
     }
 }
+
+#[cfg(unix)]
+fn directory_identity(directory: &File) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = directory.metadata().map_err(|_| io_error())?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 impl StorageFs for NativeFs {
     type File = NativeFile;
     type ReadFile = NativeReadFile;
@@ -242,21 +373,8 @@ impl StorageFs for NativeFs {
     fn available_space(&self) -> Result<u64> {
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
             let file = File::open(self.checked_dir(StorageDir::Root)?).map_err(|_| io_error())?;
-            let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-            // SAFETY: file owns a live descriptor and stats points to suitably
-            // aligned writable storage for exactly the platform statvfs type.
-            if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
-                return Err(io_error());
-            }
-            // SAFETY: successful fstatvfs initializes the supplied structure.
-            let stats = unsafe { stats.assume_init() };
-            if stats.f_frsize == 0 {
-                return Err(io_error());
-            }
-            let bytes = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
-            Ok(bytes.min(u128::from(u64::MAX)) as u64)
+            native_volume_available_bytes(&file)
         }
         #[cfg(not(unix))]
         {
@@ -344,14 +462,16 @@ impl StorageFs for NativeFs {
         Ok(metadata(&self.file_path(file)?)?.is_some())
     }
     fn create_lock(&mut self) -> Result<NativeLock> {
-        Self::acquire(self.create_file(StorageFile::Lock)?)
+        let file = self.create_file(StorageFile::Lock)?;
+        self.acquire(file)
     }
     fn lock_existing(&mut self) -> Result<NativeLock> {
-        Self::acquire(self.open_file(StorageFile::Lock)?)
+        let file = self.open_file(StorageFile::Lock)?;
+        self.acquire(file)
     }
     fn lock_existing_readonly(&mut self) -> Result<NativeLock> {
         let reader = self.open_readonly(StorageFile::Lock)?;
-        Self::acquire(NativeFile { file: reader.file })
+        self.acquire(NativeFile { file: reader.file })
     }
     fn create_file(&mut self, file: StorageFile) -> Result<NativeFile> {
         self.writable()?;

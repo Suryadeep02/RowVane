@@ -242,7 +242,29 @@ rowvane-daemon doctor --data-dir ./data --runtime-dir ./runtime \
 
 You can also run `rowvane-daemon doctor --config config.json`. It checks the bind address, assets, storage metadata, permissions, locks and available disk space. If the engine reports an occupied lock, stop its owning process before running a full preflight. A restarted daemon writes a new session capability. Reconnect with the current value from `session.json`.
 
-On Linux, `PLATFORM_UNTESTED` means the architecture or workspace mounts fall outside the ARM64 ext4 qualification, or `doctor` could not identify the mounts. A healthy platform check still requires the rest of the preflight to pass.
+On Linux, look at `checks.platform.details` when `doctor` returns `PLATFORM_UNTESTED`. It identifies the architecture and the affected workspace role when known. It reports the filesystem type and whether the mount and its backing filesystem allow writes when it can read those facts.
+
+| Reason | What to check |
+| --- | --- |
+| `unsupported_architecture` | Use the qualified ARM64 Linux build or Apple Silicon macOS. |
+| `directory_unavailable` | Make sure the named engine, runtime or gateway directory exists and is accessible to the account running RowVane. |
+| `mount_table_unavailable`, `mount_id_unavailable`, `mount_record_unavailable` | Make `/proc/self/mountinfo` and `/proc/self/fdinfo` visible in the daemon's mount namespace. |
+| `filesystem_not_ext4` | Move the workspace from overlay, tmpfs or another filesystem to a writable local ext4 mount. |
+| `mount_read_only`, `filesystem_read_only` | Select an ext4 mount and backing filesystem that both allow writes. |
+| `separate_mount` | Put the reported directory on the same ext4 mount as the engine. |
+| `nested_mount` | Move mounts below the reported workspace directory outside the workspace tree. |
+
+`reason: "qualified"` means the Linux platform and mounts passed. Check the other preflight results before starting the daemon.
+
+## Diagnose a running workspace
+
+```sh
+rowvane-daemon doctor --runtime-dir ./runtime
+```
+
+Live doctor uses the owner-only daemon session. It reports the current run, workspace commit, checkpoint, gateway health and whether the daemon can serve reads and admit writes. A workspace can serve its published reports while reconciliation or an active view build blocks writes. While recovery is opening the engine, the report says `recovering` and omits the workspace cut.
+
+The platform check describes the mounts selected by the running daemon. The disk check reports space currently available on its engine volume and the advisory reserve for the observed checkpoint size. Platform and disk results can be reported alongside a readable workspace. Use `status --require-ready yes` when a script needs to fail if the daemon can't admit writes. Use stopped `doctor` before startup to check the configured listener, recovery credentials and directory locks.
 
 ## Back up and restore
 

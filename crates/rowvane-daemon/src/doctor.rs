@@ -7,6 +7,7 @@ use std::{env::consts, io, net::SocketAddr};
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod linux_mount;
+pub(crate) mod live;
 
 fn check(code: &'static str, remedy: &'static str) -> Value {
     json!({"code": code, "remedy": remedy})
@@ -26,28 +27,42 @@ fn permissions() -> Value {
 }
 
 fn platform_check(config: &ServeConfig) -> Value {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return ok();
-    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        if linux_mount::qualifies(config) {
-            ok()
-        } else {
-            check(
-                "PLATFORM_UNTESTED",
-                "place the engine, runtime, and gateway on the same writable local ext4 mount",
-            )
-        }
+        linux_platform_report(linux_mount::assess(config))
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
         let _ = config;
-        check(
-            "PLATFORM_UNTESTED",
-            "use Apple Silicon macOS or the qualified ARM64 Linux ext4 configuration",
-        )
+        other_platform_report()
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn linux_platform_report(details: linux_mount::Assessment) -> Value {
+    let mut report = if details.reason == linux_mount::Reason::Qualified {
+        ok()
+    } else {
+        check("PLATFORM_UNTESTED", details.reason.remedy())
+    };
+    report["details"] = json!(details);
+    report
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn other_platform_report() -> Value {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return ok();
+    }
+    let mut report = check(
+        "PLATFORM_UNTESTED",
+        "use Apple Silicon macOS or the qualified ARM64 Linux ext4 configuration",
+    );
+    if cfg!(target_os = "linux") {
+        report["details"] =
+            json!({"architecture":consts::ARCH,"reason":"unsupported_architecture"});
+    }
+    report
 }
 
 fn io_check(result: io::Result<()>, remedy: &'static str) -> Value {

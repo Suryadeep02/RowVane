@@ -2,6 +2,7 @@ use crate::{
     api::{self, AdmissionError, EngineAccess, EngineTask, Envelope, Reply, Route, Startup},
     boundary::{self, Policy},
     console::{CONTENT_POLICY, ConsoleAssets},
+    doctor::live::{self, Lifecycle},
     events::ChunkBody,
     gateway::{GatewayDirectory, contains_directory, workspace_restore_marker},
     session::{self, Session},
@@ -51,7 +52,8 @@ pub struct Server {
 }
 
 struct App {
-    _session: Session,
+    session: Session,
+    gateway_directory: Option<Arc<GatewayDirectory>>,
     policy: Policy,
     console: Option<ConsoleAssets>,
     engine: mpsc::Sender<Envelope>,
@@ -62,6 +64,7 @@ struct App {
     startup: watch::Receiver<Startup>,
     streams: Arc<Semaphore>,
     exports: Arc<Semaphore>,
+    doctor_reads: Arc<Semaphore>,
 }
 
 impl Server {
@@ -118,8 +121,9 @@ impl Server {
         let address = boundary::loopback(address)?;
         let gateway_dir = gateway_dir
             .map(|gateway| gateway_directory(gateway, data, runtime, console_dir))
-            .transpose()?;
-        let restored = workspace_restore_marker(data, gateway_dir.as_ref())?;
+            .transpose()?
+            .map(Arc::new);
+        let restored = workspace_restore_marker(data, gateway_dir.as_deref())?;
         let console = console_dir
             .map(|dir| ConsoleAssets::load(dir, data, runtime))
             .transpose()?;
@@ -132,9 +136,10 @@ impl Server {
             access: engine_access,
             startup,
             thread: owner,
-        } = api::start(open, session.run_id.clone(), gateway_dir, restored)?;
+        } = api::start(open, session.run_id.clone(), gateway_dir.clone(), restored)?;
         let app = Arc::new(App {
-            _session: session,
+            session,
+            gateway_directory: gateway_dir,
             policy,
             console,
             engine,
@@ -145,6 +150,7 @@ impl Server {
             startup,
             streams: Arc::new(Semaphore::new(16)),
             exports: Arc::new(Semaphore::new(2)),
+            doctor_reads: Arc::new(Semaphore::new(2)),
         });
         Ok(Self {
             listener,
@@ -305,6 +311,17 @@ impl App {
                     "use a client that supports API major 1",
                     false,
                 ))
+            }
+            (Ok(()), None)
+                if request.method() == Method::GET
+                    && request
+                        .uri()
+                        .path_and_query()
+                        .is_some_and(|path| path.as_str() == live::ROUTE) =>
+            {
+                self.diagnose_live(&request)
+                    .await
+                    .map(|reply| (reply, None))
             }
             (Ok(()), None)
                 if !boundary::is_health(&request)
@@ -544,6 +561,48 @@ impl App {
         send_command(&self.engine, self.engine_access.clone(), envelope, response).await
     }
 
+    async fn diagnose_live(&self, request: &Request<Incoming>) -> Result<Reply, Reply> {
+        if !request.body().is_end_stream() {
+            return Err(Reply::error(
+                StatusCode::BAD_REQUEST,
+                "UNEXPECTED_BODY",
+                "this route does not accept a body",
+                false,
+            ));
+        }
+        let budget = Arc::clone(&self.doctor_reads)
+            .try_acquire_owned()
+            .map_err(|_| overloaded())?;
+        let lifecycle = match &*self.startup.borrow() {
+            Startup::Recovering => Lifecycle::Recovering,
+            Startup::Open(_) => Lifecycle::Ready,
+            Startup::Failed(_) => Lifecycle::Faulted,
+        };
+        let access = Arc::clone(&self.engine_access);
+        let runtime = Arc::clone(&self.session.directory);
+        let run_id = self.session.run_id.clone();
+        let gateway = self.gateway_directory.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            let _budget = budget;
+            let sample = (lifecycle == Lifecycle::Ready)
+                .then(|| access.doctor_sample())
+                .flatten();
+            live::from_server(
+                &run_id,
+                lifecycle,
+                sample,
+                access.live_directory(),
+                &runtime,
+                gateway.as_deref(),
+            )
+        })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(api::engine_error)?;
+        let document = serde_json::to_value(report).map_err(|_| unavailable())?;
+        Ok(Reply::ok(document))
+    }
+
     async fn collect(
         &self,
         request: Request<Incoming>,
@@ -719,6 +778,46 @@ fn not_found() -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_parked_doctor_observation_does_not_delay_runtime_reuse_after_shutdown() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let root = std::env::temp_dir().join(session::random_id().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let data = root.join("data");
+        let runtime = root.join("runtime");
+        fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+        let instance = Id::new("c7f40ed1-cfcf-43b3-9bbc-7b2e9bbc537e").unwrap();
+        drop(EngineStore::initialize(&data, instance, StoreOptions::default()).unwrap());
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server = Server::bind(bind, &data, &runtime).await.unwrap();
+        let observation = Arc::clone(&server.app.session.directory);
+        let (entered, working) = oneshot::channel();
+        let (resume, parked) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            parked.recv_timeout(Duration::from_secs(5)).unwrap();
+            observation.verify().unwrap();
+        });
+        let (stop, shutdown) = oneshot::channel();
+        let run = tokio::spawn(server.run(async {
+            let _ = shutdown.await;
+        }));
+        working.await.unwrap();
+        stop.send(()).unwrap();
+        run.await.unwrap().unwrap();
+        let reopened = Server::bind(bind, &data, &runtime).await;
+        resume.send(()).unwrap();
+        worker.await.unwrap();
+        if let Ok(server) = reopened {
+            server.run(async {}).await.unwrap();
+            fs::remove_dir_all(root).unwrap();
+        } else {
+            fs::remove_dir_all(root).unwrap();
+            panic!("the parked doctor retained a runtime lock after shutdown");
+        }
+    }
 
     #[tokio::test]
     async fn gateway_refuses_an_ancestor_replaced_after_directory_validation() {
@@ -1080,6 +1179,22 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(json).unwrap()["error"]["retryable"],
             true
         );
+        let unauthorized = timeout(Duration::from_secs(1), exchange(live::ROUTE, String::new()))
+            .await
+            .unwrap();
+        assert!(unauthorized.starts_with("HTTP/1.1 401 "));
+        let recovering = timeout(Duration::from_secs(1), exchange(live::ROUTE, auth.clone()))
+            .await
+            .unwrap();
+        assert!(recovering.starts_with("HTTP/1.1 200 "));
+        let (_, body) = recovering.split_once("\r\n\r\n").unwrap();
+        let recovering: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(recovering["run_id"], capability["run_id"]);
+        assert_eq!(recovering["lifecycle"], "recovering");
+        assert_eq!(recovering["readable"], false);
+        assert_eq!(recovering["write_ready"], false);
+        assert!(recovering.get("workspace").is_none());
+        assert_eq!(recovering["checks"]["disk"]["code"], "NOT_CHECKED");
         release.send(()).unwrap();
         timeout(Duration::from_secs(2), async {
             loop {

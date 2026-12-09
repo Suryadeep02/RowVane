@@ -12,11 +12,13 @@ use std::{
         },
     },
     path::Path,
+    sync::Arc,
 };
 
 pub(crate) struct Session {
     pub(crate) bearer: [u8; 64],
     pub(crate) run_id: String,
+    pub(crate) directory: Arc<GatewayDirectory>,
     _lock: RuntimeLock,
 }
 
@@ -164,7 +166,7 @@ pub(crate) fn require_no_extended_acl(_file: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_runtime(runtime: &Path, data: &Path) -> io::Result<std::path::PathBuf> {
+fn validate_runtime(runtime: &Path, data: &Path) -> io::Result<GatewayDirectory> {
     let meta = fs::symlink_metadata(runtime)?;
     if !meta.is_dir() || !private(&meta, 0o700) {
         return Err(permission("runtime must be an owner-only directory (0700)"));
@@ -182,6 +184,11 @@ fn validate_runtime(runtime: &Path, data: &Path) -> io::Result<std::path::PathBu
         ));
     }
 
+    let runtime = GatewayDirectory {
+        path: runtime,
+        folder: directory,
+    };
+    runtime.verify()?;
     Ok(runtime)
 }
 
@@ -227,18 +234,18 @@ fn check_credential(path: &Path) -> io::Result<()> {
 
 pub(crate) fn preflight(runtime: &Path, data: &Path) -> io::Result<()> {
     let runtime = validate_runtime(runtime, data)?;
-    let _lock = match lock_runtime(&runtime, false) {
+    let _lock = match lock_runtime(&runtime.path, false) {
         Ok(lock) => Some(lock),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    check_credential(&runtime.join("session.json"))
+    check_credential(&runtime.path.join("session.json"))
 }
 
 pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Result<Session> {
     let runtime = validate_runtime(runtime, data)?;
-    let lock = lock_runtime(&runtime, true)?;
-    let path = runtime.join("session.json");
+    let lock = lock_runtime(&runtime.path, true)?;
+    let path = runtime.path.join("session.json");
     check_credential(&path)?;
     let mut random = [0; 32];
     getrandom::fill(&mut random).map_err(io::Error::other)?;
@@ -249,7 +256,7 @@ pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Res
         pair[1] = hex[(byte & 0x0f) as usize];
     }
     let run_id = random_id()?;
-    let temp = runtime.join(format!(".session-{run_id}"));
+    let temp = runtime.path.join(format!(".session-{run_id}"));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -278,6 +285,7 @@ pub(crate) fn start(runtime: &Path, data: &Path, address: SocketAddr) -> io::Res
     Ok(Session {
         bearer,
         run_id,
+        directory: Arc::new(runtime),
         _lock: lock,
     })
 }

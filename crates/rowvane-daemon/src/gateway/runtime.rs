@@ -98,7 +98,7 @@ impl GatewayRoute {
 #[derive(Clone, Serialize)]
 pub(crate) struct GatewayStatus {
     pub(crate) producer_id: Id,
-    health: &'static str,
+    pub(crate) health: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     restore_position: Option<RestorePosition>,
 }
