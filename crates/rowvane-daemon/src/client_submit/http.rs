@@ -138,7 +138,7 @@ impl Client {
         .map(|_| ())
     }
 
-    pub(crate) async fn export(
+    pub(crate) async fn get_ndjson(
         &self,
         route: &str,
         confirm_plaintext: bool,

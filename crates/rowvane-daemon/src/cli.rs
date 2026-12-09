@@ -7,7 +7,7 @@ use crate::{
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
         restore_workspace, verify_workspace_backup,
     },
-    ingest, session, snapshot_export, source_cli,
+    ingest, session, snapshot_export, source_cli, watch_view,
 };
 use rowvane_core::{
     canonical,
@@ -51,6 +51,7 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--confirm-plaintext yes]
+rowvane-daemon watch-view --runtime-dir PATH --view ID [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
 rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
@@ -96,6 +97,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
         "register-client" => &["--runtime-dir", "--client-dir"],
         "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
+        "watch-view" => &[
+            "--runtime-dir",
+            "--view",
+            "--preview",
+            "--count",
+            "--confirm-plaintext",
+        ],
         "convert-results" => &["--input", "--output"],
         "compare-results" => &["--before", "--after", "--output"],
         "compare-catalog" => &["--before", "--after"],
@@ -265,6 +273,36 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             plaintext_consent(flags.get("--confirm-plaintext"))?,
         ))?;
         output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "watch-view" {
+        let view = Id::new(get("--view")?.to_str().ok_or("view ID must be UTF-8")?)?;
+        let preview = flags
+            .get("--preview")
+            .map(|raw| {
+                raw.to_str()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|&value| value <= crate::api::MAX_VIEW_PREVIEW)
+                    .ok_or("preview must be an integer from 0 through 100")
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let count = flags
+            .get("--count")
+            .map(|raw| {
+                raw.to_str()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|&value| value != 0)
+                    .ok_or("count must be a positive integer")
+            })
+            .transpose()?;
+        server_runtime()?.block_on(watch_view::watch(
+            Path::new(get("--runtime-dir")?),
+            &view,
+            preview,
+            count,
+            plaintext_consent(flags.get("--confirm-plaintext"))?,
+        ))?;
         return Ok(());
     }
     if command == "export-live-results" {

@@ -101,7 +101,9 @@ pub(crate) async fn export_live(
         {
             return Err(incomplete());
         }
-        let (body, _connection) = client.export(&format!("{route}/export"), consent).await?;
+        let (body, _connection) = client
+            .get_ndjson(&format!("{route}/export"), consent)
+            .await?;
         let mut data = publication.data_file(encrypted).map_err(destination)?;
         let completion = verify(body, &mut data, snapshot, max_bytes).await?;
         Ok((completion, data))

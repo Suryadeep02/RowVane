@@ -2387,6 +2387,393 @@ async fn native_live_export_reads_a_large_cut_while_writes_continue() {
 }
 
 #[tokio::test]
+async fn watch_view_cli_follows_loaded_results_through_restart() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        time::Duration,
+    };
+
+    struct WatchChild(Child);
+    impl Drop for WatchChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn next_frame(lines: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Value {
+        let line = timeout(Duration::from_secs(5), lines.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    let roots = Roots::new();
+    let id = |number| format!("95d48045-a32f-472e-8ec7-{number:012x}");
+    let (table, key, text, view, producer) = (id(1), id(2), id(3), id(4), id(5));
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    fs::write(
+        roots.0.join("catalog.json"),
+        json!({
+            "format_version":"1",
+            "tables":[{"table_id":table,"definition":{"name":"items","primary_key_column_id":key,
+                "columns":[{"column_id":key,"name":"id","type":"int64","nullable":false},
+                    {"column_id":text,"name":"kind","type":"text","nullable":true}]}}],
+            "views":[{"view_id":view,"name":"kinds","sql":"SELECT kind FROM items"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        submit_receipt(run_catalog_apply(&roots.0).await)["published_commit"],
+        "2"
+    );
+    catalog_fixture_post(
+        address,
+        &auth,
+        "producers",
+        json!({
+            "producer_id":producer,"definition":{"label":"watch fixture"},
+        }),
+    )
+    .await;
+    let row = |id: &str, kind: Value| {
+        json!({"table_id":table,"op":"insert","row":[
+            {"type":"int64","value":id}, {"type":"text","value":kind},
+        ]})
+    };
+    catalog_fixture_post(
+        address,
+        &auth,
+        "transactions",
+        json!({
+            "producer_id":producer,"sequence":"1","expected_commit":null,
+            "mutations":[row("1",Value::Null), row("2",Value::Null), row("3",json!("other"))],
+        }),
+    )
+    .await;
+
+    for _ in 0..4 {
+        catalog_fixture_post(
+            address,
+            &auth,
+            &format!("views/{view}/snapshot-handles"),
+            json!({"page_size":"1"}),
+        )
+        .await;
+    }
+    let args = [
+        "watch-view",
+        "--runtime-dir",
+        "runtime",
+        "--view",
+        &view,
+        "--count",
+        "1",
+    ];
+    let metadata = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(metadata["view_id"], view);
+    assert_eq!(metadata["published_commit"], "4");
+    assert_eq!(metadata["generation"], "1");
+    assert_eq!(metadata["total_rows"], "2");
+    assert_eq!(metadata["total_multiplicity"], "3");
+    assert_eq!(metadata["rows"], json!([]));
+    assert_eq!(metadata["columns"], json!([]));
+    let with_preview = args
+        .into_iter()
+        .chain(["--preview", "1"])
+        .collect::<Vec<_>>();
+    let frame = submit_receipt(run_cli(&roots.0, &with_preview).await);
+    assert_eq!(frame["published_commit"], metadata["published_commit"]);
+    assert_eq!(frame["run_id"], metadata["run_id"]);
+    assert_eq!(
+        frame["columns"],
+        json!([{"name":"kind","data_type":"text","nullable":true}])
+    );
+    assert_eq!(
+        frame["rows"],
+        json!([{"values":[{"type":"text","value":null}],"multiplicity":"2"}])
+    );
+
+    let spawn_watch = |count: &str| {
+        let mut child = WatchChild(
+            Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+                .current_dir(&roots.0)
+                .args([
+                    "watch-view",
+                    "--runtime-dir",
+                    "runtime",
+                    "--view",
+                    &view,
+                    "--preview",
+                    "2",
+                    "--count",
+                    count,
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = child.0.stdout.take().unwrap();
+        let (send, lines) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if send.send(line.unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        (child, lines)
+    };
+    let session_path = roots.0.join("runtime/session.json");
+    let live_session = fs::read(&session_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&live_session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let gap = tokio::spawn(async move {
+        for expected in [
+            "GET /api/v1/status ",
+            "GET /api/v1/views/",
+            "GET /api/v1/events?",
+        ] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, first, forwarded) = relay_request(stream, address).await;
+            assert!(first.starts_with(expected), "{first}");
+            if expected.ends_with('?') {
+                fs::write(&session_path, &live_session).unwrap();
+                relay_reply(stream, 409, r#"{"error":{"code":"RESNAPSHOT_REQUIRED"}}"#).await;
+            } else {
+                let (code, body) = exchange_text(address, &forwarded).await;
+                assert_eq!(code, 200);
+                relay_reply(stream, code, &body).await;
+            }
+        }
+    });
+    let (mut watcher, mut lines) = spawn_watch("4");
+    let original = next_frame(&mut lines).await;
+    assert_eq!(original["published_commit"], "4");
+    timeout(Duration::from_secs(5), gap).await.unwrap().unwrap();
+    assert!(
+        timeout(Duration::from_millis(450), lines.recv())
+            .await
+            .is_err()
+    );
+    let mut change = row("1", json!("changed"));
+    change["op"] = json!("upsert");
+    catalog_fixture_post(
+        address,
+        &auth,
+        "transactions",
+        json!({
+            "producer_id":producer,"sequence":"2","expected_commit":null,"mutations":[change],
+        }),
+    )
+    .await;
+    let corrected = next_frame(&mut lines).await;
+    assert_eq!(corrected["published_commit"], "5");
+    assert_eq!(corrected["total_rows"], "3");
+    assert_eq!(corrected["rows"][0]["multiplicity"], "1");
+    assert_eq!(corrected["rows"][1]["values"][0]["value"], "changed");
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/view-replacements",
+        json!({
+            "operation_id":id(6),"view_id":view,"expected_generation":"1","expected_commit":null,
+            "sql":"SELECT COUNT(*) AS n FROM items",
+        }),
+    )
+    .await;
+    let replacement = next_frame(&mut lines).await;
+    assert_eq!(replacement["published_commit"], "6");
+    assert_eq!(replacement["generation"], "2");
+    assert_eq!(
+        replacement["rows"][0]["values"][0],
+        json!({"type":"int128","value":"3"})
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    assert!(
+        timeout(Duration::from_millis(700), lines.recv())
+            .await
+            .is_err()
+    );
+    catalog_fixture_post(
+        address,
+        &auth,
+        "transactions",
+        json!({
+            "producer_id":producer,"sequence":"3","expected_commit":null,
+            "mutations":[{"table_id":table,"op":"delete","key":{"type":"int64","value":"1"}}],
+        }),
+    )
+    .await;
+    let resumed = next_frame(&mut lines).await;
+    assert_eq!(resumed["published_commit"], "7");
+    assert_ne!(resumed["run_id"], original["run_id"]);
+    assert_eq!(resumed["instance_id"], original["instance_id"]);
+    assert_eq!(resumed["rows"][0]["values"][0]["value"], "2");
+    assert!(
+        timeout(Duration::from_secs(5), lines.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(watcher.0.wait().unwrap().success());
+
+    let (mut replaced_watcher, mut lines) = spawn_watch("2");
+    assert_eq!(next_frame(&mut lines).await["published_commit"], "7");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let unrelated = Roots::with_instance(Id::new(&id(8)).unwrap(), StoreOptions::default());
+    let second = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        &unrelated.0.join("data"),
+        &roots.0.join("runtime"),
+    )
+    .await
+    .unwrap();
+    let (_, _, stop, task) = start_submit_server(second, &roots.0).await;
+    assert!(
+        timeout(Duration::from_secs(5), lines.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!replaced_watcher.0.wait().unwrap().success());
+    let mut error = String::new();
+    std::io::Read::read_to_string(&mut replaced_watcher.0.stderr.take().unwrap(), &mut error)
+        .unwrap();
+    assert!(error.contains("WATCH_INSTANCE_CHANGED"), "{error}");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn watch_view_cli_requires_plaintext_consent_only_for_encrypted_previews() {
+    use serde_json::json;
+    use std::{
+        process::{Command, Stdio},
+        sync::Arc,
+        time::Duration,
+    };
+
+    let options = StoreOptions {
+        workspace_key: Some(Arc::new(
+            rowvane_core::privacy::WorkspaceKey::generate().unwrap(),
+        )),
+        ..StoreOptions::default()
+    };
+    let roots = Roots::with_options(options.clone());
+    let server = Server::bind_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+        None,
+        None,
+        options,
+    )
+    .await
+    .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let id = |number| format!("b72f25aa-ed29-478f-b975-{number:012x}");
+    let (table, key, view, producer) = (id(1), id(2), id(3), id(4));
+    fs::write(
+        roots.0.join("catalog.json"),
+        json!({
+            "format_version":"1",
+            "tables":[{"table_id":table,"definition":{"name":"items","primary_key_column_id":key,
+                "columns":[{"column_id":key,"name":"id","type":"text","nullable":false}]}}],
+            "views":[{"view_id":view,"name":"items_view","sql":"SELECT id FROM items"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    submit_receipt(run_catalog_apply(&roots.0).await);
+    catalog_fixture_post(
+        address,
+        &auth,
+        "producers",
+        json!({
+            "producer_id":producer,"definition":{"label":"watch fixture"},
+        }),
+    )
+    .await;
+    catalog_fixture_post(address, &auth, "transactions", json!({
+        "producer_id":producer,"sequence":"1","expected_commit":null,
+        "mutations":[{"table_id":table,"op":"insert","row":[{"type":"text","value":"fixture-private-id"}]}],
+    })).await;
+
+    let args = [
+        "watch-view",
+        "--runtime-dir",
+        "runtime",
+        "--view",
+        &view,
+        "--count",
+        "1",
+    ];
+    let default = run_cli(&roots.0, &args).await;
+    assert!(!String::from_utf8_lossy(&default.stdout).contains("fixture-private-id"));
+    assert_eq!(submit_receipt(default)["total_rows"], "1");
+    let mut preview = args
+        .into_iter()
+        .chain(["--preview", "1"])
+        .collect::<Vec<_>>();
+    let refused = run_cli(&roots.0, &preview).await;
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("PLAINTEXT_EXPORT_CONFIRMATION"));
+    preview.extend(["--confirm-plaintext", "yes"]);
+    let consented = submit_receipt(run_cli(&roots.0, &preview).await);
+    assert_eq!(
+        consented["rows"][0]["values"][0]["value"],
+        "fixture-private-id"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+        .current_dir(&roots.0)
+        .args(&args[..5])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let join = tokio::task::spawn_blocking(move || {
+        let mut first = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut first,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&first).unwrap()["published_commit"],
+            "4"
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if std::time::Instant::now() >= until {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("watcher did not stop when its output pipe closed");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
+    assert!(join.await.unwrap().success());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn source_clock_details_follow_effective_partitions_and_rolling_time() {
     use serde_json::json;
 

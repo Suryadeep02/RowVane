@@ -18,6 +18,7 @@ mod snapshot_export;
 mod snapshot_leases;
 mod source_cli;
 mod transport;
+mod watch_view;
 
 #[cfg(test)]
 #[path = "../../../testkit/native_crash_supervisor.rs"]

@@ -1,5 +1,6 @@
 use rowvane_core::{
     Column, Error, Result, Value,
+    bag::Relation,
     durable::{DecimalU64, Id},
     storage::ColdSource,
 };
@@ -174,6 +175,14 @@ fn incomplete() -> Error {
     )
 }
 
+pub(crate) fn total_multiplicity(result: &Relation) -> Result<u128> {
+    result
+        .rows()
+        .values()
+        .try_fold(0_u128, |sum, count| sum.checked_add(*count as u128))
+        .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "snapshot total multiplicity overflow"))
+}
+
 pub(crate) fn export_files(
     source: &ColdSource,
     data_dir: &Path,
@@ -182,10 +191,7 @@ pub(crate) fn export_files(
 ) -> std::result::Result<Completion, Box<dyn std::error::Error>> {
     let snapshot = source.snapshot_ref(view.as_str())?;
     let rows = snapshot.result.rows();
-    let total = rows
-        .values()
-        .try_fold(0_u128, |sum, count| sum.checked_add(*count as u128))
-        .ok_or_else(|| Error::new("NUMERIC_OVERFLOW", "snapshot total multiplicity overflow"))?;
+    let total = total_multiplicity(snapshot.result)?;
     let cut = ExportCut {
         instance_id: source.instance_id().clone(),
         run_id: None,

@@ -205,6 +205,16 @@ Result rows include a `multiplicity` string. When a query can return duplicates,
 
 ### Follow a view in a live dashboard
 
+The offline bundle includes a native watcher. It prints one JSON line per observed commit with the view ID, generation, distinct row count and total multiplicity. Add `--preview` for up to 100 typed rows, or `--count` to stop after a fixed number of lines.
+
+```sh
+rowvane-daemon watch-view --runtime-dir ./runtime --view VIEW_ID --preview 5
+```
+
+Use the view ID from the catalog. The watcher resubscribes after a restart of the same workspace and may skip intermediate commits when writes arrive close together. Previewing rows from an encrypted workspace requires `--confirm-plaintext yes`. Press Ctrl+C to stop.
+
+The Python example below fetches a complete verified result for each refresh.
+
 Open a second terminal after registering the revenue view in the [console walkthrough](getting-started.md#correct-an-order). From the repository root, use the sample directory from startup in place of `SAMPLE_DIR`.
 
 ```sh

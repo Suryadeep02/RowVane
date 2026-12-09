@@ -1,7 +1,7 @@
 use crate::events::{Cursor, Events};
 use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
 use crate::relationships::Relationship;
-use crate::snapshot_export::MAX_EXPORT_BYTES;
+use crate::snapshot_export::{MAX_EXPORT_BYTES, total_multiplicity};
 use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
 use hyper::{Method, StatusCode, body::Bytes};
 use rowvane_core::{
@@ -35,6 +35,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_LEASE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_VIEW_PREVIEW: usize = 100;
 const VIEW_BUILD_TIME: Duration = Duration::from_secs(30);
 const GROUP_COLLECTION_TIME: Duration = Duration::from_millis(2);
 pub(crate) const CHECKPOINT_UNKNOWN: &str =
@@ -68,6 +69,7 @@ pub(crate) enum Route {
     ProducerStatus(Id),
     Plan(Id),
     Snapshot(Id),
+    ViewSummary { view: Id, preview: usize },
     OpenSnapshot(Id),
     SnapshotPage { handle: Id, cursor: Id },
     ReleaseSnapshot(Id),
@@ -193,7 +195,14 @@ impl Route {
                     match action {
                         "plan" => Self::Plan(id),
                         "snapshot" => Self::Snapshot(id),
-                        _ => return None,
+                        _ => {
+                            let size = action.strip_prefix("summary/")?;
+                            let preview: usize = size.parse().ok()?;
+                            if preview > MAX_VIEW_PREVIEW || preview.to_string() != size {
+                                return None;
+                            }
+                            Self::ViewSummary { view: id, preview }
+                        }
                     }
                 }
             }
@@ -239,6 +248,7 @@ impl Route {
             self,
             Self::Catalog
                 | Self::Sources
+                | Self::ViewSummary { .. }
                 | Self::Validate
                 | Self::RelationshipCompleteness
                 | Self::Plan(_)
@@ -427,7 +437,7 @@ impl EngineAccess {
         if sender.is_closed() {
             return Err(AdmissionError::Closed);
         }
-        if command.route.snapshot_lease() {
+        if command.route.snapshot_lease() || matches!(command.route, Route::ViewSummary { .. }) {
             return Ok(Some(command));
         }
         if active.is_some() {
@@ -537,6 +547,12 @@ impl EngineAccess {
             let reply = self.leased_snapshot(&command).unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
         }
+        if let Route::ViewSummary { view, preview } = &command.route {
+            let reply = self
+                .view_summary(view, *preview, command.id)
+                .unwrap_or_else(engine_error);
+            return (reply, command.reply_budget);
+        }
         // Hold a shared borrow until serialization ends. A reply owns its bytes,
         // so slow connections cannot retain a succession of retired roots.
         let published = self.published.read().expect("published read root");
@@ -552,6 +568,49 @@ impl EngineAccess {
             )
             .unwrap_or_else(engine_error);
         (reply, command.reply_budget)
+    }
+
+    fn view_summary(&self, view: &Id, preview: usize, id: u64) -> Result<Reply, Error> {
+        #[derive(Serialize)]
+        struct Summary<'a> {
+            view_id: &'a Id,
+            generation: DecimalU64,
+            total_rows: DecimalU64,
+            total_multiplicity: String,
+            columns: &'a [Column],
+            rows: SnapshotRows<'a>,
+            event_cursor: Cursor<'a>,
+        }
+
+        let published = self.published.read().expect("published read root");
+        let (root, events) = published.as_ref().expect("initialized published read root");
+        let snapshot = root.state.database().snapshot_ref(view.as_str())?;
+        let (commit, generation) = (snapshot.commit, snapshot.generation);
+        let columns = if preview == 0 {
+            Vec::new()
+        } else {
+            snapshot.columns.to_vec()
+        };
+        let result = snapshot.result.clone();
+        let (instance, events) = (root.instance_id.clone(), Arc::clone(events));
+        drop(published);
+
+        // A bounded read owns only its selected result until serialization completes.
+        Ok(published_at(
+            &instance,
+            commit,
+            events.run_id(),
+            id,
+            Summary {
+                view_id: view,
+                generation: DecimalU64::new(generation),
+                total_rows: DecimalU64::new(result.rows().len() as u64),
+                total_multiplicity: total_multiplicity(&result)?.to_string(),
+                columns: &columns,
+                rows: SnapshotRows(&result, preview),
+                event_cursor: events.cursor(commit),
+            },
+        ))
     }
 
     pub(crate) fn expire_snapshot_leases(&self) {
@@ -1334,6 +1393,7 @@ impl PublishedRead {
                     "view_lifecycle",
                     "snapshot_paging",
                     "snapshot_export",
+                    "view_summary",
                     "producer_slots",
                     "source_inventory",
                     "source_clock_details",
@@ -1549,7 +1609,7 @@ impl PublishedRead {
                             view_id: snapshot.view_id,
                             generation: DecimalU64::new(snapshot.generation),
                             columns: snapshot.columns,
-                            rows: SnapshotRows(snapshot.result),
+                            rows: SnapshotRows(snapshot.result, snapshot.result.rows().len()),
                             event_cursor: events.cursor(snapshot.commit),
                         },
                     )
@@ -1622,7 +1682,7 @@ struct SnapshotDocument<'a> {
     event_cursor: Cursor<'a>,
 }
 
-struct SnapshotRows<'a>(&'a Relation);
+struct SnapshotRows<'a>(&'a Relation, usize);
 
 impl Serialize for SnapshotRows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -1631,8 +1691,9 @@ impl Serialize for SnapshotRows<'_> {
             values: &'a Row,
             multiplicity: String,
         }
-        let mut seq = serializer.serialize_seq(Some(self.0.rows().len()))?;
-        for (values, multiplicity) in self.0.rows() {
+        let length = self.1.min(self.0.rows().len());
+        let mut seq = serializer.serialize_seq(Some(length))?;
+        for (values, multiplicity) in self.0.rows().iter().take(length) {
             seq.serialize_element(&BagRow {
                 values,
                 multiplicity: multiplicity.to_string(),
@@ -2764,7 +2825,7 @@ mod tests {
                     view_id: "2d6f549d-f544-43bb-85a3-0cafbf928bb8",
                     generation: DecimalU64::new(1),
                     columns: &columns,
-                    rows: SnapshotRows(rows),
+                    rows: SnapshotRows(rows, rows.rows().len()),
                     event_cursor: events.cursor(0),
                 },
             )
