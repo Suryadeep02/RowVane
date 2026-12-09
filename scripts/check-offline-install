@@ -195,6 +195,24 @@ serve_and_check() {
       --input "$runtime/customers.csv" > "$runtime/customers-receipt.json"
     [[ $(field high_water "$runtime/customers-receipt.json") == 2 ]]
     printf '%s\n' 'Installed CSV snapshot preparation grouped three original rows into two checked batches.'
+
+    local series_table=cc887857-542c-4973-b259-59a0663ccfd4
+    local series_key=9a9b29ca-17c1-445a-a099-0cd1d6131b4d
+    local series_source=09a3bb09-3f1a-4b31-a467-8573f6d01f9b
+    printf '{"format_version":"1","tables":[{"table_id":"%s","definition":{"name":"Series rows","primary_key_column_id":"%s","columns":[{"column_id":"%s","name":"id","type":"int64","nullable":false}]}}],"views":[]}\n' \
+      "$series_table" "$series_key" "$series_key" > "$runtime/series-catalog.json"
+    "$daemon" apply-catalog --runtime-dir "$runtime" --manifest "$runtime/series-catalog.json" > "$runtime/series-applied.json"
+    local segment
+    for segment in 1 2; do
+      printf 'op,revision,id\nupsert,1,%s\n' "$segment" > "$runtime/segment.csv"
+      "$daemon" prepare-import --runtime-dir "$runtime" --table-name 'Series rows' --source "$series_source" \
+        --format csv --mode versioned --segment "$segment" --previous-offset "$((segment - 1))" \
+        --input "$runtime/segment.csv" > "$runtime/segment.json"
+      [[ $(field format_version "$runtime/segment.json") == 2 ]]
+      "$daemon" ingest-live-file --runtime-dir "$runtime" --manifest "$runtime/segment.json" \
+        --input "$runtime/segment.csv" > "$runtime/segment-receipt.json"
+      [[ $(field high_water "$runtime/segment-receipt.json") == "$segment" ]]
+    done
   fi
   kill -TERM "$server"
   wait "$server"

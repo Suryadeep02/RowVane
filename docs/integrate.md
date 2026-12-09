@@ -451,9 +451,19 @@ Use `list-tables` to find the exact target name. The prepared manifest records t
 
 ### Import successive files
 
-For a new source on an empty target, use a version 2 manifest with `ingest-live-file`. Start with a `csv` or `ndjson` change-file manifest from [the import instructions](#import-a-file) and set `format_version` to `"2"`. Use `"partitions": 1` and `"partition": 0`. Add `"segment": "1"` and `"previous_offset": "0"` for the first file.
+For a new source on an empty target, pass `--segment` and `--previous-offset` to `prepare-import`. This creates a version 2 manifest for a CSV or NDJSON change file.
 
-For the next file, increase `segment` by one, set `previous_offset` to the prior run's `high_water`, and update the file hash and transaction sizes. Keep the same source, partition, target and schema. A header-only CSV or empty NDJSON segment can finish at the previous offset. In versioned mode, keep each key's revisions ordered across the series. If file order should determine which change wins, choose arrival-order mode when starting the series.
+```sh
+rowvane-daemon prepare-import --runtime-dir ./runtime \
+  --table-name inventory --source SOURCE_UUID --format csv --mode versioned \
+  --segment 1 --previous-offset 0 --input ./week-01.csv > ./week-01.json
+rowvane-daemon ingest-live-file --runtime-dir ./runtime \
+  --manifest ./week-01.json --input ./week-01.csv
+```
+
+For the next file, increase the segment number by one and pass the prior run's `high_water` as `--previous-offset`. `inspect-import` also reports the next boundary. Keep the source, target and schema the same across files. A header-only CSV or empty NDJSON segment finishes at the previous offset. In versioned mode, keep each key's revisions ordered across the series. If file order should determine which change wins, use arrival-order mode when starting the series.
+
+Prepared manifests use `keep_rows` retention. For an existing `window_only` series, keep the retention setting in its manually maintained manifest.
 
 Keep the active file and its manifest unchanged until the import finishes. After an interruption, rerun that segment. An exact rerun of the latest completed segment adds no commits when no later file is active. The importer retains just the active and latest completed segments, and refuses gaps or older segments. Use the version 1 manifest for stopped imports.
 

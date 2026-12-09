@@ -10,7 +10,7 @@ mod transactions;
 
 use crate::api::decode;
 pub(crate) use inspect::run as inspect_import;
-pub(crate) use live::{prepare as prepare_import, run as run_live};
+pub(crate) use live::{PrepareOptions, SeriesBoundary, prepare as prepare_import, run as run_live};
 use progress::{Binding, Progress, ProgressFile};
 use records::Records;
 use rowvane_core::{

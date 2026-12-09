@@ -97,15 +97,47 @@ impl Reply {
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct SeriesBoundary {
+    pub(crate) segment: DecimalU64,
+    pub(crate) previous_offset: DecimalU64,
+}
+
+pub(crate) struct PrepareOptions {
+    pub(crate) table: TableSelector,
+    pub(crate) source_id: Id,
+    pub(crate) format: Encoding,
+    pub(crate) mode: SourceMode,
+    pub(crate) batch_rows: Option<usize>,
+    pub(crate) series: Option<SeriesBoundary>,
+}
+
 pub(crate) async fn prepare(
     runtime_path: &Path,
-    selector: TableSelector,
-    source_id: Id,
-    format: Encoding,
-    mode: SourceMode,
     input: &Path,
-    batch_rows: Option<usize>,
+    options: PrepareOptions,
 ) -> Result<Value> {
+    let PrepareOptions {
+        table,
+        source_id,
+        format,
+        mode,
+        batch_rows,
+        series,
+    } = options;
+    if series.as_ref().is_some_and(|bounds| {
+        bounds.segment.get() == 0
+            || (bounds.segment.get() == 1 && bounds.previous_offset.get() != 0)
+    }) {
+        return Err(Error::new(
+            "IMPORT_MANIFEST",
+            "segment numbers start at 1, and segment 1 requires previous offset 0",
+        ));
+    }
+    let previous_offset = series
+        .as_ref()
+        .map_or(0, |bounds| bounds.previous_offset.get());
+    let format_version = if series.is_some() { "2" } else { "1" };
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
@@ -122,14 +154,14 @@ pub(crate) async fn prepare(
     }
     let catalog: Catalog = client.checked_catalog().await?;
     catalog.check(&status.instance_id, status.published_commit)?;
-    let (table_id, definition, version) = catalog.resolve_table(selector)?;
+    let (table_id, definition, version) = catalog.resolve_table(table)?;
     if version.get() == 0 || version > catalog.published_commit {
         return Err(reconcile());
     }
     let schema = definition.schema()?;
     let bytes = read_file(input, MAX_FILE_BYTES)?;
     let mut manifest = Manifest {
-        format_version: "1".into(),
+        format_version: format_version.into(),
         source_id,
         table_id,
         epoch: DecimalU64::new(1),
@@ -144,7 +176,7 @@ pub(crate) async fn prepare(
         columns: definition.columns.clone(),
         transaction_rows: None,
     };
-    validate_manifest(&manifest, "1")?;
+    validate_manifest(&manifest, format_version)?;
     let mut transactions =
         Transactions::new(&manifest, Records::new(&bytes, format, schema)?).check_snapshot_keys();
     let row_limit = batch_rows
@@ -156,16 +188,29 @@ pub(crate) async fn prepare(
             &manifest.table_id,
             row_limit,
             status.limits.request_bytes.min(BODY_LIMIT),
+            previous_offset,
         )?;
     } else {
-        while let Some(batch) = transactions.next(None)? {
+        while let Some(mut batch) = transactions.next(None)? {
+            batch.request.offset = absolute_offset(previous_offset, batch.request.offset.get())?;
             check_request_bounds(&batch, &status.limits)?;
         }
     }
+    #[derive(Serialize)]
+    struct PreparedManifest<'a> {
+        #[serde(flatten)]
+        manifest: &'a Manifest,
+        #[serde(flatten)]
+        series: Option<SeriesBoundary>,
+    }
+    let document = PreparedManifest {
+        manifest: &manifest,
+        series,
+    };
     // Reserve a byte for the newline printed by the CLI.
-    serde_json::to_writer(ByteBudget(MAX_MANIFEST_BYTES as usize - 1), &manifest)
+    serde_json::to_writer(ByteBudget(MAX_MANIFEST_BYTES as usize - 1), &document)
         .map_err(|_| invalid_manifest())?;
-    serde_json::to_value(manifest).map_err(|_| invalid_manifest())
+    serde_json::to_value(document).map_err(|_| invalid_manifest())
 }
 
 pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path) -> Result<Value> {
@@ -463,9 +508,10 @@ fn plan_groups(
     table_id: &Id,
     row_limit: usize,
     byte_limit: usize,
+    previous_offset: u64,
 ) -> Result<Option<Vec<usize>>> {
     let mut groups = None;
-    let mut offset = 1;
+    let mut group_number = 1;
     let mut current: Option<GroupSize> = None;
     // The generated manifest supplies one validated record at a time for planning.
     while let Some(mut record) = transactions.next(None)? {
@@ -491,10 +537,10 @@ fn plan_groups(
             }
             finished => {
                 if let Some(group) = finished {
-                    record_group(&mut groups, offset, group.rows)?;
-                    offset += 1;
+                    record_group(&mut groups, group_number, group.rows)?;
+                    group_number += 1;
                 }
-                record.request.offset = DecimalU64::new(offset);
+                record.request.offset = absolute_offset(previous_offset, group_number)?;
                 record.request.events.clear();
                 // The empty array includes both brackets. Each later event adds one comma.
                 let overhead = encoded_size(&record.request, byte_limit)
@@ -512,24 +558,36 @@ fn plan_groups(
         };
     }
     if let Some(group) = current {
-        record_group(&mut groups, offset, group.rows)?;
+        record_group(&mut groups, group_number, group.rows)?;
     }
     Ok(groups)
 }
 
-fn record_group(groups: &mut Option<Vec<usize>>, offset: u64, rows: usize) -> Result<()> {
+fn absolute_offset(previous_offset: u64, group_number: u64) -> Result<DecimalU64> {
+    previous_offset
+        .checked_add(group_number)
+        .map(DecimalU64::new)
+        .ok_or_else(|| {
+            Error::new(
+                "IMPORT_MANIFEST",
+                "the file would exceed the remaining source offsets",
+            )
+        })
+}
+
+fn record_group(groups: &mut Option<Vec<usize>>, group_number: u64, rows: usize) -> Result<()> {
     if rows == 1 && groups.is_none() {
         return Ok(());
     }
     // Even single-digit sizes and commas at this count exceed the manifest budget.
-    if offset > MAX_MANIFEST_BYTES / 2 {
+    if group_number > MAX_MANIFEST_BYTES / 2 {
         return Err(Error::new(
             "IMPORT_MANIFEST",
             "grouped import manifest exceeds its byte limit",
         ));
     }
     groups
-        .get_or_insert_with(|| vec![1; (offset - 1) as usize])
+        .get_or_insert_with(|| vec![1; (group_number - 1) as usize])
         .push(rows);
     Ok(())
 }

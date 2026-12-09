@@ -6479,6 +6479,178 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
 }
 
 #[tokio::test]
+async fn prepare_import_sizes_absolute_file_series_offsets_and_recovers() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("2fa2a0b6-94e3-47e4-a542-{number:012x}");
+    let (table, key, qty, source) = (id(1), id(2), id(3), id(4));
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":table,"definition":{"name":"inventory","primary_key_column_id":key,"columns":[
+            {"column_id":key,"name":"id","type":"int64","nullable":false},
+            {"column_id":qty,"name":"quantity","type":"int64","nullable":false},
+        ]},
+    })).await;
+
+    let event = |key: u64| {
+        json!({"revision":"1","change":{"op":"upsert","row":[
+            {"type":"int64","value":key.to_string()},{"type":"int64","value":"5"},
+        ]}})
+    };
+    for (file, keys) in [
+        ("first.ndjson", 10..18),
+        ("second.ndjson", 20..24),
+        ("empty.ndjson", 0..0),
+    ] {
+        let bytes = keys
+            .map(|key| event(key).to_string() + "\n")
+            .collect::<String>();
+        fs::write(roots.0.join(file), bytes).unwrap();
+    }
+    let root = &roots.0;
+    let source_id = source.as_str();
+    let prepare = |file, rows, segment, previous| async move {
+        let mut args = vec![
+            "prepare-import",
+            "--runtime-dir",
+            "runtime",
+            "--table-name",
+            "inventory",
+            "--source",
+            source_id,
+            "--format",
+            "ndjson",
+            "--mode",
+            "versioned",
+            "--input",
+            file,
+            "--batch-rows",
+            rows,
+        ];
+        if let Some(segment) = segment {
+            args.extend(["--segment", segment]);
+        }
+        if let Some(previous) = previous {
+            args.extend(["--previous-offset", previous]);
+        }
+        run_cli(root, &args).await
+    };
+    let ingest = |file| async move {
+        run_cli(
+            root,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "series.json",
+                "--input",
+                file,
+            ],
+        )
+        .await
+    };
+    let write_manifest =
+        |manifest: &Value| fs::write(roots.0.join("series.json"), manifest.to_string()).unwrap();
+    let first = submit_receipt(prepare("first.ndjson", "1", Some("1"), Some("0")).await);
+    assert_eq!(first["format_version"], "2");
+    assert_eq!(first["segment"], "1");
+    assert_eq!(first["previous_offset"], "0");
+    assert_eq!(first["table_id"], table);
+    let v1 = prepare("first.ndjson", "1", None, None).await;
+    let mut original = first.clone();
+    let fields = original.as_object_mut().unwrap();
+    fields.remove("segment");
+    fields.remove("previous_offset");
+    fields.insert("format_version".to_owned(), json!("1"));
+    assert_eq!(v1.stdout, format!("{original}\n").into_bytes());
+    assert!(!roots.0.join("runtime/imports").exists());
+    write_manifest(&first);
+    assert_eq!(
+        submit_receipt(ingest("first.ndjson").await)["high_water"],
+        "8"
+    );
+
+    let session_path = roots.0.join("runtime/session.json");
+    let live_session = fs::read(&session_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&live_session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let capacity = json!({"source_id":source,"epoch":"1","partition":0,"offset":"9",
+        "events":[event(20),event(21)]})
+    .to_string()
+    .len();
+    let relay = tokio::spawn(async move {
+        for path in ["/api/v1/status", "/api/v1/catalog"] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, request, forwarded) = relay_request(socket, address).await;
+            assert_eq!(request, format!("GET {path} HTTP/1.1\r\n"));
+            let (code, mut reply) = exchange(address, &forwarded).await;
+            if path == "/api/v1/status" {
+                reply["limits"]["request_bytes"] = json!(capacity);
+            }
+            relay_reply(socket, code, &reply.to_string()).await;
+        }
+    });
+    let second = submit_receipt(prepare("second.ndjson", "2", Some("2"), Some("8")).await);
+    relay.await.unwrap();
+    fs::write(&session_path, &live_session).unwrap();
+    assert_eq!(second["transaction_rows"], json!([2, 1, 1]));
+    let wrong = submit_receipt(prepare("second.ndjson", "2", Some("2"), Some("7")).await);
+    write_manifest(&wrong);
+    let refused = ingest("second.ndjson").await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+
+    write_manifest(&second);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let lost = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/source-batches ",
+        true,
+    ));
+    let interrupted = ingest("second.ndjson").await;
+    assert!(!interrupted.status.success());
+    assert_eq!(lost.await.unwrap().unwrap()["receipt"]["offset"], "9");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let second_receipt = submit_receipt(ingest("second.ndjson").await);
+    assert_eq!(second_receipt["high_water"], "11");
+    assert_eq!(
+        submit_receipt(ingest("second.ndjson").await),
+        second_receipt
+    );
+
+    let empty = submit_receipt(prepare("empty.ndjson", "2", Some("3"), Some("11")).await);
+    write_manifest(&empty);
+    let finished = submit_receipt(ingest("empty.ndjson").await);
+    assert_eq!(finished["high_water"], "11");
+    assert_eq!(
+        finished["published_commit"],
+        second_receipt["published_commit"]
+    );
+    let last_offset = (u64::MAX - 1).to_string();
+    let maximum =
+        submit_receipt(prepare("second.ndjson", "4", Some("4"), Some(&last_offset)).await);
+    assert_eq!(maximum["transaction_rows"], json!([4]));
+    for invalid in [
+        prepare("second.ndjson", "1", Some("4"), Some(&last_offset)).await,
+        prepare("second.ndjson", "1", Some("4"), None).await,
+        prepare("second.ndjson", "1", Some("1"), Some("8")).await,
+    ] {
+        assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn live_file_series_resumes_a_committed_second_segment_and_bounds_its_history() {
     use serde_json::json;
     use sha2::{Digest, Sha256};
