@@ -45,6 +45,53 @@ print(json.dumps(value, separators=(",", ":")))
   fi
 }
 
+check_ordered_source_cli() {
+  local workspace="$PWD/ordered-source" runtime config
+  local table=5c24100d-e4d0-46bc-b350-fd5b74449fd1 key=5c24100d-e4d0-46bc-b350-fd5b74449fd2
+  local view=5c24100d-e4d0-46bc-b350-fd5b74449fd3 source=5c24100d-e4d0-46bc-b350-fd5b74449fd4
+  runtime="$workspace/runtime"
+  config="$workspace/config.json"
+  printf '{"format_version":"2","tables":[{"table_id":"%s","definition":{"name":"items","primary_key_column_id":"%s","columns":[{"column_id":"%s","name":"id","type":"int64","nullable":false}]}}],"sources":[{"source_id":"%s","definition":{"table_id":"%s","partitions":1,"mode":"versioned"}}],"views":[{"view_id":"%s","name":"Source items","sql":"SELECT id FROM items"}]}\n' \
+    "$table" "$key" "$key" "$source" "$table" "$view" > ordered-catalog.json
+  "$daemon" init-workspace --workspace-dir "$workspace" --catalog-manifest ordered-catalog.json > ordered.json
+  "$daemon" serve --config "$config" > ordered-listen.json &
+  server=$!
+  "$daemon" status --runtime-dir "$runtime" --wait-ready 10 > ordered-before.json
+  printf '{"source_id":"%s","epoch":"1","partition":0,"offset":"1","events":[{"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":"59"}]}}]}\n' \
+    "$source" > ordered-batch.json
+  "$daemon" prepare-source-batch --runtime-dir "$runtime" --request ordered-batch.json \
+    --output ordered-binding.json > ordered-prepared.json
+  [[ $(field request_sha256 ordered-prepared.json) == "$(field request_sha256 ordered-binding.json)" ]]
+  [[ $(field instance_id ordered-binding.json) == "$(field instance_id ordered.json)" ]]
+  [[ $(field source_id ordered-binding.json) == "$source" ]]
+  [[ $(field published_commit ordered-binding.json) == "$(field published_commit ordered-before.json)" ]]
+  "$daemon" submit-source-batch --runtime-dir "$runtime" --request ordered-batch.json \
+    --binding ordered-binding.json > ordered-receipt.json
+  [[ $(field receipt.offset ordered-receipt.json) == 1 ]]
+  [[ $(field receipt.outcomes.0 ordered-receipt.json) == applied ]]
+  [[ $(field replayed_receipt ordered-receipt.json) == false ]]
+  "$daemon" export-live-results --runtime-dir "$runtime" --view "$view" --name ordered.ndjson > ordered-export.json
+  [[ $(field total_rows ordered-export.json) == 1 ]]
+  /usr/bin/grep -Fq '"value":"59"' "$runtime/exports/ordered.ndjson"
+  kill -TERM "$server"
+  wait "$server"
+  server=
+  "$daemon" serve --config "$config" > ordered-restart.json &
+  server=$!
+  "$daemon" status --runtime-dir "$runtime" --wait-ready 10 > ordered-after.json
+  "$daemon" submit-source-batch --runtime-dir "$runtime" --request ordered-batch.json \
+    --binding ordered-binding.json > ordered-replayed.json
+  [[ $(field instance_id ordered-replayed.json) == "$(field instance_id ordered-receipt.json)" ]]
+  [[ $(field run_id ordered-replayed.json) != "$(field run_id ordered-receipt.json)" ]]
+  [[ $(field replayed_receipt ordered-replayed.json) == true ]]
+  [[ $(field receipt.commit ordered-replayed.json) == "$(field receipt.commit ordered-receipt.json)" ]]
+  [[ $(field published_commit ordered-after.json) == "$(field receipt.commit ordered-receipt.json)" ]]
+  kill -TERM "$server"
+  wait "$server"
+  server=
+  printf '%s\n' 'Installed source submission published a report row and confirmed the same receipt after restart.'
+}
+
 check_initialized_workspace() {
   local workspace="$PWD/created workspace" config runtime ready_first ready_second
   local table=5c24100d-e4d0-46bc-b350-fd5b74449fc1 key=5c24100d-e4d0-46bc-b350-fd5b74449fc2
@@ -628,6 +675,7 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
     if [[ -n "$process" ]]; then kill -TERM "$process" 2>/dev/null || true; wait "$process" || true; fi
   done' EXIT
   check_initialized_workspace
+  check_ordered_source_cli
   /bin/mkdir -m 700 gateway
   "$daemon" demo-init --sample revenue --data-dir engine > sample.json
   serve_and_check engine runtime gateway false

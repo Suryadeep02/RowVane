@@ -6,7 +6,10 @@ use hyper::{
     header::{self, HeaderValue},
 };
 use hyper_util::rt::TokioIo;
-use rowvane_core::{Error, Result, canonical, durable::Id};
+use rowvane_core::{
+    Error, Result, canonical,
+    durable::{Id, SourceBatch},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{net::SocketAddr, time::Duration};
@@ -21,6 +24,7 @@ enum JsonReply {
     Checked,
     Large,
     LongPost,
+    LargePost,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +182,22 @@ impl Client {
             .await
     }
 
+    pub(crate) async fn submit_source_batch<T: DeserializeOwned>(
+        &self,
+        batch: &SourceBatch,
+    ) -> Result<T> {
+        let bytes = serde_json::to_vec(batch).map_err(|_| protocol())?;
+        // Each receipt outcome is smaller than even the shortest typed source event.
+        self.exchange(
+            Method::POST,
+            "/api/v1/source-batches",
+            bytes,
+            crate::transport::BODY_LIMIT,
+            JsonReply::LargePost,
+        )
+        .await
+    }
+
     pub(crate) async fn open_snapshot(
         &self,
         route: &str,
@@ -288,7 +308,7 @@ impl Client {
         encoding: JsonReply,
     ) -> Result<T> {
         let request = self.request(method, route, bytes, false)?;
-        let wait = if matches!(encoding, JsonReply::LongPost) {
+        let wait = if matches!(encoding, JsonReply::LongPost | JsonReply::LargePost) {
             // Leave time for the daemon to finish staging and return its bounded response.
             crate::transport::REQUEST_TIME + Duration::from_secs(5)
         } else {
@@ -317,7 +337,9 @@ fn parse_reply(bytes: &[u8], limit: usize, encoding: JsonReply) -> Result<Value>
     }
     let text = std::str::from_utf8(bytes).map_err(|_| protocol())?;
     match encoding {
-        JsonReply::Large => canonical::parse_json_with_limits(text, limit, LARGE_REPLY_NODES),
+        JsonReply::Large | JsonReply::LargePost => {
+            canonical::parse_json_with_limits(text, limit, LARGE_REPLY_NODES)
+        }
         _ => canonical::parse_json_with_byte_limit(text, limit),
     }
     .map_err(|_| protocol())

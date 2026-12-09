@@ -585,13 +585,28 @@ Save the same JSON you would send to `/api/v1/source-batches`. Run this command 
 rowvane-daemon check-source-batch --runtime-dir ./runtime --request batch.json
 ```
 
-The check runs at one published commit. It shows `applied`, `duplicate` or `stale` for each event in file order, and the number of changed keys. Several applied events can affect the same key. A batch with state `would_apply` is a proposal. Send the saved JSON to the normal submission route when you're ready to commit it. If a newer commit changes the source or table, check again before sending. A batch with state `already_committed` matched the latest exact receipt for that partition, and `receipt_commit` identifies its durable commit.
+The check runs at one published commit. It shows `applied`, `duplicate` or `stale` for each event in file order, and the number of changed keys. Several applied events can affect the same key. A batch with state `would_apply` is a proposal. When you're ready to commit it, use the [CLI submission commands](#submit-a-saved-source-batch) or the normal submission route. If a newer commit changes the source or table, check again before sending. A batch with state `already_committed` matched the latest exact receipt for that partition, and `receipt_commit` identifies its durable commit.
 
 In the console, open **Sources**, expand the source that owns the batch, and choose **Check a source batch**. Select the same file and choose **Check batch**. The result shows the checked commit and the event outcomes while the batch values stay in the file and the local request.
 
 From an integration, look for `source_batch_check` in status. Send an authenticated `POST /api/v1/source-batches/check` with two fields. `expected` contains `instance_id`, `run_id` and `published_commit` from status. `request` contains the original source batch. Use the regular session bearer. On `SOURCE_BATCH_CUT_CHANGED`, read status again and repeat the check against the new cut. Use the normal submission route and its durable receipt to confirm publication.
 
 Checks support memory-backed sources, including encrypted workspaces. They use at most 1,000 events, 250,000 work units, 32 MiB of estimated staging, and a 1 MiB HTTP request that includes the outer JSON. Smaller configured work, staging or journal limits also apply. The event limit covers exact retained checks as well. Use source partition status to confirm a retained receipt for a larger batch. The check covers deterministic validation and journal sizing at the selected cut. Publication also depends on write admission, storage and any changes before submission.
+
+#### Submit a saved source batch
+
+For a local app feed, keep one pending batch per partition. Save the typed JSON to `batch.json` with the next RowVane offset. Bind it to the workspace before submitting it.
+
+```sh
+rowvane-daemon prepare-source-batch --runtime-dir ./runtime \
+  --request batch.json --output batch-binding.json
+rowvane-daemon submit-source-batch --runtime-dir ./runtime \
+  --request batch.json --binding batch-binding.json
+```
+
+Preparation checks the partition position and saves a private binding with the workspace branch, offset and request fingerprint. Keep both files until submission succeeds. The response includes the committed offset, the durable commit, and each event's outcome. Advance your upstream position after recording that receipt.
+
+If the response is interrupted, restart or reconnect if needed and run the same submit command with the two saved files. An exact retained receipt returns with `replayed_receipt: true`. If the partition has moved beyond that offset, only the newer receipt is retained. Reconcile the upstream position before generating another batch. A restored workspace needs to be released for writes before you prepare a binding there. Reconcile its source offsets against your upstream log before resuming.
 
 ### Connect live PostgreSQL
 

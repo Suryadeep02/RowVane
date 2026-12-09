@@ -81,6 +81,8 @@ rowvane-daemon list-tables --runtime-dir PATH
 rowvane-daemon table-schema --runtime-dir PATH (--table ID | --table-name NAME)
 rowvane-daemon inspect-table --runtime-dir PATH --table ID [--key-file FILE | --after-key-file FILE | --after FILE] [--confirm-plaintext yes]
 rowvane-daemon check-source-batch --runtime-dir PATH --request FILE
+rowvane-daemon prepare-source-batch --runtime-dir PATH --request FILE --output NEW_PATH
+rowvane-daemon submit-source-batch --runtime-dir PATH --request FILE --binding FILE
 rowvane-daemon validate-query --runtime-dir PATH --input FILE
 rowvane-daemon prepare-view --runtime-dir PATH --input FILE (--new-name NAME | --view ID | --view-name NAME) [--output NEW_PATH]
 rowvane-daemon export-view-sql --runtime-dir PATH (--view ID | --view-name NAME) --output NEW_PATH [--confirm-plaintext yes]
@@ -242,6 +244,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest", "--plan"],
         "check-source-batch" => &["--runtime-dir", "--request"],
+        "prepare-source-batch" => &["--runtime-dir", "--request", "--output"],
+        "submit-source-batch" => &["--runtime-dir", "--request", "--binding"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" | "check-import" => {
             &["--runtime-dir", "--manifest", "--plan", "--input"]
@@ -607,6 +611,24 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             None => serde_json::to_value(plan)?,
         };
         output(report)?;
+        return Ok(());
+    }
+    if command == "prepare-source-batch" {
+        let binding = server_runtime()?.block_on(source_cli::prepare_source_batch(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+            Path::new(get("--output")?),
+        ))?;
+        output(serde_json::to_value(binding)?)?;
+        return Ok(());
+    }
+    if command == "submit-source-batch" {
+        let receipt = server_runtime()?.block_on(source_cli::submit_source_batch(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+            Path::new(get("--binding")?),
+        ))?;
+        output(serde_json::to_value(receipt)?)?;
         return Ok(());
     }
     if command == "check-source-batch" {

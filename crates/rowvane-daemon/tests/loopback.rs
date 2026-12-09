@@ -23,6 +23,8 @@ mod report_pair;
 mod result_snapshot_csv;
 #[path = "loopback/source_batch_check.rs"]
 mod source_batch_check;
+#[path = "loopback/source_batch_submission.rs"]
+mod source_batch_submission;
 #[path = "loopback/source_enrollment.rs"]
 mod source_enrollment;
 #[path = "loopback/source_handoff.rs"]
