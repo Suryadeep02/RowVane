@@ -10,7 +10,7 @@ pub(crate) use files::{
     same_live_session,
 };
 pub(crate) use http::{Client, is_digest};
-pub(crate) use inspection::{check_transaction, inspect_client};
+pub(crate) use inspection::{check_transaction, inspect_client, prepare_write_proof};
 use managed::ManagedClient;
 pub(crate) use managed::{list_producer_slots, parse_slot};
 use rowvane_core::{
@@ -36,6 +36,7 @@ struct Status {
     lifecycle: String,
     capabilities: Vec<String>,
     authority_epoch: Option<Id>,
+    write_lineage: Option<crate::catalog_apply::SourceLineage>,
 }
 
 #[derive(Deserialize)]

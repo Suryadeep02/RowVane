@@ -10,6 +10,7 @@ use crate::{
     },
     ingest, live_workspace, session, snapshot_export, source_cli, source_handoff, table_cli,
     view_cli, watch_view,
+    write_proof::{self, WriteProof},
 };
 use rowvane_core::{
     Identifier, Value, canonical,
@@ -60,7 +61,7 @@ rowvane-daemon list-workspace-reapplications --runtime-dir PATH
 rowvane-daemon inspect-workspace-reapplication --runtime-dir PATH --review N
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
-rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-generation N] [--after PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
+rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
 rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS [--output NEW_PATH]
 rowvane-daemon check-source-progress --runtime-dir PATH --requirements FILE
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--expect-instance ID] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
@@ -98,6 +99,8 @@ rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon fingerprint-request --request FILE
 rowvane-daemon check-transaction --runtime-dir PATH --client-dir PATH --request FILE
 rowvane-daemon inspect-client --runtime-dir PATH --client-dir PATH
+rowvane-daemon prepare-write-proof --runtime-dir PATH --client-dir PATH --output NEW_PATH
+rowvane-daemon check-write-proof --runtime-dir PATH --proof FILE
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon list-producer-slots --runtime-dir PATH
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH [--slot N --generation N]
@@ -132,6 +135,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
         "register-client" => &["--runtime-dir", "--client-dir", "--slot", "--generation"],
         "retire-client" => &["--runtime-dir", "--client-dir"],
+        "prepare-write-proof" => &["--runtime-dir", "--client-dir", "--output"],
+        "check-write-proof" => &["--runtime-dir", "--proof"],
         "list-producer-slots" => &["--runtime-dir"],
         "export-live-results" => &[
             "--runtime-dir",
@@ -140,6 +145,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--name",
             "--expect-generation",
             "--after",
+            "--after-write",
             "--wait-for",
             "--timeout",
             "--confirm-plaintext",
@@ -918,15 +924,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let consent = plaintext_consent(flags.get("--confirm-plaintext"))?;
         let expected_generation = expected_generation(&flags)?;
         let after = flags.get("--after").map(Path::new);
-        let wait = match (flags.get("--wait-for"), flags.get("--timeout"), after) {
-            (Some(requirements), Some(seconds), None) => {
+        let after_write = flags.get("--after-write").map(Path::new);
+        let wait = match (flags.get("--wait-for"), flags.get("--timeout"), after, after_write) {
+            (Some(requirements), Some(seconds), None, None) => {
                 Some((Path::new(requirements), source_timeout(seconds)?))
             }
-            (None, None, _) => None,
+            (None, None, None, _) | (None, None, _, None) => None,
+            _ if after_write.is_some() => return Err("use one of --after PROOF, --after-write PROOF, or --wait-for REQUIREMENTS with --timeout".into()),
             _ => return Err("use --after PROOF or --wait-for REQUIREMENTS with --timeout".into()),
         };
         let manifest = server_runtime()?.block_on(async {
-            let proof = match wait {
+            let source = match wait {
                 Some((requirements, duration)) => Some(
                     snapshot_export::wait_for_export(
                         runtime,
@@ -941,17 +949,32 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 ),
                 None => after.map(source_handoff::SourceProof::read).transpose()?,
             };
-            snapshot_export::export_live(
-                runtime,
-                &view,
-                name,
-                consent,
-                proof.as_ref(),
-                expected_generation,
-            )
-            .await
+            let write = after_write.map(WriteProof::read).transpose()?;
+            let guard = source
+                .as_ref()
+                .map(snapshot_export::ExportGuard::Source)
+                .or_else(|| write.as_ref().map(snapshot_export::ExportGuard::Write));
+            snapshot_export::export_live(runtime, &view, name, consent, guard, expected_generation)
+                .await
         })?;
         output(serde_json::to_value(manifest)?)?;
+        return Ok(());
+    }
+    if command == "prepare-write-proof" {
+        let document = server_runtime()?.block_on(client_submit::prepare_write_proof(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--client-dir")?),
+            Path::new(get("--output")?),
+        ))?;
+        output(document)?;
+        return Ok(());
+    }
+    if command == "check-write-proof" {
+        let report = server_runtime()?.block_on(write_proof::check(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--proof")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if command == "wait-source" {

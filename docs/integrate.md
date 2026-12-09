@@ -372,6 +372,26 @@ mkdir -m 700 ./next-client
 rowvane-daemon register-client --runtime-dir ./runtime --client-dir ./next-client --slot 1 --generation 2
 ```
 
+### Export a report after an app write
+
+Use a write proof when a local app writes a batch and a separate job needs an export that includes that commit. This works with direct and managed native clients. Save a proof after `submit` confirms the batch, or after a lost reply if the daemon still retains the exact receipt for the pending request.
+
+```sh
+rowvane-daemon prepare-write-proof --runtime-dir ./runtime \
+  --client-dir ./rowvane-client --output write-proof.json
+rowvane-daemon check-write-proof --runtime-dir ./runtime --proof write-proof.json
+rowvane-daemon list-views --runtime-dir ./runtime
+rowvane-daemon export-live-results --runtime-dir ./runtime \
+  --view-name 'Order totals' --expect-generation 1 \
+  --after-write write-proof.json --name order-totals.ndjson
+```
+
+Save the proof to a new path outside the client and runtime directories. It's owner-only and contains workspace and receipt metadata. Keep it while the job is pending. It contains no transaction body or session token. Preparing it leaves the client and engine state as they were. `WRITE_PROOF_NO_RECEIPT` means the latest local write is still unconfirmed or the client hasn't submitted a batch. Use `inspect-client` and resolve the pending write before preparing a proof again.
+
+The optional `check-write-proof` command reports the cut where the receipt is still `retained` without opening a snapshot. Use the report name and generation from `list-views` when exporting. Export checks the exact receipt again when it opens the snapshot. The result is from that published cut and can include later commits from other writers. `WRITE_PROOF_MISMATCH` means the workspace branch, producer identity or exact retained receipt no longer matches. A daemon restart preserves the proof while the receipt is retained. A restored branch, later write by the same producer, or retirement of its slot can make the proof unusable. Run the export before the producer submits its next batch if every batch needs its own report.
+
+Use a new output filename under `runtime/exports`. Use `--confirm-plaintext yes` to save unencrypted rows from an encrypted workspace. For ordered source feeds, use [`--after` or `--wait-for`](#wait-for-several-source-partitions) in place of `--after-write`.
+
 ### Inspect a source table
 
 When status lists `table_inspection`, send an authenticated `POST /api/v1/tables/{table_id}/inspect`. Get the table ID from the catalog and the instance, run and published commit from status. Use the regular session bearer. The operation reads a single published cut and requires no write epoch.
@@ -412,6 +432,26 @@ The command returns `next: null` when there are no more rows. Use `--key-file` f
 - Follow `/api/v1/events?run_id={run_id}&after={sequence}` from a snapshot's event cursor to trigger refreshes. The bounded stream gives commit invalidations and trace information. After restart, a cursor gap, or `resnapshot_required`, fetch a fresh snapshot and use its new cursor.
 
 Result rows include a `multiplicity` string. When a query can return duplicates, keep that count or expand the row the stated number of times. Check the instance, generation and cut before presenting data as one coherent result.
+
+When status advertises `write_receipt_export`, an authenticated snapshot-open request can include the version 1 write proof in `after_write`. The daemon checks it against the same published result cut before issuing a lease. Use the proof from `prepare-write-proof`, or build the same document from the exact stable transaction receipt and the checked producer status. The `lineage` field comes from `write_lineage` in authenticated status. Use the producer status response's `published_commit` after matching `instance_id`, `run_id`, `producer_id`, `high_water_sequence`, `latest_request_sha256` and `latest_receipt` to your write. For a managed producer, include its exact slot and generation in `key`.
+
+```json
+{
+  "page_size": "100",
+  "after_write": {
+    "format_version": "1",
+    "instance_id": "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+    "lineage": {"kind": "original"},
+    "published_commit": "42",
+    "producer_id": "573dc87e-4a71-4e43-99dd-8ec4318b0983",
+    "sequence": "8",
+    "request_sha256": "1e9c729a5984d7fed5de45f39f05fd3a082b4b4550269a7bc6717cfc458a69de",
+    "receipt": {"commit": "41", "operation_count": "2", "changed_key_count": "1"}
+  }
+}
+```
+
+To check a proof before opening a snapshot, send the proof object by itself to authenticated `POST /api/v1/write-proofs/check`. Success returns the checked instance, run and published commit with `state: "retained"` and the validated `proof`. Both routes return HTTP 409 `WRITE_PROOF_MISMATCH` when the proof no longer matches. When the snapshot opens successfully, check the response's view generation and release the handle after use.
 
 ### Preview an unsaved query
 

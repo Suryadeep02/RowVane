@@ -8,7 +8,9 @@ use crate::{
         transaction_check::{CAPABILITY, CheckState, Observation, SLOT_CAPABILITY},
     },
     gateway::GatewayDirectory,
+    snapshot_export::ResultFile,
     transport::BODY_LIMIT,
+    write_proof::{self, WriteProof},
 };
 use rowvane_core::{Error, Result, durable::DecimalU64};
 use serde::{Deserialize, Serialize};
@@ -117,6 +119,77 @@ pub(crate) async fn inspect_client(runtime: &Path, directory: &Path) -> Result<V
         }
     }
     Ok(result)
+}
+
+pub(crate) async fn prepare_write_proof(
+    runtime: &Path,
+    directory: &Path,
+    output: &Path,
+) -> Result<Value> {
+    let observed = ReadOnlyClient::open(runtime, directory).await?;
+    let state = &observed.state;
+    if let Some(managed) = &state.managed {
+        managed.require_active()?;
+    }
+    if !state.registered {
+        return Err(not_registered());
+    }
+    write_proof::require_support(&observed.status.capabilities)?;
+    let lineage = observed
+        .status
+        .write_lineage
+        .as_ref()
+        .filter(|lineage| lineage.valid())
+        .ok_or_else(write_proof::unsupported)?;
+    let producer = observed.producer().await?.ok_or_else(reconcile)?;
+    let unconfirmed = || {
+        Error::new(
+            "WRITE_PROOF_NO_RECEIPT",
+            "the latest local write has no retained receipt",
+        )
+    };
+    let (sequence, sha256, receipt) = if let Some(pending) = &state.pending {
+        if state.matches_confirmed(&producer) {
+            return Err(unconfirmed());
+        }
+        (
+            pending.sequence,
+            &pending.sha256,
+            state.pending_receipt(&producer)?,
+        )
+    } else {
+        if !state.matches_confirmed(&producer) {
+            return Err(reconcile());
+        }
+        let confirmed = state.confirmed.as_ref().ok_or_else(unconfirmed)?;
+        (confirmed.sequence, &confirmed.sha256, &confirmed.receipt)
+    };
+    let proof = WriteProof {
+        format_version: "1".into(),
+        instance_id: state.instance_id.clone(),
+        lineage: lineage.clone(),
+        published_commit: producer.cut.published_commit,
+        producer_id: state.producer_id.clone(),
+        key: state.key(),
+        sequence,
+        request_sha256: sha256.clone(),
+        receipt: receipt.clone(),
+    };
+    proof.validate()?;
+    observed.verify_session(runtime, directory)?;
+    let document = serde_json::to_value(proof).map_err(|_| http::protocol())?;
+    ResultFile::write_json_outside(
+        output,
+        &document,
+        &[observed.files.folder(), &observed.runtime.folder],
+    )
+    .map_err(|_| {
+        Error::new(
+            "WRITE_PROOF_DESTINATION",
+            "select a new path outside the runtime and client directories",
+        )
+    })?;
+    Ok(document)
 }
 
 #[derive(Deserialize, Serialize)]

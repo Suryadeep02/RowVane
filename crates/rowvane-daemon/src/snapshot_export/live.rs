@@ -8,6 +8,7 @@ use crate::client_submit::{
 };
 use crate::source_handoff::{self, SourceProof};
 use crate::view_cli::{Selector, check_expected_generation};
+use crate::write_proof::{self, WriteProof};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
 use rowvane_core::{
@@ -23,6 +24,11 @@ use std::{
 };
 
 const STREAM_TIME: Duration = Duration::from_secs(45);
+
+pub(crate) enum ExportGuard<'a> {
+    Source(&'a SourceProof),
+    Write(&'a WriteProof),
+}
 
 #[derive(Deserialize)]
 struct Status {
@@ -132,7 +138,7 @@ pub(crate) async fn export_live(
     selector: &Selector,
     name: &OsStr,
     consent: bool,
-    proof: Option<&SourceProof>,
+    guard: Option<ExportGuard<'_>>,
     expected_generation: Option<DecimalU64>,
 ) -> Result<Completion> {
     let runtime = open_private_directory(runtime_path)?;
@@ -144,30 +150,42 @@ pub(crate) async fn export_live(
         .snapshot_export_bytes
         .get()
         .min(MAX_EXPORT_BYTES as u64) as usize;
-    let minimum = match proof {
-        Some(proof) => {
-            let cut = proof
+    let minimum = match guard {
+        Some(ExportGuard::Source(proof)) => {
+            proof
                 .verify(&client, &status.instance_id, status.published_commit)
-                .await?;
-            if !same_live_session(runtime_path, &runtime, &client)? {
-                return Err(Error::new(
-                    "WORKSPACE_CHANGED",
-                    "the live session changed before opening the export",
-                ));
+                .await?
+        }
+        Some(ExportGuard::Write(proof)) => {
+            write_proof::require_support(&status.capabilities)?;
+            if proof.instance_id != status.instance_id
+                || proof.published_commit > status.published_commit
+            {
+                return Err(write_proof::mismatch());
             }
-            cut
+            status.published_commit
         }
         None => status.published_commit,
     };
     let view = selector
         .resolve(&client, &status.instance_id, minimum, expected_generation)
         .await?;
-    let mut publication = Publication::in_runtime(&runtime.folder, name).map_err(destination)?;
+    Publication::check_runtime_destination(&runtime.folder, name).map_err(destination)?;
+    let after_write = match guard {
+        Some(ExportGuard::Write(proof)) => Some(proof),
+        _ => None,
+    };
+    if guard.is_some() && !same_live_session(runtime_path, &runtime, &client)? {
+        return Err(Error::new(
+            "WORKSPACE_CHANGED",
+            "the live session changed before opening the export",
+        ));
+    }
     let snapshot = client
-        .open_snapshot(&format!(
-            "/api/v1/views/{}/snapshot-handles",
-            view.id.as_str()
-        ))
+        .open_snapshot(
+            &format!("/api/v1/views/{}/snapshot-handles", view.id.as_str()),
+            after_write,
+        )
         .await?;
     let handle: Id =
         serde_json::from_value(snapshot["handle"].clone()).map_err(|_| incomplete())?;
@@ -188,9 +206,11 @@ pub(crate) async fn export_live(
         let (body, _connection) = client
             .get_ndjson(&format!("{route}/export"), consent)
             .await?;
+        let mut publication =
+            Publication::in_runtime(&runtime.folder, name).map_err(destination)?;
         let mut data = publication.data_file(encrypted).map_err(destination)?;
         let completion = verify(body, &mut data, snapshot, max_bytes).await?;
-        Ok((completion, data))
+        Ok((completion, data, publication))
     };
     let downloaded = tokio::time::timeout(STREAM_TIME, receive)
         .await
@@ -198,7 +218,7 @@ pub(crate) async fn export_live(
         .and_then(|received| received);
     // A completed cut remains valid if the session ended before release.
     let _ = client.delete(&route).await;
-    let (completion, data) = downloaded?;
+    let (completion, data, mut publication) = downloaded?;
     runtime.verify().map_err(destination)?;
     data.sync_all().map_err(destination)?;
     let mut manifest = publication.manifest_file().map_err(destination)?;
@@ -207,7 +227,7 @@ pub(crate) async fn export_live(
         .map_err(destination)?;
     manifest.write_all(b"\n").map_err(destination)?;
     manifest.sync_all().map_err(destination)?;
-    if proof.is_some() {
+    if guard.is_some() {
         check_runtime_path(runtime_path, &runtime)?;
     }
     publication.publish(&data, &manifest).map_err(destination)?;

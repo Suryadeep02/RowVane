@@ -25,6 +25,7 @@ mod table_cli;
 mod transport;
 mod view_cli;
 mod watch_view;
+mod write_proof;
 
 #[cfg(test)]
 #[path = "../../../testkit/native_crash_supervisor.rs"]

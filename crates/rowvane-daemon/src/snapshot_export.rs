@@ -21,7 +21,7 @@ mod verification;
 pub(crate) use compare::{ComparisonChange, ComparisonFormat, KeyedComparison, compare};
 pub(crate) use convert::convert;
 pub(crate) use csv_snapshot::{SnapshotDestination, convert_snapshot};
-pub(crate) use live::{export_live, wait_for_export};
+pub(crate) use live::{ExportGuard, export_live, wait_for_export};
 pub(crate) use spool::ResultFile;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;

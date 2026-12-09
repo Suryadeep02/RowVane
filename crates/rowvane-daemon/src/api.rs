@@ -72,6 +72,7 @@ pub(crate) enum Route {
     SubmitSource,
     CheckSourceBatch,
     CheckTransaction,
+    CheckWriteProof,
     ApplySourceControl,
     ApplyRollingClock,
     SourceClocks(Id),
@@ -146,6 +147,7 @@ impl Route {
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
             (&Method::POST, "/api/v1/source-batches/check") => Self::CheckSourceBatch,
             (&Method::POST, "/api/v1/transactions/check") => Self::CheckTransaction,
+            (&Method::POST, crate::write_proof::CHECK_ROUTE) => Self::CheckWriteProof,
             (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
             (&Method::POST, "/api/v1/source-clocks") => Self::ApplyRollingClock,
             (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
@@ -538,6 +540,7 @@ impl EngineAccess {
                     | Route::CheckTransaction
                     | Route::CheckSourceProgress
                     | Route::CheckSourceEnrollment
+                    | Route::CheckWriteProof
             )
         {
             return Ok(Some(command));
@@ -816,8 +819,12 @@ impl EngineAccess {
         let reply = match &command.route {
             Route::OpenSnapshot(view) => {
                 let state = root.state.clone();
+                let lineage = root.source_lineage.clone();
                 drop(published);
                 let input: OpenSnapshot = decode(&command.body)?;
+                if let Some(proof) = input.after_write {
+                    proof.verify(&instance, &lineage, &state)?;
+                }
                 let width = usize::try_from(input.page_size.get()).map_err(|_| {
                     Error::new(
                         "INVALID_SNAPSHOT_PAGE_SIZE",
@@ -1192,6 +1199,14 @@ struct SqlInput {
 #[serde(deny_unknown_fields)]
 struct OpenSnapshot {
     page_size: DecimalU64,
+    #[serde(default, deserialize_with = "snapshot_write_proof")]
+    after_write: Option<crate::write_proof::WriteProof>,
+}
+
+fn snapshot_write_proof<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::write_proof::WriteProof>, D::Error> {
+    crate::write_proof::WriteProof::deserialize(deserializer).map(Some)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1575,6 +1590,7 @@ impl PublishedRead {
                     "source_clock_details",
                     "source_progress",
                     "source_progress_check",
+                    crate::write_proof::CAPABILITY,
                     source_enrollment::CAPABILITY,
                     "left_join",
                     "counted_aggregates",
@@ -1618,6 +1634,7 @@ impl PublishedRead {
                     "view_build":progress,
                     "view_build_deadline_ms":VIEW_BUILD_TIME.as_millis().to_string(),
                     "lifecycle":lifecycle(self.lifecycle),
+                    "write_lineage":self.source_lineage,
                     "capabilities":capabilities,
                     "event_cursor":events.cursor(self.state.commit()),
                     "limits":{
@@ -1826,6 +1843,11 @@ impl PublishedRead {
                 let info = self.state.producer_status_in_slot(key)?;
                 self.reply(run, id, json!({"key": key, "producer_id": producer_id,"high_water_sequence": info.high_water_sequence.to_string(),
                     "latest_request_sha256": info.latest_request_sha256, "latest_receipt": info.latest_receipt}))
+            }
+            Route::CheckWriteProof => {
+                let proof = crate::write_proof::WriteProof::parse(body)?;
+                proof.verify(&self.instance_id, &self.source_lineage, &self.state)?;
+                self.reply(run, id, json!({"state":"retained","proof":proof}))
             }
             Route::Sources {
                 clocks: include_clocks,
@@ -2061,6 +2083,16 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "refresh the workspace before checking the transaction again",
             false,
         ),
+        "WRITE_PROOF_MISMATCH" => (
+            StatusCode::CONFLICT,
+            "the exact write receipt is no longer retained on this workspace branch",
+            false,
+        ),
+        "WRITE_PROOF_INPUT" => (
+            StatusCode::BAD_REQUEST,
+            "provide a valid version 1 proof from prepare-write-proof",
+            false,
+        ),
         "SOURCE_ENROLLMENT_CUT_CHANGED" => (
             StatusCode::CONFLICT,
             "refresh the workspace before checking source enrollment again",
@@ -2293,6 +2325,30 @@ mod tests {
     use super::*;
     use rowvane_core::storage::{CommitPoint, StoreOptions};
     use std::{fs, path::PathBuf, sync::mpsc as channel, time::Duration};
+
+    #[test]
+    fn proof_check_reads_the_published_root_with_a_full_writer_mailbox() {
+        let access = EngineAccess::default();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let command = |id, route| Envelope {
+            id,
+            lifecycle: None,
+            route,
+            body: Bytes::new(),
+            body_budget: None,
+            reply_budget: None,
+            reply: oneshot::channel().0,
+        };
+        assert!(matches!(
+            access.admit(&sender, command(1, Route::Submit)),
+            Ok(None)
+        ));
+        assert!(
+            matches!(access.admit(&sender, command(2, Route::CheckWriteProof)), Ok(Some(read)) if read.id == 2)
+        );
+        assert_eq!(receiver.try_recv().unwrap().id, 1);
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[test]
     fn lifecycle_reservation_orders_earlier_work_and_checks_the_queued_deadline() {

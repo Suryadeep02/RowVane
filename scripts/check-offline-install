@@ -610,8 +610,30 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   "$daemon" submit --runtime-dir released-runtime --client-dir managed-client --request recovery-batch.json > managed-client/receipt.json
   [[ $(field key.generation managed-client/receipt.json) == 1 && $(field sequence managed-client/receipt.json) == 1 ]]
   [[ $(field request_sha256 managed-client/check.json) == "$(field request_sha256 managed-client/receipt.json)" ]]
+  /bin/cp managed-client/client-state.json managed-client/before-proof.json
+  "$daemon" prepare-write-proof --runtime-dir released-runtime --client-dir managed-client \
+    --output write-proof.json > write-proof-report.json
+  /usr/bin/cmp managed-client/before-proof.json managed-client/client-state.json
+  /usr/bin/cmp write-proof.json write-proof-report.json
+  [[ $(field lineage.kind write-proof.json) == released ]]
+  [[ $(field lineage.authority_epoch write-proof.json) == "$(field authority_epoch recovery-release.json)" ]]
+  [[ $(field receipt.commit write-proof.json) == "$(field receipt.commit managed-client/receipt.json)" ]]
+  "$daemon" check-write-proof --runtime-dir released-runtime --proof write-proof.json > checked-write-proof.json
+  [[ $(field state checked-write-proof.json) == retained ]]
+  [[ $(field proof.receipt.commit checked-write-proof.json) == "$(field receipt.commit write-proof.json)" ]]
+  "$daemon" export-live-results --runtime-dir released-runtime --view-name 'Watched orders' \
+    --expect-generation 1 --after-write write-proof.json --name after-write.ndjson > after-write.json
+  [[ $(field published_commit after-write.json) == "$(field receipt.commit write-proof.json)" ]]
+  "$daemon" verify-results --input released-runtime/exports/after-write.ndjson \
+    --expect-generation 1 --min-commit "$(field receipt.commit write-proof.json)" > checked-exact-write.json
   "$daemon" retire-client --runtime-dir released-runtime --client-dir managed-client > managed-client/retirement.json
   [[ $(field receipt.active managed-client/retirement.json) == false ]]
+  if "$daemon" export-live-results --runtime-dir released-runtime --view-name 'Watched orders' \
+    --after-write write-proof.json --name retired-write.ndjson > retired-write.json 2> retired-write.err; then
+    fail 'An export accepted a retired producer receipt.'
+  fi
+  [[ ! -s retired-write.json && ! -e released-runtime/exports/retired-write.ndjson ]]
+  /usr/bin/grep -Fq WRITE_PROOF_MISMATCH retired-write.err
   "$daemon" register-client --runtime-dir released-runtime --client-dir next-client --slot 1 --generation 2 > next-client/registration.json
   [[ $(field producer_id next-client/registration.json) == "$(field producer_id managed-client/registration.json)" ]]
   "$daemon" submit --runtime-dir released-runtime --client-dir next-client --request recovery-batch.json > next-client/receipt.json
@@ -628,6 +650,7 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   server=
   printf '%s\n' 'Installed recovery draft, receipt check, typed fingerprint and released review listing passed.'
   printf '%s\n' 'Installed native slot activation, checked delivery, retirement and generation reuse passed.'
+  printf '%s\n' 'Installed write proof guarded a verified export and refused a retired producer receipt.'
   exit 0
 fi
 

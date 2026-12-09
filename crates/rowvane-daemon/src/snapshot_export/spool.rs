@@ -208,7 +208,15 @@ pub(crate) struct ResultFile {
 
 impl ResultFile {
     pub(crate) fn write_json(output: &Path, document: &impl serde::Serialize) -> io::Result<()> {
-        let stage = Self::new(output)?;
+        Self::write_json_outside(output, document, &[])
+    }
+
+    pub(crate) fn write_json_outside(
+        output: &Path,
+        document: &impl serde::Serialize,
+        protected: &[&File],
+    ) -> io::Result<()> {
+        let stage = Self::new_outside(output, protected)?;
         let mut file = stage.data_file()?;
         serde_json::to_writer(&mut file, document).map_err(io::Error::other)?;
         file.write_all(b"\n")?;

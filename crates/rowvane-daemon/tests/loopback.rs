@@ -29,6 +29,8 @@ mod table_inspection;
 mod transaction_check;
 #[path = "loopback/workspace_recovery.rs"]
 mod workspace_recovery;
+#[path = "loopback/write_export.rs"]
+mod write_export;
 
 use rowvane_core::{
     durable::Id,

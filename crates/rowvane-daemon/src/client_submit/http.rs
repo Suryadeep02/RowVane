@@ -178,11 +178,19 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn open_snapshot(&self, route: &str) -> Result<Value> {
+    pub(crate) async fn open_snapshot(
+        &self,
+        route: &str,
+        after_write: Option<&crate::write_proof::WriteProof>,
+    ) -> Result<Value> {
+        let input = match after_write {
+            Some(proof) => serde_json::json!({"page_size":"1", "after_write":proof}),
+            None => serde_json::json!({"page_size":"1"}),
+        };
         self.exchange(
             Method::POST,
             route,
-            br#"{"page_size":"1"}"#.to_vec(),
+            serde_json::to_vec(&input).map_err(|_| protocol())?,
             crate::api::LARGE_REPLY_BYTES,
             JsonReply::Checked,
         )

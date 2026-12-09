@@ -111,6 +111,10 @@ impl ClientFiles {
         Ok(())
     }
 
+    pub(super) fn folder(&self) -> &File {
+        &self.directory.folder
+    }
+
     pub(super) fn save(&self, state: &State) -> Result<()> {
         self.directory.verify().map_err(|_| storage())?;
         let directory = &self.directory.folder;
