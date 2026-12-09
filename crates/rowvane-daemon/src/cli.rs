@@ -64,6 +64,7 @@ rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-pl
 rowvane-daemon compare-catalog --before FILE --after FILE
 rowvane-daemon list-tables --runtime-dir PATH
 rowvane-daemon table-schema --runtime-dir PATH (--table ID | --table-name NAME)
+rowvane-daemon validate-query --runtime-dir PATH --input FILE
 rowvane-daemon add-column --runtime-dir PATH --request FILE
 rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
@@ -126,6 +127,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "compare-results" => &["--before", "--after", "--output"],
         "compare-catalog" => &["--before", "--after"],
         "table-schema" => &["--runtime-dir", "--table", "--table-name"],
+        "validate-query" => &["--runtime-dir", "--input"],
         "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
@@ -255,6 +257,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--after")?),
             Path::new(get("--output")?),
         )?)?;
+        return Ok(());
+    }
+    if command == "validate-query" {
+        let report = server_runtime()?.block_on(view_cli::validate(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--input")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if command == "list-sources" {

@@ -614,7 +614,7 @@ fn duration(expr: &a::Expr) -> Result<u64> {
 }
 
 pub fn bind(sql: &str, catalog: &Catalog) -> Result<Plan> {
-    if sql.len() > 32 * 1024 {
+    if sql.len() > super::MAX_SQL_BYTES {
         return Err(Error::new("LIMIT_EXCEEDED", "SQL exceeds 32 KiB"));
     }
     let tokens = Tokenizer::new(&GenericDialect {}, sql)

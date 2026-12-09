@@ -350,6 +350,33 @@ fn published_at(instance_id: &Id, commit: u64, run: &str, id: u64, body: impl Se
     encode_reply(document)
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct QueryBuildPreview {
+    pub(crate) candidate_rows_upper_bound: DecimalU64,
+    pub(crate) inputs: Vec<QueryBuildInput>,
+    max_staged_bytes: DecimalU64,
+    max_work: DecimalU64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct QueryBuildInput {
+    rows: DecimalU64,
+    pub(crate) table_id: Id,
+}
+
+pub(crate) fn query_candidate_rows(inputs: &[QueryBuildInput], left_join: bool) -> DecimalU64 {
+    let mut upper = 1u64;
+    for (side, input) in inputs.iter().enumerate() {
+        let rows = input.rows.get();
+        upper = upper.saturating_mul(if side == 1 && left_join {
+            rows.max(1)
+        } else {
+            rows
+        });
+    }
+    DecimalU64::new(upper)
+}
+
 fn encode_reply(document: impl Serialize) -> Reply {
     let mut output = LimitedOutput(Vec::new());
     match serde_json::to_writer(&mut output, &document) {
@@ -1543,31 +1570,35 @@ impl PublishedRead {
                 let database = self.state.database();
                 let plan = sql::bind(&input.sql, database.catalog())?;
                 let mut inputs = Vec::with_capacity(plan.inputs.len());
-                let mut candidate_rows = 1u64;
                 let left_join = plan
                     .join
                     .as_ref()
                     .is_some_and(|join| join.kind == sql::JoinKind::Left);
-                for (side, input) in plan.inputs.iter().enumerate() {
+                for input in &plan.inputs {
                     let rows = database.table_row_count(&input.id)? as u64;
-                    inputs.push(json!({"table_id":input.id,"rows":DecimalU64::new(rows)}));
-                    candidate_rows = candidate_rows.saturating_mul(if side == 1 && left_join {
-                        rows.max(1)
-                    } else {
-                        rows
+                    inputs.push(QueryBuildInput {
+                        table_id: Id::new(&input.id)?,
+                        rows: DecimalU64::new(rows),
                     });
                 }
                 #[derive(Serialize)]
                 struct Plan {
                     plan: sql::Plan,
-                    build_preview: Value,
+                    build_preview: QueryBuildPreview,
                 }
-                self.reply(run, id, Plan { plan, build_preview: json!({
-                    "inputs": inputs,
-                    "candidate_rows_upper_bound": DecimalU64::new(candidate_rows),
-                    "max_work": DecimalU64::new(self.options.limits.max_work),
-                    "max_staged_bytes": DecimalU64::new(self.options.limits.max_staged_bytes),
-                }) })
+                self.reply(
+                    run,
+                    id,
+                    Plan {
+                        plan,
+                        build_preview: QueryBuildPreview {
+                            candidate_rows_upper_bound: query_candidate_rows(&inputs, left_join),
+                            inputs,
+                            max_work: DecimalU64::new(self.options.limits.max_work),
+                            max_staged_bytes: DecimalU64::new(self.options.limits.max_staged_bytes),
+                        },
+                    },
+                )
             }
             Route::Plan(view_id) => {
                 #[derive(Serialize)]

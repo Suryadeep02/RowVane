@@ -2,7 +2,7 @@ use crate::{
     Column, DataType, Error, Identifier, Result, Row, Schema, Value,
     window::{RollingWindow, TumblingWindow, WindowBounds},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Input {
@@ -19,7 +19,7 @@ pub struct Join {
     #[serde(skip_serializing_if = "JoinKind::is_inner")]
     pub kind: JoinKind,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JoinKind {
     Inner,

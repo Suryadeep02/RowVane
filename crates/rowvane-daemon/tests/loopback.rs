@@ -5122,6 +5122,240 @@ async fn native_table_migration_recovers_an_exact_receipt_and_keeps_the_old_pin(
 }
 
 #[tokio::test]
+async fn validate_query_previews_loaded_tables_at_a_checked_cut() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("53f5e366-867c-423c-beed-{number:012x}");
+    let (table, key, time, flag, source, view) = (id(1), id(2), id(3), id(4), id(5), id(6));
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":table,"definition":{"name":"Signal \"Log\"","primary_key_column_id":key,"columns":[
+            {"column_id":key,"name":"id","type":"int64","nullable":false},
+            {"column_id":time,"name":"Observed at","type":"timestamp_utc","nullable":false},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/migrations",
+        json!({
+            "operation_id":id(7),"table_id":table,"expected_schema_version":"1",
+            "column":{"column_id":flag,"name":"Active?","type":"bool","nullable":true},
+        }),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "sources",
+        json!({
+            "source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":1},
+        }),
+    )
+    .await;
+    let loaded = catalog_fixture_post(address, &auth, "source-batches", json!({
+        "source_id":source,"epoch":"1","partition":0,"offset":"1","schema_version":"2",
+        "events":[{"revision":"1","change":{"op":"upsert","row":[
+            {"type":"int64","value":"1"},{"type":"timestamp_utc","value":"1000000"},{"type":"bool","value":true},
+        ]}}],
+    })).await;
+    let root = &roots.0;
+    let path = root.join("report.sql");
+    let validate = || async {
+        run_cli(
+            root,
+            &[
+                "validate-query",
+                "--runtime-dir",
+                "runtime",
+                "--input",
+                "report.sql",
+            ],
+        )
+        .await
+    };
+    fs::write(&path, r#"SELECT "Active?" FROM "Signal ""Log""""#).unwrap();
+    let projection = submit_receipt(validate().await);
+    assert_eq!(projection["published_commit"], loaded["published_commit"]);
+    assert_eq!(
+        projection["output_schema"],
+        json!([
+            {"name":"Active?","data_type":"bool","nullable":true},
+        ])
+    );
+    assert_eq!(
+        projection["build_preview"]["inputs"],
+        json!([{"table_id":table,"rows":"1"}])
+    );
+    assert_eq!(
+        projection["build_preview"]["candidate_rows_upper_bound"],
+        "1"
+    );
+
+    let sql = concat!(
+        r#"SELECT TUMBLE_START("Observed at", 60000000, 0, 0, 120000000) AS bucket, "#,
+        r#"COUNT(*) AS points FROM "Signal ""Log""" "#,
+        r#"GROUP BY TUMBLE_START("Observed at", 60000000, 0, 0, 120000000)"#,
+    );
+    fs::write(&path, sql).unwrap();
+    let window = submit_receipt(validate().await);
+    assert_eq!(window["instance_id"], loaded["instance_id"]);
+    assert_eq!(window["run_id"], loaded["run_id"]);
+    assert_eq!(window["published_commit"], loaded["published_commit"]);
+    assert_eq!(
+        window["output_schema"],
+        json!([
+            {"name":"bucket","data_type":"timestamp_utc","nullable":false},
+            {"name":"points","data_type":"int128","nullable":false},
+        ])
+    );
+    assert_eq!(window["build_preview"], projection["build_preview"]);
+
+    let refused = |output: std::process::Output, code: &str| {
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{error}"
+        );
+        assert!(error.contains(code), "{error}");
+    };
+    let mut padded = sql.as_bytes().to_vec();
+    padded.resize(32 * 1024, b' ');
+    fs::write(&path, &padded).unwrap();
+    assert_eq!(submit_receipt(validate().await), window);
+    padded.push(b' ');
+    fs::write(&path, padded).unwrap();
+    refused(validate().await, "QUERY_INPUT");
+    fs::write(&path, [0xff]).unwrap();
+    refused(validate().await, "QUERY_INPUT");
+    fs::write(&path, r#"SELECT absent FROM "Signal ""Log""""#).unwrap();
+    refused(validate().await, "UNKNOWN_COLUMN");
+    fs::write(&path, sql).unwrap();
+
+    let session_path = root.join("runtime/session.json");
+    let original = fs::read(&session_path).unwrap();
+    let mut session: Value = serde_json::from_slice(&original).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    session["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, session.to_string()).unwrap();
+    let auth_header = auth.to_ascii_lowercase();
+    let relay = tokio::spawn(async move {
+        for changed in [
+            None,
+            Some("run_id"),
+            Some("instance_id"),
+            Some("published_commit"),
+            Some("inputs"),
+            Some("candidate_rows_upper_bound"),
+            Some("join"),
+        ] {
+            for request in [
+                "GET /api/v1/status HTTP/1.1\r\n",
+                "POST /api/v1/queries/validate HTTP/1.1\r\n",
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, line, forwarded) = relay_request(socket, address).await;
+                assert_eq!(line, request);
+                let (headers, body) = forwarded.split_once("\r\n\r\n").unwrap();
+                assert!(headers.to_ascii_lowercase().contains(auth_header.trim()));
+                assert!(
+                    !headers
+                        .to_ascii_lowercase()
+                        .contains("x-rowvane-write-epoch")
+                );
+                let (code, mut reply) = exchange(address, &forwarded).await;
+                assert_eq!(code, 200);
+                if line.starts_with("POST") {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(body).unwrap(),
+                        json!({"sql":sql})
+                    );
+                    match changed {
+                        Some("published_commit") => reply["published_commit"] = json!("0"),
+                        Some("inputs") => {
+                            reply["build_preview"]["inputs"][0]["table_id"] = json!(id(9))
+                        }
+                        Some("candidate_rows_upper_bound") => {
+                            reply["build_preview"]["candidate_rows_upper_bound"] = json!("0")
+                        }
+                        Some("join") => {
+                            reply["plan"]["join"] = json!({"kind":"left","left":0,"right":3})
+                        }
+                        Some(field) => reply[field] = json!(id(9)),
+                        None => {}
+                    }
+                }
+                relay_reply(socket, code, &reply.to_string()).await;
+            }
+        }
+    });
+    assert_eq!(submit_receipt(validate().await), window);
+    refused(validate().await, "CLIENT_PROTOCOL");
+    for _ in 0..5 {
+        refused(validate().await, "QUERY_VALIDATION_MISMATCH");
+    }
+    relay.await.unwrap();
+    fs::write(&session_path, original).unwrap();
+    let inventory =
+        submit_receipt(run_cli(root, &["list-views", "--runtime-dir", "runtime"]).await);
+    assert_eq!(inventory["published_commit"], window["published_commit"]);
+    assert_eq!(inventory["views"], json!([]));
+
+    fs::write(
+        root.join("build.json"),
+        json!({
+            "operation_id":id(8),"view_id":view,"name":"Daily report","sql":sql,
+            "expected_commit":window["published_commit"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let build = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "build-view",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "build.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(build["commit_id"], "5");
+
+    let wide_table = id(100);
+    let mut wide_columns =
+        vec![json!({"column_id":id(101),"name":"id","type":"int64","nullable":false})];
+    wide_columns.extend((102..126).map(|number| {
+        json!({
+            "column_id":id(number),"name":format!("column_{number}_{}", "x".repeat(6500)),
+            "type":"text","nullable":true,
+        })
+    }));
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":wide_table,"definition":{"name":"wide","primary_key_column_id":id(101),"columns":wide_columns},
+    })).await;
+    let query =
+        r#"SELECT COUNT(*) AS points FROM "Signal ""Log""" s LEFT JOIN wide w ON s.id = w.id"#;
+    let raw = catalog_fixture_post(address, &auth, "queries/validate", json!({"sql":query})).await;
+    assert!(raw.to_string().len() > 128 * 1024);
+    fs::write(&path, query).unwrap();
+    let wide = submit_receipt(validate().await);
+    assert_eq!(
+        wide["build_preview"]["inputs"],
+        json!([
+            {"table_id":table,"rows":"1"},{"table_id":wide_table,"rows":"0"},
+        ])
+    );
+    assert_eq!(wide["build_preview"]["candidate_rows_upper_bound"], "1");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn native_view_lifecycle_replays_a_replacement_and_keeps_its_old_generation() {
     use serde_json::json;
 

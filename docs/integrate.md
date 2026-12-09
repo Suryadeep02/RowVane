@@ -77,6 +77,14 @@ rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest catalog.json
 
 ### Build or replace a report on loaded tables
 
+Save your query in a UTF-8 SQL file and check it against the running workspace before submitting a build.
+
+```sh
+rowvane-daemon validate-query --runtime-dir ./runtime --input report.sql
+```
+
+The read-only binding preview prints the checked commit, typed output columns, input row counts, candidate-row upper bound, and build limits. Use its `published_commit` as `expected_commit` in the build request to require the same cut. The build applies stored view limits and checks source and resource requirements.
+
 Use `build-view` to create a saved report after rows have arrived. Save the request as `build-view.json` and use a new operation UUID and view UUID.
 
 ```json

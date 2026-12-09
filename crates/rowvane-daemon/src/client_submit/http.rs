@@ -106,6 +106,19 @@ impl Client {
         .await
     }
 
+    pub(crate) async fn validate_query<T: DeserializeOwned>(&self, sql: &str) -> Result<T> {
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({ "sql": sql })).map_err(|_| protocol())?;
+        self.exchange(
+            Method::POST,
+            "/api/v1/queries/validate",
+            bytes,
+            crate::api::LARGE_REPLY_BYTES,
+            JsonReply::Large,
+        )
+        .await
+    }
+
     pub(crate) async fn checked_post<T: DeserializeOwned>(
         &self,
         route: &str,
