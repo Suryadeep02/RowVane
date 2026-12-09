@@ -176,14 +176,14 @@ impl Drop for Publication {
     }
 }
 
-pub(super) struct CsvPublication {
+pub(super) struct ResultFile {
     parent: File,
     stage: File,
     stage_name: CString,
     target_name: CString,
 }
 
-impl CsvPublication {
+impl ResultFile {
     pub(super) fn new(output: &Path) -> io::Result<Self> {
         let (parent, name) = destination(output)?;
         let target_name = CString::new(name.as_bytes())?;
@@ -207,7 +207,7 @@ impl CsvPublication {
     }
 }
 
-impl Drop for CsvPublication {
+impl Drop for ResultFile {
     fn drop(&mut self) {
         clean_stage(&self.parent, &self.stage, &self.stage_name);
     }

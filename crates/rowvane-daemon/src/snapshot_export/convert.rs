@@ -1,63 +1,33 @@
-use super::{
-    MAX_EXPORT_BYTES, incomplete,
-    spool::CsvPublication,
-    verification::{FOOTER_LIMIT, Verification, parse},
-};
+use super::{incomplete, pair::Pair, spool::ResultFile};
 use rowvane_core::{Error, Result, Value};
 use serde_json::{Value as Json, json};
 use std::{
     borrow::Cow,
-    fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    io::{self, BufWriter, Write},
+    path::Path,
 };
 
 pub(crate) fn convert(input: &Path, output: &Path) -> Result<Json> {
-    let manifest_path = PathBuf::from({
-        let mut path = input.as_os_str().to_os_string();
-        path.push(".manifest.json");
-        path
-    });
-    let mut manifest = Vec::new();
-    open_input(&manifest_path, FOOTER_LIMIT)?
-        .take(FOOTER_LIMIT as u64 + 1)
-        .read_to_end(&mut manifest)
-        .map_err(|_| incomplete())?;
-    let manifest = parse(&manifest, FOOTER_LIMIT)?;
-
-    let mut reader = BufReader::new(open_input(input, MAX_EXPORT_BYTES)?);
-    let mut line = Vec::new();
-    if !line_at_most(&mut reader, &mut line, MAX_EXPORT_BYTES)? {
-        return Err(incomplete());
-    }
-    let header = parse(&line, MAX_EXPORT_BYTES)?;
-    let mut verification = Verification::start(header, &line, MAX_EXPORT_BYTES)?;
-    let publication = CsvPublication::new(output).map_err(destination)?;
+    let mut pair = Pair::open(input)?;
+    let publication = ResultFile::new(output).map_err(destination)?;
     let mut writer = BufWriter::new(publication.data_file().map_err(destination)?);
     let mut multiplicity = String::from("rowvane_multiplicity");
-    while verification
-        .header
+    while pair
+        .header()
         .columns
         .iter()
         .any(|column| column.name.as_str() == multiplicity)
     {
         multiplicity.push('_');
     }
-    for column in &verification.header.columns {
+    for column in &pair.header().columns {
         csv_field(&mut writer, column.name.as_str()).map_err(destination)?;
         writer.write_all(b",").map_err(destination)?;
     }
     csv_field(&mut writer, &multiplicity).map_err(destination)?;
     writer.write_all(b"\r\n").map_err(destination)?;
 
-    while line_at_most(
-        &mut reader,
-        &mut line,
-        MAX_EXPORT_BYTES - verification.bytes,
-    )? {
-        let record = parse(&line, MAX_EXPORT_BYTES)?;
-        let row = verification.record(record, &line)?;
+    while let Some(row) = pair.next()? {
         for value in &row.values {
             csv_field(&mut writer, &csv_value(value)?).map_err(destination)?;
             writer.write_all(b",").map_err(destination)?;
@@ -67,7 +37,7 @@ pub(crate) fn convert(input: &Path, output: &Path) -> Result<Json> {
             .map_err(destination)?;
         writer.write_all(b"\r\n").map_err(destination)?;
     }
-    let verified = verification.finish(manifest)?;
+    let verified = pair.finish()?;
     let data = writer
         .into_inner()
         .map_err(|error| destination(error.into_error()))?;
@@ -79,31 +49,6 @@ pub(crate) fn convert(input: &Path, output: &Path) -> Result<Json> {
         "total_multiplicity":verified.total_multiplicity,
         "multiplicity_column":multiplicity,
     }))
-}
-
-fn open_input(path: &Path, limit: usize) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| incomplete())?;
-    let metadata = file.metadata().map_err(|_| incomplete())?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
-        return Err(incomplete());
-    }
-    Ok(file)
-}
-
-fn line_at_most(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> Result<bool> {
-    line.clear();
-    reader
-        .take(limit as u64 + 1)
-        .read_until(b'\n', line)
-        .map_err(|_| incomplete())?;
-    if line.len() > limit || (!line.is_empty() && !line.ends_with(b"\n")) {
-        return Err(incomplete());
-    }
-    Ok(!line.is_empty())
 }
 
 fn csv_value(value: &Value) -> Result<Cow<'_, str>> {
@@ -160,6 +105,7 @@ mod tests {
     use std::{
         fs,
         os::unix::fs::{DirBuilderExt, PermissionsExt},
+        path::PathBuf,
     };
 
     struct Scratch(PathBuf);

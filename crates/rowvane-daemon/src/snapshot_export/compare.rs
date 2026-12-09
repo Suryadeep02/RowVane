@@ -1,0 +1,374 @@
+use super::{MAX_EXPORT_BYTES, pair::Pair, spool::ResultFile, verification::Row};
+use rowvane_core::{
+    Column, Error, Result, Value,
+    durable::{DecimalU64, Id},
+};
+use serde::Serialize;
+use serde_json::{Value as Json, json};
+use std::{
+    cmp::Ordering,
+    io::{self, BufWriter, Write},
+    path::Path,
+};
+
+const FORMAT: &str = "rowvane-result-diff-v1";
+
+#[derive(Serialize)]
+struct Header<'a> {
+    kind: &'static str,
+    format: &'static str,
+    instance_id: &'a Id,
+    view_id: &'a Id,
+    generation: DecimalU64,
+    before_commit: DecimalU64,
+    after_commit: DecimalU64,
+    columns: &'a [Column],
+}
+
+#[derive(Serialize)]
+struct Change<'a> {
+    kind: &'static str,
+    values: &'a [Value],
+    before: &'a str,
+    after: &'a str,
+}
+
+pub(crate) fn compare(before: &Path, after: &Path, output: &Path) -> Result<Json> {
+    let mut before = Pair::open(before)?;
+    let mut after = Pair::open(after)?;
+    let left = before.header();
+    let right = after.header();
+    if left.cut.instance_id != right.cut.instance_id
+        || left.cut.view_id != right.cut.view_id
+        || left.cut.generation != right.cut.generation
+        || left.columns != right.columns
+        || left.cut.published_commit > right.cut.published_commit
+    {
+        return Err(Error::new(
+            "COMPARE_CUT_MISMATCH",
+            "select two results for the same workspace, view, generation and schema in commit order",
+        ));
+    }
+    let before_commit = left.cut.published_commit;
+    let after_commit = right.cut.published_commit;
+    let publication = ResultFile::new(output).map_err(destination)?;
+    let mut stream = Output {
+        writer: BufWriter::new(publication.data_file().map_err(destination)?),
+        remaining: MAX_EXPORT_BYTES,
+        exceeded: false,
+    };
+    stream.record(Header {
+        kind: "header",
+        format: FORMAT,
+        instance_id: &left.cut.instance_id,
+        view_id: &left.cut.view_id,
+        generation: left.cut.generation,
+        before_commit,
+        after_commit,
+        columns: &left.columns,
+    })?;
+
+    let mut left = before.next()?;
+    let mut right = after.next()?;
+    let mut added = 0_u64;
+    let mut removed = 0_u64;
+    let mut updated = 0_u64;
+    while left.is_some() || right.is_some() {
+        let order = match (left, right) {
+            (Some(left), Some(right)) => left.values.cmp(&right.values),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => unreachable!("at least one row is present"),
+        };
+        match order {
+            Ordering::Less => {
+                write_change(
+                    &mut stream,
+                    left.expect("earlier row exists"),
+                    None,
+                    before_commit == after_commit,
+                )?;
+                removed += 1;
+                left = before.next()?;
+            }
+            Ordering::Greater => {
+                let row = right.expect("later row exists");
+                if before_commit == after_commit {
+                    return Err(equal_cut_mismatch());
+                }
+                stream.record(Change {
+                    kind: "change",
+                    values: &row.values,
+                    before: "0",
+                    after: &row.multiplicity,
+                })?;
+                added += 1;
+                right = after.next()?;
+            }
+            Ordering::Equal => {
+                let older = left.expect("equal row exists");
+                let newer = right.expect("equal row exists");
+                if older.multiplicity != newer.multiplicity {
+                    write_change(
+                        &mut stream,
+                        older,
+                        Some(newer),
+                        before_commit == after_commit,
+                    )?;
+                    updated += 1;
+                }
+                left = before.next()?;
+                right = after.next()?;
+            }
+        }
+    }
+    before.finish()?;
+    after.finish()?;
+    let data = stream
+        .writer
+        .into_inner()
+        .map_err(|error| destination(error.into_error()))?;
+    data.sync_all().map_err(destination)?;
+    publication.publish(&data).map_err(destination)?;
+    Ok(json!({
+        "before_commit":before_commit,
+        "after_commit":after_commit,
+        "added_rows":DecimalU64::new(added),
+        "removed_rows":DecimalU64::new(removed),
+        "changed_multiplicities":DecimalU64::new(updated),
+    }))
+}
+
+fn write_change(
+    stream: &mut Output<impl Write>,
+    before: &Row,
+    after: Option<&Row>,
+    equal_cut: bool,
+) -> Result<()> {
+    if equal_cut {
+        return Err(equal_cut_mismatch());
+    }
+    stream.record(Change {
+        kind: "change",
+        values: &before.values,
+        before: &before.multiplicity,
+        after: after.map_or("0", |row| row.multiplicity.as_str()),
+    })
+}
+
+fn equal_cut_mismatch() -> Error {
+    Error::new(
+        "COMPARE_CUT_MISMATCH",
+        "the same published cut contains different result rows",
+    )
+}
+
+fn destination(error: io::Error) -> Error {
+    Error::new("EXPORT_DESTINATION", error.to_string())
+}
+
+struct Output<W> {
+    writer: W,
+    remaining: usize,
+    exceeded: bool,
+}
+
+impl<W: Write> Output<W> {
+    fn record(&mut self, record: impl Serialize) -> Result<()> {
+        let result = serde_json::to_writer(&mut *self, &record)
+            .map_err(io::Error::other)
+            .and_then(|()| self.write_all(b"\n"));
+        result.map_err(|error| {
+            if self.exceeded {
+                Error::new(
+                    "EXPORT_LIMIT",
+                    "result comparison exceeds the output byte limit",
+                )
+            } else {
+                destination(error)
+            }
+        })
+    }
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            self.exceeded = true;
+            return Err(io::Error::other("comparison exceeds byte limit"));
+        }
+        let written = self.writer.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        session::random_id,
+        snapshot_export::{ExportCut, ExportEncoder},
+    };
+    use rowvane_core::{DataType, Identifier};
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        path::PathBuf,
+    };
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_pair(path: &Path, cut: ExportCut, columns: &[Column], rows: &[(Option<&str>, i128)]) {
+        let (mut encoder, mut bytes) = ExportEncoder::start(
+            cut,
+            columns,
+            rows.len(),
+            rows.iter().map(|(_, weight)| *weight as u128).sum(),
+            4096,
+        )
+        .unwrap();
+        for (note, count) in rows {
+            let values = [
+                Value::Text(note.map(str::to_owned)),
+                Value::Int128(Some(i128::MAX)),
+            ];
+            encoder.write_row(&mut bytes, &values, *count).unwrap();
+        }
+        let mut manifest = path.as_os_str().to_os_string();
+        manifest.push(".manifest.json");
+        fs::write(path, bytes).unwrap();
+        fs::write(
+            PathBuf::from(manifest),
+            serde_json::to_vec(&encoder.finish().unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn comparison_merges_exact_multiplicities_and_validates_both_pairs_before_publication() {
+        let root = Scratch(std::env::temp_dir().join(random_id().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        let before = root.0.join("before");
+        let after = root.0.join("after");
+        let output = root.0.join("changes");
+        let cut = ExportCut {
+            instance_id: Id::new(&random_id().unwrap()).unwrap(),
+            run_id: None,
+            view_id: Id::new(&random_id().unwrap()).unwrap(),
+            published_commit: DecimalU64::new(10),
+            generation: DecimalU64::new(2),
+        };
+        let mut later = cut.clone();
+        later.published_commit = DecimalU64::new(11);
+        later.run_id = Some(random_id().unwrap());
+        let columns = [
+            Column {
+                name: Identifier::new("note", false).unwrap(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+            Column {
+                name: Identifier::new("total", false).unwrap(),
+                data_type: DataType::Int128,
+                nullable: false,
+            },
+        ];
+        let huge = 9_007_199_254_740_993_i128;
+        let left = [(None, 2), (Some("gone"), 1), (Some("same"), 1)];
+        let right = [(None, 4), (Some("new"), huge), (Some("same"), 1)];
+        write_pair(&before, cut.clone(), &columns, &left);
+        write_pair(&after, later.clone(), &columns, &right);
+        let report = compare(&before, &after, &output).unwrap();
+        assert_eq!(report["added_rows"], "1");
+        assert_eq!(report["removed_rows"], "1");
+        assert_eq!(report["changed_multiplicities"], "1");
+        let diff = fs::read_to_string(&output).unwrap();
+        let records: Vec<Json> = diff
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records[0]["columns"], json!(columns));
+        assert_eq!(records[0]["before_commit"], "10");
+        assert_eq!(records[0]["after_commit"], "11");
+        for (row, (note, before, after)) in records[1..].iter().zip([
+            (None, "2", "4".to_owned()),
+            (Some("gone"), "1", "0".to_owned()),
+            (Some("new"), "0", huge.to_string()),
+        ]) {
+            assert_eq!(row["values"][0]["value"], json!(note));
+            assert_eq!(row["values"][1]["value"], i128::MAX.to_string());
+            assert_eq!(row["before"], before);
+            assert_eq!(row["after"], after);
+        }
+        assert_eq!(records.len(), 4);
+        assert_eq!(
+            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(compare(&before, &after, &output).is_err());
+        assert_eq!(fs::read_to_string(&output).unwrap(), diff);
+
+        let equal = root.0.join("equal");
+        let report = compare(&before, &before, &equal).unwrap();
+        assert_eq!(report["added_rows"], "0");
+        assert_eq!(fs::read_to_string(equal).unwrap().lines().count(), 1);
+        let denied = root.0.join("denied");
+        assert_eq!(
+            compare(&after, &before, &denied).unwrap_err().code,
+            "COMPARE_CUT_MISMATCH"
+        );
+        assert!(!denied.exists());
+        write_pair(&after, cut, &columns, &right);
+        assert_eq!(
+            compare(&before, &after, &denied).unwrap_err().code,
+            "COMPARE_CUT_MISMATCH"
+        );
+        assert!(!denied.exists());
+        let mut wrong_schema = columns.clone();
+        wrong_schema[1].name = Identifier::new("different", false).unwrap();
+        write_pair(&after, later.clone(), &wrong_schema, &right);
+        assert_eq!(
+            compare(&before, &after, &denied).unwrap_err().code,
+            "COMPARE_CUT_MISMATCH"
+        );
+        assert!(!denied.exists());
+
+        let mut replaced_view = later.clone();
+        replaced_view.generation = DecimalU64::new(3);
+        write_pair(&after, replaced_view, &columns, &right);
+        assert_eq!(
+            compare(&before, &after, &denied).unwrap_err().code,
+            "COMPARE_CUT_MISMATCH"
+        );
+        assert!(!denied.exists());
+
+        write_pair(&after, later, &columns, &right);
+        let corrupt = fs::read_to_string(&after)
+            .unwrap()
+            .replace(r#""value":"new""#, r#""value":"oxx""#);
+        fs::write(&after, corrupt).unwrap();
+        assert!(compare(&before, &after, &denied).is_err());
+        assert!(!denied.exists());
+    }
+
+    #[test]
+    fn comparison_writer_reports_the_output_limit() {
+        let mut output = Output {
+            writer: Vec::new(),
+            remaining: 5,
+            exceeded: false,
+        };
+        assert_eq!(output.record("long").unwrap_err().code, "EXPORT_LIMIT");
+    }
+}

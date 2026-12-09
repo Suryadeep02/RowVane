@@ -2136,7 +2136,15 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
         let mut mutations =
             vec![json!({"op":"upsert","table_id":left,"row":[cell("10"),cell(amount)]})];
         if insert_customer {
-            mutations.push(json!({"op":"insert","table_id":right,"row":[cell("10")]}));
+            for (id, amount) in [("11", "30"), ("12", "70")] {
+                mutations
+                    .push(json!({"op":"insert","table_id":left,"row":[cell(id),cell(amount)]}));
+            }
+            for id in ["10", "11", "12"] {
+                mutations.push(json!({"op":"insert","table_id":right,"row":[cell(id)]}));
+            }
+        } else {
+            mutations.push(json!({"op":"delete","table_id":left,"key":cell("12")}));
         }
         fs::write(
             roots.0.join("batch.json"),
@@ -2144,6 +2152,14 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
         )
         .unwrap();
         submit_receipt(run_submit(&roots.0, true).await);
+        if insert_customer {
+            let before = run_live_export(&roots.0, view, "before.ndjson", false).await;
+            assert!(
+                before.status.success(),
+                "{}",
+                String::from_utf8_lossy(&before.stderr)
+            );
+        }
     }
     let export = run_live_export(&roots.0, view, "joined.ndjson", false).await;
     assert!(
@@ -2154,7 +2170,7 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     let manifest: Value = serde_json::from_slice(&export.stdout).unwrap();
     assert_eq!(manifest["published_commit"], "6");
     let rows = fs::read_to_string(roots.0.join("runtime/exports/joined.ndjson")).unwrap();
-    let row: Value = serde_json::from_str(rows.lines().nth(1).unwrap()).unwrap();
+    let row: Value = serde_json::from_str(rows.lines().nth(2).unwrap()).unwrap();
     assert_eq!(row["values"], json!([cell("45")]));
     let conversion_root = roots.0.clone();
     let csv = tokio::task::spawn_blocking(move || {
@@ -2179,7 +2195,52 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     );
     assert_eq!(
         fs::read_to_string(roots.0.join("joined.csv")).unwrap(),
-        "amount,rowvane_multiplicity\r\n45,1\r\n"
+        "amount,rowvane_multiplicity\r\n30,1\r\n45,1\r\n"
+    );
+
+    let compare_root = roots.0.clone();
+    let comparison = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+            .current_dir(compare_root)
+            .args([
+                "compare-results",
+                "--before",
+                "runtime/exports/before.ndjson",
+                "--after",
+                "runtime/exports/joined.ndjson",
+                "--output",
+                "changes.ndjson",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        comparison.status.success(),
+        "{}",
+        String::from_utf8_lossy(&comparison.stderr)
+    );
+    let counters: Value = serde_json::from_slice(&comparison.stdout).unwrap();
+    assert_eq!(counters["added_rows"], "1");
+    assert_eq!(counters["removed_rows"], "1");
+    assert_eq!(counters["changed_multiplicities"], "1");
+    let rows = fs::read_to_string(roots.0.join("changes.ndjson")).unwrap();
+    let changes: Vec<Value> = rows
+        .lines()
+        .skip(1)
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect();
+    assert_eq!(
+        changes,
+        json!([
+            {"kind":"change","values":[cell("30")],"before":"2","after":"1"},
+            {"kind":"change","values":[cell("45")],"before":"0","after":"1"},
+            {"kind":"change","values":[cell("70")],"before":"1","after":"0"},
+        ])
+        .as_array()
+        .unwrap()
+        .to_vec()
     );
 
     let replacement = json!({

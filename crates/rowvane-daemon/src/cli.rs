@@ -52,6 +52,7 @@ rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH
+rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
@@ -89,6 +90,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "register-client" => &["--runtime-dir", "--client-dir"],
         "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
         "convert-results" => &["--input", "--output"],
+        "compare-results" => &["--before", "--after", "--output"],
         "apply-catalog" => &["--runtime-dir", "--manifest"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
         "inspect-import" => &["--runtime-dir", "--source", "--partition"],
@@ -164,6 +166,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if command == "compare-results" {
+        output(snapshot_export::compare(
+            Path::new(get("--before")?),
+            Path::new(get("--after")?),
+            Path::new(get("--output")?),
+        )?)?;
+        return Ok(());
+    }
     if command == "inspect-import" {
         let source = Id::new(get("--source")?.to_str().ok_or("source ID must be UTF-8")?)?;
         let partition = get("--partition")?

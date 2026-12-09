@@ -77,6 +77,16 @@ CSV columns follow the export order. The final column holds each row's exact mul
 
 After parsing the CSV, read `\N` as NULL. A text value that starts with a backslash has one extra leading backslash in the CSV. Remove one from a field with two or more leading backslashes to recover the text. An empty field is empty text.
 
+## Compare two result exports
+
+Keep each NDJSON file with its sibling completion manifest. Both exports must come from the same workspace, view generation and typed schema. The after cut must be at or after the before cut. You can compare a stopped export with a live one.
+
+```sh
+rowvane-daemon compare-results --before before.ndjson --after after.ndjson --output changes.ndjson
+```
+
+The command verifies both pairs and creates a new owner-only NDJSON file. Its header records both commits. Each change contains the typed row and its exact before and after multiplicities. A zero count means the row was absent at that cut. The command reports added rows, removed rows and rows whose multiplicity changed.
+
 ## Diagnose startup
 
 With the daemon stopped, run `doctor` with the same options you pass to `serve`.

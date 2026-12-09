@@ -10,11 +10,14 @@ use std::{
     path::Path,
 };
 
+mod compare;
 mod convert;
 mod live;
+mod pair;
 mod spool;
 mod verification;
 
+pub(crate) use compare::compare;
 pub(crate) use convert::convert;
 pub(crate) use live::export_live;
 
