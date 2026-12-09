@@ -65,6 +65,18 @@ The command reads one published result while writes continue. It verifies the st
 
 An encrypted workspace requires `--confirm-plaintext yes`. Consume an export only when both files exist and the data matches the manifest. A killed process can leave a partial file with no manifest. Copy completed pairs to private storage before clearing the runtime directory. Workspace backups do not include this directory. For Linux, use the [qualified ext4 workspace](#build-on-arm64-linux).
 
+## Convert a verified export to CSV
+
+Keep the NDJSON and its sibling `.manifest.json` file together. The converter checks both files and creates an owner-only CSV at a new path. Use exports from either the running daemon or the stopped export command.
+
+```sh
+rowvane-daemon convert-results --input revenue.ndjson --output revenue.csv
+```
+
+CSV columns follow the export order. The final column holds each row's exact multiplicity, and the command reports its name. Wide numbers, decimals, and UTC timestamps in microseconds keep their exact text. Import these columns as text if your reader would coerce them.
+
+After parsing the CSV, read `\N` as NULL. A text value that starts with a backslash has one extra leading backslash in the CSV. Remove one from a field with two or more leading backslashes to recover the text. An empty field is empty text.
+
 ## Diagnose startup
 
 With the daemon stopped, run `doctor` with the same options you pass to `serve`.

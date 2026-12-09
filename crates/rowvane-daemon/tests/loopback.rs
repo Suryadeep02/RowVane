@@ -2087,6 +2087,31 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     let rows = fs::read_to_string(roots.0.join("runtime/exports/joined.ndjson")).unwrap();
     let row: Value = serde_json::from_str(rows.lines().nth(1).unwrap()).unwrap();
     assert_eq!(row["values"], json!([cell("45")]));
+    let conversion_root = roots.0.clone();
+    let csv = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+            .current_dir(conversion_root)
+            .args([
+                "convert-results",
+                "--input",
+                "runtime/exports/joined.ndjson",
+                "--output",
+                "joined.csv",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        csv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&csv.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(roots.0.join("joined.csv")).unwrap(),
+        "amount,rowvane_multiplicity\r\n45,1\r\n"
+    );
 
     let replacement = json!({
         "view_id":view,"operation_id":"5d190a21-5997-4a63-bec1-17d30ff96f07",

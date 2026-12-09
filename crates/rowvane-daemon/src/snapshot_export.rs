@@ -10,15 +10,18 @@ use std::{
     path::Path,
 };
 
+mod convert;
 mod live;
 mod spool;
+mod verification;
 
+pub(crate) use convert::convert;
 pub(crate) use live::export_live;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 const FORMAT: &str = "rowvane-results-v1";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ExportCut {
     pub(crate) instance_id: Id,
     pub(crate) run_id: Option<String>,

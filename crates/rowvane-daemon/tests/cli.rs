@@ -393,6 +393,21 @@ fn export_results_spools_the_exact_stopped_cut_without_overwriting_files() {
     assert_eq!(reported, manifest);
     assert_eq!(manifest["sha256"], format!("{:x}", Sha256::digest(&bytes)));
     assert_eq!(manifest["bytes"], bytes.len().to_string());
+    let converted = success(run(
+        &root.0,
+        &[
+            "convert-results",
+            "--input",
+            "result.ndjson",
+            "--output",
+            "result.csv",
+        ],
+    ));
+    assert_eq!(converted["published_commit"], "3");
+    assert_eq!(
+        fs::read(root.0.join("result.csv")).unwrap(),
+        b"n,rowvane_multiplicity\r\n0,1\r\n"
+    );
     assert!(!run(&root.0, &args).status.success());
     assert_eq!(fs::read(&data_path).unwrap(), bytes);
     assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);

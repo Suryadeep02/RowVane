@@ -51,6 +51,7 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--confirm-plaintext yes]
+rowvane-daemon convert-results --input FILE --output NEW_PATH
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
@@ -86,6 +87,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
         "register-client" => &["--runtime-dir", "--client-dir"],
         "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
+        "convert-results" => &["--input", "--output"],
         "apply-catalog" => &["--runtime-dir", "--manifest"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
         "serve" | "doctor" => &[
@@ -160,6 +162,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if command == "convert-results" {
+        output(snapshot_export::convert(
+            Path::new(get("--input")?),
+            Path::new(get("--output")?),
+        )?)?;
+        return Ok(());
+    }
     if command == "ingest-live-file" {
         output(server_runtime()?.block_on(ingest::run_live(
             Path::new(get("--runtime-dir")?),

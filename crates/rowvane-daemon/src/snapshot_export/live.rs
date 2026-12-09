@@ -1,14 +1,16 @@
-use super::{Completion, ExportCut, FORMAT, MAX_EXPORT_BYTES, incomplete, spool::Publication};
+use super::{
+    Completion, ExportCut, MAX_EXPORT_BYTES, incomplete,
+    spool::Publication,
+    verification::{FOOTER_LIMIT, Verification, parse},
+};
 use crate::client_submit::{Client, open_private_directory, read_session};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
 use rowvane_core::{
-    Column, Error, Result, Value, canonical,
+    Column, Error, Result, Value,
     durable::{DecimalU64, Id},
 };
 use serde::Deserialize;
-use serde_json::{Value as Json, json};
-use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     io::{self, Write},
@@ -16,7 +18,6 @@ use std::{
     time::Duration,
 };
 
-const FOOTER_LIMIT: usize = 4096;
 const STREAM_TIME: Duration = Duration::from_secs(45);
 
 #[derive(Deserialize)]
@@ -130,26 +131,23 @@ async fn verify(
     snapshot: Snapshot,
     max_bytes: usize,
 ) -> Result<Completion> {
-    let total_weight = canonical_weight(&snapshot.total_multiplicity)?;
     if snapshot.offset.get() != 0
         || snapshot.rows.len() != usize::from(snapshot.total_rows.get() > 0)
     {
         return Err(incomplete());
     }
-    let mut received_header = false;
+    let mut verification: Option<Verification> = None;
     let mut completion = None;
-    let mut rows = 0_u64;
-    let mut weight = 0_u128;
-    let mut bytes = 0;
-    let mut digest = Sha256::new();
     let mut line = Vec::new();
-    let mut previous = None;
     while let Some(frame) = body.frame().await {
         let data = frame
             .map_err(|_| incomplete())?
             .into_data()
             .map_err(|_| incomplete())?;
         for part in data.split_inclusive(|&byte| byte == b'\n') {
+            let bytes = verification
+                .as_ref()
+                .map_or(0, |verification| verification.bytes);
             if completion.is_some()
                 || line.len() + part.len() > max_bytes.saturating_sub(bytes) + FOOTER_LIMIT
             {
@@ -159,80 +157,39 @@ async fn verify(
             if !line.ends_with(b"\n") {
                 continue;
             }
-            let raw = std::str::from_utf8(&line).map_err(|_| incomplete())?;
-            let record: Json = canonical::parse_json_with_byte_limit(raw, max_bytes + FOOTER_LIMIT)
-                .map_err(|_| incomplete())?;
-            if !received_header {
-                let mut header = serde_json::to_value(&snapshot.cut).map_err(|_| incomplete())?;
-                header["kind"] = json!("header");
-                header["format"] = json!(FORMAT);
-                header["columns"] = json!(snapshot.columns);
-                header["total_rows"] = json!(snapshot.total_rows);
-                header["total_multiplicity"] = json!(snapshot.total_multiplicity);
-                if record != header {
-                    return Err(incomplete());
-                }
-                received_header = true;
-            } else if record["kind"] == "complete" {
-                if line.len() > FOOTER_LIMIT
-                    || rows != snapshot.total_rows.get()
-                    || weight != total_weight
-                {
-                    return Err(incomplete());
-                }
-                let expected = Completion {
-                    kind: "complete",
-                    format: FORMAT,
-                    cut: snapshot.cut.clone(),
-                    total_rows: snapshot.total_rows,
-                    total_multiplicity: snapshot.total_multiplicity.clone(),
-                    bytes: DecimalU64::new(bytes as u64),
-                    sha256: format!("{:x}", digest.clone().finalize()),
-                };
-                if record != serde_json::to_value(&expected).map_err(|_| incomplete())? {
-                    return Err(incomplete());
-                }
-                completion = Some(expected);
-                line.clear();
-                continue;
-            } else {
-                let row: Row = serde_json::from_value(record).map_err(|_| incomplete())?;
-                let count = canonical_weight(&row.multiplicity)?;
-                if count == 0
-                    || count > i128::MAX as u128
-                    || row.values.len() != snapshot.columns.len()
-                    || !row
-                        .values
-                        .iter()
-                        .zip(&snapshot.columns)
-                        .all(|(value, column)| {
-                            value.data_type() == column.data_type
-                                && (column.nullable || !value.is_null())
-                        })
-                {
-                    return Err(incomplete());
-                }
-                if let Some(previous) = &previous {
-                    if previous >= &row.values {
+            let record = parse(&line, max_bytes + FOOTER_LIMIT)?;
+            match verification.as_mut() {
+                None => {
+                    let started = Verification::start(record, &line, max_bytes)?;
+                    if started.header.cut != snapshot.cut
+                        || started.header.columns != snapshot.columns
+                        || started.header.total_rows != snapshot.total_rows
+                        || started.header.total_multiplicity != snapshot.total_multiplicity
+                    {
                         return Err(incomplete());
                     }
-                } else if !snapshot.rows.first().is_some_and(|first| {
-                    first.values == row.values && first.multiplicity == row.multiplicity
-                }) {
-                    return Err(incomplete());
+                    verification = Some(started);
                 }
-                previous = Some(row.values);
-                rows += 1;
-                weight = weight.checked_add(count).ok_or_else(incomplete)?;
-                if rows > snapshot.total_rows.get() || weight > total_weight {
-                    return Err(incomplete());
+                Some(_) if record["kind"] == "complete" => {
+                    if line.len() > FOOTER_LIMIT {
+                        return Err(incomplete());
+                    }
+                    completion = Some(verification.take().ok_or_else(incomplete)?.finish(record)?);
+                    line.clear();
+                    continue;
+                }
+                Some(verification) => {
+                    let first = verification.rows == 0;
+                    let row = verification.record(record, &line)?;
+                    if first
+                        && !snapshot.rows.first().is_some_and(|first| {
+                            first.values == row.values && first.multiplicity == row.multiplicity
+                        })
+                    {
+                        return Err(incomplete());
+                    }
                 }
             }
-            bytes += line.len();
-            if bytes > max_bytes {
-                return Err(incomplete());
-            }
-            digest.update(&line);
             output.write_all(&line).map_err(destination)?;
             line.clear();
         }
@@ -241,29 +198,6 @@ async fn verify(
         return Err(incomplete());
     }
     completion.ok_or_else(incomplete)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Row {
-    #[serde(rename = "kind")]
-    _kind: RowKind,
-    values: Vec<Value>,
-    multiplicity: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum RowKind {
-    Row,
-}
-
-fn canonical_weight(value: &str) -> Result<u128> {
-    value
-        .parse::<u128>()
-        .ok()
-        .filter(|parsed| parsed.to_string() == value)
-        .ok_or_else(incomplete)
 }
 
 fn destination(error: io::Error) -> Error {
@@ -276,6 +210,7 @@ mod tests {
     use crate::snapshot_export::ExportEncoder;
     use http_body_util::Full;
     use rowvane_core::{DataType, Identifier};
+    use sha2::{Digest, Sha256};
 
     fn sample() -> (Snapshot, String, String, Completion) {
         let snapshot = Snapshot {

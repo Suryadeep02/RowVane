@@ -182,8 +182,6 @@ impl ViewDefinition {
             || self.sql.len() > 32_768
             || self.bound_table_ids.is_empty()
             || self.bound_table_ids.len() > 2
-            || self.output_schema.is_empty()
-            || self.output_schema.len() > 2_000
         {
             return Err(invalid());
         }
@@ -193,10 +191,20 @@ impl ViewDefinition {
                 return Err(invalid());
             }
         }
+        Self::validate_output_column_names(self.output_schema.iter().map(|column| &column.name))
+    }
+
+    /// Check the shape and names of a stored view's output columns.
+    pub fn validate_output_column_names<'a>(
+        columns: impl ExactSizeIterator<Item = &'a Identifier>,
+    ) -> Result<()> {
+        if !(1..=2_000).contains(&columns.len()) {
+            return Err(invalid());
+        }
         let mut names = BTreeSet::new();
-        for column in &self.output_schema {
-            name(&column.name)?;
-            if !names.insert(&column.name) {
+        for column in columns {
+            name(column)?;
+            if !names.insert(column) {
                 return Err(invalid());
             }
         }

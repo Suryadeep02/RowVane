@@ -32,14 +32,7 @@ pub(super) struct Publication {
 
 impl Publication {
     pub(super) fn new(engine: &Path, output: &Path) -> io::Result<Self> {
-        let name = output
-            .file_name()
-            .ok_or_else(|| io::Error::other("provide a new result filename"))?;
-        let parent_path = output
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let parent = open_directory(&parent_path.canonicalize()?)?;
+        let (parent, name) = destination(output)?;
         let engine = open_directory(&engine.canonicalize()?)?;
         if within(&parent, &engine)? {
             return Err(io::Error::other(
@@ -96,18 +89,8 @@ impl Publication {
         require_absent(&parent, &target_name)?;
         require_absent(&parent, &manifest_name)?;
 
-        let stage_name =
-            CString::new(format!(".rowvane-export-{}.partial", session::random_id()?))?;
-        // SAFETY: `parent` owns the open descriptor and `stage_name` is a live C string.
-        from_zero(unsafe { libc::mkdirat(parent.as_raw_fd(), stage_name.as_ptr(), 0o700) })?;
-        let stage = match open_at(&parent, &stage_name, DIRECTORY_FLAGS, 0) {
-            Ok(stage) => stage,
-            Err(error) => {
-                let _ = unlink_at(&parent, &stage_name, libc::AT_REMOVEDIR);
-                return Err(error);
-            }
-        };
-        let publication = Self {
+        let (stage_name, stage) = create_stage(&parent)?;
+        Ok(Self {
             parent,
             runtime,
             stage,
@@ -116,12 +99,7 @@ impl Publication {
             manifest_name,
             direct_target: None,
             complete: false,
-        };
-        if !session::private(&publication.stage.metadata()?, 0o700) {
-            return Err(io::Error::other("export spool is not owner-only"));
-        }
-        session::require_no_extended_acl(&publication.stage)?;
-        Ok(publication)
+        })
     }
 
     pub(super) fn data_file(&mut self, explicit_plaintext_output: bool) -> io::Result<File> {
@@ -165,44 +143,24 @@ impl Publication {
                 ));
             }
         } else {
-            self.install(ROWS, &self.target_name, data)?;
+            install(&self.stage, &self.parent, ROWS, &self.target_name, data)?;
         }
         self.parent.sync_all()?;
-        self.install(MANIFEST, &self.manifest_name, manifest)
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    "export data was written, but the completion manifest could not be installed",
-                )
-            })?;
-        self.complete = true;
-        self.parent.sync_all()
-    }
-
-    fn install(&self, source: &CStr, target: &CStr, file: &File) -> io::Result<()> {
-        let expected = identity(file)?;
-        if entry_identity(&self.stage, source)? != expected {
-            return Err(io::Error::other(
-                "export spool file changed before publication",
-            ));
-        }
-        // SAFETY: both descriptors and C strings live through the call. With no
-        // flags, `linkat` creates a new link and refuses a pre-existing target.
-        from_zero(unsafe {
-            libc::linkat(
-                self.stage.as_raw_fd(),
-                source.as_ptr(),
-                self.parent.as_raw_fd(),
-                target.as_ptr(),
-                0,
+        install(
+            &self.stage,
+            &self.parent,
+            MANIFEST,
+            &self.manifest_name,
+            manifest,
+        )
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                "export data was written, but the completion manifest could not be installed",
             )
         })?;
-        if entry_identity(&self.parent, target)? != expected {
-            return Err(io::Error::other(
-                "published export file differs from its spool",
-            ));
-        }
-        Ok(())
+        self.complete = true;
+        self.parent.sync_all()
     }
 }
 
@@ -214,14 +172,119 @@ impl Drop for Publication {
         {
             let _ = unlink_at(&self.parent, &self.target_name, 0);
         }
-        let _ = unlink_at(&self.stage, ROWS, 0);
-        let _ = unlink_at(&self.stage, MANIFEST, 0);
-        if let Ok(stage) = identity(&self.stage)
-            && entry_identity(&self.parent, &self.stage_name).ok() == Some(stage)
-        {
-            let _ = unlink_at(&self.parent, &self.stage_name, libc::AT_REMOVEDIR);
+        clean_stage(&self.parent, &self.stage, &self.stage_name);
+    }
+}
+
+pub(super) struct CsvPublication {
+    parent: File,
+    stage: File,
+    stage_name: CString,
+    target_name: CString,
+}
+
+impl CsvPublication {
+    pub(super) fn new(output: &Path) -> io::Result<Self> {
+        let (parent, name) = destination(output)?;
+        let target_name = CString::new(name.as_bytes())?;
+        require_absent(&parent, &target_name)?;
+        let (stage_name, stage) = create_stage(&parent)?;
+        Ok(Self {
+            parent,
+            stage,
+            stage_name,
+            target_name,
+        })
+    }
+
+    pub(super) fn data_file(&self) -> io::Result<File> {
+        Publication::create_leaf(&self.stage, ROWS)
+    }
+
+    pub(super) fn publish(&self, data: &File) -> io::Result<()> {
+        install(&self.stage, &self.parent, ROWS, &self.target_name, data)?;
+        self.parent.sync_all()
+    }
+}
+
+impl Drop for CsvPublication {
+    fn drop(&mut self) {
+        clean_stage(&self.parent, &self.stage, &self.stage_name);
+    }
+}
+
+fn destination(output: &Path) -> io::Result<(File, &OsStr)> {
+    let name = output
+        .file_name()
+        .ok_or_else(|| io::Error::other("provide a new result filename"))?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok((open_directory(&parent.canonicalize()?)?, name))
+}
+
+fn create_stage(parent: &File) -> io::Result<(CString, File)> {
+    let name = CString::new(format!(".rowvane-export-{}.partial", session::random_id()?))?;
+    // SAFETY: the open parent descriptor and NUL-terminated name remain live.
+    from_zero(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) })?;
+    let stage = (|| {
+        let stage = open_at(parent, &name, DIRECTORY_FLAGS, 0)?;
+        if !session::private(&stage.metadata()?, 0o700) {
+            return Err(io::Error::other("export spool is not owner-only"));
+        }
+        session::require_no_extended_acl(&stage)?;
+        Ok(stage)
+    })();
+    match stage {
+        Ok(stage) => Ok((name, stage)),
+        Err(error) => {
+            let _ = unlink_at(parent, &name, libc::AT_REMOVEDIR);
+            Err(error)
         }
     }
+}
+
+fn clean_stage(parent: &File, stage: &File, name: &CStr) {
+    let _ = unlink_at(stage, ROWS, 0);
+    let _ = unlink_at(stage, MANIFEST, 0);
+    if let Ok(identity) = identity(stage)
+        && entry_identity(parent, name).ok() == Some(identity)
+    {
+        let _ = unlink_at(parent, name, libc::AT_REMOVEDIR);
+    }
+}
+
+fn install(
+    stage: &File,
+    parent: &File,
+    source: &CStr,
+    target: &CStr,
+    file: &File,
+) -> io::Result<()> {
+    let expected = identity(file)?;
+    if entry_identity(stage, source)? != expected {
+        return Err(io::Error::other(
+            "export spool file changed before publication",
+        ));
+    }
+    // SAFETY: both descriptors and names live through linkat. No flags means
+    // it creates a new link and refuses any pre-existing target.
+    from_zero(unsafe {
+        libc::linkat(
+            stage.as_raw_fd(),
+            source.as_ptr(),
+            parent.as_raw_fd(),
+            target.as_ptr(),
+            0,
+        )
+    })?;
+    if entry_identity(parent, target)? != expected {
+        return Err(io::Error::other(
+            "published export file differs from its spool",
+        ));
+    }
+    Ok(())
 }
 
 fn open_directory(path: &Path) -> io::Result<File> {
@@ -287,7 +350,7 @@ fn require_absent(directory: &File, name: &CStr) -> io::Result<()> {
     match entry_identity(directory, name) {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "export needs new data and manifest paths",
+            "export destination already exists",
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
