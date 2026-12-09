@@ -12,7 +12,7 @@ import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
-import { collectSnapshotExport } from "./snapshot-export.ts";
+import { collectSnapshotExport, createSnapshotCsv } from "./snapshot-export.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
 import "./style.css";
@@ -569,6 +569,11 @@ type VerifiedDownload = Awaited<ReturnType<typeof collectSnapshotExport>> & { na
 
 function ExportDownloads({ download }: { download: VerifiedDownload }) {
   const [links, setLinks] = useState<{ data: string; manifest: string }>();
+  const [csv, setCsv] = useState<{ href?: string; pending?: boolean; error?: string; takeFocus?: boolean }>({});
+  const csvRequest = useRef<AbortController | undefined>(undefined);
+  const csvUrl = useRef<string | undefined>(undefined);
+  const csvButton = useRef<HTMLButtonElement>(null);
+  const csvDownload = useRef<HTMLAnchorElement>(null);
   useEffect(() => {
     const data = URL.createObjectURL(download.data);
     const manifest = URL.createObjectURL(new Blob(
@@ -576,14 +581,48 @@ function ExportDownloads({ download }: { download: VerifiedDownload }) {
     ));
     setLinks({ data, manifest });
     return () => {
+      csvRequest.current?.abort();
+      csvRequest.current = undefined;
+      if (csvUrl.current) URL.revokeObjectURL(csvUrl.current);
+      csvUrl.current = undefined;
       URL.revokeObjectURL(data);
       URL.revokeObjectURL(manifest);
     };
   }, [download]);
-  return links && <div className="editor-actions">
-    <a href={links.data} download={download.name}>Download result rows</a>
-    <a href={links.manifest} download={`${download.name}.manifest.json`}>Download completion manifest</a>
-  </div>;
+  useEffect(() => {
+    if (csv.href && csv.takeFocus && document.activeElement === document.body) csvDownload.current?.focus();
+  }, [csv.href, csv.takeFocus]);
+
+  async function prepareCsv() {
+    if (csvRequest.current || csvUrl.current) return;
+    const request = new AbortController();
+    csvRequest.current = request;
+    setCsv({ pending: true });
+    try {
+      const blob = await createSnapshotCsv(download, request.signal);
+      if (!request.signal.aborted) {
+        csvUrl.current = URL.createObjectURL(blob);
+        setCsv({ href: csvUrl.current, takeFocus: document.activeElement === csvButton.current });
+      }
+    } catch (error) {
+      if (!request.signal.aborted) setCsv({ error: error instanceof ApiFailure && error.code === "CSV_LIMIT"
+        ? "CSV exceeds the browser download limit." : "Could not prepare CSV from this export." });
+    } finally {
+      if (csvRequest.current === request) csvRequest.current = undefined;
+    }
+  }
+
+  return links && <>
+    <div className="editor-actions">
+      <a href={links.data} download={download.name}>Download result rows</a>
+      <a href={links.manifest} download={`${download.name}.manifest.json`}>Download completion manifest</a>
+      {csv.href ? <a ref={csvDownload} href={csv.href} download={download.name.replace(/\.ndjson$/, ".csv")}>Download CSV</a>
+        : <button ref={csvButton} type="button" aria-disabled={csv.pending} onClick={() => { void prepareCsv(); }}>
+          {csv.pending ? "Preparing CSV…" : "Prepare CSV"}
+        </button>}
+    </div>
+    {csv.error && <p role="alert">{csv.error}</p>}
+  </>;
 }
 
 function ResultTable({ snapshot, caption }: { snapshot: MaterializedResult; caption?: string }) {

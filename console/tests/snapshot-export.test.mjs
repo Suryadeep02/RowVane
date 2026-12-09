@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { LocalClient } from "../src/client.ts";
-import { collectSnapshotExport } from "../src/snapshot-export.ts";
+import { collectSnapshotExport, createSnapshotCsv } from "../src/snapshot-export.ts";
 
 const handle = "30be0679-429d-4008-871f-a04271274c29";
 const cut = {
@@ -104,4 +104,54 @@ test("export row ordering compares exact decimals and UTC microseconds", async (
     await assert.rejects(collectSnapshotExport(stream(unordered + encode(completion(unordered))), pinnedPage),
       { code: "EXPORT_INCOMPLETE" });
   }
+});
+
+async function verifiedCsvFixture() {
+  const columns = [
+    { name: "rowvane_multiplicity", data_type: "text", nullable: true },
+    { name: "rowvane_multiplicity_", data_type: "decimal(28,2)", nullable: false },
+    { name: 'quote"', data_type: "bool", nullable: false },
+  ];
+  const text = [null, "\\N", 'éZürich, "a"\r\n東京'];
+  const multiplicities = ["9007199254740993", "2", "1"];
+  const pinned = { ...page, columns, total_rows: "3", total_multiplicity: "9007199254740996" };
+  const bytes = encode({ ...header, columns, total_rows: pinned.total_rows, total_multiplicity: pinned.total_multiplicity }) +
+    text.map((value, index) => encode({ kind: "row", values: [
+      { type: "text", value }, { type: "decimal(28,2)", value: "12345678901234567890.34" }, { type: "bool", value: index === 0 },
+    ], multiplicity: multiplicities[index] })).join("");
+  const done = { ...completion(bytes), total_rows: pinned.total_rows, total_multiplicity: pinned.total_multiplicity };
+  return collectSnapshotExport(stream(bytes + encode(done)), pinned);
+}
+
+test("verified CSV matches the native header, quoting, null, and exact decimal conventions", async () => {
+  const verified = await verifiedCsvFixture();
+  const expected = 'rowvane_multiplicity,rowvane_multiplicity_,"quote""",rowvane_multiplicity__\r\n' +
+    '\\N,12345678901234567890.34,true,9007199254740993\r\n' +
+    '\\\\N,12345678901234567890.34,false,2\r\n' +
+    '"éZürich, ""a""\r\n東京",12345678901234567890.34,false,1\r\n';
+  const limit = Buffer.byteLength(expected);
+  assert.equal(await (await createSnapshotCsv(verified, undefined, limit)).text(), expected);
+  await assert.rejects(createSnapshotCsv(verified, undefined, limit - 1), { code: "CSV_LIMIT" });
+});
+
+test("CSV conversion can be cancelled without affecting the verified original", async () => {
+  const verified = await verifiedCsvFixture();
+  const controller = new AbortController();
+  const conversion = createSnapshotCsv(verified, controller.signal);
+  controller.abort();
+  await assert.rejects(conversion, { name: "AbortError" });
+  assert.ok((await verified.data.text()).includes("9007199254740993"));
+});
+
+test("verified CSV keeps a long row intact across byte and output chunks", async () => {
+  const pinned = { ...page, total_rows: "1", total_multiplicity: "1" };
+  const exportHeader = encode({ ...header, total_rows: "1", total_multiplicity: "1" });
+  const prefix = '{"kind":"row","values":[{"type":"text","value":"';
+  const literal = "a".repeat(65_535 - Buffer.byteLength(exportHeader + prefix)) + '東京,"a"\n';
+  const row = { kind: "row", values: [{ type: "text", value: literal }], multiplicity: "1" };
+  const payload = exportHeader + encode(row);
+  const done = { ...completion(payload), total_rows: "1", total_multiplicity: "1" };
+  const verified = await collectSnapshotExport(stream(payload + encode(done)), pinned);
+  const csv = await createSnapshotCsv(verified);
+  assert.equal(await csv.text(), `city,rowvane_multiplicity\r\n"${literal.replaceAll('"', '""')}",1\r\n`);
 });

@@ -2,6 +2,8 @@ import { ApiFailure, checkResultRow } from "./client.ts";
 import type { Cell, SnapshotPage } from "./client.ts";
 
 const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
+const MAX_CSV_BYTES = 64 * 1024 * 1024;
+const CSV_CHUNK_CHARS = 64 * 1024;
 const MAX_TERMINAL_BYTES = 4096;
 const FORMAT = "rowvane-results-v1";
 const PINNED_FIELDS = [
@@ -116,5 +118,74 @@ export async function collectSnapshotExport(stream: ReadableStream<Uint8Array>, 
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
   const digest = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
   if (digest !== manifest.sha256) throw new ApiFailure("EXPORT_INCOMPLETE");
-  return { data: new Blob([payload], { type: "application/x-ndjson" }), manifest };
+  return { data: new Blob([payload], { type: "application/x-ndjson" }), manifest, columns: page.columns };
+}
+
+function csvField(text: string): string {
+  return /[",\r\n]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
+}
+
+function csvValue(cell: Cell): string {
+  if (cell.value === null) return "\\N";
+  const text = String(cell.value);
+  return cell.type === "text" && text.startsWith("\\") ? "\\" + text : text;
+}
+
+export async function createSnapshotCsv(
+  verified: Awaited<ReturnType<typeof collectSnapshotExport>>,
+  signal?: AbortSignal,
+  maxBytes = MAX_CSV_BYTES,
+): Promise<Blob> {
+  signal?.throwIfAborted();
+  const columns = verified.columns.map((column) => column.name);
+  const names = new Set(columns);
+  let multiplicity = "rowvane_multiplicity";
+  while (names.has(multiplicity)) multiplicity += "_";
+  let output = [...columns, multiplicity].map(csvField).join(",") + "\r\n";
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let bytes = 0;
+  const flush = () => {
+    const chunk = encoder.encode(output);
+    bytes += chunk.byteLength;
+    if (bytes > maxBytes) throw new ApiFailure("CSV_LIMIT");
+    chunks.push(chunk);
+    output = "";
+  };
+
+  const reader = verified.data.stream().pipeThrough(new TextDecoderStream("utf-8", { fatal: true })).getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
+  let pending = "";
+  let header = true;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      const text = pending + value;
+      let start = 0;
+      for (let newline = text.indexOf("\n"); newline >= 0; newline = text.indexOf("\n", start)) {
+        if (header) {
+          header = false;
+        } else {
+          const row = checkResultRow(JSON.parse(text.slice(start, newline)), verified.columns);
+          output += row.values.map((cell) => csvField(csvValue(cell))).join(",") + "," + row.multiplicity + "\r\n";
+          if (output.length >= CSV_CHUNK_CHARS) flush();
+        }
+        start = newline + 1;
+      }
+      pending = text.slice(start);
+    }
+    if (header || pending) throw new ApiFailure("EXPORT_INCOMPLETE");
+    if (output) flush();
+    return new Blob(chunks, { type: "text/csv;charset=utf-8" });
+  } catch (error) {
+    cancel();
+    if (signal?.aborted || error instanceof ApiFailure) throw error;
+    throw new ApiFailure("EXPORT_INCOMPLETE");
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
 }

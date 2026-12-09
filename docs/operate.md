@@ -67,6 +67,8 @@ An encrypted workspace requires `--confirm-plaintext yes`. Consume an export onl
 
 ## Convert a verified export to CSV
 
+In the console, open a paged snapshot and select **Prepare export**. Once the verified result is ready, select **Prepare CSV** and then **Download CSV**. The CSV uses the same pinned commit as the result rows and completion manifest. The browser limits CSV files to 64 MiB. To convert an existing export without the browser, use the command below.
+
 Keep the NDJSON and its sibling `.manifest.json` file together. The converter checks both files and creates an owner-only CSV at a new path. Use exports from either the running daemon or the stopped export command.
 
 ```sh
