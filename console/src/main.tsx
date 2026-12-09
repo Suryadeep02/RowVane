@@ -17,6 +17,7 @@ import { collectSnapshotExport, createSnapshotCsv } from "./snapshot-export.ts";
 import { comparePinnedSnapshot } from "./snapshot-comparison.ts";
 import type { SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
+import type { PendingWatermark, SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
 import type { PendingViewOperation, ViewOperationSession } from "./query-editor.tsx";
 import "./style.css";
@@ -58,6 +59,7 @@ function App() {
   const [pendingTables, setPendingTables] = useState(() => new Map<string, PendingTableCreation>());
   const [pendingColumns, setPendingColumns] = useState(() => new Map<string, PendingColumnMigration>());
   const [pendingViews, setPendingViews] = useState(() => new Map<string, PendingViewOperation>());
+  const [pendingWatermarks, setPendingWatermarks] = useState(() => new Map<string, PendingWatermark>());
   const catalogFlights = useRef(new Set<string>());
   const [activeCatalog, setActiveCatalog] = useState(catalogFlights.current);
   const attempt = useRef<AbortController | null>(null);
@@ -97,6 +99,18 @@ function App() {
       if ((!retain && !previous) || (retain && previous === view)) return current;
       const next = new Map(current);
       if (retain) next.set(scope, view);
+      else next.delete(scope);
+      return next;
+    });
+  }
+
+  function rememberWatermark(attempt: PendingWatermark, retain: boolean) {
+    const scope = catalogScope(attempt.instance, attempt.authority);
+    setPendingWatermarks((current) => {
+      const existing = current.get(scope);
+      if ((existing && existing !== attempt) || retain === Boolean(existing)) return current;
+      const next = new Map(current);
+      if (retain) next.set(scope, attempt);
       else next.delete(scope);
       return next;
     });
@@ -189,6 +203,9 @@ function App() {
       claim,
       remember: (view, retain) => rememberView(scope, view, retain),
     };
+    const watermarkSession: WatermarkSession = {
+      pending: pendingWatermarks.get(scope) ?? null, active, claim, remember: rememberWatermark,
+    };
     return <>
       {reconnecting && <section className="reconnect panel" aria-labelledby="reconnect-title">
         <h2 id="reconnect-title">Reconnect to this engine</h2>
@@ -196,6 +213,7 @@ function App() {
         {connectionForm}
       </section>}
       <WorkspaceApp {...session} tableCreation={tableCreation} columnMigration={columnMigration} viewOperation={viewOperation}
+        watermarkSession={watermarkSession}
         reconnectButton={reconnectButton} reconnect={() => setReconnecting(true)} disconnect={() => {
       attempt.current?.abort();
       setSession(null);
@@ -224,7 +242,7 @@ type Inspection = {
 };
 type WorkspaceRefresh = TraceCursor & { catalogCommit: string };
 
-function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation, columnMigration, viewOperation }: {
+function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation, columnMigration, viewOperation, watermarkSession }: {
   client: LocalClient;
   status: Status;
   connection: number;
@@ -234,6 +252,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   tableCreation: TableCreationSession;
   columnMigration: ColumnMigrationSession;
   viewOperation: ViewOperationSession;
+  watermarkSession: WatermarkSession;
 }) {
   const [page, setPage] = useState<Page>("Overview");
   const [inspection, setInspection] = useState<Inspection>({ status, selected: "" });
@@ -364,6 +383,24 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const connectionAnnouncement = refreshError ? "The workspace may be stale." : traceUncertain
     ? "Live updates are unconfirmed." : "Connected to the local engine.";
 
+  function renderSources(access?: SourceWriteAccess) {
+    if (page !== "Sources") return null;
+    if (!writerStatus.capabilities.includes("source_inventory")) return <p className="panel">This daemon does not provide source inventory.</p>;
+    return <SourcesPanel client={client} cut={cut} refresh={sourcesRefresh}
+      clockDetails={writerStatus.capabilities.includes("source_clock_details")}
+      tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
+      watermark={writerStatus.capabilities.includes("source_watermarks") ? {
+        authority: status.authority_epoch, access, session: watermarkSession,
+        onChanged: (confirmed) => {
+          if (confirmed) {
+            observeCommit(confirmed);
+            void resnapshot(confirmed.published_commit);
+          }
+          setSourcesRefresh((revision) => revision + 1);
+        },
+      } : undefined} />;
+  }
+
   return (
     <div className="application">
       <a className="skip-link" href="#content">Skip to content</a>
@@ -470,33 +507,28 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
             </>
           )}
 
-          <div hidden={page !== "Workspace"}>
-            {writerStatus.capabilities.includes("delivery_gateway")
+          {writerStatus.capabilities.includes("delivery_gateway")
               ? writerStatus.lifecycle === "reconciliation_required"
-                ? <GuardedGatewayWorkspace key={status.run_id} client={client} status={writerStatus} />
+                ? <><div hidden={page !== "Workspace"}><GuardedGatewayWorkspace key={status.run_id} client={client} status={writerStatus} /></div>
+                    {renderSources()}</>
                 : <GatewayWorkspace key={writerStatus.authority_epoch ?? status.instance_id}
                   client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
                   tableCreation={tableCreation} onTableCreated={tableCreated}
                   columnMigration={columnMigration} onColumnMigrated={refreshCatalog}
                   viewOperation={viewOperation} onViewChanged={refreshCatalog}
+                  hidden={page !== "Workspace"} watermarkPending={!!watermarkSession.pending} sourceActions={renderSources}
                   onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
               : hasGatewayHistory(status.instance_id)
-                ? <section className="panel" aria-label="Browser writer">
+                ? <><section hidden={page !== "Workspace"} className="panel" aria-label="Browser writer">
                     <h2>Browser writer</h2>
                     <p role="status">Reconnect with the original delivery gateway to resume writes for this client.</p>
-                  </section>
+                  </section>{renderSources()}</>
                 : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
                   tableCreation={tableCreation} onTableCreated={tableCreated}
                   columnMigration={columnMigration} onColumnMigrated={refreshCatalog}
                   viewOperation={viewOperation} onViewChanged={refreshCatalog}
+                  hidden={page !== "Workspace"} watermarkPending={!!watermarkSession.pending} sourceActions={renderSources}
                   onChanged={(id) => { void refresh(id); }} />}
-          </div>
-
-          {page === "Sources" && (writerStatus.capabilities.includes("source_inventory")
-            ? <SourcesPanel client={client} cut={cut} refresh={sourcesRefresh}
-                clockDetails={writerStatus.capabilities.includes("source_clock_details")}
-                tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []} />
-            : <p className="panel">This daemon does not provide source inventory.</p>)}
 
           <div hidden={page !== "Trace"}>
             <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status}

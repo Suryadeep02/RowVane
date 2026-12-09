@@ -54,7 +54,8 @@ export function GuardedGatewayWorkspace({ client, status }: { client: LocalClien
   </section>;
 }
 
-export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation }:
+export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
+  hidden, watermarkPending, sourceActions }:
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
   const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
@@ -64,7 +65,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   const [reviews, setReviews] = useState<ReviewedReapplication[]>([]);
   const [selectedReview, setSelectedReview] = useState("");
   const [registering, setRegistering] = useState(false);
-  const viewPending = viewOperation.pending !== null;
+  const catalogPending = viewOperation.pending !== null || watermarkPending;
   const [paused, setPaused] = useState(false);
   const active = useRef(false);
   const alive = useRef(false);
@@ -74,7 +75,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   const retirement = useRef<{ identity: string; operation: string } | null>(null);
 
   async function run(label: string, work: () => Promise<void>, allowPendingView = false) {
-    if (active.current || registering || (viewPending && !allowPendingView)) return;
+    if (active.current || registering || (catalogPending && !allowPendingView)) return;
     active.current = true;
     setView({ writer: writerRef.current, busy: label, error: "" });
     const previous = writerRef.current?.delivery?.receipt;
@@ -218,7 +219,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
   const reviewUnavailable = selectedReview !== "" &&
     !availableReviews.some((review) => String(review.review) === selectedReview);
 
-  return <>
+  return <><div hidden={hidden}>
     <section className="panel editor writer-panel" aria-label="Browser writer">
       <h2>Browser writer</h2>
       {writer?.client && <p>Client {writer.client.label} · Slot {writer.client.slot} · Confirmed sequence {writer.confirmedSequence}</p>}
@@ -281,9 +282,9 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
                 void run("Inspecting client generation", () => open({ slot: slot.slot, generation: slot.generation }), true)}>
                 Inspect generation
               </button>}
-              {slot.active && <button type="button" disabled={!writable || !safeToRetire || viewPending || columnBusy}
+              {slot.active && <button type="button" disabled={!writable || !safeToRetire || catalogPending || columnBusy}
                 onClick={() => void run("Retiring client", () => retire(slot))}>Retire client</button>}
-              {!slot.active && <button type="button" disabled={!writable || !canAttach || (columnBusy || viewPending) && ready || slot.generation === "18446744073709551615"}
+              {!slot.active && <button type="button" disabled={!writable || !canAttach || (columnBusy || catalogPending) && ready || slot.generation === "18446744073709551615"}
                 onClick={() => void run("Activating next generation", async () => {
                   await open({ reuse: { slot: slot.slot, generation: slot.generation } });
                   await refreshSlots();
@@ -294,17 +295,17 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       </details>}
     </section>
     <TableEditor client={client} cut={cut} authority={status.authority_epoch}
-      canWrite={ready && !pending && !viewPending && !columnBusy} busy={!!busy || registering}
+      canWrite={ready && !pending && !catalogPending && !columnBusy} busy={!!busy || registering}
       authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
     {(status.capabilities.includes("additive_schema_migration") || columnMigration.pending) &&
       <ColumnEditor client={client} cut={cut} authority={status.authority_epoch}
         tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
-        canWrite={ready && !pending && !viewPending && !tableCreation.pending && status.capabilities.includes("additive_schema_migration")}
+        canWrite={ready && !pending && !catalogPending && !tableCreation.pending && status.capabilities.includes("additive_schema_migration")}
         busy={!!busy || registering} authorize={authorizeRegistration} onWriting={setRegistering}
         onChanged={onColumnMigrated} session={columnMigration} />}
     <QueryEditor client={client} cut={cut}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
-      sample={sample} canWrite={ready && !columnBusy}
+      sample={sample} canWrite={ready && !columnBusy && !watermarkPending}
       otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
       lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
       countedAggregates={status.capabilities.includes("counted_aggregates")}
@@ -327,7 +328,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
     <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
       sequence={ready ? writer?.nextSequence : undefined}
       confirmedSequence={delivery?.state === "acknowledged" && delivery.receipt?.outcome === "committed" ? delivery.sequence : undefined}
-      canSubmit={ready && !viewPending && !reviewUnavailable && !columnBusy} busy={!!busy || registering || !!pending || viewPending || columnBusy}
+      canSubmit={ready && !catalogPending && !reviewUnavailable && !columnBusy} busy={!!busy || registering || !!pending || !!catalogPending || columnBusy}
       submit={(batch, expected, versions) => {
         setPaused(false);
         return run("Submitting batch", async () => {
@@ -348,5 +349,10 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
           }
         });
       }} />
+    </div>
+    {sourceActions?.({
+      ready: ready && status.lifecycle === "ready" && !pending && !viewOperation.pending && !tableCreation.pending && !columnBusy,
+      busy: !!busy || registering, authorize: authorizeRegistration, onWriting: setRegistering,
+    })}
   </>;
 }

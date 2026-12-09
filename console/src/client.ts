@@ -64,6 +64,14 @@ export type SourceSummary = {
 };
 export type SourceInventory = Cut & { sources: SourceSummary[] };
 type ClockTimestamp = { type: "timestamp_utc"; value: string };
+export type WatermarkAdvance = {
+  source_id: string;
+  epoch: string;
+  partition: number;
+  sequence: string;
+  expected_offset: string;
+  action: { op: "advance_watermark"; watermark: ClockTimestamp };
+};
 export type SourceClocks = Cut & {
   source_id: string;
   table_id: string;
@@ -678,6 +686,20 @@ export class LocalClient {
     if (!id(source.source_id)) throw new ApiFailure("PROTOCOL_ERROR");
     const response = await this.#fetch("/sources/" + source.source_id + "/clocks", signal);
     return checkedSourceClocks(await this.#readJson(response, signal, SOURCE_CLOCKS_BYTES), expected, source);
+  }
+
+  async advanceWatermark(input: WatermarkAdvance, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request("/source-controls", signal, JSON.stringify(input)), expected);
+    const committed = committedCut(value, "source_id", input.source_id);
+    const receipt = object(value.receipt);
+    if (value.partition !== input.partition || value.sequence !== input.sequence ||
+        receipt.commit !== committed.commit_id || BigInt(committed.commit_id) < BigInt(input.sequence) ||
+        typeof value.replayed_receipt !== "boolean" ||
+        (!value.replayed_receipt && BigInt(committed.commit_id) <= BigInt(expected.published_commit))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { instance_id: committed.instance_id, run_id: committed.run_id,
+      published_commit: committed.published_commit, commit_id: committed.commit_id };
   }
 
   async catalog(expected: Cut, signal?: AbortSignal): Promise<Catalog> {

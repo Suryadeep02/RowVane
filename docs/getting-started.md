@@ -56,6 +56,8 @@ To count events by time, choose **Count rows per time window**. The table needs 
 
 Choose **Use SQL draft** to put the query in the editor. Give the view a name, validate the SQL, then register it on empty tables or build it over loaded data.
 
+To advance a partition watermark, enable the browser writer in **Workspace**, then open **Sources** and choose **Advance a watermark**. Choose the source and partition, check the displayed data offset, and enter the new time in UTC microseconds. The effective watermark advances as the open partitions advance. If the reply is lost, keep the tab open, reconnect if needed, and choose **Retry exact watermark request**.
+
 ## See what changed
 
 Open **Trace** to follow the live commit list. Selecting a commit or pausing the display holds the visible timeline so you can inspect it. The engine can keep accepting writes. Resume the display to catch up.

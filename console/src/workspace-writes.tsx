@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { BrowserWriter } from "./browser-writer.ts";
 import { ApiFailure, catalogTables, catalogViews } from "./client.ts";
 import type { Catalog, CatalogView, Cut, LocalClient, Status } from "./client.ts";
@@ -10,6 +11,7 @@ import { TableEditor } from "./table-editor.tsx";
 import type { TableCreationSession } from "./table-editor.tsx";
 import { ColumnEditor } from "./column-editor.tsx";
 import type { ColumnMigrationSession } from "./column-editor.tsx";
+import type { SourceWriteAccess } from "./source-watermark.tsx";
 
 const writerMessages: Record<string, string> = {
   WRITER_IN_ANOTHER_TAB: "Another tab holds this writer. This tab can still inspect the engine.",
@@ -55,16 +57,20 @@ export type WorkspaceWriteProps = {
   columnMigration: ColumnMigrationSession;
   onViewChanged: (cut: Cut, viewId: string, signal: AbortSignal) => Promise<boolean>;
   viewOperation: ViewOperationSession;
+  hidden?: boolean;
+  watermarkPending?: boolean;
+  sourceActions?: (access: SourceWriteAccess) => ReactNode;
 };
 
 export function WorkspaceWrites({
   client, session, status, catalog, cut, selected, onChanged, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
+  hidden, watermarkPending, sourceActions,
 }: WorkspaceWriteProps) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
   });
   const [registering, setRegistering] = useState(false);
-  const viewPending = viewOperation.pending !== null;
+  const catalogPending = viewOperation.pending !== null || watermarkPending;
   const writerRef = useRef<BrowserWriter | null>(null);
   const attachedClient = useRef<LocalClient | null>(null);
   const active = useRef(false);
@@ -119,7 +125,7 @@ export function WorkspaceWrites({
 
   async function action(label: string, perform: (writer: BrowserWriter) => Promise<unknown>, allowPendingView = false) {
     const writer = writerRef.current;
-    if (!writer || active.current || registering || (viewPending && !allowPendingView)) return;
+    if (!writer || active.current || registering || (catalogPending && !allowPendingView)) return;
     active.current = true;
     setView({ writer, busy: label, error: "" });
     const oldReceipt = writer.receipt?.commit;
@@ -155,7 +161,7 @@ export function WorkspaceWrites({
   }
 
   return (
-    <>
+    <><div hidden={hidden}>
       <section className="panel editor writer-panel">
         <h2>Browser writer</h2>
         {status.usage && status.limits && <p>{status.usage.registered_producers} of {status.limits.producer_slots} producer slots in use.</p>}
@@ -197,17 +203,17 @@ export function WorkspaceWrites({
         )}
       </section>
       <TableEditor client={client} cut={cut} authority={status.authority_epoch}
-        canWrite={ready && !pending && !viewPending && !columnBusy} busy={!!busy || registering}
+        canWrite={ready && !pending && !catalogPending && !columnBusy} busy={!!busy || registering}
         authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
       {(status.capabilities.includes("additive_schema_migration") || columnMigration.pending) &&
         <ColumnEditor client={client} cut={cut} authority={status.authority_epoch}
           tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
-          canWrite={ready && !pending && !viewPending && !tableCreation.pending && status.capabilities.includes("additive_schema_migration")}
+          canWrite={ready && !pending && !catalogPending && !tableCreation.pending && status.capabilities.includes("additive_schema_migration")}
           busy={!!busy || registering} authorize={authorizeRegistration} onWriting={setRegistering}
           onChanged={onColumnMigrated} session={columnMigration} />}
       <QueryEditor client={client} cut={cut}
         tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
-        sample={sample} canWrite={ready && !pending && !columnBusy}
+        sample={sample} canWrite={ready && !pending && !columnBusy && !watermarkPending}
         otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
         lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
         countedAggregates={status.capabilities.includes("counted_aggregates")}
@@ -220,9 +226,14 @@ export function WorkspaceWrites({
       <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
         confirmedSequence={writer?.metadata.high_water_sequence}
-        canSubmit={ready && !pending && !viewPending && !columnBusy} busy={!!busy || registering || !!pending || viewPending || columnBusy}
+        canSubmit={ready && !pending && !catalogPending && !columnBusy} busy={!!busy || registering || !!pending || !!catalogPending || columnBusy}
         submit={(batch, expected, versions) =>
           action("Submitting batch", (writer) => writer.submit(batch, expected, versions))} />
+      </div>
+      {sourceActions?.({
+        ready: ready && !pending && !viewOperation.pending && !tableCreation.pending && !columnBusy,
+        busy: !!busy || registering, authorize: authorizeRegistration, onWriting: setRegistering,
+      })}
     </>
   );
 }

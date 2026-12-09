@@ -75,6 +75,56 @@ test("source inventory cancels a response larger than the local inventory bound"
 });
 
 const timestamp = (value) => ({ type: "timestamp_utc", value });
+const advance = {
+  source_id: source.source_id,
+  epoch: source.epoch,
+  partition: 0,
+  sequence: "9007199254740999",
+  expected_offset: "9007199254741000",
+  action: { op: "advance_watermark", watermark: timestamp("-9223372036854775808") },
+};
+const beforeAdvance = { ...cut, published_commit: "9007199254741001" };
+const afterAdvance = { ...cut, published_commit: "9007199254741002" };
+const advanced = {
+  ...afterAdvance, source_id: advance.source_id, partition: advance.partition, sequence: advance.sequence,
+  outcome: "committed", commit_id: afterAdvance.published_commit, replayed_receipt: false,
+  receipt: { commit: afterAdvance.published_commit },
+};
+
+test("advancing a watermark sends exact typed counters and checks fresh and replayed receipts", async () => {
+  for (const reply of [advanced, {
+    ...advanced, ...cut, replayed_receipt: true,
+  }]) {
+    const client = new LocalClient(token, async (path, init) => {
+      assert.equal(path, "/api/v1/source-controls");
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers.Authorization, "Bearer " + token);
+      assert.equal(init.body, JSON.stringify(advance));
+      return Response.json(reply);
+    });
+    assert.equal((await client.advanceWatermark(advance, reply.replayed_receipt ? cut : beforeAdvance)).commit_id,
+      advanced.commit_id);
+  }
+});
+
+test("watermark changes reject a mismatched run, position, cut or receipt", async () => {
+  for (const reply of [
+    { ...advanced, run_id: next.source_id },
+    { ...advanced, instance_id: next.source_id },
+    { ...advanced, source_id: next.source_id },
+    { ...advanced, partition: 1 },
+    { ...advanced, sequence: "9007199254741000" },
+    { ...advanced, outcome: "rejected" },
+    { ...advanced, commit_id: "9007199254741003", receipt: { commit: "9007199254741003" } },
+    { ...advanced, commit_id: beforeAdvance.published_commit, receipt: { commit: beforeAdvance.published_commit } },
+    { ...advanced, receipt: { commit: beforeAdvance.published_commit } },
+    { ...advanced, replayed_receipt: "false" },
+  ]) {
+    const client = new LocalClient(token, async () => Response.json(reply));
+    await assert.rejects(client.advanceWatermark(advance, beforeAdvance), { code: "PROTOCOL_ERROR" });
+  }
+});
+
 const clockCut = {
   ...cut,
   source_id: source.source_id,

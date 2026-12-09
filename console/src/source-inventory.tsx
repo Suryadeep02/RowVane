@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
 import type { CatalogTable, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary } from "./client.ts";
+import { SourceWatermark } from "./source-watermark.tsx";
+import type { SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 
 function clocksMatch(details: SourceClocks | undefined, cut: Cut, source: SourceSummary): details is SourceClocks {
   return details?.instance_id === cut.instance_id && details.run_id === cut.run_id &&
@@ -127,14 +129,20 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails }: {
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, watermark }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
   refresh: number;
   clockDetails: boolean;
+  watermark?: {
+    authority?: string;
+    access?: SourceWriteAccess;
+    session: WatermarkSession;
+    onChanged: (cut?: Cut) => void;
+  };
 }) {
-  const [inventory, setInventory] = useState<SourceInventory>();
+  const [read, setRead] = useState<{ inventory: SourceInventory; client: LocalClient; refresh: number }>();
   const [pending, setPending] = useState(true);
   const [error, setError] = useState("");
   const latestCut = useRef(cut);
@@ -152,7 +160,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails }: {
     void client.sourceInventory(expected, controller.signal).then((reply) => {
       if (!controller.signal.aborted) {
         latestInventory.current = reply;
-        setInventory(reply);
+        setRead({ inventory: reply, client, refresh });
       }
     }).catch((problem: unknown) => {
       if (!controller.signal.aborted) {
@@ -165,7 +173,10 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails }: {
     return () => controller.abort();
   }, [client, cut.instance_id, cut.run_id, refresh]);
 
+  const inventory = read?.inventory;
   const visible = inventory?.instance_id === cut.instance_id && inventory.run_id === cut.run_id ? inventory : undefined;
+  const writableSources = !pending && !error && read?.client === client && read.refresh === refresh
+    ? visible?.sources : undefined;
   const detailsCut = visible && BigInt(visible.published_commit) > BigInt(cut.published_commit) ? visible : cut;
   const names = new Map(tables.map((table) => [table.catalog_id, table.definition.name]));
   return <>
@@ -175,6 +186,8 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails }: {
       {error && <p role="alert" className="error">{error}{visible && " Showing the last checked inventory."}</p>}
       {visible?.sources.length === 0 && <p>No sources registered.</p>}
     </section>
+    {watermark && <SourceWatermark client={client} cut={cut} sources={writableSources}
+      names={names} {...watermark} />}
     {visible?.sources.map((source) => <SourceDetails key={source.source_id} source={source} name={names.get(source.table_id)}
       client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} />)}
   </>;
