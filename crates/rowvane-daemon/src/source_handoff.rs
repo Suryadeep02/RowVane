@@ -204,19 +204,37 @@ pub(crate) async fn wait(
     input: &Path,
     duration: Duration,
 ) -> Result<SourceProof> {
+    wait_with_check(runtime_path, input, duration, async |_| Ok(())).await
+}
+
+pub(crate) async fn wait_with_check(
+    runtime_path: &Path,
+    input: &Path,
+    duration: Duration,
+    check_session: impl AsyncFn(&Client) -> Result<()>,
+) -> Result<SourceProof> {
     let requirements = read_requirements(input)?;
     let runtime = open_private_directory(runtime_path)?;
     let deadline = Instant::now()
         .checked_add(duration)
         .ok_or_else(source_input)?;
     let mut latest: Option<SourceProof> = None;
+    let mut checked_run = None;
     let inventory = inventory_path(requirements.watermarks.is_some());
     timeout_at(deadline, async {
         loop {
             check_runtime_path(runtime_path, &runtime)?;
             if let Some(session) = read_session_if_present(&runtime)? {
                 let client = Client::new(session)?;
-                match client.checked_get_large::<SourceInventory>(inventory).await {
+                let observed = async {
+                    if checked_run.as_ref() != Some(&client.run_id) {
+                        check_session(&client).await?;
+                        checked_run = Some(client.run_id.clone());
+                    }
+                    client.checked_get_large::<SourceInventory>(inventory).await
+                }
+                .await;
+                match observed {
                     Ok(inventory) => {
                         if same_live_session(runtime_path, &runtime, &client)? {
                             let checked =

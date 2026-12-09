@@ -21,7 +21,7 @@ mod verification;
 pub(crate) use compare::{ComparisonChange, ComparisonFormat, KeyedComparison, compare};
 pub(crate) use convert::convert;
 pub(crate) use csv_snapshot::{SnapshotDestination, convert_snapshot};
-pub(crate) use live::export_live;
+pub(crate) use live::{export_live, wait_for_export};
 pub(crate) use spool::ResultFile;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
@@ -176,15 +176,54 @@ fn incomplete() -> Error {
     )
 }
 
-pub(crate) fn verify_results(input: &Path, expected_digest: Option<&str>) -> Result<Completion> {
+#[derive(Default)]
+pub(crate) struct ExportExpectation<'a> {
+    pub(crate) sha256: Option<&'a str>,
+    pub(crate) instance_id: Option<Id>,
+    pub(crate) view_id: Option<Id>,
+    pub(crate) generation: Option<DecimalU64>,
+    pub(crate) min_commit: Option<DecimalU64>,
+}
+
+pub(crate) fn verify_results(input: &Path, expected: ExportExpectation<'_>) -> Result<Completion> {
     let mut pair = pair::Pair::open(input)?;
     while pair.next()?.is_some() {}
     let completion = pair.finish()?;
-    if expected_digest.is_some_and(|digest| digest != completion.sha256) {
+    if expected
+        .sha256
+        .is_some_and(|digest| digest != completion.sha256)
+    {
         return Err(Error::new(
             "EXPORT_DIGEST_MISMATCH",
             "verified export does not match the expected SHA-256 digest",
         ));
+    }
+    let cut = &completion.cut;
+    let mismatch = match expected {
+        ExportExpectation {
+            instance_id: Some(instance),
+            ..
+        } if instance != cut.instance_id => Some("verified export belongs to another workspace"),
+        ExportExpectation {
+            view_id: Some(view),
+            ..
+        } if view != cut.view_id => Some("verified export belongs to another view"),
+        ExportExpectation {
+            generation: Some(generation),
+            ..
+        } if generation != cut.generation => {
+            Some("verified export has a different view generation")
+        }
+        ExportExpectation {
+            min_commit: Some(minimum),
+            ..
+        } if minimum > cut.published_commit => {
+            Some("verified export predates the minimum published commit")
+        }
+        _ => None,
+    };
+    if let Some(reason) = mismatch {
+        return Err(Error::new("EXPORT_CUT_MISMATCH", reason));
     }
     Ok(completion)
 }

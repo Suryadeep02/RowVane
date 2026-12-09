@@ -226,10 +226,10 @@ Choose **Check readiness** to see the current status of every entered target at 
 
 ```sh
 rowvane-daemon wait-source --runtime-dir ./runtime --requirements feeds.json \
-  --timeout 60 > source-proof.json
+  --timeout 60 --output source-proof.json
 ```
 
-The command checks every requested offset at one published commit and reads only source metadata. A restart of the same workspace can resume the wait within the original deadline. A restored workspace has a different lineage even if it keeps the same instance ID and reaches the same offsets. Update the requirements after checking the restored history. An ended partition below its target or an elapsed deadline causes an error. Use the output only after a successful exit. [Export after the checked cut](operate.md#export-after-sources-reach-a-cut)
+The command checks every requested offset at one published commit and reads only source metadata. A restart of the same workspace can resume the wait within the original deadline. A restored workspace has a different lineage even if it keeps the same instance ID and reaches the same offsets. Update the requirements after checking the restored history. An ended partition below its target or an elapsed deadline causes an error. With `--output`, the command publishes an owner-only proof after the wait succeeds and keeps existing files intact. [Export after the checked cut](operate.md#export-after-sources-reach-a-cut)
 
 ### Wait for event-time progress
 
@@ -567,7 +567,7 @@ python3 examples/postgres_outbox.py --mapped --outbox-schema supplier_feed \
   --runtime-dir WORKSPACE/runtime --table-id "$SUPPLIER_TABLE_ID" --once
 ```
 
-Register a live view in the console to see each SKU's quantities side by side.
+Save this view as `stock_report` in the console to see each SKU's quantities side by side.
 
 ```sql
 SELECT i.sku, i.on_hand, s.available
@@ -575,7 +575,17 @@ FROM inventory i
 LEFT JOIN supplier_stock s ON i.sku = s.sku
 ```
 
-If one PostgreSQL transaction changes both captured tables, the watchers deliver the two feed positions independently. The view can briefly show one side's update before the other. For a scheduled export, record the required offset for each feed and wait for both at one RowVane cut. [Wait for several source partitions](#wait-for-several-source-partitions)
+If one PostgreSQL transaction changes both captured tables, the watchers deliver the two feed positions independently. The view can briefly show one side's update before the other. For a scheduled export, capture the head of each named feed in the same PostgreSQL database, then wait for both offsets at one RowVane cut.
+
+```sh
+python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime --prepare-requirements \
+  --feed "inventory_feed=$INVENTORY_TABLE_ID" --feed "supplier_feed=$SUPPLIER_TABLE_ID" \
+  --output feeds.json
+rowvane-daemon export-live-results --runtime-dir WORKSPACE/runtime --view-name stock_report \
+  --wait-for feeds.json --timeout 60 --name stock-report.ndjson
+```
+
+Use a ready workspace with its original write authority and choose new filenames for each scheduled run. The preparer supports one to eight named mapped feeds. It reads their heads and cursor data in one PostgreSQL snapshot and verifies their registered bindings and retained receipts at one RowVane cut. It leaves the watchers to deliver the changes. The export can include later changes if the watchers advance beyond the requested offsets. [Wait for several source partitions](#wait-for-several-source-partitions)
 
 ##### Use a separate PostgreSQL watcher role
 
@@ -590,7 +600,7 @@ GRANT INSERT (singleton, feed_id, instance_id, table_id),
       UPDATE (confirmed_position, rowvane_offset) ON inventory_feed.consumer TO inventory_watcher;
 ```
 
-The first three grants are enough for `--prepare-catalog` and `--inspect`. The final grant lets the watcher create and advance its cursor. The watcher can run without access to the source table or the other outbox schemas. Grant `DELETE ON inventory_feed.change_log` only to a role that performs cleanup. To use the role, set the PostgreSQL connection settings for the Python command, such as a libpq service with its own user. [PostgreSQL connection services](https://www.postgresql.org/docs/18/libpq-pgservice.html)
+The first three grants are enough for `--prepare-catalog` and `--inspect`. For `--prepare-requirements`, give the reporting role those three grants for each selected feed. The final grant lets the watcher create and advance its cursor. The watcher can run without access to the source table or the other outbox schemas. Grant `DELETE ON inventory_feed.change_log` only to a role that performs cleanup. To use the role, set the PostgreSQL connection settings for the Python command, such as a libpq service with its own user. [PostgreSQL connection services](https://www.postgresql.org/docs/18/libpq-pgservice.html)
 
 #### Clean up confirmed outbox history
 

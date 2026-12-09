@@ -7,7 +7,8 @@ use crate::{
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
         restore_workspace, verify_workspace_backup,
     },
-    ingest, live_workspace, session, snapshot_export, source_cli, table_cli, view_cli, watch_view,
+    ingest, live_workspace, session, snapshot_export, source_cli, source_handoff, table_cli,
+    view_cli, watch_view,
 };
 use rowvane_core::{
     Identifier, Value, canonical,
@@ -54,12 +55,12 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
-rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--after FILE] [--confirm-plaintext yes]
-rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS
+rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--after PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
+rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS [--output NEW_PATH]
 rowvane-daemon check-source-progress --runtime-dir PATH --requirements FILE
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
-rowvane-daemon verify-results --input FILE [--sha256 DIGEST]
+rowvane-daemon verify-results --input FILE [--sha256 DIGEST] [--expect-instance ID] [--expect-view ID] [--expect-generation N] [--min-commit N] [--output NEW_PATH]
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH [--format ndjson|csv] [--primary-key NAME [--change added|removed|updated]]
 rowvane-daemon check-catalog --runtime-dir PATH (--manifest FILE | --plan FILE)
 rowvane-daemon apply-catalog --runtime-dir PATH (--manifest FILE | --plan FILE)
@@ -126,9 +127,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--view-name",
             "--name",
             "--after",
+            "--wait-for",
+            "--timeout",
             "--confirm-plaintext",
         ],
-        "wait-source" => &["--runtime-dir", "--requirements", "--timeout"],
+        "wait-source" => &["--runtime-dir", "--requirements", "--timeout", "--output"],
         "check-source-progress" => &["--runtime-dir", "--requirements"],
         "watch-view" => &[
             "--runtime-dir",
@@ -148,7 +151,15 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--source",
             "--batch-rows",
         ],
-        "verify-results" => &["--input", "--sha256"],
+        "verify-results" => &[
+            "--input",
+            "--sha256",
+            "--expect-instance",
+            "--expect-view",
+            "--expect-generation",
+            "--min-commit",
+            "--output",
+        ],
         "compare-results" => &[
             "--before",
             "--after",
@@ -612,9 +623,40 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                     .ok_or("--sha256 requires 64 lowercase hexadecimal digits")
             })
             .transpose()?;
-        let completion =
-            snapshot_export::verify_results(Path::new(get("--input")?), expected_digest)?;
-        output(serde_json::to_value(completion)?)?;
+        let expected_id = |flag: &str| -> Result<Option<Id>> {
+            let Some(value) = flags.get(flag) else {
+                return Ok(None);
+            };
+            Ok(Some(Id::new(
+                value.to_str().ok_or("expected ID must be UTF-8")?,
+            )?))
+        };
+        let expected_decimal = |flag| {
+            flags
+                .get(flag)
+                .map(|value| unsigned_decimal(value, flag))
+                .transpose()
+        };
+        let completion = snapshot_export::verify_results(
+            Path::new(get("--input")?),
+            snapshot_export::ExportExpectation {
+                sha256: expected_digest,
+                instance_id: expected_id("--expect-instance")?,
+                view_id: expected_id("--expect-view")?,
+                generation: expected_decimal("--expect-generation")?,
+                min_commit: expected_decimal("--min-commit")?,
+            },
+        )?;
+        let document = serde_json::to_value(completion)?;
+        if let Some(path) = flags.get("--output") {
+            snapshot_export::ResultFile::write_json(Path::new(path), &document).map_err(|_| {
+                rowvane_core::Error::new(
+                    "EXPORT_VERIFICATION_DESTINATION",
+                    "could not publish verification at a new owner-only path",
+                )
+            })?;
+        }
+        output(document)?;
         return Ok(());
     }
     if command == "prepare-import" {
@@ -632,17 +674,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             _ => return Err("use --mode versioned or arrival_order".into()),
         };
         let batch_rows = requested_batch_rows(flags.get("--batch-rows"))?;
-        let decimal_flag = |flag| -> Result<DecimalU64> {
-            get(flag)?
-                .to_str()
-                .and_then(|text| {
-                    text.parse::<u64>()
-                        .ok()
-                        .filter(|parsed| parsed.to_string() == text)
-                })
-                .map(DecimalU64::new)
-                .ok_or_else(|| format!("{flag} requires an unsigned decimal integer").into())
-        };
+        let decimal_flag = |flag| unsigned_decimal(get(flag)?, flag);
         let series = match (
             flags.get("--segment"),
             flags.get("--previous-offset"),
@@ -798,28 +830,52 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if command == "export-live-results" {
         let view = view_selector(&flags)?;
-        let manifest = server_runtime()?.block_on(snapshot_export::export_live(
-            Path::new(get("--runtime-dir")?),
-            &view,
-            get("--name")?,
-            plaintext_consent(flags.get("--confirm-plaintext"))?,
-            flags.get("--after").map(Path::new),
-        ))?;
+        let runtime = Path::new(get("--runtime-dir")?);
+        let name = get("--name")?;
+        let consent = plaintext_consent(flags.get("--confirm-plaintext"))?;
+        let after = flags.get("--after").map(Path::new);
+        let wait = match (flags.get("--wait-for"), flags.get("--timeout"), after) {
+            (Some(requirements), Some(seconds), None) => {
+                Some((Path::new(requirements), source_timeout(seconds)?))
+            }
+            (None, None, _) => None,
+            _ => return Err("use --after PROOF or --wait-for REQUIREMENTS with --timeout".into()),
+        };
+        let manifest = server_runtime()?.block_on(async {
+            let proof = match wait {
+                Some((requirements, duration)) => Some(
+                    snapshot_export::wait_for_export(
+                        runtime,
+                        requirements,
+                        duration,
+                        name,
+                        consent,
+                    )
+                    .await?,
+                ),
+                None => after.map(source_handoff::SourceProof::read).transpose()?,
+            };
+            snapshot_export::export_live(runtime, &view, name, consent, proof.as_ref()).await
+        })?;
         output(serde_json::to_value(manifest)?)?;
         return Ok(());
     }
     if command == "wait-source" {
-        let seconds = get("--timeout")?
-            .to_str()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|&seconds| seconds > 0)
-            .ok_or("--timeout needs a positive number of whole seconds")?;
-        let proof = server_runtime()?.block_on(crate::source_handoff::wait(
+        let proof = server_runtime()?.block_on(source_handoff::wait(
             Path::new(get("--runtime-dir")?),
             Path::new(get("--requirements")?),
-            Duration::from_secs(seconds),
+            source_timeout(get("--timeout")?)?,
         ))?;
-        output(serde_json::to_value(proof)?)?;
+        let document = serde_json::to_value(proof)?;
+        if let Some(path) = flags.get("--output") {
+            snapshot_export::ResultFile::write_json(Path::new(path), &document).map_err(|_| {
+                rowvane_core::Error::new(
+                    "SOURCE_PROOF_DESTINATION",
+                    "could not publish the proof at a new owner-only path",
+                )
+            })?;
+        }
+        output(document)?;
         return Ok(());
     }
     if command == "check-source-progress" {
@@ -1145,6 +1201,27 @@ fn plaintext_consent(value: Option<&OsString>) -> Result<bool> {
         Some(value) if value == "yes" => Ok(true),
         Some(_) => Err("use --confirm-plaintext yes to consent to plaintext export".into()),
     }
+}
+
+fn source_timeout(value: &OsString) -> Result<Duration> {
+    let seconds = value
+        .to_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&seconds| seconds > 0)
+        .ok_or("--timeout needs a positive number of whole seconds")?;
+    Ok(Duration::from_secs(seconds))
+}
+
+fn unsigned_decimal(value: &OsString, flag: &str) -> Result<DecimalU64> {
+    value
+        .to_str()
+        .and_then(|text| {
+            text.parse::<u64>()
+                .ok()
+                .filter(|parsed| parsed.to_string() == text)
+        })
+        .map(DecimalU64::new)
+        .ok_or_else(|| format!("{flag} requires an unsigned decimal integer").into())
 }
 
 fn view_selector(flags: &BTreeMap<String, OsString>) -> Result<view_cli::Selector> {

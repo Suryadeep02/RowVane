@@ -50,7 +50,7 @@ impl Fixture {
         )
         .unwrap();
         assert!(
-            verify_results(&input, None).is_ok(),
+            verify_results(&input, Default::default()).is_ok(),
             "test input must be a verified result"
         );
         input

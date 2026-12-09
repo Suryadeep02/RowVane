@@ -22,6 +22,19 @@ from postgres_outbox import drain
 from revenue_integration import daemon_command, request
 
 
+class RequirementsOutputTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires native Darwin ACLs")
+    def test_requirements_file_refuses_inherited_access_and_cleans_its_stage(self):
+        with tempfile.TemporaryDirectory(prefix="rowvane-requirements-acl-") as directory:
+            root = Path(directory)
+            subprocess.run([
+                "/bin/chmod", "+a", "everyone allow list,search,readattr,file_inherit,directory_inherit", root,
+            ], check=True, capture_output=True)
+            with self.assertRaisesRegex(RuntimeError, "no extended ACL"):
+                postgres_outbox.save_requirements(root / "required.json", "{}\n")
+            self.assertEqual(list(root.iterdir()), [])
+
+
 @unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
 class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
     def install_named_feeds(self):
@@ -253,6 +266,247 @@ class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
                                         "--requirements", requirements, "--timeout", "2")
                 self.assertEqual(waited["published_commit"], send("GET", "/status")["published_commit"])
                 compare_report()
+
+    def test_report_requirements_capture_a_shared_postgres_cut_and_wait_for_both_feeds(self):
+        self.install_named_feeds()
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        tables = {"inventory_feed": str(uuid4()), "supplier_feed": str(uuid4())}
+        view_id = str(uuid4())
+
+        def feed_rows():
+            return [self.pg(f"""
+                SELECT jsonb_build_object(
+                    'feed', (SELECT to_jsonb(f) FROM {schema}.feed f),
+                    'cursor', (SELECT to_jsonb(c) FROM {schema}.consumer c),
+                    'changes', (SELECT jsonb_agg(to_jsonb(r) ORDER BY position, id)
+                                FROM {schema}.change_log r)
+                )
+            """) for schema in tables]
+
+        with tempfile.TemporaryDirectory(prefix="rowvane-postgres-requirements-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+
+                def send(method, path, payload=None):
+                    code, document = request(session, method, path, payload)
+                    self.assertEqual(code, 200, document)
+                    return document
+
+                feeds = {}
+                for schema, table in tables.items():
+                    manifest = postgres_outbox.prepare_catalog(self.pg, table, schema, outbox_schema=schema)
+                    feeds[schema] = manifest["sources"][0]["source_id"]
+                    path = root / f"{schema}.json"
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+                send("POST", "/catalog/views", {"view_id": view_id, "name": "stock_report", "sql": """
+                    SELECT i.sku, i.on_hand, s.unit_cost
+                    FROM inventory_feed i JOIN supplier_feed s ON i.sku = s.sku
+                """})
+                initial = postgres_outbox.report_requirements(self.pg, send, list(tables.items()))
+                self.assertEqual([position["min_offset"] for position in initial["positions"]], ["1", "1"])
+                self.assertTrue(all(feed["cursor"] is None for feed in feed_rows()))
+                for schema, table in tables.items():
+                    drain(self.pg, send, table, mapped=True, outbox_schema=schema)
+                sql(PSQL, """
+                    BEGIN;
+                    UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 19 WHERE "SKU" = -3;
+                    UPDATE "Warehouse Read"."Vendor Items" SET "Unit Cost" = NULL WHERE "SKU" = -3;
+                    COMMIT;
+                """)
+                workspace = send("GET", "/sources")
+                before = feed_rows()
+                command = [sys.executable, "-B", ROOT / "examples/postgres_outbox.py",
+                           "--psql", PSQL, "--runtime-dir", runtime, "--prepare-requirements"]
+                options = [option for schema, table in tables.items() for option in ("--feed", f"{schema}={table}")]
+                prepared = subprocess.run([*command, *options], capture_output=True, timeout=20)
+                self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                self.assertEqual(json.loads(prepared.stdout), {
+                    "format_version": "1",
+                    "instance_id": workspace["instance_id"],
+                    "lineage": workspace["lineage"],
+                    "positions": [
+                        {"source_id": source_id, "epoch": "1", "partition": 0, "min_offset": "2"}
+                        for source_id in feeds.values()
+                    ],
+                })
+                self.assertEqual(feed_rows(), before)
+                self.assertEqual(send("GET", "/status")["published_commit"], workspace["published_commit"])
+
+                requirements = root / "requirements.json"
+                saved = subprocess.run(
+                    [*command, *options, "--output", requirements], capture_output=True, timeout=20,
+                )
+                self.assertEqual(saved.returncode, 0, saved.stderr)
+                self.assertEqual(saved.stdout, prepared.stdout)
+                self.assertEqual(requirements.read_bytes(), prepared.stdout)
+                self.assertEqual(requirements.stat().st_mode & 0o777, 0o600)
+                alias = root / "symlink.json"
+                alias.symlink_to(requirements)
+                for occupied in (requirements, alias):
+                    refused = subprocess.run(
+                        [*command, *options, "--output", occupied], capture_output=True, timeout=20,
+                    )
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertEqual(refused.stdout, b"")
+                    self.assertIn(b"new requirements output file", refused.stderr)
+                    self.assertEqual(requirements.read_bytes(), prepared.stdout)
+
+                for bad_args, message in [
+                    ([], b"select between"),
+                    ([*options, *options[:2]], b"distinct"),
+                    ([*options, "--once"], b"without other outbox modes"),
+                    (["--feed", "wrong;name=" + tables["inventory_feed"]], b"named --feed"),
+                    (["--feed", "inventory_feed=" + tables["supplier_feed"]], b"cursor does not match"),
+                    (["--feed", "missing_feed=" + tables["inventory_feed"]], b"outbox query failed"),
+                ]:
+                    with self.subTest(args=bad_args):
+                        refused = subprocess.run([*command, *bad_args], capture_output=True, timeout=20)
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertEqual(refused.stdout, b"")
+                        self.assertIn(message, refused.stderr)
+                self.assertEqual(feed_rows(), before)
+
+                def lose_receipt(method, route, payload=None):
+                    result = send(method, route, payload)
+                    if route == "/source-batches" and payload["offset"] == "2":
+                        raise ConnectionError("fixture dropped one acknowledged response")
+                    return result
+
+                with self.assertRaisesRegex(ConnectionError, "acknowledged response"):
+                    drain(self.pg, lose_receipt, tables["inventory_feed"], mapped=True, outbox_schema="inventory_feed")
+                one_ahead = postgres_outbox.report_requirements(self.pg, send, list(tables.items()))
+                self.assertEqual(one_ahead, json.loads(prepared.stdout))
+                self.assertEqual(feed_rows(), before)
+
+                def changed_receipt(method, route, payload=None):
+                    result = send(method, route, payload)
+                    if route == f"/sources/{feeds['inventory_feed']}/partitions/0":
+                        result["latest_request_sha256"] = "0" * 64
+                    return result
+
+                with self.assertRaisesRegex(RuntimeError, "receipt does not match"):
+                    postgres_outbox.report_requirements(self.pg, changed_receipt, list(tables.items()))
+
+                def changed_lineage(method, route, payload=None):
+                    result = send(method, route, payload)
+                    if route == "/sources":
+                        result["lineage"] = {"kind": "released", "authority_epoch": str(uuid4())}
+                    return result
+
+                with self.assertRaisesRegex(RuntimeError, "does not match the workspace lineage"):
+                    postgres_outbox.report_requirements(self.pg, changed_lineage, list(tables.items()))
+
+                def guarded_status(method, route, payload=None):
+                    self.assertEqual((method, route), ("GET", "/status"))
+                    return {**send(method, route, payload), "lifecycle": "reconciliation_required"}
+
+                with self.assertRaisesRegex(RuntimeError, "ready RowVane workspace"):
+                    postgres_outbox.report_requirements(
+                        lambda _: self.fail("PostgreSQL was read for a guarded workspace"),
+                        guarded_status, list(tables.items()),
+                    )
+
+                def released_status(method, route, payload=None):
+                    self.assertEqual((method, route), ("GET", "/status"))
+                    return {**send(method, route, payload), "authority_epoch": str(uuid4())}
+
+                with self.assertRaisesRegex(RuntimeError, "original write authority"):
+                    postgres_outbox.report_requirements(
+                        lambda _: self.fail("PostgreSQL was read for a released workspace"),
+                        released_status, list(tables.items()),
+                    )
+
+                statuses = []
+
+                def fault_after_snapshot(method, route, payload=None):
+                    result = send(method, route, payload)
+                    if route == "/status":
+                        statuses.append(result["published_commit"])
+                        if len(statuses) == 2:
+                            result["lifecycle"] = "faulted"
+                    return result
+
+                with self.assertRaisesRegex(RuntimeError, "ready RowVane workspace"):
+                    postgres_outbox.report_requirements(self.pg, fault_after_snapshot, list(tables.items()))
+                self.assertEqual(statuses, [statuses[0], statuses[0]])
+                observed = daemon_command(daemon, "check-source-progress", "--runtime-dir", runtime,
+                                          "--requirements", requirements)
+                self.assertEqual(observed["status"], "waiting")
+                self.assertEqual([position["high_water"] for position in observed["positions"]], ["2", "1"])
+                drain(self.pg, send, tables["inventory_feed"], mapped=True, outbox_schema="inventory_feed")
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    publishing = worker.submit(
+                        daemon_command, daemon, "export-live-results", "--runtime-dir", runtime, "--view", view_id,
+                        "--wait-for", requirements, "--timeout", "10", "--name", "report.ndjson",
+                    )
+                    self.assertEqual(feed_rows()[1], before[1])
+                    self.assertFalse(publishing.done())
+                    self.assertFalse((runtime / "exports").exists())
+                    drain(self.pg, send, tables["supplier_feed"], mapped=True, outbox_schema="supplier_feed")
+                    exported = publishing.result(timeout=12)
+                proof_path = root / "proof.json"
+                proof = daemon_command(daemon, "wait-source", "--runtime-dir", runtime,
+                                       "--requirements", requirements, "--timeout", "2", "--output", proof_path)
+                self.assertEqual(json.loads(proof_path.read_bytes()), proof)
+                self.assertEqual(exported["published_commit"], proof["published_commit"])
+                rows = [json.loads(line) for line in (runtime / "exports" / "report.ndjson").read_bytes().splitlines()]
+                self.assertTrue(any([cell["value"] for cell in row.get("values", [])] == ["-3", "19", None]
+                                    for row in rows))
+                verified = daemon_command(daemon, "verify-results", "--input", runtime / "exports" / "report.ndjson")
+                self.assertEqual(verified, exported)
+
+                def changed_cut(method, route, payload=None):
+                    if route == f"/sources/{feeds['supplier_feed']}/partitions/0" and not cut_changes:
+                        cut_changes.append(send("POST", "/producers", {
+                            "producer_id": str(uuid4()), "definition": {"label": "unrelated cut change"},
+                        })["published_commit"])
+                    return send(method, route, payload)
+
+                def count_reads(statement):
+                    self.assertEqual(statement.count("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"), 1)
+                    checked_queries.append(statement)
+                    return self.pg(statement)
+
+                checked_queries, cut_changes = [], []
+                retried = postgres_outbox.report_requirements(count_reads, changed_cut, list(tables.items()))
+                self.assertEqual(len(cut_changes), 1)
+                self.assertEqual(len(checked_queries), 2)
+                self.assertEqual(retried, one_ahead)
+
+                def later_postgres_transaction(statement):
+                    snapshot = self.pg(statement)
+                    sql(PSQL, """
+                        BEGIN;
+                        UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 21 WHERE "SKU" = -3;
+                        UPDATE "Warehouse Read"."Vendor Items" SET "Unit Cost" = 100 WHERE "SKU" = -3;
+                        COMMIT;
+                    """)
+                    return snapshot
+
+                saved = postgres_outbox.report_requirements(later_postgres_transaction, send, list(tables.items()))
+                latest = postgres_outbox.report_requirements(self.pg, send, list(tables.items()))
+                self.assertEqual(saved, one_ahead)
+                self.assertEqual([position["min_offset"] for position in latest["positions"]], ["3", "3"])
+                sql(PSQL, 'UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 22 WHERE "SKU" = -3;')
+                read_heads = []
+
+                def watcher_overtakes_snapshot(statement):
+                    snapshot = self.pg(statement)
+                    read_heads.append([outbox["position"] for outbox in snapshot])
+                    if len(read_heads) == 1:
+                        caught_up = drain(self.pg, send, tables["inventory_feed"], mapped=True,
+                                          outbox_schema="inventory_feed")
+                        self.assertEqual(caught_up["confirmed_position"], "4")
+                    return snapshot
+
+                recaptured = postgres_outbox.report_requirements(
+                    watcher_overtakes_snapshot, send, list(tables.items()),
+                )
+                self.assertEqual(read_heads, [[4, 3], [4, 3]])
+                self.assertEqual([position["min_offset"] for position in recaptured["positions"]], ["4", "3"])
 
     def test_named_watch_retries_until_binding_cut_stabilizes(self):
         self.install_named_feeds()
@@ -649,6 +903,14 @@ class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
 
                 daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
                 self.assertEqual(postgres_outbox.inspect_outbox(as_watcher, send, table, **named)["state"], "prepared")
+                requirements = postgres_outbox.report_requirements(as_watcher, send, [("inventory_feed", table)])
+                self.assertEqual(requirements["positions"], [{
+                    "source_id": manifest["sources"][0]["source_id"], "epoch": "1", "partition": 0, "min_offset": "1",
+                }])
+                with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+                    postgres_outbox.report_requirements(as_watcher, send, [
+                        ("inventory_feed", table), ("supplier_feed", str(uuid4())),
+                    ])
                 with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
                     drain(as_watcher, send, table, **named)
                 self.assertEqual(position(), [])

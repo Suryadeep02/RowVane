@@ -1,11 +1,13 @@
 """Follow the live PostgreSQL outbox installed by postgres_outbox.sql."""
 
 import argparse
+import errno
 from hashlib import sha256
 import http.client
 import json
 import os
 import re
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -18,9 +20,14 @@ from revenue_integration import request
 ORDERS_COLUMNS = (("id", "int64", False), ("customer_id", "int64", False), ("amount_minor", "int64", True))
 MAX_CAPTURE_TEXT_CHARS = 32
 DEFAULT_OUTBOX_SCHEMA = "rowvane_orders"
+MAX_REQUIREMENT_FEEDS = 8
 
 
 class OutboxCutMoved(RuntimeError):
+    pass
+
+
+class OutboxCursorAdvanced(RuntimeError):
     pass
 
 
@@ -59,6 +66,15 @@ def postgres_query(psql, statement):
 
 def read_outbox(pg, *, inspection=False, mapped=False, outbox_schema=DEFAULT_OUTBOX_SCHEMA):
     schema = schema_identifier(outbox_schema)
+    statement = outbox_select(schema, inspection=inspection, mapped=mapped)
+    if inspection:
+        # Take the outbox snapshot after acquiring the mapped table's DDL lock.
+        pin = pin_mapped_projection(schema) if mapped else ""
+        statement = f"BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; {pin} {statement}; COMMIT;"
+    return pg(statement)
+
+
+def outbox_select(schema, *, inspection, mapped):
     fields = ""
     consumer = f"CROSS JOIN {schema}.consumer c"
     if inspection:
@@ -66,7 +82,7 @@ def read_outbox(pg, *, inspection=False, mapped=False, outbox_schema=DEFAULT_OUT
         if mapped:
             fields += f"'projection', {schema}.checked_projection(),"
         consumer = f"LEFT JOIN {schema}.consumer c ON c.singleton"
-    statement = f"""
+    return f"""
         SELECT jsonb_build_object(
             {fields}
             'feed_id', f.feed_id, 'position', f.position, 'cursor', to_jsonb(c),
@@ -80,11 +96,19 @@ def read_outbox(pg, *, inspection=False, mapped=False, outbox_schema=DEFAULT_OUT
             ) r)
         ) FROM {schema}.feed f {consumer}
     """
-    if inspection:
-        # Take the outbox snapshot after acquiring the mapped table's DDL lock.
-        pin = pin_mapped_projection(schema) if mapped else ""
-        statement = f"BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; {pin} {statement}; COMMIT;"
-    return pg(statement)
+
+
+def read_requirement_feeds(pg, feeds):
+    schemas = [schema_identifier(name) for name, _ in feeds]
+    # Pin every projection before reading all mutable outbox data in one statement.
+    pins = " ".join(pin_mapped_projection(schema) for schema in sorted(schemas))
+    reads = ", ".join(f"({outbox_select(schema, inspection=True, mapped=True)})" for schema in schemas)
+    snapshots = pg(f"BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; {pins} "
+                   f"SELECT jsonb_build_array({reads}); COMMIT;")
+    if (not isinstance(snapshots, list) or len(snapshots) != len(schemas)
+            or any(not isinstance(outbox, dict) for outbox in snapshots)):
+        raise RuntimeError("PostgreSQL did not return an outbox record for every selected feed")
+    return snapshots
 
 
 def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
@@ -248,7 +272,21 @@ def inspect_outbox(pg, send, table_id, *, mapped=False, outbox_schema=DEFAULT_OU
 
 
 def observe_outbox(pg, send, table_id, status, *, mapped, outbox_schema):
-    named = outbox_schema != DEFAULT_OUTBOX_SCHEMA
+    read = outbox_metadata_reader(send, status)
+    outbox = read_outbox(pg, inspection=True, mapped=mapped, outbox_schema=outbox_schema)
+    for _ in range(4):
+        catalog, inventory = read("/catalog"), read("/sources")
+        if catalog["published_commit"] != inventory["published_commit"]:
+            continue
+        try:
+            return observe_outbox_at_cut(outbox, read, table_id, catalog, inventory,
+                                         mapped=mapped, named=outbox_schema != DEFAULT_OUTBOX_SCHEMA)
+        except OutboxCutMoved:
+            continue
+    raise OutboxCutMoved("RowVane metadata moved during outbox inspection; rerun the same command")
+
+
+def outbox_metadata_reader(send, status):
     if not {"ordered_sources", "source_inventory"}.issubset(status["capabilities"]):
         raise RuntimeError("Outbox inspection requires a RowVane daemon with ordered source inventory")
     instance_id = str(UUID(status["instance_id"]))
@@ -264,42 +302,38 @@ def observe_outbox(pg, send, table_id, status, *, mapped, outbox_schema):
         commit = observed
         return document
 
-    outbox = read_outbox(pg, inspection=True, mapped=mapped, outbox_schema=outbox_schema)
+    return checked_get
+
+
+def observe_outbox_at_cut(outbox, read, table_id, catalog, inventory, *, mapped, named):
+    instance_id = inventory["instance_id"]
+    commit = int(inventory["published_commit"])
     if outbox["mapped"] is not mapped:
         raise RuntimeError("This PostgreSQL feed has an explicit table mapping; start the adapter with --mapped")
     columns = projection_columns(outbox["projection"]) if mapped else ORDERS_COLUMNS
     source_id = str(UUID(outbox["feed_id"]))
     head = outbox["position"]
-    if type(head) is not int or head < 0:
+    if type(head) is not int or not 0 <= head < (1 << 63):
         raise RuntimeError("PostgreSQL returned an invalid outbox head")
 
     confirmed = cursor_position(outbox, source_id, instance_id, table_id)[0] if outbox["cursor"] is not None else None
-    summary = None
-    for _ in range(4):
-        catalog = checked_get("/catalog")
-        inventory = checked_get("/sources")
-        if catalog["published_commit"] != inventory["published_commit"]:
-            continue
-        check_table_projection(catalog, table_id, columns, mapped)
-        related = [source for source in inventory["sources"]
-                   if source["source_id"] == source_id or source["table_id"] == table_id]
-        remote = None
-        if related:
-            expected = {"source_id": source_id, "table_id": table_id, "mode": "versioned", "retention": "keep_rows",
-                        "schema_version": "1", "epoch": "1"}
-            if ((confirmed is None and not named)
-                    or len(related) != 1 or any(related[0].get(key) != value for key, value in expected.items())
-                    or len(related[0]["partitions"]) != 1):
-                raise RuntimeError("RowVane source registration does not match the PostgreSQL outbox binding")
-            remote = checked_get(f"/sources/{source_id}/partitions/0")
-            if remote["published_commit"] != inventory["published_commit"]:
-                continue
-            summary = related[0]["partitions"][0]
-        elif confirmed:
-            raise RuntimeError("The confirmed PostgreSQL outbox cursor has no corresponding RowVane source")
-        break
-    else:
-        raise OutboxCutMoved("RowVane metadata moved during outbox inspection; rerun the same command")
+    check_table_projection(catalog, table_id, columns, mapped)
+    related = [source for source in inventory["sources"]
+               if source["source_id"] == source_id or source["table_id"] == table_id]
+    remote = None
+    if related:
+        expected = {"source_id": source_id, "table_id": table_id, "mode": "versioned", "retention": "keep_rows",
+                    "schema_version": "1", "epoch": "1"}
+        if ((confirmed is None and not named)
+                or len(related) != 1 or any(related[0].get(key) != value for key, value in expected.items())
+                or len(related[0]["partitions"]) != 1):
+            raise RuntimeError("RowVane source registration does not match the PostgreSQL outbox binding")
+        remote = read(f"/sources/{source_id}/partitions/0")
+        if remote["published_commit"] != inventory["published_commit"]:
+            raise OutboxCutMoved("RowVane metadata moved during outbox inspection; rerun the same command")
+        summary = related[0]["partitions"][0]
+    elif confirmed:
+        raise RuntimeError("The confirmed PostgreSQL outbox cursor has no corresponding RowVane source")
 
     high_water = None
     verified = None
@@ -310,10 +344,14 @@ def observe_outbox(pg, send, table_id, status, *, mapped, outbox_schema):
         if (remote["epoch"] != "1" or remote["partition"] != 0 or remote["partition_ended"]
                 or remote.get("schema_version") is not None or str(high_water) != remote["high_water"]
                 or any(summary[key] != remote[key] for key in ("partition", "high_water", "partition_ended"))
-                or not position <= high_water <= ceiling
+                or high_water < position
                 or (high_water == 0 and (remote.get("latest_receipt") is not None
                                          or remote.get("latest_request_sha256") is not None))):
             raise RuntimeError("The observed RowVane source position does not match the PostgreSQL outbox cursor")
+        if high_water > ceiling:
+            raise OutboxCursorAdvanced(
+                "The observed RowVane source position does not match the PostgreSQL outbox cursor"
+            )
         if high_water:
             changes = outbox["previous"] if high_water == confirmed else outbox["next"]
             payload = batch(source_id, high_water, high_water, changes, None, columns)
@@ -342,6 +380,116 @@ def observe_outbox(pg, send, table_id, status, *, mapped, outbox_schema):
               "rowvane_ahead_by": None if high_water is None else str(high_water - (confirmed or 0)),
               "pending_positions": str(head - (confirmed or 0)), "receipt_verified": verified}
     return report, columns
+
+
+def requirement_feed(argument):
+    schema, _, table = argument.partition("=")
+    try:
+        schema_identifier(schema)
+        if schema == DEFAULT_OUTBOX_SCHEMA:
+            raise ValueError("the default outbox is not a named feed")
+        return schema, str(UUID(table))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("provide a named --feed SCHEMA=TABLE_UUID") from error
+
+
+def check_requirements_selection(feeds):
+    if not 1 <= len(feeds) <= MAX_REQUIREMENT_FEEDS:
+        raise ValueError(f"select between 1 and {MAX_REQUIREMENT_FEEDS} named feeds")
+    schemas, tables = zip(*feeds)
+    if len(set(schemas)) != len(feeds) or len(set(tables)) != len(feeds):
+        raise ValueError("choose a distinct outbox schema and RowVane table for each feed")
+
+
+def check_requirements_authority(status):
+    if status["lifecycle"] != "ready" or status.get("authority_epoch") is not None:
+        raise RuntimeError("PostgreSQL report requirements need a ready RowVane workspace with original write authority")
+
+
+def report_requirements(pg, send, feeds):
+    check_requirements_selection(feeds)
+    status = send("GET", "/status")
+    check_requirements_authority(status)
+    read = outbox_metadata_reader(send, status)
+    lineage = {"kind": "original"}
+    for _ in range(4):
+        outboxes = read_requirement_feeds(pg, feeds)
+        catalog, inventory = read("/catalog"), read("/sources")
+        if catalog["published_commit"] != inventory["published_commit"]:
+            continue
+        if inventory.get("lineage") != lineage:
+            raise RuntimeError("RowVane source inventory does not match the workspace lineage")
+        try:
+            reports = [observe_outbox_at_cut(outbox, read, table, catalog, inventory, mapped=True, named=True)[0]
+                       for (_, table), outbox in zip(feeds, outboxes)]
+        except (OutboxCutMoved, OutboxCursorAdvanced):
+            continue
+        if any(report["rowvane_offset"] is None for report in reports):
+            raise RuntimeError("Apply each selected named feed's catalog manifest before preparing requirements")
+        final_status = read("/status")
+        check_requirements_authority(final_status)
+        if final_status["published_commit"] != inventory["published_commit"]:
+            continue
+        return {"format_version": "1", "instance_id": inventory["instance_id"], "lineage": lineage, "positions": [
+            {"source_id": report["feed_id"], "epoch": "1", "partition": 0, "min_offset": report["outbox_head"]}
+            for report in reports
+        ]}
+    raise OutboxCutMoved("RowVane metadata moved while preparing report requirements; rerun the same command")
+
+
+def check_private_output(descriptor, mode):
+    info = os.fstat(descriptor)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
+        raise RuntimeError("Requirements need owner-only output permissions")
+    if sys.platform == "darwin":
+        import ctypes
+
+        system = ctypes.CDLL(None, use_errno=True)
+        system.acl_get_fd_np.argtypes = (ctypes.c_int, ctypes.c_int)
+        system.acl_get_fd_np.restype = ctypes.c_void_p
+        system.acl_free.argtypes = (ctypes.c_void_p,)
+        # ACL_TYPE_EXTENDED is Darwin's inherited permissions ACL.
+        acl = system.acl_get_fd_np(descriptor, 0x00000100)
+        if acl:
+            system.acl_free(acl)
+            raise RuntimeError("Private requirements paths must have no extended ACL")
+        if ctypes.get_errno() != errno.ENOENT:
+            raise RuntimeError("Could not verify that private requirements paths have no extended ACL")
+
+
+def save_requirements(path, line):
+    if not path.name:
+        raise ValueError("choose a new requirements output file")
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    temporary = f".rowvane-requirements-{uuid4().hex}.partial"
+    try:
+        os.mkdir(temporary, 0o700, dir_fd=directory)
+        try:
+            stage = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                check_private_output(stage, 0o700)
+                filename = "requirements.json"
+                descriptor = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o600, dir_fd=stage)
+                try:
+                    with os.fdopen(descriptor, "w", encoding="utf-8") as pending:
+                        check_private_output(pending.fileno(), 0o600)
+                        pending.write(line)
+                        pending.flush()
+                        os.fsync(pending.fileno())
+                        try:
+                            os.link(filename, path.name, src_dir_fd=stage, dst_dir_fd=directory, follow_symlinks=False)
+                        except FileExistsError:
+                            raise RuntimeError("choose a new requirements output file") from None
+                finally:
+                    os.unlink(filename, dir_fd=stage)
+            finally:
+                os.close(stage)
+        finally:
+            os.rmdir(temporary, dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False, mapped=False,
@@ -475,18 +623,39 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-dir", type=Path, help="RowVane directory containing session.json")
-    parser.add_argument("--table-id", required=True, help="Matching RowVane table UUID")
+    parser.add_argument("--table-id", help="Matching RowVane table UUID")
     parser.add_argument("--mapped", action="store_true", help="Follow an explicitly mapped PostgreSQL table")
-    parser.add_argument("--outbox-schema", default=DEFAULT_OUTBOX_SCHEMA, metavar="NAME",
+    parser.add_argument("--outbox-schema", metavar="NAME",
                         help="Installed outbox schema for a mapped feed (default: rowvane_orders)")
     parser.add_argument("--psql", default="psql", help="Path to psql. Connection settings come from libpq.")
     parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
     parser.add_argument("--inspect", action="store_true", help="Read the outbox and RowVane positions once")
     parser.add_argument("--prepare-catalog", metavar="TABLE_NAME",
                         help="Print a catalog manifest from the checked PostgreSQL mapping")
+    parser.add_argument("--prepare-requirements", action="store_true",
+                        help="Print wait-source requirements for the selected named feeds")
+    parser.add_argument("--feed", action="append", default=[], type=requirement_feed, metavar="SCHEMA=TABLE_UUID",
+                        help="Named feed and RowVane table for --prepare-requirements (repeat for each feed)")
+    parser.add_argument("--output", type=Path, metavar="NEW_PATH",
+                        help="Also save the prepared requirements to a new owner-only file")
     parser.add_argument("--prune-confirmed", action="store_true",
                         help="Remove up to 1000 older confirmed rows after verifying the latest receipt")
     options = parser.parse_args()
+    if options.prepare_requirements:
+        if (options.table_id is not None or options.mapped or options.outbox_schema is not None
+                or options.once or options.inspect or options.prune_confirmed or options.prepare_catalog is not None):
+            parser.error("--prepare-requirements uses --feed without other outbox modes or selectors")
+        try:
+            check_requirements_selection(options.feed)
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        if options.feed or options.output is not None:
+            parser.error("--feed and --output require --prepare-requirements")
+        if options.table_id is None:
+            parser.error("--table-id is required")
+    if options.outbox_schema is None:
+        options.outbox_schema = DEFAULT_OUTBOX_SCHEMA
     try:
         schema_identifier(options.outbox_schema)
     except ValueError as error:
@@ -495,13 +664,16 @@ def main():
         parser.error("a custom --outbox-schema requires --mapped")
     if options.inspect and options.prune_confirmed:
         parser.error("choose inspection or history pruning")
-    one_shot = options.once or options.inspect
+    one_shot = options.once or options.inspect or options.prepare_requirements
 
     def pg(statement):
         return postgres_query(options.psql, statement)
 
-    def emit(result):
-        print(json.dumps(result), flush=True)
+    def emit(result, destination=None):
+        line = json.dumps(result) + "\n"
+        if destination is not None:
+            save_requirements(destination, line)
+        print(line, end="", flush=True)
 
     if options.prepare_catalog is not None:
         if not options.mapped:
@@ -531,6 +703,9 @@ def main():
                     raise RuntimeError(message)
                 return document
 
+            if options.prepare_requirements:
+                emit(report_requirements(pg, send, options.feed), options.output)
+                return
             if options.inspect:
                 emit(inspect_outbox(pg, send, options.table_id, mapped=options.mapped, outbox_schema=options.outbox_schema))
                 return

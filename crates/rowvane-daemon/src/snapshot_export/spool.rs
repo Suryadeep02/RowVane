@@ -2,7 +2,7 @@ use crate::session;
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::{File, OpenOptions},
-    io,
+    io::{self, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -43,13 +43,7 @@ impl Publication {
     }
 
     pub(super) fn in_runtime(runtime: &File, name: &OsStr) -> io::Result<Self> {
-        if !matches!(
-            Path::new(name).components().next(),
-            Some(Component::Normal(_))
-        ) || name.as_bytes().contains(&b'/')
-        {
-            return Err(io::Error::other("provide a filename without a directory"));
-        }
+        Self::check_runtime_name(name)?;
         // SAFETY: the descriptor and fixed child name are live.
         let created =
             from_zero(unsafe { libc::mkdirat(runtime.as_raw_fd(), EXPORTS.as_ptr(), 0o700) });
@@ -62,6 +56,17 @@ impl Publication {
         Self::check_parent(runtime, &parent)?;
         runtime.sync_all()?;
         Self::stage(parent, Some(runtime.try_clone()?), name)
+    }
+
+    pub(super) fn check_runtime_name(name: &OsStr) -> io::Result<()> {
+        if !matches!(
+            Path::new(name).components().next(),
+            Some(Component::Normal(_))
+        ) || name.as_bytes().contains(&b'/')
+        {
+            return Err(io::Error::other("provide a filename without a directory"));
+        }
+        Ok(())
     }
 
     fn check_parent(runtime: &File, parent: &File) -> io::Result<()> {
@@ -183,6 +188,15 @@ pub(crate) struct ResultFile {
 }
 
 impl ResultFile {
+    pub(crate) fn write_json(output: &Path, document: &impl serde::Serialize) -> io::Result<()> {
+        let stage = Self::new(output)?;
+        let mut file = stage.data_file()?;
+        serde_json::to_writer(&mut file, document).map_err(io::Error::other)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        stage.publish(&file)
+    }
+
     pub(crate) fn new(output: &Path) -> io::Result<Self> {
         let (parent, name) = destination(output)?;
         let target_name = CString::new(name.as_bytes())?;

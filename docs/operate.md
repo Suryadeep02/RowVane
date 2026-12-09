@@ -68,11 +68,21 @@ An encrypted workspace requires `--confirm-plaintext yes`. Consume an export onl
 
 ### Export after sources reach a cut
 
+Pass a requirements file directly to an export job. The timeout covers the source wait. Once the requirements are met, RowVane checks the same history, source offsets and clocks before opening the snapshot and writing the export pair.
+
+```sh
+rowvane-daemon export-live-results --runtime-dir ./runtime \
+  --view-name 'Daily revenue' --name revenue.ndjson \
+  --wait-for feeds.json --timeout 60
+```
+
 Use the successful output from `wait-source` to make the export check the workspace's write history, source bindings, epochs and offsets before it opens a snapshot. A proof stays valid across a restart of that history. The export runs at or after the checked commit and can include later corrections. The completion manifest reports the actual exported commit. [Prepare the source requirements](integrate.md#wait-for-several-source-partitions)
 
 If the requirements include a watermark, the export also checks the effective source clock against the proof. The report still uses its own window retention at the exported commit. Choose a threshold and export schedule that leave the window visible. [Wait for event-time progress](integrate.md#wait-for-event-time-progress)
 
 ```sh
+rowvane-daemon wait-source --runtime-dir ./runtime --requirements feeds.json \
+  --timeout 60 --output source-proof.json
 rowvane-daemon export-live-results --runtime-dir ./runtime \
   --view-name 'Daily revenue' --name revenue.ndjson --after source-proof.json
 ```
@@ -84,6 +94,17 @@ Keep the NDJSON and its sibling `.manifest.json` together. Verification checks b
 ```sh
 rowvane-daemon verify-results --input revenue.ndjson
 ```
+
+If a scheduler loses the command response after an export completes, verify the existing pair at its job-specific filename. Use the instance ID from `status`, the saved report's view ID and generation from `list-views`, and the minimum commit recorded for the job. The optional checks use the cut recorded in the export pair.
+
+```sh
+rowvane-daemon verify-results --input ./runtime/exports/stock-report.ndjson \
+  --expect-instance "$WORKSPACE_ID" --expect-view "$REPORT_VIEW_ID" \
+  --expect-generation "$REPORT_GENERATION" --min-commit "$MINIMUM_COMMIT" \
+  --output ./verified-stock-report.json
+```
+
+With `--output`, verification writes the same completion metadata to a new owner-only file after the pair and all supplied expectations pass. Use `--sha256` if the job already recorded the expected digest.
 
 Add `--sha256 DIGEST` if your export job or sender supplied the expected SHA-256 separately. This checks that the files are the exact export you expected. A failed check exits without printing completion metadata.
 

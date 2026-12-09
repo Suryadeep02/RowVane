@@ -398,11 +398,24 @@ serve_and_check() {
     [[ $(field published_commit "$runtime/time-ready.json") == "$(field published_commit "$runtime/time-inventory.json")" ]]
     [[ $(field watermarks.1.observed_watermark.value "$runtime/time-ready.json") == "$min_watermark" ]]
     "$daemon" wait-source --runtime-dir "$runtime" --requirements "$runtime/time-requirements.json" \
-      --timeout 5 > "$runtime/time-proof.json"
+      --timeout 5 --output "$runtime/time-proof.json" > "$runtime/time-proof-stdout.json"
+    /usr/bin/cmp "$runtime/time-proof.json" "$runtime/time-proof-stdout.json"
     [[ $(field format_version "$runtime/time-proof.json") == 2 ]]
     "$daemon" export-live-results --runtime-dir "$runtime" --view "$customer_view" --name at-watermark.ndjson \
       --after "$runtime/time-proof.json" > "$runtime/at-watermark.json"
     [[ $(field published_commit "$runtime/at-watermark.json") == "$(field published_commit "$runtime/time-proof.json")" ]]
+    "$daemon" export-live-results --runtime-dir "$runtime" --view "$customer_view" --name scheduled-watermark.ndjson \
+      --wait-for "$runtime/time-requirements.json" --timeout 5 > "$runtime/scheduled-watermark.json"
+    [[ $(field published_commit "$runtime/scheduled-watermark.json") == "$(field published_commit "$runtime/time-proof.json")" ]]
+    /usr/bin/cmp "$runtime/exports/at-watermark.ndjson" "$runtime/exports/scheduled-watermark.ndjson"
+    "$daemon" verify-results --input "$runtime/exports/scheduled-watermark.ndjson" \
+      --expect-instance "$(field instance_id "$runtime/time-proof.json")" --expect-view "$customer_view" \
+      --expect-generation "$(field generation "$runtime/scheduled-watermark.json")" \
+      --min-commit "$(field published_commit "$runtime/time-proof.json")" \
+      --sha256 "$(field sha256 "$runtime/scheduled-watermark.json")" --output "$runtime/verified-watermark.json" \
+      > "$runtime/verified-watermark-stdout.json"
+    /usr/bin/cmp "$runtime/verified-watermark.json" "$runtime/verified-watermark-stdout.json"
+    /usr/bin/cmp "$runtime/scheduled-watermark.json" "$runtime/verified-watermark.json"
     printf '%s\n' 'Installed watermark progress checks and guarded export agreed at one source cut.'
 
     local sheet_source sheet_table

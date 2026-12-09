@@ -6,7 +6,7 @@ use super::{
 use crate::client_submit::{
     Client, check_runtime_path, open_private_directory, read_session, same_live_session,
 };
-use crate::source_handoff::SourceProof;
+use crate::source_handoff::{self, SourceProof};
 use crate::view_cli::Selector;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
@@ -56,17 +56,23 @@ struct FirstRow {
     multiplicity: String,
 }
 
-pub(crate) async fn export_live(
+pub(crate) async fn wait_for_export(
     runtime_path: &Path,
-    selector: &Selector,
+    requirements: &Path,
+    duration: Duration,
     name: &OsStr,
     consent: bool,
-    after: Option<&Path>,
-) -> Result<Completion> {
-    let proof = after.map(SourceProof::read).transpose()?;
-    let runtime = open_private_directory(runtime_path)?;
-    let client = Client::new(read_session(&runtime)?)?;
-    let status: Status = client.checked_get("/api/v1/status").await?;
+) -> Result<SourceProof> {
+    Publication::check_runtime_name(name).map_err(destination)?;
+    source_handoff::wait_with_check(runtime_path, requirements, duration, async |client| {
+        let status: Status = client.checked_get("/api/v1/status").await?;
+        check_export_status(&status, consent)?;
+        Ok(())
+    })
+    .await
+}
+
+fn check_export_status(status: &Status, consent: bool) -> Result<bool> {
     let supports = |name| {
         status
             .capabilities
@@ -86,12 +92,26 @@ pub(crate) async fn export_live(
             "this writes unencrypted rows to the selected file; use --confirm-plaintext yes to proceed",
         ));
     }
+    Ok(encrypted)
+}
+
+pub(crate) async fn export_live(
+    runtime_path: &Path,
+    selector: &Selector,
+    name: &OsStr,
+    consent: bool,
+    proof: Option<&SourceProof>,
+) -> Result<Completion> {
+    let runtime = open_private_directory(runtime_path)?;
+    let client = Client::new(read_session(&runtime)?)?;
+    let status: Status = client.checked_get("/api/v1/status").await?;
+    let encrypted = check_export_status(&status, consent)?;
     let max_bytes = status
         .limits
         .snapshot_export_bytes
         .get()
         .min(MAX_EXPORT_BYTES as u64) as usize;
-    let minimum = match &proof {
+    let minimum = match proof {
         Some(proof) => {
             let cut = proof
                 .verify(&client, &status.instance_id, status.published_commit)

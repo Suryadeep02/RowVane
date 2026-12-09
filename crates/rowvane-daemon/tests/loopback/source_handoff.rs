@@ -22,6 +22,32 @@ async fn wait_sources(root: &std::path::Path, file: &str, seconds: &str) -> std:
     .await
 }
 
+async fn scheduled_export(
+    root: &std::path::Path,
+    view_name: &str,
+    name: &str,
+    requirements: &str,
+    timeout: &str,
+) -> std::process::Output {
+    run_cli(
+        root,
+        &[
+            "export-live-results",
+            "--runtime-dir",
+            "runtime",
+            "--view-name",
+            view_name,
+            "--name",
+            name,
+            "--wait-for",
+            requirements,
+            "--timeout",
+            timeout,
+        ],
+    )
+    .await
+}
+
 fn assert_refused(output: std::process::Output, code: &str) {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -95,6 +121,17 @@ async fn source_handoff_waits_for_two_partitions_across_restart_then_exports_joi
     write_json(&roots, "feeds.json", &requirements);
     let working = roots.0.clone();
     let mut waiter = tokio::spawn(async move { wait_sources(&working, "feeds.json", "12").await });
+    let working = roots.0.clone();
+    let mut scheduled = tokio::spawn(async move {
+        scheduled_export(
+            &working,
+            "Feed report",
+            "scheduled.ndjson",
+            "feeds.json",
+            "12",
+        )
+        .await
+    });
     assert!(
         timeout(Duration::from_millis(350), &mut waiter)
             .await
@@ -121,6 +158,13 @@ async fn source_handoff_waits_for_two_partitions_across_restart_then_exports_joi
             .is_err(),
         "the wait finished while the label partition was still below target",
     );
+    assert!(
+        timeout(Duration::from_millis(250), &mut scheduled)
+            .await
+            .is_err(),
+        "the scheduled export finished before both inputs reached the required offsets",
+    );
+    assert!(!roots.0.join("runtime/exports").exists());
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let (address, auth, stop, task) = start_client_server(&roots).await;
@@ -155,7 +199,27 @@ async fn source_handoff_waits_for_two_partitions_across_restart_then_exports_joi
             {"source_id":label_source,"table_id":labels,"epoch":"1","partition":0,"min_offset":"1","high_water":"1"},
         ])
     );
-    assert!(!roots.0.join("runtime/exports").exists());
+    let scheduled_manifest = submit_receipt(
+        timeout(Duration::from_secs(6), scheduled)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        scheduled_manifest["published_commit"],
+        completed["published_commit"]
+    );
+    assert_eq!(scheduled_manifest["run_id"], completed["run_id"]);
+    let scheduled_path = roots.0.join("runtime/exports/scheduled.ndjson");
+    let scheduled_rows = fs::read_to_string(&scheduled_path).unwrap();
+    let scheduled_row: Value =
+        serde_json::from_str(scheduled_rows.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        scheduled_row["values"],
+        json!([
+            {"type":"int64","value":big},{"type":"text","value":"confirmed region"},
+        ])
+    );
     write_json(&roots, "proof.json", &proof);
     let later = catalog_fixture_post(
         address,
@@ -231,8 +295,166 @@ async fn source_handoff_waits_for_two_partitions_across_restart_then_exports_joi
             0o600
         );
     }
+    fs::write(
+        roots.0.join("revised-report.sql"),
+        "SELECT o.amount, l.label FROM orders o INNER JOIN labels l ON o.id = l.id WHERE o.amount > 0\n",
+    ).unwrap();
+    let replacement = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-view",
+                "--runtime-dir",
+                "runtime",
+                "--view",
+                view.as_str(),
+                "--input",
+                "revised-report.sql",
+            ],
+        )
+        .await,
+    );
+    write_json(&roots, "replacement.json", &replacement);
+    submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "replace-view",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "replacement.json",
+            ],
+        )
+        .await,
+    );
+    let revised = submit_receipt(
+        scheduled_export(&roots.0, "Feed report", "revised.ndjson", "feeds.json", "3").await,
+    );
+    assert_ne!(revised["generation"], scheduled_manifest["generation"]);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+
+    let scheduled_commit = scheduled_manifest["published_commit"].as_str().unwrap();
+    let generation = scheduled_manifest["generation"].as_str().unwrap();
+    let instance = scheduled_manifest["instance_id"].as_str().unwrap();
+    let acceptance = [
+        "verify-results",
+        "--input",
+        "runtime/exports/scheduled.ndjson",
+        "--expect-instance",
+        instance,
+        "--expect-view",
+        view.as_str(),
+        "--expect-generation",
+        generation,
+        "--min-commit",
+        scheduled_commit,
+        "--sha256",
+        scheduled_manifest["sha256"].as_str().unwrap(),
+        "--output",
+        "verified-report.json",
+    ];
+    let accepted = run_cli(&roots.0, &acceptance).await;
+    let receipt_bytes = accepted.stdout.clone();
+    assert_eq!(submit_receipt(accepted), scheduled_manifest);
+    let receipt = roots.0.join("verified-report.json");
+    assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+    assert_eq!(
+        fs::metadata(&receipt).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_refused(
+        run_cli(&roots.0, &acceptance).await,
+        "EXPORT_VERIFICATION_DESTINATION",
+    );
+    assert_eq!(fs::read(&receipt).unwrap(), receipt_bytes);
+
+    let wrong_id = id(700);
+    for (option, expectation) in [
+        ("--expect-instance", wrong_id.as_str()),
+        ("--expect-view", wrong_id.as_str()),
+        (
+            "--expect-generation",
+            revised["generation"].as_str().unwrap(),
+        ),
+        (
+            "--min-commit",
+            revised["published_commit"].as_str().unwrap(),
+        ),
+    ] {
+        assert_refused(
+            run_cli(
+                &roots.0,
+                &[
+                    "verify-results",
+                    "--input",
+                    "runtime/exports/scheduled.ndjson",
+                    option,
+                    expectation,
+                    "--output",
+                    "refused-report.json",
+                ],
+            )
+            .await,
+            "EXPORT_CUT_MISMATCH",
+        );
+        assert!(!roots.0.join("refused-report.json").exists());
+    }
+    assert_refused(
+        run_cli(
+            &roots.0,
+            &[
+                "verify-results",
+                "--input",
+                "runtime/exports/revised.ndjson",
+                "--expect-generation",
+                generation,
+                "--output",
+                "refused-report.json",
+            ],
+        )
+        .await,
+        "EXPORT_CUT_MISMATCH",
+    );
+    let partial = roots.0.join("partial.ndjson");
+    fs::write(&partial, scheduled_rows.lines().next().unwrap()).unwrap();
+    fs::copy(
+        roots
+            .0
+            .join("runtime/exports/scheduled.ndjson.manifest.json"),
+        roots.0.join("partial.ndjson.manifest.json"),
+    )
+    .unwrap();
+    assert_refused(
+        run_cli(
+            &roots.0,
+            &[
+                "verify-results",
+                "--input",
+                "partial.ndjson",
+                "--expect-view",
+                view.as_str(),
+                "--output",
+                "refused-report.json",
+            ],
+        )
+        .await,
+        "EXPORT_INCOMPLETE",
+    );
+    assert!(!roots.0.join("refused-report.json").exists());
+    let plain = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "verify-results",
+                "--input",
+                "runtime/exports/scheduled.ndjson",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(plain, scheduled_manifest);
 }
 
 #[tokio::test]
@@ -308,6 +530,65 @@ async fn source_handoff_refuses_bad_requirements_and_a_partition_that_ended_befo
         write_json(&roots, "required.json", &requirements);
         assert_refused(wait_sources(&roots.0, "required.json", "3").await, code);
     }
+    assert_refused(
+        scheduled_export(&roots.0, "Items", "bad.ndjson", "required.json", "3").await,
+        "WORKSPACE_CHANGED",
+    );
+    write_json(&roots, "required.json", &input(json!([valid])));
+    assert_refused(
+        scheduled_export(&roots.0, "Items", "../bad.ndjson", "required.json", "1").await,
+        "EXPORT_DESTINATION",
+    );
+    assert_refused(
+        scheduled_export(&roots.0, "Items", "late.ndjson", "required.json", "1").await,
+        "SOURCE_WAIT_TIMEOUT",
+    );
+    assert_refused(
+        run_cli(
+            &roots.0,
+            &[
+                "wait-source",
+                "--runtime-dir",
+                "runtime",
+                "--requirements",
+                "required.json",
+                "--timeout",
+                "1",
+                "--output",
+                "missing-proof.json",
+            ],
+        )
+        .await,
+        "SOURCE_WAIT_TIMEOUT",
+    );
+    assert!(!roots.0.join("missing-proof.json").exists());
+    for options in [
+        vec!["--wait-for", "required.json"],
+        vec!["--timeout", "1"],
+        vec![
+            "--after",
+            "missing-proof.json",
+            "--wait-for",
+            "required.json",
+            "--timeout",
+            "1",
+        ],
+    ] {
+        let mut command = vec![
+            "export-live-results",
+            "--runtime-dir",
+            "runtime",
+            "--view-name",
+            "Items",
+            "--name",
+            "bad.ndjson",
+        ];
+        command.extend(options);
+        assert_refused(
+            run_cli(&roots.0, &command).await,
+            "use --after PROOF or --wait-for",
+        );
+    }
     let ended = catalog_fixture_post(
         address,
         &auth,
@@ -323,6 +604,10 @@ async fn source_handoff_refuses_bad_requirements_and_a_partition_that_ended_befo
         wait_sources(&roots.0, "required.json", "3").await,
         "SOURCE_WAIT_ENDED",
     );
+    assert_refused(
+        scheduled_export(&roots.0, "Items", "blocked.ndjson", "required.json", "3").await,
+        "SOURCE_WAIT_ENDED",
+    );
     write_json(
         &roots,
         "required.json",
@@ -332,6 +617,113 @@ async fn source_handoff_refuses_bad_requirements_and_a_partition_that_ended_befo
     assert_eq!(reached["published_commit"], ended["published_commit"]);
     assert_eq!(reached["positions"][0]["high_water"], "0");
     assert!(!roots.0.join("runtime/exports").exists());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_export_requires_plaintext_consent_and_keeps_a_completed_pair_on_retry() {
+    let options = StoreOptions {
+        workspace_key: Some(std::sync::Arc::new(
+            rowvane_core::privacy::WorkspaceKey::generate().unwrap(),
+        )),
+        ..StoreOptions::default()
+    };
+    let roots = Roots::with_options(options.clone());
+    let server = Server::bind_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+        None,
+        None,
+        options,
+    )
+    .await
+    .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let id = |n| format!("028280a1-5956-44ac-91ea-{n:012x}");
+    let (table, source, view, key) = (id(1), id(2), id(3), id(4));
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":table,"definition":{"name":"private_items","primary_key_column_id":key,"columns":[
+            {"column_id":key,"name":"label","type":"text","nullable":false},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "sources",
+        json!({
+            "source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":1},
+        }),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"Private items","sql":"SELECT label FROM private_items",
+        }),
+    )
+    .await;
+    let loaded = catalog_fixture_post(address, &auth, "source-batches", json!({
+        "source_id":source,"epoch":"1","partition":0,"offset":"1","events":[
+            {"revision":"1","change":{"op":"upsert","row":[{"type":"text","value":"private fixture row"}]}},
+        ],
+    })).await;
+    let requirements = |offset| {
+        json!({
+            "format_version":"1","instance_id":loaded["instance_id"],"lineage":{"kind":"original"},
+            "positions":[{"source_id":source,"epoch":"1","partition":0,"min_offset":offset}],
+        })
+    };
+    write_json(&roots, "required.json", &requirements("2"));
+    assert_refused(
+        scheduled_export(
+            &roots.0,
+            "Private items",
+            "report.ndjson",
+            "required.json",
+            "1",
+        )
+        .await,
+        "PLAINTEXT_EXPORT_CONFIRMATION",
+    );
+    assert!(!roots.0.join("runtime/exports").exists());
+    write_json(&roots, "required.json", &requirements("1"));
+    let export = [
+        "export-live-results",
+        "--runtime-dir",
+        "runtime",
+        "--view",
+        view.as_str(),
+        "--name",
+        "report.ndjson",
+        "--wait-for",
+        "required.json",
+        "--timeout",
+        "3",
+        "--confirm-plaintext",
+        "yes",
+    ];
+    let completed = submit_receipt(run_cli(&roots.0, &export).await);
+    assert_eq!(completed["published_commit"], loaded["published_commit"]);
+    let directory = roots.0.join("runtime/exports");
+    let output = directory.join("report.ndjson");
+    let receipt = directory.join("report.ndjson.manifest.json");
+    let rows = fs::read_to_string(&output).unwrap();
+    let receipt_bytes = fs::read(&receipt).unwrap();
+    let row: Value = serde_json::from_str(rows.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        row["values"],
+        json!([{"type":"text","value":"private fixture row"}])
+    );
+    let retry = run_cli(&roots.0, &export).await;
+    assert!(!retry.status.success());
+    assert!(retry.stdout.is_empty());
+    assert_eq!(fs::read_to_string(output).unwrap(), rows);
+    assert_eq!(fs::read(receipt).unwrap(), receipt_bytes);
+    assert_eq!(fs::read_dir(directory).unwrap().count(), 2);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -765,6 +1157,11 @@ async fn source_handoff_refuses_a_proof_from_before_a_divergent_paired_restore()
     assert_eq!(guarded["lineage"]["kind"], "guarded");
     let digest = guarded["lineage"]["backup_index_sha256"].as_str().unwrap();
     assert_eq!(digest.len(), 64);
+    assert_refused(
+        scheduled_export(&roots.0, "Items", "old-cut.ndjson", "required.json", "3").await,
+        "SOURCE_WAIT_LINEAGE_CHANGED",
+    );
+    assert!(!roots.0.join("runtime/exports").exists());
     write_json(
         &roots,
         "guarded-requirements.json",
@@ -1050,6 +1447,43 @@ async fn source_handoff_waits_for_the_effective_watermark_and_checks_it_before_e
     assert_eq!(proof["positions"][0]["high_water"], "1");
     assert_eq!(proof["positions"][1]["high_water"], "1");
     assert!(!roots.0.join("runtime/exports").exists());
+    let save_proof = |file| async move {
+        run_cli(
+            root,
+            &[
+                "wait-source",
+                "--runtime-dir",
+                "runtime",
+                "--requirements",
+                "watermarks.json",
+                "--timeout",
+                "3",
+                "--output",
+                file,
+            ],
+        )
+        .await
+    };
+    let saved = save_proof("clock-proof.json").await;
+    let bytes = saved.stdout.clone();
+    assert_eq!(submit_receipt(saved), proof);
+    let proof_path = root.join("clock-proof.json");
+    assert_eq!(fs::read(&proof_path).unwrap(), bytes);
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    assert_eq!(
+        fs::metadata(&proof_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_refused(
+        save_proof("clock-proof.json").await,
+        "SOURCE_PROOF_DESTINATION",
+    );
+    symlink("clock-proof.json", root.join("occupied-proof.json")).unwrap();
+    assert_refused(
+        save_proof("occupied-proof.json").await,
+        "SOURCE_PROOF_DESTINATION",
+    );
+    assert_eq!(fs::read(&proof_path).unwrap(), bytes);
     let ready = submit_receipt(check("watermarks.json").await);
     assert_eq!(ready["status"], "ready");
     assert_eq!(

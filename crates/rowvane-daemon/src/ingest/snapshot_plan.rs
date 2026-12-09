@@ -14,10 +14,7 @@ use rowvane_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    io::{Read, Write},
-    path::Path,
-};
+use std::{io::Read, path::Path};
 
 const PLAN_KIND: &str = "rowvane-csv-snapshot-plan-v1";
 const MAX_PLAN_BYTES: u64 = 256 * 1024;
@@ -69,25 +66,12 @@ impl CsvSnapshotPlan {
 }
 
 fn publish_json(document: &impl Serialize, path: &Path) -> Result<()> {
-    let destination = |_| {
+    ResultFile::write_json(path, document).map_err(|_| {
         Error::new(
             "SNAPSHOT_PLAN_DESTINATION",
             "could not publish the snapshot document at a new owner-only path",
         )
-    };
-    let mut bytes = serde_json::to_vec(document).map_err(|_| {
-        Error::new(
-            "SNAPSHOT_PLAN_DESTINATION",
-            "could not encode the snapshot document",
-        )
-    })?;
-    bytes.push(b'\n');
-    let stage = ResultFile::new(path).map_err(destination)?;
-    let mut output = stage.data_file().map_err(destination)?;
-    output.write_all(&bytes).map_err(destination)?;
-    output.sync_all().map_err(destination)?;
-    stage.publish(&output).map_err(destination)?;
-    Ok(())
+    })
 }
 
 pub(crate) fn draft_csv_schema(
