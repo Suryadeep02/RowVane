@@ -161,6 +161,11 @@ serve_and_check() {
     "$daemon" table-schema --runtime-dir "$runtime" --table "$orders" > "$runtime/schema-after.json"
     [[ $(field schema_version "$runtime/schema-after.json") == 2 ]]
     [[ $(field definition.columns.3.name "$runtime/schema-after.json") == reviewed ]]
+    "$daemon" list-tables --runtime-dir "$runtime" > "$runtime/tables.json"
+    [[ $(field tables.0.table_id "$runtime/tables.json") == "$orders" ]]
+    [[ $(field tables.0.schema_version "$runtime/tables.json") == 2 ]]
+    "$daemon" table-schema --runtime-dir "$runtime" --table-name orders > "$runtime/schema-by-name.json"
+    /usr/bin/cmp "$runtime/schema-after.json" "$runtime/schema-by-name.json"
     printf '%s\n' 'Installed schema inspection and migration verified the appended column.'
 
     local loaded_view=2f0157c5-c71f-41ba-bd0d-b16e9dd1440e
@@ -180,8 +185,9 @@ serve_and_check() {
     local customers=22222222-2222-4222-8222-222222222222
     local import_source=3652b4cb-6284-4666-a242-5b675809d13d
     printf 'id,segment\n17,Retail\n18,Business\n19,Retail\n' > "$runtime/customers.csv"
-    "$daemon" prepare-import --runtime-dir "$runtime" --table "$customers" --source "$import_source" \
+    "$daemon" prepare-import --runtime-dir "$runtime" --table-name customers --source "$import_source" \
       --format csv_snapshot --mode versioned --input "$runtime/customers.csv" --batch-rows 2 > "$runtime/customer-import.json"
+    [[ $(field table_id "$runtime/customer-import.json") == "$customers" ]]
     [[ $(field transaction_rows.0 "$runtime/customer-import.json") == 2 ]]
     [[ $(field transaction_rows.1 "$runtime/customer-import.json") == 1 ]]
     [[ ! -e "$runtime/imports" ]]

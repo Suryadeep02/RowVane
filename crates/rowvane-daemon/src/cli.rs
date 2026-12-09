@@ -62,13 +62,14 @@ rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon compare-catalog --before FILE --after FILE
-rowvane-daemon table-schema --runtime-dir PATH --table ID
+rowvane-daemon list-tables --runtime-dir PATH
+rowvane-daemon table-schema --runtime-dir PATH (--table ID | --table-name NAME)
 rowvane-daemon add-column --runtime-dir PATH --request FILE
 rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
-rowvane-daemon prepare-import --runtime-dir PATH --table ID --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N]
+rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N]
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon source-control --runtime-dir PATH --request FILE
@@ -124,7 +125,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "verify-results" => &["--input", "--sha256"],
         "compare-results" => &["--before", "--after", "--output"],
         "compare-catalog" => &["--before", "--after"],
-        "table-schema" => &["--runtime-dir", "--table"],
+        "table-schema" => &["--runtime-dir", "--table", "--table-name"],
         "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
@@ -132,13 +133,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "prepare-import" => &[
             "--runtime-dir",
             "--table",
+            "--table-name",
             "--source",
             "--format",
             "--mode",
             "--input",
             "--batch-rows",
         ],
-        "list-sources" | "list-views" => &["--runtime-dir"],
+        "list-sources" | "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
         "inspect-import" | "source-status" => &["--runtime-dir", "--source", "--partition"],
         "serve" | "doctor" => &[
@@ -208,7 +210,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .next()
             .filter(|v| !v.is_empty())
             .ok_or("missing option value")?;
-        if flag != "--view-name" && value.to_str().is_some_and(|s| s.starts_with("--")) {
+        if !matches!(flag, "--view-name" | "--table-name")
+            && value.to_str().is_some_and(|s| s.starts_with("--"))
+        {
             return Err("missing option value".into());
         }
         if flags.insert(flag.to_owned(), value).is_some() {
@@ -308,7 +312,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     if command == "prepare-import" {
-        let table = Id::new(get("--table")?.to_str().ok_or("table ID must be UTF-8")?)?;
+        let table = table_selector(&flags)?;
         let source = Id::new(get("--source")?.to_str().ok_or("source ID must be UTF-8")?)?;
         let format = match get("--format")?.to_str() {
             Some("csv") => ingest::Encoding::Csv,
@@ -366,11 +370,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     if command == "table-schema" {
-        let table = Id::new(get("--table")?.to_str().ok_or("table ID must be UTF-8")?)?;
         let report = server_runtime()?.block_on(catalog_apply::table_schema(
             Path::new(get("--runtime-dir")?),
-            table,
+            table_selector(&flags)?,
         ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "list-tables" {
+        let report = server_runtime()?
+            .block_on(catalog_apply::list_tables(Path::new(get("--runtime-dir")?)))?;
         output(serde_json::to_value(report)?)?;
         return Ok(());
     }
@@ -787,6 +796,18 @@ fn view_selector(flags: &BTreeMap<String, OsString>) -> Result<view_cli::Selecto
             true,
         )?)),
         _ => Err("choose exactly one of --view or --view-name".into()),
+    }
+}
+
+fn table_selector(flags: &BTreeMap<String, OsString>) -> Result<catalog_apply::TableSelector> {
+    match (flags.get("--table"), flags.get("--table-name")) {
+        (Some(id), None) => Ok(catalog_apply::TableSelector::Id(Id::new(
+            id.to_str().ok_or("table ID must be UTF-8")?,
+        )?)),
+        (None, Some(name)) => Ok(catalog_apply::TableSelector::Name(
+            rowvane_core::Identifier::new(name.to_str().ok_or("table name must be UTF-8")?, true)?,
+        )),
+        _ => Err("choose exactly one of --table or --table-name".into()),
     }
 }
 

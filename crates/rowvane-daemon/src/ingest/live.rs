@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     api::decode,
-    catalog_apply::Catalog,
+    catalog_apply::{Catalog, TableSelector},
     client_submit::{Client, open_private_directory, read_session},
     transport::BODY_LIMIT,
 };
@@ -99,7 +99,7 @@ impl Reply {
 
 pub(crate) async fn prepare(
     runtime_path: &Path,
-    table_id: Id,
+    selector: TableSelector,
     source_id: Id,
     format: Encoding,
     mode: SourceMode,
@@ -122,12 +122,7 @@ pub(crate) async fn prepare(
     }
     let catalog: Catalog = client.checked_catalog().await?;
     catalog.check(&status.instance_id, status.published_commit)?;
-    let (definition, version) = catalog.effective_table(&table_id).ok_or_else(|| {
-        Error::new(
-            "TABLE_NOT_FOUND",
-            "no table has that ID in the current catalog",
-        )
-    })?;
+    let (table_id, definition, version) = catalog.resolve_table(selector)?;
     if version.get() == 0 || version > catalog.published_commit {
         return Err(reconcile());
     }

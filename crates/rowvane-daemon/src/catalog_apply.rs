@@ -140,6 +140,11 @@ struct CurrentTable {
     definition: TableDefinition,
 }
 
+pub(crate) enum TableSelector {
+    Id(Id),
+    Name(Identifier),
+}
+
 #[derive(Deserialize)]
 struct CurrentView {
     view_id: Id,
@@ -243,15 +248,52 @@ impl Catalog {
         }
     }
 
-    fn effective_tables(&self) -> impl Iterator<Item = Result<(&Id, &TableDefinition)>> {
+    fn effective_tables(
+        &self,
+    ) -> impl Iterator<Item = Result<(&Id, &TableDefinition, DecimalU64)>> {
         self.operations
             .iter()
             .filter(|record| record.operation == CatalogOperation::CreateTable)
             .map(|record| {
                 let id = &record.catalog_id;
-                let (definition, _) = self.effective_table(id).ok_or_else(incompatible)?;
-                Ok((id, definition))
+                let (definition, version) = self.effective_table(id).ok_or_else(incompatible)?;
+                Ok((id, definition, version))
             })
+    }
+
+    pub(crate) fn resolve_table(
+        &self,
+        selector: TableSelector,
+    ) -> Result<(Id, &TableDefinition, DecimalU64)> {
+        let name = match selector {
+            TableSelector::Id(id) => {
+                let (definition, version) = self.effective_table(&id).ok_or_else(|| {
+                    Error::new(
+                        "TABLE_NOT_FOUND",
+                        "no table has that ID in the current catalog",
+                    )
+                })?;
+                return Ok((id, definition, version));
+            }
+            TableSelector::Name(name) => name,
+        };
+        let mut matched = None;
+        for table in self.effective_tables() {
+            let (id, definition, version) = table?;
+            if definition.name != name {
+                continue;
+            }
+            if matched.is_some() {
+                return Err(incompatible());
+            }
+            matched = Some((id.clone(), definition, version));
+        }
+        matched.ok_or_else(|| {
+            Error::new(
+                "TABLE_NAME_NOT_FOUND",
+                "no table has that exact name; use list-tables to see available names",
+            )
+        })
     }
 
     fn contains_table(&self, input: &TableInput) -> Result<bool> {
@@ -302,6 +344,19 @@ impl Catalog {
     pub(crate) fn check(&self, instance: &Id, minimum: DecimalU64) -> Result<()> {
         if &self.instance_id != instance || self.published_commit < minimum {
             return Err(incompatible());
+        }
+        let mut overrides = BTreeSet::new();
+        for table in &self.tables {
+            if !overrides.insert(&table.table_id)
+                || !self.operations.iter().any(|record| {
+                    record.catalog_id == table.table_id
+                        && record.operation == CatalogOperation::CreateTable
+                        && matches!(&record.definition, CatalogDefinition::Table(original)
+                            if original.name == table.definition.name)
+                })
+            {
+                return Err(incompatible());
+            }
         }
         Ok(())
     }
@@ -502,26 +557,73 @@ pub(crate) struct TableSchemaReport {
     definition: TableDefinition,
 }
 
-pub(crate) async fn table_schema(runtime_path: &Path, table_id: Id) -> Result<TableSchemaReport> {
+async fn checked_table_catalog(runtime_path: &Path) -> Result<(Id, Catalog)> {
     let (client, status) = connect(runtime_path).await?;
     let catalog: Catalog = client.checked_catalog().await?;
     catalog.check(&status.instance_id, status.published_commit)?;
-    let (definition, schema_version) = catalog.effective_table(&table_id).ok_or_else(|| {
-        Error::new(
-            "TABLE_NOT_FOUND",
-            "no table has that ID in the current catalog",
-        )
-    })?;
+    Ok((client.run_id, catalog))
+}
+
+pub(crate) async fn table_schema(
+    runtime_path: &Path,
+    selector: TableSelector,
+) -> Result<TableSchemaReport> {
+    let (run_id, catalog) = checked_table_catalog(runtime_path).await?;
+    let (table_id, definition, schema_version) = catalog.resolve_table(selector)?;
     if schema_version.get() == 0 || schema_version > catalog.published_commit {
         return Err(incompatible());
     }
     Ok(TableSchemaReport {
-        instance_id: status.instance_id,
-        run_id: client.run_id,
+        instance_id: catalog.instance_id.clone(),
+        run_id,
         published_commit: catalog.published_commit,
         table_id,
         schema_version,
         definition: definition.clone(),
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct TableInventory {
+    instance_id: Id,
+    run_id: Id,
+    published_commit: DecimalU64,
+    tables: Vec<TableEntry>,
+}
+
+#[derive(Serialize)]
+struct TableEntry {
+    table_id: Id,
+    name: Identifier,
+    schema_version: DecimalU64,
+}
+
+pub(crate) async fn list_tables(runtime_path: &Path) -> Result<TableInventory> {
+    let (run_id, catalog) = checked_table_catalog(runtime_path).await?;
+    let mut names = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    let mut tables = Vec::new();
+    for table in catalog.effective_tables() {
+        let (id, definition, schema_version) = table?;
+        if schema_version.get() == 0
+            || schema_version > catalog.published_commit
+            || !names.insert(&definition.name)
+            || !ids.insert(id)
+        {
+            return Err(incompatible());
+        }
+        tables.push(TableEntry {
+            table_id: id.clone(),
+            name: definition.name.clone(),
+            schema_version,
+        });
+    }
+    tables.sort_by(|left, right| left.table_id.cmp(&right.table_id));
+    Ok(TableInventory {
+        instance_id: catalog.instance_id,
+        run_id,
+        published_commit: catalog.published_commit,
+        tables,
     })
 }
 
@@ -804,7 +906,7 @@ fn validate_definitions(
     let mut bind_catalog = sql::Catalog::default();
     let mut names: BTreeSet<_> = catalog.views.iter().map(|view| &view.name).collect();
     for table in catalog.effective_tables() {
-        let (id, definition) = table?;
+        let (id, definition, _) = table?;
         names.insert(&definition.name);
         register_binding(&mut bind_catalog, id, definition)?;
     }
@@ -969,7 +1071,7 @@ fn export_manifest(
     let mut bind_catalog = sql::Catalog::default();
     let mut tables = Vec::new();
     for table in catalog.effective_tables() {
-        let (table_id, definition) = table?;
+        let (table_id, definition, _) = table?;
         register_binding(&mut bind_catalog, table_id, definition)?;
         tables.push(TableInput {
             table_id: table_id.clone(),

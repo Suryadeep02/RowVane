@@ -5480,6 +5480,206 @@ async fn prepare_import_reads_effective_schema_and_produces_a_replayable_manifes
 }
 
 #[tokio::test]
+async fn native_table_discovery_prepares_import_by_exact_migrated_name() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("601ab1fd-55bc-44e2-b86e-{number:012x}");
+    let (table, key, label, active, source, other, other_key, view) =
+        (id(1), id(2), id(3), id(4), id(5), id(6), id(7), id(8));
+    let name = "--Stock Items";
+    fs::write(roots.0.join("catalog.json"), json!({
+        "format_version":"1","tables":[
+            {"table_id":table,"definition":{"name":name,"primary_key_column_id":key,"columns":[
+                {"column_id":key,"name":"id","type":"int64","nullable":false},
+                {"column_id":label,"name":"label","type":"text","nullable":false},
+            ]}},
+            {"table_id":other,"definition":{"name":"--stock items","primary_key_column_id":other_key,
+                "columns":[{"column_id":other_key,"name":"id","type":"int64","nullable":false}]}},
+        ],"views":[{"view_id":view,"name":"stock", "sql":"SELECT id, label FROM \"--Stock Items\""}],
+    }).to_string()).unwrap();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    submit_receipt(run_catalog_apply(&roots.0).await);
+    let changed = catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/migrations",
+        json!({
+            "operation_id":id(9),"table_id":table,"expected_schema_version":"1",
+            "column":{"column_id":active,"name":"active","type":"bool","nullable":true},
+        }),
+    )
+    .await;
+    let inventory =
+        submit_receipt(run_cli(&roots.0, &["list-tables", "--runtime-dir", "runtime"]).await);
+    assert_eq!(inventory["published_commit"], changed["published_commit"]);
+    assert_eq!(
+        inventory["tables"],
+        json!([
+            {"table_id":table,"name":name,"schema_version":"2"},
+            {"table_id":other,"name":"--stock items","schema_version":"1"},
+        ])
+    );
+
+    let root = &roots.0;
+    let schema = |flag, table| async move {
+        run_cli(
+            root,
+            &["table-schema", "--runtime-dir", "runtime", flag, table],
+        )
+        .await
+    };
+    let by_name = submit_receipt(schema("--table-name", name).await);
+    assert_eq!(by_name, submit_receipt(schema("--table", &table).await));
+    assert_eq!(by_name["definition"]["columns"][2]["column_id"], active);
+    assert_eq!(
+        submit_receipt(schema("--table-name", "--stock items").await)["table_id"],
+        other
+    );
+    let missing = schema("--table-name", "--STOCK ITEMS").await;
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("TABLE_NAME_NOT_FOUND"));
+    let empty = schema("--table-name", "").await;
+    assert!(!empty.status.success() && empty.stdout.is_empty());
+    let mixed = run_cli(
+        &roots.0,
+        &[
+            "table-schema",
+            "--runtime-dir",
+            "runtime",
+            "--table",
+            &table,
+            "--table-name",
+            name,
+        ],
+    )
+    .await;
+    assert!(!mixed.status.success() && mixed.stdout.is_empty());
+
+    fs::write(
+        roots.0.join("input.csv"),
+        "id,label,active\n1,initial stock,true\n",
+    )
+    .unwrap();
+    let source_id = source.as_str();
+    let prepare = |flag, table| async move {
+        run_cli(
+            root,
+            &[
+                "prepare-import",
+                "--runtime-dir",
+                "runtime",
+                flag,
+                table,
+                "--source",
+                source_id,
+                "--format",
+                "csv_snapshot",
+                "--mode",
+                "versioned",
+                "--input",
+                "input.csv",
+            ],
+        )
+        .await
+    };
+    let named = prepare("--table-name", name).await;
+    let manifest_bytes = named.stdout.clone();
+    let manifest = submit_receipt(named);
+    assert_eq!(manifest, submit_receipt(prepare("--table", &table).await));
+    assert_eq!(manifest["table_id"], table);
+    assert_eq!(manifest["schema_version"], "2");
+    let session_path = roots.0.join("runtime/session.json");
+    let session = fs::read(&session_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(async move {
+        for problem in [
+            "duplicate name",
+            "duplicate name",
+            "duplicate override",
+            "orphan override",
+            "renamed override",
+        ] {
+            for path in ["/api/v1/status", "/api/v1/catalog"] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, request, forwarded) = relay_request(socket, address).await;
+                assert_eq!(request, format!("GET {path} HTTP/1.1\r\n"));
+                let (code, mut reply) = exchange(address, &forwarded).await;
+                if path == "/api/v1/catalog" {
+                    match problem {
+                        "duplicate name" => {
+                            let entries = reply["operations"].as_array_mut().unwrap();
+                            let neighbor = entries
+                                .iter_mut()
+                                .find(|entry| entry["catalog_id"] == other)
+                                .unwrap();
+                            neighbor["definition"]["name"] = json!(name);
+                        }
+                        "duplicate override" => {
+                            let entries = reply["tables"].as_array_mut().unwrap();
+                            let mut duplicate = entries[0].clone();
+                            duplicate["schema_version"] = json!("3");
+                            entries.push(duplicate);
+                        }
+                        "orphan override" => reply["tables"][0]["table_id"] = json!(id(10)),
+                        "renamed override" => {
+                            reply["tables"][0]["definition"]["name"] = json!("Rewritten name")
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                relay_reply(socket, code, &reply.to_string()).await;
+            }
+        }
+    });
+    for result in [
+        schema("--table-name", name).await,
+        run_cli(&roots.0, &["list-tables", "--runtime-dir", "runtime"]).await,
+        prepare("--table-name", name).await,
+        run_cli(&roots.0, &["list-tables", "--runtime-dir", "runtime"]).await,
+        schema("--table-name", name).await,
+    ] {
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("CATALOG_PROTOCOL"));
+    }
+    relay.await.unwrap();
+    fs::write(&session_path, session).unwrap();
+    let status = submit_receipt(run_cli(&roots.0, &["status", "--runtime-dir", "runtime"]).await);
+    assert_eq!(status["published_commit"], inventory["published_commit"]);
+    assert!(!roots.0.join("runtime/imports").exists());
+
+    fs::write(roots.0.join("prepared.json"), manifest_bytes).unwrap();
+    let loaded = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "prepared.json",
+                "--input",
+                "input.csv",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(loaded["high_water"], "1");
+    let (code, snapshot) = exchange(
+        address,
+        &format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n",),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(snapshot["rows"][0]["values"][1]["value"], "initial stock");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn ordinary_csv_snapshot_import_recovers_a_lost_first_batch() {
     use serde_json::json;
     use sha2::{Digest, Sha256};

@@ -112,16 +112,20 @@ rowvane-daemon replace-view --runtime-dir ./runtime --request replace-view.json
 
 Set `expected_commit` to a commit string to require that exact cut, or use `null` to accept the current cut. A successful replacement advances the generation. A reader that already pinned the former result can finish reading it. If the reply is lost, rerun the same request file unchanged to recover the retained receipt.
 
+### Find tables and inspect their schemas
+
+```sh
+rowvane-daemon list-tables --runtime-dir ./runtime
+rowvane-daemon table-schema --runtime-dir ./runtime --table-name inventory
+```
+
+The list shows each table's ID, name and current schema version at the reported commit. Use the exact name from the list, including its capitalization, or pass a UUID with `--table`. Schema inspection also shows the columns in write order and the primary key.
+
 ### Add a column to an existing table
 
 In the console, enable writes in **Workspace**, open **Add a column**, and select the table. Choose the type and a default for existing rows, or allow NULL. If the reply is lost, use **Retry exact column addition** in the same tab. Clear any row preview made against the previous schema before composing a new batch.
 
-Read the table's current schema version before adding a column. The command returns the column order and primary key at the reported commit. The example uses the inventory table from the manifest above.
-
-```sh
-rowvane-daemon table-schema --runtime-dir ./runtime \
-  --table 59a9b02d-b929-412b-98fc-94e6f07dab11
-```
+Read the current schema version with `table-schema` before adding a column. The example uses the inventory table from the manifest above.
 
 Save a request such as `add-column.json`. Use a new operation UUID and column UUID, and set `expected_schema_version` to the version you read.
 
@@ -437,13 +441,13 @@ To start a new versioned source from an ordinary CSV, use an empty table that ha
 
 ```sh
 rowvane-daemon prepare-import --runtime-dir ./runtime \
-  --table TABLE_UUID --source SOURCE_UUID --format csv_snapshot --mode versioned \
+  --table-name inventory --source SOURCE_UUID --format csv_snapshot --mode versioned \
   --input ./inventory.csv --batch-rows 200 > ./snapshot.json
 rowvane-daemon ingest-live-file --runtime-dir ./runtime \
   --manifest ./snapshot.json --input ./inventory.csv
 ```
 
-The live importer starts each row at revision `1`. It checks duplicate keys and hashes the original CSV. Use unquoted `null` for a nullable field and quote `"null"` for that literal text. Keep the original file and manifest to resume. To send later corrections to this source, use its next offset and a higher revision for each changed key. [Ordered source example](#send-upstream-changes-with-a-source)
+Use `list-tables` to find the exact target name. The prepared manifest records the table's UUID and current schema layout. The live importer starts each row at revision `1`. It checks duplicate keys and hashes the original CSV. Use unquoted `null` for a nullable field and quote `"null"` for that literal text. Keep the original file and manifest to resume. To send later corrections to this source, use its next offset and a higher revision for each changed key. [Ordered source example](#send-upstream-changes-with-a-source)
 
 ### Import successive files
 
