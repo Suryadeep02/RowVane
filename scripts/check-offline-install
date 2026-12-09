@@ -4,7 +4,29 @@ umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
-field() { /usr/bin/plutil -extract "$1" raw -o - "$2"; }
+platform=$(/usr/bin/uname -sm)
+
+field() {
+  if [[ "$platform" == 'Darwin arm64' ]]; then
+    /usr/bin/plutil -extract "$1" raw -o - "$2"
+  else
+    /usr/bin/python3 -I -B -c '
+import json
+import sys
+
+with open(sys.argv[2], encoding="utf-8") as report:
+    value = json.load(report)
+for name in sys.argv[1].split("."):
+    value = value[name]
+if type(value) is bool:
+    print("true" if value else "false")
+elif type(value) in (str, int):
+    print(value)
+else:
+    raise SystemExit("expected a scalar JSON field")
+' "$1" "$2"
+  fi
+}
 
 serve_and_check() {
   local engine=$1 runtime=$2 gateway=$3 expected=$4 address bearer
@@ -72,7 +94,26 @@ if [[ "${1:-}" == --smoke ]]; then
   for command in node npm cargo rustc git python3; do
     if command -v "$command" >/dev/null; then fail "development tool on PATH"; fi
   done
-  /usr/bin/sw_vers
+  case "$platform" in
+    'Darwin arm64') /usr/bin/sw_vers ;;
+    'Linux aarch64')
+      /usr/bin/python3 -I -B -c '
+from pathlib import Path
+import socket
+
+# Linux can expose down interfaces even in a namespace used only for loopback.
+flags = {name: int(Path("/sys/class/net", name, "flags").read_text(), 16)
+         for _, name in socket.if_nameindex()}
+active = {name for name, value in flags.items() if value & 1}  # IFF_UP
+raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
+' ||
+        fail "Linux offline verification requires a loopback-only network namespace."
+      [[ $(/usr/bin/stat -f -c %t .) == ef53 ]] ||
+        fail "Set TMPDIR to the qualified writable ext4 mount for Linux offline verification."
+      /usr/bin/uname -sr
+      ;;
+    *) fail "Offline verification requires Apple Silicon macOS or native ARM64 Linux." ;;
+  esac
   printf 'Native architecture: %s\n' "$(/usr/bin/uname -m)"
   printf '%s\n' 'Clean environment with system helpers, an empty PATH directory and loopback-only networking.'
   server=
@@ -92,7 +133,11 @@ fi
 task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ $# -eq 1 ]] || fail "Usage: scripts/check-offline-install ARCHIVE"
 archive="$1"
-[[ "$(uname -sm)" == 'Darwin arm64' ]] || fail "offline verification requires Apple Silicon macOS"
+case "$platform" in
+  'Darwin arm64') ;;
+  'Linux aarch64') [[ -x /usr/bin/python3 ]] || fail "The Linux verifier needs /usr/bin/python3." ;;
+  *) fail "Offline verification requires Apple Silicon macOS or native ARM64 Linux." ;;
+esac
 [[ -f "$archive" && ! -L "$archive" ]] || fail "select a regular offline bundle"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/rowvane-offline.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
@@ -112,14 +157,24 @@ RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the re
 /usr/bin/tar -xzf "$copy" -C "$scratch"
 printf '%s\n' "$members"
 [[ -x "$scratch/RowVane/rowvane-daemon" && -s "$scratch/RowVane/THIRD_PARTY_NOTICES.txt" ]]
+if [[ "$platform" == 'Linux aarch64' ]]; then
+  case "$(LC_ALL=C /usr/bin/file -b "$scratch/RowVane/rowvane-daemon")" in
+    'ELF 64-bit LSB pie executable, ARM aarch64,'*|'ELF 64-bit LSB executable, ARM aarch64,'*) ;;
+    *) fail "The bundle must contain a native 64-bit AArch64 ELF daemon." ;;
+  esac
+fi
 mkdir "$scratch"/{empty-path,home,run,tmp}
 cp "$task_root/scripts/check-offline-install" "$scratch/smoke"
 cd "$scratch/run"
-profile='(version 1)
+clean=(/usr/bin/env -i PATH="$scratch/empty-path" HOME="$scratch/home" TMPDIR="$scratch/tmp")
+runner=(/bin/bash "$scratch/smoke" --smoke "$scratch/RowVane")
+if [[ "$platform" == 'Darwin arm64' ]]; then
+  profile='(version 1)
 (allow default)
 (deny network*)
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))'
-/usr/bin/env -i PATH="$scratch/empty-path" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
-  /usr/bin/sandbox-exec -p "$profile" /bin/bash "$scratch/smoke" --smoke "$scratch/RowVane"
+  runner=(/usr/bin/sandbox-exec -p "$profile" "${runner[@]}")
+fi
+"${clean[@]}" "${runner[@]}"

@@ -7,7 +7,11 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 [[ $# -eq 1 && -n "$1" && "$1" != */ ]] || fail "Usage: scripts/package-offline NEW_ARCHIVE"
 task_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-[[ "$(uname -sm)" == 'Darwin arm64' ]] || fail "The offline bundle supports Apple Silicon macOS."
+platform=$(uname -sm)
+case "$platform" in
+  'Darwin arm64'|'Linux aarch64') ;;
+  *) fail "Offline packaging requires Apple Silicon macOS or native ARM64 Linux." ;;
+esac
 
 output="$(cd -- "$(dirname -- "$1")" && pwd -P)"
 archive="$output/$(basename -- "$1")"
@@ -20,7 +24,13 @@ npm_config_offline=true "$task_root/scripts/dev" npm --prefix console run build
 
 daemon="$task_root/target/release/rowvane-daemon"
 assets="$task_root/console/dist"
-[[ "$(file -b "$daemon")" == 'Mach-O 64-bit executable arm64'* ]]
+binary_type=$(LC_ALL=C file -b "$daemon")
+case "$platform:$binary_type" in
+  'Darwin arm64:Mach-O 64-bit executable arm64'*|\
+  'Linux aarch64:ELF 64-bit LSB pie executable, ARM aarch64,'*|\
+  'Linux aarch64:ELF 64-bit LSB executable, ARM aarch64,'*) ;;
+  *) fail "The built daemon does not match the native platform." ;;
+esac
 mkdir -p "$stage/RowVane/console"
 install -m 755 "$daemon" "$stage/RowVane/rowvane-daemon"
 install -m 644 "$task_root/THIRD_PARTY_NOTICES.txt" "$stage/RowVane/"
@@ -34,4 +44,8 @@ COPYFILE_DISABLE=1 tar -czf "$stage/package.tar.gz" -C "$stage" RowVane
 # returns EEXIST if another caller has published there in the meantime.
 "$task_root/scripts/dev" node -e 'require("node:fs").linkSync(process.argv[1], process.argv[2]);' \
   "$stage/package.tar.gz" "$archive"
-shasum -a 256 "$archive"
+if [[ "$platform" == 'Darwin arm64' ]]; then
+  shasum -a 256 "$archive"
+else
+  sha256sum "$archive"
+fi

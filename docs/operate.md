@@ -18,7 +18,7 @@ scripts/check-offline-install output/RowVane-macos-arm64.tar.gz
 
 ## Build on ARM64 Linux
 
-From a source checkout with Rustup installed, build the native daemon. Build the console with Node 24.23 or later if you want to use the browser interface.
+From a source checkout with Rustup and a native C compiler installed, build the daemon. Build the console with Node 24.23 or later if you want to use the browser interface.
 
 ```sh
 scripts/dev cargo build --locked --release -p rowvane-daemon
@@ -27,6 +27,30 @@ scripts/dev npm --prefix console run build
 ```
 
 Use `target/release/rowvane-daemon` with the [sample startup commands](getting-started.md#build-and-start-the-sample). Put the engine, runtime, and any configured gateway directory on the same writable local ext4 mount. Keep the entire workspace on that mount and keep `/proc` available so `doctor` can verify it. The Linux qualification exercised native process-crash recovery and paired workspace restore on Debian ARM64 with ext4.
+
+## Install offline on ARM64 Linux
+
+To make an archive, install the locked dependencies on an ARM64 Linux build machine while it has network access.
+
+```sh
+scripts/dev cargo fetch --locked
+scripts/dev npm --prefix console ci
+mkdir -p output
+```
+
+The packaging command builds from those local dependencies and includes the daemon, console and third-party notices.
+
+```sh
+scripts/package-offline output/RowVane-linux-arm64.tar.gz
+```
+
+Verify the archive as a regular user in a Linux environment with only loopback networking, such as a container started with `--network none`. Use a writable ext4 scratch directory for `TMPDIR`. On Debian, the verifier uses system Bash, `tar`, `file`, `curl` and Python 3.
+
+```sh
+TMPDIR=/path/on/ext4 scripts/check-offline-install output/RowVane-linux-arm64.tar.gz
+```
+
+Extract the verified archive and run its `RowVane/rowvane-daemon` with `--console-dir` pointing to `RowVane/console`. The tested build uses the AArch64 glibc loader at `/lib/ld-linux-aarch64.so.1` and references symbols through `GLIBC_2.34`. The install check used Debian 12.15 with glibc 2.36 and ext4. Build and verify on a Linux release compatible with the target machine. [Docker loopback-only networking](https://docs.docker.com/engine/network/drivers/none/)
 
 ## Diagnose startup
 
