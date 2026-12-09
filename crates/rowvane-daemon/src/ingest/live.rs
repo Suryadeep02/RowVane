@@ -1,9 +1,9 @@
 use super::{
-    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TRANSACTION_BYTES, Manifest,
+    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TRANSACTION_BYTES, Manifest, ManifestInput,
     invalid_manifest,
     live_cursor::{Cursor, Opening},
     progress::{Progress, ProgressFile, SavedProgress, SourcePosition},
-    read_file, reconcile,
+    read_csv_snapshot_plan, read_file, reconcile,
     records::Records,
     series::{self, Segment, SegmentState, SeriesBoundary},
     source_definition, summary,
@@ -18,7 +18,7 @@ use crate::{
     transport::BODY_LIMIT,
 };
 use rowvane_core::{
-    Error, Result,
+    Error, Identifier, Result,
     database::MAX_MUTATION_BATCH_BYTES,
     durable::{DecimalU64, Id, SourceMode, SourceReceipt},
 };
@@ -217,7 +217,8 @@ pub(crate) async fn prepare(
             row_limit,
             status.limits.request_bytes.min(BODY_LIMIT),
             previous_offset,
-        )?;
+        )?
+        .transaction_rows;
     } else {
         while let Some(mut batch) = transactions.next(None)? {
             batch.request.offset = absolute_offset(previous_offset, batch.request.offset.get())?;
@@ -288,25 +289,34 @@ async fn next_series_boundary(
     Ok(boundary)
 }
 
-pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path) -> Result<Value> {
-    run_import(runtime_path, manifest_path, input, false).await
+pub(crate) async fn run(
+    runtime_path: &Path,
+    manifest: ManifestInput<'_>,
+    input: &Path,
+) -> Result<Value> {
+    run_import(runtime_path, manifest, input, false).await
 }
 
 pub(crate) async fn check(
     runtime_path: &Path,
-    manifest_path: &Path,
+    manifest: ManifestInput<'_>,
     input: &Path,
 ) -> Result<Value> {
-    run_import(runtime_path, manifest_path, input, true).await
+    run_import(runtime_path, manifest, input, true).await
 }
 
 async fn run_import(
     runtime_path: &Path,
-    manifest_path: &Path,
+    manifest: ManifestInput<'_>,
     input: &Path,
     check_only: bool,
 ) -> Result<Value> {
-    let (manifest, bytes, segment) = load_live_input(manifest_path, input)?;
+    let LiveInput {
+        manifest,
+        bytes,
+        segment,
+        snapshot,
+    } = load_live_input(manifest, input)?;
     let base = segment
         .as_ref()
         .map_or(0, |segment| segment.previous_offset.get());
@@ -357,6 +367,15 @@ async fn run_import(
     let (table, schema_version) = catalog
         .effective_table(&manifest.table_id)
         .ok_or_else(reconcile)?;
+    if snapshot
+        .as_ref()
+        .is_some_and(|plan| plan.table_name != table.name)
+    {
+        return Err(Error::new(
+            "SNAPSHOT_PLAN_INPUT",
+            "the prepared snapshot table name differs from the destination",
+        ));
+    }
     if schema_version != manifest.schema_version.unwrap_or(DecimalU64::new(1)) {
         return Err(Error::new(
             "SCHEMA_VERSION_STALE",
@@ -462,6 +481,12 @@ async fn run_import(
         .check_snapshot_keys();
         preflight_requests(preflight, &status.limits, cursor.progress(), recovered)?
     };
+    if snapshot.is_some_and(|plan| plan.final_offset != checked.planned_offset) {
+        return Err(Error::new(
+            "SNAPSHOT_PLAN_INPUT",
+            "the prepared snapshot row count differs from the input",
+        ));
+    }
     if check_only {
         if let Some(progress_file) = &progress_file {
             progress_file.verify()?;
@@ -569,10 +594,61 @@ async fn run_import(
     ))
 }
 
-fn load_live_input(
+struct LiveInput {
+    manifest: Manifest,
+    bytes: Vec<u8>,
+    segment: Option<Segment>,
+    snapshot: Option<SnapshotTarget>,
+}
+
+struct SnapshotTarget {
+    table_name: Identifier,
+    final_offset: u64,
+}
+
+fn load_live_input(manifest: ManifestInput<'_>, input: &Path) -> Result<LiveInput> {
+    let (manifest, bounds, snapshot) = match manifest {
+        ManifestInput::File(path) => {
+            let (manifest, bounds) = read_live_manifest(path)?;
+            (manifest, bounds, None)
+        }
+        ManifestInput::SnapshotPlan(path) => {
+            let plan = read_csv_snapshot_plan(path)?;
+            let final_offset = plan
+                .import
+                .transaction_rows
+                .as_ref()
+                .map_or(plan.total_rows.get(), |groups| groups.len() as u64);
+            let target = SnapshotTarget {
+                table_name: plan.table_name,
+                final_offset,
+            };
+            (plan.import, None, Some(target))
+        }
+    };
+    let bytes = read_file(input, MAX_FILE_BYTES)?;
+    validate_input(&manifest, &bytes, if bounds.is_some() { "2" } else { "1" })?;
+    let segment = bounds
+        .map(|(number, previous_offset)| -> Result<Segment> {
+            let spec = serde_json::to_vec(&manifest).map_err(|_| invalid_manifest())?;
+            Ok(Segment {
+                number,
+                previous_offset,
+                manifest_sha256: format!("{:x}", Sha256::digest(spec)),
+            })
+        })
+        .transpose()?;
+    Ok(LiveInput {
+        manifest,
+        bytes,
+        segment,
+        snapshot,
+    })
+}
+
+fn read_live_manifest(
     manifest_path: &Path,
-    input: &Path,
-) -> Result<(Manifest, Vec<u8>, Option<Segment>)> {
+) -> Result<(Manifest, Option<(DecimalU64, DecimalU64)>)> {
     let mut document: Value =
         decode(&read_file(manifest_path, MAX_MANIFEST_BYTES)?).map_err(|_| invalid_manifest())?;
     let bounds = if document["format_version"] == "2" {
@@ -603,19 +679,7 @@ fn load_live_input(
     if bounds.is_some() {
         check_snapshot_start(manifest.format, bounds)?;
     }
-    let bytes = read_file(input, MAX_FILE_BYTES)?;
-    validate_input(&manifest, &bytes, if bounds.is_some() { "2" } else { "1" })?;
-    let segment = bounds
-        .map(|(number, previous_offset)| -> Result<Segment> {
-            let spec = serde_json::to_vec(&manifest).map_err(|_| invalid_manifest())?;
-            Ok(Segment {
-                number,
-                previous_offset,
-                manifest_sha256: format!("{:x}", Sha256::digest(spec)),
-            })
-        })
-        .transpose()?;
-    Ok((manifest, bytes, segment))
+    Ok((manifest, bounds))
 }
 
 fn check_snapshot_start(
@@ -769,18 +833,25 @@ struct GroupSize {
     mutation_bytes: usize,
 }
 
+pub(super) struct GroupPlan {
+    pub(super) transaction_rows: Option<Vec<usize>>,
+    pub(super) total_rows: u64,
+}
+
 pub(super) fn plan_groups(
     mut transactions: Transactions<'_>,
     table_id: &Id,
     row_limit: usize,
     byte_limit: usize,
     previous_offset: u64,
-) -> Result<Option<Vec<usize>>> {
+) -> Result<GroupPlan> {
     let mut groups = None;
     let mut group_number = 1;
     let mut current: Option<GroupSize> = None;
+    let mut total_rows = 0;
     // The generated manifest supplies one validated record at a time for planning.
     while let Some(mut record) = transactions.next(None)? {
+        total_rows += 1;
         let event = &record.request.events[0];
         let event_bytes = encoded_size(event, byte_limit).ok_or_else(|| request_limit(&record))?;
         // An event can contribute at most one staged mutation. Use that upper bound even when keys repeat.
@@ -826,7 +897,10 @@ pub(super) fn plan_groups(
     if let Some(group) = current {
         record_group(&mut groups, group_number, group.rows)?;
     }
-    Ok(groups)
+    Ok(GroupPlan {
+        transaction_rows: groups,
+        total_rows,
+    })
 }
 
 fn absolute_offset(previous_offset: u64, group_number: u64) -> Result<DecimalU64> {

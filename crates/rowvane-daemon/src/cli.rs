@@ -61,8 +61,8 @@ rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--p
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST]
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH [--format ndjson|csv] [--primary-key NAME [--change added|removed|updated]]
-rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
-rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
+rowvane-daemon check-catalog --runtime-dir PATH (--manifest FILE | --plan FILE)
+rowvane-daemon apply-catalog --runtime-dir PATH (--manifest FILE | --plan FILE)
 rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon compare-catalog --before FILE --after FILE
 rowvane-daemon list-tables --runtime-dir PATH
@@ -77,9 +77,11 @@ rowvane-daemon add-column --runtime-dir PATH --request FILE
 rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
-rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
+rowvane-daemon ingest-live-file --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
 rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes]
-rowvane-daemon check-import --runtime-dir PATH --manifest PATH --input PATH
+rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
+rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
+rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
 rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes]
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon inspect-source-key --runtime-dir PATH --source ID --key-file FILE
@@ -183,10 +185,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "preview-query" => &["--runtime-dir", "--input", "--confirm-plaintext"],
         "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
-        "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
+        "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest", "--plan"],
         "check-source-batch" => &["--runtime-dir", "--request"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
-        "ingest-live-file" | "check-import" => &["--runtime-dir", "--manifest", "--input"],
+        "ingest-live-file" | "check-import" => {
+            &["--runtime-dir", "--manifest", "--plan", "--input"]
+        }
         "prepare-import" => &[
             "--runtime-dir",
             "--table",
@@ -200,6 +204,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--previous-offset",
             "--next-segment",
         ],
+        "draft-csv-schema" => &["--input", "--table-name", "--primary-key", "--output"],
+        "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
         "list-sources" => &["--runtime-dir", "--watermarks"],
         "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
@@ -287,7 +293,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .ok_or("missing option value")?;
         let exact_name = matches!(flag, "--view-name" | "--table-name")
             || (command == "prepare-view" && flag == "--new-name")
-            || (command == "compare-results" && flag == "--primary-key");
+            || (matches!(command, "compare-results" | "draft-csv-schema")
+                && flag == "--primary-key");
         if !exact_name && value.to_str().is_some_and(|s| s.starts_with("--")) {
             return Err("missing option value".into());
         }
@@ -455,6 +462,38 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let runtime = client_submit::open_private_directory(Path::new(get("--runtime-dir")?))?;
         let client = client_submit::Client::new(client_submit::read_session(&runtime)?)?;
         output(server_runtime()?.block_on(client.checked_get_large(route))?)?;
+        return Ok(());
+    }
+    if command == "draft-csv-schema" {
+        output(ingest::draft_csv_schema(
+            Path::new(get("--input")?),
+            Identifier::new(
+                get("--table-name")?
+                    .to_str()
+                    .ok_or("table name must be UTF-8")?,
+                true,
+            )?,
+            Identifier::new(
+                get("--primary-key")?
+                    .to_str()
+                    .ok_or("primary key must be UTF-8")?,
+                true,
+            )?,
+            flags.get("--output").map(Path::new),
+        )?)?;
+        return Ok(());
+    }
+    if command == "prepare-csv-snapshot" {
+        let plan = ingest::prepare_csv_snapshot(
+            Path::new(get("--schema")?),
+            Path::new(get("--input")?),
+            requested_batch_rows(flags.get("--batch-rows"))?.unwrap_or(1),
+        )?;
+        let report = match flags.get("--output") {
+            Some(path) => plan.publish(Path::new(path))?,
+            None => serde_json::to_value(plan)?,
+        };
+        output(report)?;
         return Ok(());
     }
     if command == "check-source-batch" {
@@ -641,7 +680,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if matches!(command, "ingest-live-file" | "check-import") {
         let runtime = Path::new(get("--runtime-dir")?);
-        let manifest = Path::new(get("--manifest")?);
+        let manifest = manifest_input(&flags)?;
         let input = Path::new(get("--input")?);
         let executor = server_runtime()?;
         let report = if command == "check-import" {
@@ -659,12 +698,21 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         )?)?;
         return Ok(());
     }
-    if command == "check-catalog" {
-        let report = server_runtime()?.block_on(catalog_apply::check(
-            Path::new(get("--runtime-dir")?),
-            Path::new(get("--manifest")?),
-        ))?;
-        output(serde_json::to_value(report)?)?;
+    if matches!(command, "check-catalog" | "apply-catalog") {
+        let runtime = Path::new(get("--runtime-dir")?);
+        let manifest = match manifest_input(&flags)? {
+            ingest::ManifestInput::File(path) => catalog_apply::Manifest::read(path)?,
+            ingest::ManifestInput::SnapshotPlan(path) => {
+                ingest::read_csv_snapshot_plan(path)?.catalog
+            }
+        };
+        let executor = server_runtime()?;
+        let report = if command == "check-catalog" {
+            serde_json::to_value(executor.block_on(catalog_apply::check(runtime, manifest))?)?
+        } else {
+            serde_json::to_value(executor.block_on(catalog_apply::apply(runtime, manifest))?)?
+        };
+        output(report)?;
         return Ok(());
     }
     if command == "table-schema" {
@@ -701,14 +749,6 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             change,
         ))?;
         output(serde_json::to_value(receipt)?)?;
-        return Ok(());
-    }
-    if command == "apply-catalog" {
-        let report = server_runtime()?.block_on(catalog_apply::apply(
-            Path::new(get("--runtime-dir")?),
-            Path::new(get("--manifest")?),
-        ))?;
-        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if command == "export-catalog" {
@@ -1129,6 +1169,14 @@ fn table_selector(flags: &BTreeMap<String, OsString>) -> Result<catalog_apply::T
             rowvane_core::Identifier::new(name.to_str().ok_or("table name must be UTF-8")?, true)?,
         )),
         _ => Err("choose exactly one of --table or --table-name".into()),
+    }
+}
+
+fn manifest_input(flags: &BTreeMap<String, OsString>) -> Result<ingest::ManifestInput<'_>> {
+    match (flags.get("--manifest"), flags.get("--plan")) {
+        (Some(path), None) => Ok(ingest::ManifestInput::File(Path::new(path))),
+        (None, Some(path)) => Ok(ingest::ManifestInput::SnapshotPlan(Path::new(path))),
+        _ => Err("choose exactly one of --manifest or --plan".into()),
     }
 }
 

@@ -139,11 +139,16 @@ impl SourceBatchPayload {
     }
 }
 impl TableDefinition {
+    /// Check a table or stored column name against the durable identifier limit.
+    pub fn validate_name(identifier: &Identifier) -> Result<()> {
+        name(identifier)
+    }
+
     pub fn schema(&self) -> Result<Schema> {
-        name(&self.name)?;
+        Self::validate_name(&self.name)?;
         let mut ids = BTreeSet::new();
         for column in &self.columns {
-            name(&column.name)?;
+            Self::validate_name(&column.name)?;
             if !ids.insert(&column.column_id) {
                 return Err(invalid());
             }

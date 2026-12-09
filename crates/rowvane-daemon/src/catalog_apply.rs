@@ -48,7 +48,7 @@ impl Manifest {
         Self::from_bytes(&bytes)
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > BODY_LIMIT {
             return Err(invalid_manifest());
         }
@@ -992,8 +992,7 @@ pub(crate) async fn change_view(
     Ok(reply)
 }
 
-pub(crate) async fn check(runtime_path: &Path, manifest_path: &Path) -> Result<CheckReport> {
-    let manifest = Manifest::read(manifest_path)?;
+pub(crate) async fn check(runtime_path: &Path, manifest: Manifest) -> Result<CheckReport> {
     let (client, status) = connect(runtime_path).await?;
     let prepared = prepare(&client, &status, &manifest).await?;
     let unchanged = prepared
@@ -1013,8 +1012,7 @@ pub(crate) async fn check(runtime_path: &Path, manifest_path: &Path) -> Result<C
     })
 }
 
-pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<Report> {
-    let manifest = Manifest::read(manifest_path)?;
+pub(crate) async fn apply(runtime_path: &Path, manifest: Manifest) -> Result<Report> {
     let (mut client, status) = connect(runtime_path).await?;
     if status.lifecycle != "ready" {
         return Err(Error::new(

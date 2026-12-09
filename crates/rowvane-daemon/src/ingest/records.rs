@@ -70,11 +70,7 @@ impl<'a> Records<'a> {
         let tail = &self.bytes[self.byte..];
         if self.format == Encoding::CsvSnapshot {
             let header = self.byte == 0;
-            let record = if header {
-                tail.strip_prefix(b"\xef\xbb\xbf").unwrap_or(tail)
-            } else {
-                tail
-            };
+            let record = if header { strip_utf8_bom(tail) } else { tail };
             let limit = if header {
                 record.len()
             } else {
@@ -179,6 +175,21 @@ impl<'a> Records<'a> {
     }
 }
 
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+pub(super) fn snapshot_header(prefix: &[u8], limit: usize) -> Result<Vec<String>> {
+    let bytes = strip_utf8_bom(prefix);
+    let (length, _) = snapshot_record_end(bytes, limit).map_err(|reason| invalid(1, 0, reason))?;
+    let text = std::str::from_utf8(strip_line_ending(&bytes[..length]))
+        .map_err(|_| invalid(1, 0, "CSV header is not valid UTF-8"))?;
+    let max_fields = text.bytes().filter(|byte| *byte == b',').count() + 1;
+    let fields =
+        csv_fields_at_most(text, max_fields, true).map_err(|reason| invalid(1, 0, reason))?;
+    Ok(fields.into_iter().map(|(name, _)| name).collect())
+}
+
 fn strip_line_ending(bytes: &[u8]) -> &[u8] {
     if let Some(text) = bytes.strip_suffix(b"\n") {
         text.strip_suffix(b"\r").unwrap_or(text)
@@ -234,6 +245,18 @@ fn read_csv_fields(bytes: &[u8], columns: usize, multiline: bool) -> Result<Vec<
 }
 
 fn csv_fields(
+    text: &str,
+    columns: usize,
+    multiline: bool,
+) -> std::result::Result<Vec<(String, bool)>, &'static str> {
+    let fields = csv_fields_at_most(text, columns, multiline)?;
+    if fields.len() != columns {
+        return Err("CSV row has too few fields");
+    }
+    Ok(fields)
+}
+
+fn csv_fields_at_most(
     mut text: &str,
     columns: usize,
     multiline: bool,
@@ -241,7 +264,7 @@ fn csv_fields(
     if !multiline && text.contains('\r') {
         return Err("CSV change records must fit on one physical line");
     }
-    let mut fields = Vec::with_capacity(columns);
+    let mut fields = Vec::with_capacity(columns.min(64));
     loop {
         if fields.len() == columns {
             return Err("CSV row has too many fields");
@@ -272,9 +295,7 @@ fn csv_fields(
             text = tail;
         }
         if text.is_empty() {
-            return (fields.len() == columns)
-                .then_some(fields)
-                .ok_or("CSV row has too few fields");
+            return Ok(fields);
         }
         text = text
             .strip_prefix(',')

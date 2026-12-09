@@ -1,0 +1,593 @@
+use super::*;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
+
+#[tokio::test]
+async fn offline_csv_plan_loads_original_sheet_into_a_fresh_workspace() {
+    let roots = Roots::new();
+    let schema = json!({
+        "name":"Stock from sheet","primary_key":"SKU","columns":[
+            {"name":"Stock note","type":"text","nullable":true},
+            {"name":"SKU","type":"int64","nullable":false},
+            {"name":"Amount","type":"decimal(28,4)","nullable":false},
+            {"name":"Checked at","type":"timestamp_utc","nullable":false},
+        ],
+    });
+    let csv = concat!(
+        "\u{feff}\"Stock note\",\"SKU\",\"Amount\",\"Checked at\"\r\n",
+        "\"étage\r\nbox\",2,9007199254740993.0001,9007199254740993\r\n",
+        "null,1,-20.0000,-9007199254740993\r\n",
+        "\"null\",3,0.0000,0\r\n",
+    );
+    fs::write(roots.0.join("sheet.schema.json"), schema.to_string()).unwrap();
+    fs::write(roots.0.join("sheet.csv"), csv).unwrap();
+    let prepare = [
+        "prepare-csv-snapshot",
+        "--schema",
+        "sheet.schema.json",
+        "--input",
+        "sheet.csv",
+        "--batch-rows",
+        "2",
+        "--output",
+        "plan.json",
+    ];
+    let receipt = submit_receipt(run_cli(&roots.0, &prepare).await);
+    let plan_path = roots.0.join("plan.json");
+    let original_plan = fs::read(&plan_path).unwrap();
+    let plan: Value = serde_json::from_slice(&original_plan).unwrap();
+    assert!(!roots.0.join("runtime/session.json").exists());
+    let table = receipt["table_id"].as_str().unwrap();
+    let source = receipt["source_id"].as_str().unwrap();
+    let digest = format!("{:x}", Sha256::digest(csv.as_bytes()));
+    assert_eq!(receipt["total_rows"], "3");
+    assert_eq!(receipt["file_sha256"], digest);
+    assert!(receipt.get("catalog_manifest").is_none());
+    assert_eq!(plan["catalog_manifest"]["tables"][0]["table_id"], table);
+    assert_eq!(plan["import_manifest"]["source_id"], source);
+    assert_eq!(plan["import_manifest"]["table_id"], table);
+    assert_eq!(plan["import_manifest"]["file_sha256"], digest);
+    assert_eq!(plan["import_manifest"]["transaction_rows"], json!([2, 1]));
+    assert_eq!(
+        plan["catalog_manifest"]["tables"][0]["definition"]["name"],
+        "Stock from sheet"
+    );
+    assert_eq!(
+        fs::metadata(&plan_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let occupied = run_cli(&roots.0, &prepare).await;
+    assert!(!occupied.status.success());
+    assert!(occupied.stdout.is_empty());
+    assert_eq!(fs::read(&plan_path).unwrap(), original_plan);
+
+    fs::write(
+        roots.0.join("catalog.json"),
+        plan["catalog_manifest"].to_string(),
+    )
+    .unwrap();
+    fs::write(
+        roots.0.join("import.json"),
+        plan["import_manifest"].to_string(),
+    )
+    .unwrap();
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let catalog_args = [
+        "apply-catalog",
+        "--runtime-dir",
+        "runtime",
+        "--plan",
+        "plan.json",
+    ];
+    let catalog_preview = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "check-catalog",
+                "--runtime-dir",
+                "runtime",
+                "--plan",
+                "plan.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(catalog_preview["published_commit"], "0");
+    let mut mixed = plan.clone();
+    mixed["import_manifest"]["columns"][0]["column_id"] =
+        json!("73b2546c-7144-4ed0-925f-de367e1d7a10");
+    fs::write(roots.0.join("mixed.json"), mixed.to_string()).unwrap();
+    let invalid_plan = run_cli(
+        &roots.0,
+        &[
+            "apply-catalog",
+            "--runtime-dir",
+            "runtime",
+            "--plan",
+            "mixed.json",
+        ],
+    )
+    .await;
+    assert!(!invalid_plan.status.success());
+    assert!(invalid_plan.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid_plan.stderr).contains("SNAPSHOT_PLAN_INPUT"));
+    let mut ambiguous = catalog_args.to_vec();
+    ambiguous.extend(["--manifest", "catalog.json"]);
+    let refused = run_cli(&roots.0, &ambiguous).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("exactly one"));
+    let setup = submit_receipt(run_cli(&roots.0, &catalog_args).await);
+    assert_eq!(setup["published_commit"], "1");
+    let mut renamed = plan.clone();
+    renamed["catalog_manifest"]["tables"][0]["definition"]["name"] = json!("Another table");
+    fs::write(roots.0.join("renamed.json"), renamed.to_string()).unwrap();
+    for command in ["check-import", "ingest-live-file"] {
+        let refused = run_cli(
+            &roots.0,
+            &[
+                command,
+                "--runtime-dir",
+                "runtime",
+                "--plan",
+                "renamed.json",
+                "--input",
+                "sheet.csv",
+            ],
+        )
+        .await;
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("snapshot table name"));
+    }
+    let online = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-import",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                table,
+                "--source",
+                source,
+                "--format",
+                "csv_snapshot",
+                "--mode",
+                "versioned",
+                "--input",
+                "sheet.csv",
+                "--batch-rows",
+                "2",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(online, plan["import_manifest"]);
+    let check = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "check-import",
+                "--runtime-dir",
+                "runtime",
+                "--plan",
+                "plan.json",
+                "--input",
+                "sheet.csv",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(check["remaining_records"], 3);
+    fs::write(roots.0.join("altered.csv"), csv.replace("étage", "second")).unwrap();
+    let wrong_file = run_cli(
+        &roots.0,
+        &[
+            "ingest-live-file",
+            "--runtime-dir",
+            "runtime",
+            "--plan",
+            "plan.json",
+            "--input",
+            "altered.csv",
+        ],
+    )
+    .await;
+    assert!(!wrong_file.status.success());
+    assert!(wrong_file.stdout.is_empty());
+    let empty = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "inspect-table",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                table,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(empty["total_rows"], "0");
+    assert_eq!(empty["published_commit"], setup["published_commit"]);
+
+    let ingest = || {
+        run_cli(
+            &roots.0,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--plan",
+                "plan.json",
+                "--input",
+                "sheet.csv",
+            ],
+        )
+    };
+    let load = submit_receipt(ingest().await);
+    assert_eq!(load["high_water"], "2");
+    let inspect = || async {
+        submit_receipt(
+            run_cli(
+                &roots.0,
+                &[
+                    "inspect-table",
+                    "--runtime-dir",
+                    "runtime",
+                    "--table",
+                    table,
+                ],
+            )
+            .await,
+        )
+    };
+    let copied = inspect().await;
+    let cell = |kind, value| json!({"type":kind,"value":value});
+    assert_eq!(
+        copied["rows"],
+        json!([
+            [
+                json!({"type":"text","value":null}),
+                cell("int64", "1"),
+                cell("decimal(28,4)", "-20.0000"),
+                cell("timestamp_utc", "-9007199254740993")
+            ],
+            [
+                cell("text", "étage\r\nbox"),
+                cell("int64", "2"),
+                cell("decimal(28,4)", "9007199254740993.0001"),
+                cell("timestamp_utc", "9007199254740993")
+            ],
+            [
+                cell("text", "null"),
+                cell("int64", "3"),
+                cell("decimal(28,4)", "0.0000"),
+                cell("timestamp_utc", "0")
+            ],
+        ])
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let replay = submit_receipt(ingest().await);
+    assert_eq!(replay["high_water"], load["high_water"]);
+    let original = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "import.json",
+                "--input",
+                "sheet.csv",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(original["high_water"], load["high_water"]);
+    let recovered = inspect().await;
+    assert_eq!(recovered["rows"], copied["rows"]);
+    assert_eq!(recovered["published_commit"], copied["published_commit"]);
+    assert_ne!(recovered["run_id"], copied["run_id"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn preparation_rejects_raw_row_errors_before_emitting_or_creating_a_plan() {
+    let roots = Roots::new();
+    let schema = json!({
+        "name":"items","primary_key":"id","columns":[
+            {"name":"id","type":"int64","nullable":false},
+            {"name":"label","type":"text","nullable":true},
+        ],
+    });
+    let csv_path = roots.0.join("sheet.csv");
+    let schema_path = roots.0.join("sheet.schema.json");
+    fs::write(&schema_path, schema.to_string()).unwrap();
+    let flags = [
+        "prepare-csv-snapshot",
+        "--schema",
+        "sheet.schema.json",
+        "--input",
+        "sheet.csv",
+        "--output",
+        "failed-plan.json",
+    ];
+    for (csv, problem) in [
+        (
+            "id,label\n1,first\n\"1\",second\n",
+            "duplicate snapshot key",
+        ),
+        ("label,id\nfirst,1\n", "header"),
+        ("id,label\nnull,empty key\n", "does not allow NULL"),
+        ("id,label\n1,\"open quote\n", "CSV"),
+    ] {
+        fs::write(&csv_path, csv).unwrap();
+        let refused = run_cli(&roots.0, &flags).await;
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr
+                .to_ascii_lowercase()
+                .contains(&problem.to_ascii_lowercase()),
+            "{stderr}"
+        );
+        assert!(!roots.0.join("failed-plan.json").exists());
+    }
+    fs::write(&csv_path, b"id,label\n1,\xff\n").unwrap();
+    let invalid_encoding = run_cli(&roots.0, &flags).await;
+    assert!(invalid_encoding.stdout.is_empty());
+    assert!(!invalid_encoding.status.success());
+
+    fs::write(&csv_path, b"id,label\n").unwrap();
+    let header_only = submit_receipt(run_cli(&roots.0, &flags[..5]).await);
+    assert_eq!(header_only["total_rows"], "0");
+    assert_eq!(
+        header_only["import_manifest"]["transaction_rows"],
+        Value::Null
+    );
+
+    for invalid_schema in [
+        json!({"name":"items","primary_key":"missing","columns":schema["columns"]}),
+        json!({"name":"items","primary_key":"id","columns":[{"name":"id","type":"text","nullable":true}]}),
+        json!({"name":"items","primary_key":"id","columns":[{"name":"id","type":"int128","nullable":false}]}),
+    ] {
+        fs::write(&schema_path, invalid_schema.to_string()).unwrap();
+        let refused = run_cli(&roots.0, &flags).await;
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(!roots.0.join("failed-plan.json").exists());
+    }
+    fs::write(&schema_path, schema.to_string()).unwrap();
+    fs::File::create(&csv_path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    let too_large = run_cli(&roots.0, &flags).await;
+    assert!(String::from_utf8_lossy(&too_large.stderr).contains("IMPORT_LIMIT"));
+    assert!(!roots.0.join("failed-plan.json").exists());
+    assert!(!roots.0.join("runtime/session.json").exists());
+}
+
+#[tokio::test]
+async fn an_individual_snapshot_row_must_fit_the_encoded_request_even_when_its_csv_bytes_fit() {
+    let roots = Roots::new();
+    let extra_columns: Vec<_> = (0..12).map(|column| format!("note_{column}")).collect();
+    let columns: Vec<_> = std::iter::once(json!({"name":"id","type":"int64","nullable":false}))
+        .chain(
+            extra_columns
+                .iter()
+                .map(|name| json!({"name":name,"type":"text","nullable":false})),
+        )
+        .collect();
+    fs::write(
+        roots.0.join("schema.json"),
+        json!({
+            "name":"items","primary_key":"id","columns":columns,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let text = "\u{1}".repeat(16 * 1024);
+    let mut csv = format!("id,{}\n1", extra_columns.join(","));
+    for _ in extra_columns {
+        csv.push_str(",\"");
+        csv.push_str(&text);
+        csv.push('"');
+    }
+    csv.push('\n');
+    assert!(csv.len() < 1024 * 1024);
+    fs::write(roots.0.join("oversize.csv"), &csv).unwrap();
+    let refused = run_cli(
+        &roots.0,
+        &[
+            "prepare-csv-snapshot",
+            "--schema",
+            "schema.json",
+            "--input",
+            "oversize.csv",
+            "--batch-rows",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("encoded transaction"));
+}
+
+#[tokio::test]
+async fn draft_schema_reads_exact_header_and_leaves_types_explicitly_editable() {
+    let roots = Roots::new();
+    let path = roots.0.join("sheet.csv");
+    let header = "\u{feff}\"Label, \"\"note\"\"\",\"--SKU é\"\r\n";
+    let mut sheet = header.as_bytes().to_vec();
+    sheet.extend_from_slice(b"bad,\xff\r\n");
+    fs::write(&path, sheet).unwrap();
+    let options = [
+        "draft-csv-schema",
+        "--input",
+        "sheet.csv",
+        "--table-name",
+        "--Stock from sheet",
+        "--primary-key",
+        "--SKU é",
+    ];
+    let schema = submit_receipt(run_cli(&roots.0, &options).await);
+    assert_eq!(
+        schema,
+        json!({
+            "name":"--Stock from sheet","primary_key":"--SKU é","columns":[
+                {"name":"Label, \"note\"","type":"text","nullable":true},
+                {"name":"--SKU é","type":"text","nullable":false},
+            ],
+        })
+    );
+    let mut save = options.to_vec();
+    save.extend(["--output", "schema.json"]);
+    submit_receipt(run_cli(&roots.0, &save).await);
+    let schema_path = roots.0.join("schema.json");
+    let bytes = fs::read(&schema_path).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), schema);
+    assert_eq!(
+        fs::metadata(&schema_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!run_cli(&roots.0, &save).await.status.success());
+    assert_eq!(fs::read(&schema_path).unwrap(), bytes);
+
+    let prepare = [
+        "prepare-csv-snapshot",
+        "--schema",
+        "schema.json",
+        "--input",
+        "sheet.csv",
+    ];
+    let bad_row = run_cli(&roots.0, &prepare).await;
+    assert!(!bad_row.status.success());
+    assert!(bad_row.stdout.is_empty());
+    fs::write(&path, format!("{header}\"text value\",\"first-key\"\r\n")).unwrap();
+    let planned = submit_receipt(run_cli(&roots.0, &prepare).await);
+    assert_eq!(planned["total_rows"], "1");
+    assert_eq!(planned["import_manifest"]["transaction_rows"], Value::Null);
+
+    for invalid_header in [
+        "\"--SKU é\",--SKU é\r\n".as_bytes().to_vec(),
+        "other,label\r\n".as_bytes().to_vec(),
+        b"\"unfinished".to_vec(),
+        b"\xff,other\r\n".to_vec(),
+        [b"\"".as_slice(), &vec![b'a'; 64 * 1024], b"\"\n"].concat(),
+    ] {
+        fs::write(&path, invalid_header).unwrap();
+        let rejected = run_cli(&roots.0, &options).await;
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+    }
+    fs::write(&path, "\u{feff}\"Exact\r\ndescription\",--SKU é").unwrap();
+    let header_only = submit_receipt(run_cli(&roots.0, &options).await);
+    assert_eq!(header_only["columns"][0]["name"], "Exact\r\ndescription");
+    fs::write(&path, header).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(submit_receipt(run_cli(&roots.0, &options).await), schema);
+}
+
+#[tokio::test]
+async fn an_empty_snapshot_registers_once_and_checks_the_ungrouped_count_before_writes() {
+    let roots = Roots::new();
+    fs::write(roots.0.join("empty.csv"), b"id").unwrap();
+    submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "draft-csv-schema",
+                "--table-name",
+                "empty",
+                "--primary-key",
+                "id",
+                "--input",
+                "empty.csv",
+                "--output",
+                "schema.json",
+            ],
+        )
+        .await,
+    );
+    let mut plan = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-csv-snapshot",
+                "--schema",
+                "schema.json",
+                "--input",
+                "empty.csv",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(plan["total_rows"], "0");
+    assert_eq!(plan["import_manifest"]["transaction_rows"], Value::Null);
+    fs::write(roots.0.join("plan.json"), plan.to_string()).unwrap();
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let apply = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "apply-catalog",
+                "--runtime-dir",
+                "runtime",
+                "--plan",
+                "plan.json",
+            ],
+        )
+        .await,
+    );
+    let root = &roots.0;
+    let import = |command: &'static str, path: &'static str| async move {
+        run_cli(
+            root,
+            &[
+                command,
+                "--runtime-dir",
+                "runtime",
+                "--plan",
+                path,
+                "--input",
+                "empty.csv",
+            ],
+        )
+        .await
+    };
+    plan["total_rows"] = json!("1");
+    fs::write(roots.0.join("wrong-count.json"), plan.to_string()).unwrap();
+    for command in ["check-import", "ingest-live-file"] {
+        let refused = import(command, "wrong-count.json").await;
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("snapshot row count"));
+    }
+    let check = submit_receipt(import("check-import", "plan.json").await);
+    assert_eq!(check["state"], "not_registered");
+    assert_eq!(check["remaining_records"], 0);
+    assert_eq!(check["published_commit"], apply["published_commit"]);
+    let loaded = submit_receipt(import("ingest-live-file", "plan.json").await);
+    assert_eq!(loaded["high_water"], "0");
+    let replay = submit_receipt(import("ingest-live-file", "plan.json").await);
+    assert_eq!(replay, loaded);
+    let complete = submit_receipt(import("check-import", "plan.json").await);
+    assert_eq!(complete["state"], "complete");
+    assert_eq!(complete["published_commit"], loaded["published_commit"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

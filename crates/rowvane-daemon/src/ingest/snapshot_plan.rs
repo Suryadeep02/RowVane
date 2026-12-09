@@ -1,0 +1,302 @@
+use super::{
+    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Manifest, Records, Transactions, live,
+    manifest_document, new_snapshot_manifest, open_import_file, read_file,
+    records::snapshot_header, storage, validate_manifest,
+};
+use crate::{
+    api::decode, catalog_apply, session::random_id, snapshot_export::ResultFile,
+    transport::BODY_LIMIT,
+};
+use rowvane_core::{
+    Column, DataType, Error, Identifier, Result, Schema,
+    durable::{DecimalU64, Id, MAX_SOURCE_KEYS, SourceMode, StoredColumn, TableDefinition},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Write},
+    path::Path,
+};
+
+const PLAN_KIND: &str = "rowvane-csv-snapshot-plan-v1";
+const MAX_PLAN_BYTES: u64 = 256 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SheetSchema {
+    name: Identifier,
+    primary_key: Identifier,
+    columns: Vec<SheetColumn>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SheetColumn {
+    name: Identifier,
+    #[serde(rename = "type")]
+    data_type: DataType,
+    nullable: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CsvSnapshotPlan {
+    kind: String,
+    table_id: Id,
+    source_id: Id,
+    total_rows: DecimalU64,
+    file_sha256: String,
+    catalog_manifest: Value,
+    import_manifest: Value,
+}
+
+pub(crate) struct CheckedCsvSnapshotPlan {
+    pub(crate) catalog: catalog_apply::Manifest,
+    pub(super) import: Manifest,
+    pub(super) table_name: Identifier,
+    pub(super) total_rows: DecimalU64,
+}
+
+impl CsvSnapshotPlan {
+    pub(crate) fn publish(&self, path: &Path) -> Result<Value> {
+        publish_json(self, path)?;
+        Ok(json!({
+            "table_id":self.table_id,"source_id":self.source_id,
+            "total_rows":self.total_rows,"file_sha256":self.file_sha256,
+        }))
+    }
+}
+
+fn publish_json(document: &impl Serialize, path: &Path) -> Result<()> {
+    let destination = |_| {
+        Error::new(
+            "SNAPSHOT_PLAN_DESTINATION",
+            "could not publish the snapshot document at a new owner-only path",
+        )
+    };
+    let mut bytes = serde_json::to_vec(document).map_err(|_| {
+        Error::new(
+            "SNAPSHOT_PLAN_DESTINATION",
+            "could not encode the snapshot document",
+        )
+    })?;
+    bytes.push(b'\n');
+    let stage = ResultFile::new(path).map_err(destination)?;
+    let mut output = stage.data_file().map_err(destination)?;
+    output.write_all(&bytes).map_err(destination)?;
+    output.sync_all().map_err(destination)?;
+    stage.publish(&output).map_err(destination)?;
+    Ok(())
+}
+
+pub(crate) fn draft_csv_schema(
+    input: &Path,
+    name: Identifier,
+    primary_key: Identifier,
+    output: Option<&Path>,
+) -> Result<Value> {
+    TableDefinition::validate_name(&name)?;
+    let mut prefix = Vec::new();
+    // Include room for the optional BOM and one byte past the logical-record limit.
+    open_import_file(input)?
+        .take(MAX_MANIFEST_BYTES + 4)
+        .read_to_end(&mut prefix)
+        .map_err(|_| storage())?;
+    let names = snapshot_header(&prefix, MAX_MANIFEST_BYTES as usize)?;
+    let mut primary = None;
+    let mut columns = Vec::with_capacity(names.len());
+    for (index, raw_name) in names.iter().enumerate() {
+        let column_name = Identifier::new(raw_name, true)?;
+        TableDefinition::validate_name(&column_name)?;
+        let is_key = column_name == primary_key;
+        if is_key {
+            primary = Some(index);
+        }
+        columns.push(Column {
+            name: column_name,
+            data_type: DataType::Text,
+            nullable: !is_key,
+        });
+    }
+    let primary = primary.ok_or_else(|| {
+        Error::new(
+            "SNAPSHOT_SCHEMA",
+            "the selected primary key is missing from the CSV header",
+        )
+    })?;
+    let layout = Schema::new(columns, primary)?;
+    let draft = SheetSchema {
+        name,
+        primary_key,
+        columns: layout
+            .columns()
+            .iter()
+            .map(|column| SheetColumn {
+                name: column.name.clone(),
+                data_type: column.data_type,
+                nullable: column.nullable,
+            })
+            .collect(),
+    };
+    crate::json_size::wire_size(&draft, MAX_MANIFEST_BYTES as usize - 1).ok_or_else(|| {
+        Error::new(
+            "SNAPSHOT_PLAN_LIMIT",
+            "the drafted schema exceeds its byte limit",
+        )
+    })?;
+    if let Some(path) = output {
+        publish_json(&draft, path)?;
+    }
+    serde_json::to_value(draft).map_err(|_| invalid_schema())
+}
+
+pub(crate) fn prepare_csv_snapshot(
+    schema_path: &Path,
+    input: &Path,
+    max_rows: usize,
+) -> Result<CsvSnapshotPlan> {
+    let schema: SheetSchema =
+        decode(&read_file(schema_path, MAX_MANIFEST_BYTES)?).map_err(|_| invalid_schema())?;
+    let primary = schema
+        .columns
+        .iter()
+        .position(|column| column.name == schema.primary_key)
+        .ok_or_else(invalid_schema)?;
+    let columns = schema
+        .columns
+        .into_iter()
+        .map(|column| {
+            Ok(StoredColumn {
+                column_id: new_id()?,
+                name: column.name,
+                data_type: column.data_type,
+                nullable: column.nullable,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let definition = TableDefinition {
+        name: schema.name,
+        primary_key_column_id: columns[primary].column_id.clone(),
+        columns,
+    };
+    let layout = definition.schema()?;
+    let table_id = new_id()?;
+    let source_id = new_id()?;
+    let bytes = read_file(input, MAX_FILE_BYTES)?;
+    let file_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let mut manifest =
+        new_snapshot_manifest(&table_id, &source_id, &definition, file_sha256.clone())?;
+    let records = Records::new(&bytes, manifest.format, layout)?;
+    let transactions = Transactions::new(&manifest, records).check_snapshot_keys();
+    let plan = live::plan_groups(transactions, &table_id, max_rows, BODY_LIMIT, 0)?;
+    manifest.transaction_rows = plan.transaction_rows;
+    let import_manifest = manifest_document(&manifest)?;
+    let catalog_manifest = json!({
+        "format_version":"1",
+        "tables":[{"table_id":table_id,"definition":definition}],
+        "views":[],
+    });
+    crate::json_size::wire_size(&catalog_manifest, BODY_LIMIT - 1).ok_or_else(|| {
+        Error::new(
+            "SNAPSHOT_PLAN_LIMIT",
+            "the generated catalog file exceeds its byte limit",
+        )
+    })?;
+    let plan = CsvSnapshotPlan {
+        kind: PLAN_KIND.into(),
+        table_id,
+        source_id,
+        total_rows: DecimalU64::new(plan.total_rows),
+        file_sha256,
+        catalog_manifest,
+        import_manifest,
+    };
+    crate::json_size::wire_size(&plan, MAX_PLAN_BYTES as usize - 1).ok_or_else(|| {
+        Error::new(
+            "SNAPSHOT_PLAN_LIMIT",
+            "the prepared snapshot plan exceeds its byte limit",
+        )
+    })?;
+    Ok(plan)
+}
+
+pub(crate) fn read_csv_snapshot_plan(path: &Path) -> Result<CheckedCsvSnapshotPlan> {
+    let plan: CsvSnapshotPlan =
+        decode(&read_file(path, MAX_PLAN_BYTES)?).map_err(|_| invalid_plan())?;
+    if plan.kind != PLAN_KIND
+        || plan.total_rows.get() > MAX_SOURCE_KEYS as u64
+        || plan.file_sha256.len() != 64
+        || !plan
+            .file_sha256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || plan.catalog_manifest["format_version"] != "1"
+        || plan.import_manifest.get("schema_version").is_some()
+    {
+        return Err(invalid_plan());
+    }
+    crate::json_size::wire_size(&plan.catalog_manifest, BODY_LIMIT - 1).ok_or_else(invalid_plan)?;
+    crate::json_size::wire_size(&plan.import_manifest, MAX_MANIFEST_BYTES as usize - 1)
+        .ok_or_else(invalid_plan)?;
+    let catalog_bytes = serde_json::to_vec(&plan.catalog_manifest).map_err(|_| invalid_plan())?;
+    let catalog =
+        catalog_apply::Manifest::from_bytes(&catalog_bytes).map_err(|_| invalid_plan())?;
+    let import: Manifest =
+        serde_json::from_value(plan.import_manifest).map_err(|_| invalid_plan())?;
+    validate_manifest(&import, "1").map_err(|_| invalid_plan())?;
+    let [table] = catalog.tables.as_slice() else {
+        return Err(invalid_plan());
+    };
+    if !catalog.sources.is_empty()
+        || !catalog.views.is_empty()
+        || table.table_id != plan.table_id
+        || import.table_id != plan.table_id
+        || import.source_id != plan.source_id
+        || import.file_sha256 != plan.file_sha256
+        || import.format != Encoding::CsvSnapshot
+        || import.mode != SourceMode::Versioned
+        || import.partitions != 1
+        || import.partition != 0
+        || import.epoch.get() != 1
+        || import.retention.is_some()
+        || import.columns != table.definition.columns
+        || import.primary_key_column_id != table.definition.primary_key_column_id
+        || import.transaction_rows.as_ref().is_some_and(|groups| {
+            groups.is_empty()
+                || groups.iter().map(|&rows| rows as u64).sum::<u64>() != plan.total_rows.get()
+        })
+    {
+        return Err(invalid_plan());
+    }
+    let table_name = table.definition.name.clone();
+    Ok(CheckedCsvSnapshotPlan {
+        catalog,
+        import,
+        table_name,
+        total_rows: plan.total_rows,
+    })
+}
+
+fn invalid_plan() -> Error {
+    Error::new(
+        "SNAPSHOT_PLAN_INPUT",
+        "provide an intact prepared CSV plan with matching catalog and import definitions",
+    )
+}
+
+fn invalid_schema() -> Error {
+    Error::new(
+        "SNAPSHOT_SCHEMA",
+        "provide a name, an exact primary key and ordered typed columns",
+    )
+}
+
+fn new_id() -> Result<Id> {
+    Id::new(&random_id().map_err(|_| {
+        Error::new(
+            "SNAPSHOT_PLAN_ID",
+            "could not generate snapshot plan identifiers",
+        )
+    })?)
+}

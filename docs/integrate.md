@@ -677,11 +677,55 @@ CSV record errors give the starting line and byte offset. A typed field error na
 
 ### Load an initial snapshot CSV
 
-To start a new versioned source from an ordinary CSV, use an empty table that has no registered source. Put the target column names in the first CSV row and in table order. You can load up to 100,000 rows with unique primary keys. For example, an inventory file with two columns can start with `sku,quantity` and a row such as `12,4`.
+To bring a spreadsheet into a fresh table, save it as a UTF-8 CSV with exact column names in the first row. Choose a column with a unique value for each row. For example, an inventory file can start with `sku,quantity` and a row such as `A-12,4`.
 
-You can also start from a verified result exported by another RowVane workspace. The converter can emit a compatible catalog and import manifest with the CSV. [Convert a verified result for import](operate.md#convert-a-verified-result-for-import)
+Draft the schema from the header. This reads only the first logical record and drafts every column as TEXT, with the selected key marked non-null.
+
+```sh
+rowvane-daemon draft-csv-schema --input ./inventory.csv --table-name inventory \
+  --primary-key sku --output ./inventory.schema.json
+```
+
+Open the schema and set the column types and nullability. For this example, keep `sku` as TEXT to preserve leading zeroes and set `quantity` to non-null INT64.
+
+```json
+{
+  "name": "inventory",
+  "primary_key": "sku",
+  "columns": [
+    {"name": "sku", "type": "text", "nullable": false},
+    {"name": "quantity", "type": "int64", "nullable": false}
+  ]
+}
+```
+
+The primary key must be non-null INT64 or TEXT. Other column types include `bool`, `decimal(18,2)` and `timestamp_utc`. Use unquoted `null` for a NULL in a nullable column and quote `"null"` for that literal text.
+
+Prepare the table and import plan offline. The planner checks all rows and duplicate keys and binds the generated manifests to the original file's SHA-256. A CSV can contain up to 100,000 rows and 16 MiB. Without `--batch-rows`, each row is one transaction.
+
+```sh
+rowvane-daemon prepare-csv-snapshot --schema ./inventory.schema.json \
+  --input ./inventory.csv --batch-rows 200 --output ./inventory.plan.json
+```
+
+Use the plan with a [running workspace](#connect-to-a-running-daemon). The catalog check previews the new table. The import check validates the original CSV and the destination before the import commits any changes.
+
+```sh
+rowvane-daemon check-catalog --runtime-dir ./runtime --plan ./inventory.plan.json
+rowvane-daemon apply-catalog --runtime-dir ./runtime --plan ./inventory.plan.json
+rowvane-daemon check-import --runtime-dir ./runtime --plan ./inventory.plan.json \
+  --input ./inventory.csv
+rowvane-daemon ingest-live-file --runtime-dir ./runtime --plan ./inventory.plan.json \
+  --input ./inventory.csv
+```
+
+Keep the plan and exact CSV bytes together for retries. Preparing a new plan generates new table and source IDs. Both offline commands print JSON to standard output and can save to a new owner-only path with `--output`. With `--output`, the preparer prints the generated IDs, digest and row count.
 
 Snapshot CSVs accept a UTF-8 byte order mark and either LF or CRLF line endings. Quote a field that contains a comma or a line break, and double any quote inside it. RowVane preserves the line breaks inside quoted text and counts each complete row toward the batch size.
+
+#### Use an existing empty table
+
+If you have already created an empty table with no registered source, use its exact name and choose a source UUID. Put the column names in table order. You can also start from a verified result exported by another RowVane workspace. [Convert a verified result for import](operate.md#convert-a-verified-result-for-import)
 
 ```sh
 rowvane-daemon prepare-import --runtime-dir ./runtime \
@@ -691,7 +735,9 @@ rowvane-daemon ingest-live-file --runtime-dir ./runtime \
   --manifest ./snapshot.json --input ./inventory.csv
 ```
 
-Use `list-tables` to find the exact target name. The prepared manifest records the table's UUID and current schema layout. The live importer starts each row at revision `1`. It checks duplicate keys and hashes the original CSV. Use unquoted `null` for a nullable field and quote `"null"` for that literal text. Keep the original file and manifest to resume. To send later corrections to this source, use its next offset and a higher revision for each changed key. [Ordered source example](#send-upstream-changes-with-a-source)
+Use `list-tables` to find the exact target name. The prepared manifest records the table's UUID and current schema layout. Keep the original file and manifest to resume.
+
+Both workflows start each row at revision `1`. To send later corrections to the source, use its next offset and a higher revision for each changed key. [Ordered source example](#send-upstream-changes-with-a-source)
 
 ### Import successive files
 

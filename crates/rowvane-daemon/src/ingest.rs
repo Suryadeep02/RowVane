@@ -4,6 +4,7 @@ mod live_cursor;
 mod progress;
 mod records;
 mod series;
+mod snapshot_plan;
 #[cfg(test)]
 mod tests;
 mod transactions;
@@ -28,7 +29,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub(crate) use series::SeriesBoundary;
 use sha2::{Digest, Sha256};
-use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
+pub(crate) use snapshot_plan::{draft_csv_schema, prepare_csv_snapshot, read_csv_snapshot_plan};
+use std::{
+    fs::{File, OpenOptions},
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
 use transactions::{Transactions, at_record, confirm, stage};
 
 pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -42,6 +49,11 @@ pub(crate) enum Encoding {
     Ndjson,
     Csv,
     CsvSnapshot,
+}
+
+pub(crate) enum ManifestInput<'a> {
+    File(&'a Path),
+    SnapshotPlan(&'a Path),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -79,7 +91,28 @@ pub(crate) fn initial_snapshot_manifest(
     file_sha256: String,
     grouping: Option<(&[u8], usize)>,
 ) -> Result<Value> {
-    let mut manifest = Manifest {
+    let mut manifest = new_snapshot_manifest(table_id, source_id, definition, file_sha256)?;
+    if let Some((bytes, max_rows)) = grouping {
+        let records = Records::new(bytes, manifest.format, definition.schema()?)?;
+        manifest.transaction_rows = live::plan_groups(
+            Transactions::new(&manifest, records),
+            table_id,
+            max_rows,
+            crate::transport::BODY_LIMIT,
+            0,
+        )?
+        .transaction_rows;
+    }
+    manifest_document(&manifest)
+}
+
+fn new_snapshot_manifest(
+    table_id: &Id,
+    source_id: &Id,
+    definition: &TableDefinition,
+    file_sha256: String,
+) -> Result<Manifest> {
+    let manifest = Manifest {
         format_version: "1".into(),
         source_id: source_id.clone(),
         table_id: table_id.clone(),
@@ -96,17 +129,7 @@ pub(crate) fn initial_snapshot_manifest(
         transaction_rows: None,
     };
     validate_manifest(&manifest, "1")?;
-    if let Some((bytes, max_rows)) = grouping {
-        let records = Records::new(bytes, manifest.format, definition.schema()?)?;
-        manifest.transaction_rows = live::plan_groups(
-            Transactions::new(&manifest, records),
-            table_id,
-            max_rows,
-            crate::transport::BODY_LIMIT,
-            0,
-        )?;
-    }
-    manifest_document(&manifest)
+    Ok(manifest)
 }
 
 pub(crate) fn run(
@@ -362,16 +385,9 @@ fn committed(outcome: CommitOutcome) -> Result<DurableReceipt> {
 }
 
 fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| storage())?;
-    if !file.metadata().map_err(|_| storage())?.is_file() {
-        return Err(storage());
-    }
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    open_import_file(path)?
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| storage())?;
     if bytes.len() as u64 > limit {
@@ -381,6 +397,18 @@ fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+fn open_import_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| storage())?;
+    if !file.metadata().map_err(|_| storage())?.is_file() {
+        return Err(storage());
+    }
+    Ok(file)
 }
 
 fn reconcile() -> Error {

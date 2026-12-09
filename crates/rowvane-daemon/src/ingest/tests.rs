@@ -363,13 +363,12 @@ async fn live_import_recovers_a_committed_cold_batch_above_the_current_operation
     .await
     .unwrap();
     assert_eq!(retained.offset.get(), 1);
-    let fresh = live::run(&runtime, &manifest_path, &input_path)
-        .await
-        .unwrap();
+    let manifest = ManifestInput::File(&manifest_path);
+    let fresh = live::run(&runtime, manifest, &input_path).await.unwrap();
     assert_eq!(fresh["high_water"], "2");
     assert_eq!(fresh["published_commit"], (committed_cut + 1).to_string());
     assert_eq!(
-        live::run(&runtime, &manifest_path, &input_path)
+        live::run(&runtime, ManifestInput::File(&manifest_path), &input_path)
             .await
             .unwrap(),
         fresh

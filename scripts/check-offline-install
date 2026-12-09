@@ -404,6 +404,43 @@ serve_and_check() {
       --after "$runtime/time-proof.json" > "$runtime/at-watermark.json"
     [[ $(field published_commit "$runtime/at-watermark.json") == "$(field published_commit "$runtime/time-proof.json")" ]]
     printf '%s\n' 'Installed watermark progress checks and guarded export agreed at one source cut.'
+
+    local sheet_source sheet_table
+    printf '\357\273\277"Stock note","SKU"\r\n"rack\r\nbox","0012"\r\n"null","0019"\r\n' \
+      > "$runtime/spreadsheet.csv"
+    "$daemon" draft-csv-schema --input "$runtime/spreadsheet.csv" --table-name 'Stock from sheet' \
+      --primary-key SKU --output "$runtime/spreadsheet-schema.json" > "$runtime/spreadsheet-draft.json"
+    [[ $(field columns.0.name "$runtime/spreadsheet-schema.json") == 'Stock note' ]]
+    [[ $(field columns.1.type "$runtime/spreadsheet-schema.json") == text ]]
+    [[ $(field columns.1.nullable "$runtime/spreadsheet-schema.json") == false ]]
+    "$daemon" prepare-csv-snapshot --schema "$runtime/spreadsheet-schema.json" \
+      --input "$runtime/spreadsheet.csv" --batch-rows 2 --output "$runtime/spreadsheet-plan.json" \
+      > "$runtime/spreadsheet-prepared.json"
+    sheet_source=$(field source_id "$runtime/spreadsheet-prepared.json")
+    sheet_table=$(field table_id "$runtime/spreadsheet-prepared.json")
+    [[ $(field total_rows "$runtime/spreadsheet-prepared.json") == 2 ]]
+    [[ $(field import_manifest.transaction_rows.0 "$runtime/spreadsheet-plan.json") == 2 ]]
+    "$daemon" check-catalog --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
+      > "$runtime/spreadsheet-catalog-check.json"
+    "$daemon" apply-catalog --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
+      > "$runtime/spreadsheet-catalog.json"
+    "$daemon" check-import --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
+      --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-import-check.json"
+    [[ $(field remaining_records "$runtime/spreadsheet-import-check.json") == 2 ]]
+    [[ $(field published_commit "$runtime/spreadsheet-import-check.json") == "$(field published_commit "$runtime/spreadsheet-catalog.json")" ]]
+    "$daemon" ingest-live-file --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
+      --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-import.json"
+    [[ $(field source_id "$runtime/spreadsheet-import.json") == "$sheet_source" ]]
+    [[ $(field high_water "$runtime/spreadsheet-import.json") == 1 ]]
+    "$daemon" inspect-table --runtime-dir "$runtime" --table "$sheet_table" > "$runtime/spreadsheet-rows.json"
+    [[ $(field total_rows "$runtime/spreadsheet-rows.json") == 2 ]]
+    [[ $(field rows.0.0.value "$runtime/spreadsheet-rows.json") == $'rack\r\nbox' ]]
+    [[ $(field rows.0.1.value "$runtime/spreadsheet-rows.json") == 0012 ]]
+    [[ $(field rows.1.0.value "$runtime/spreadsheet-rows.json") == null ]]
+    "$daemon" ingest-live-file --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
+      --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-replay.json"
+    /usr/bin/cmp "$runtime/spreadsheet-import.json" "$runtime/spreadsheet-replay.json"
+    printf '%s\n' 'Installed spreadsheet plan preserved typed keys and multiline CSV through import and replay.'
   fi
   kill -TERM "$server"
   wait "$server"

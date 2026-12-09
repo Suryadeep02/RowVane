@@ -5,6 +5,8 @@ mod oracle_support;
 
 #[path = "loopback/keyed_result_comparison.rs"]
 mod keyed_result_comparison;
+#[path = "loopback/prepare_csv_snapshot.rs"]
+mod prepare_csv_snapshot;
 #[path = "loopback/prepare_view.rs"]
 mod prepare_view;
 #[path = "loopback/query_preview.rs"]
