@@ -4480,6 +4480,32 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     let row: Value = serde_json::from_str(rows.lines().nth(2).unwrap()).unwrap();
     assert_eq!(row["values"], json!([cell("45")]));
     let conversion_root = roots.0.clone();
+    let digest = manifest["sha256"].as_str().unwrap().to_owned();
+    let verification = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+            .current_dir(conversion_root)
+            .args([
+                "verify-results",
+                "--input",
+                "runtime/exports/joined.ndjson",
+                "--sha256",
+                &digest,
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        verification.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verification.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&verification.stdout).unwrap(),
+        manifest
+    );
+    let conversion_root = roots.0.clone();
     let csv = tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
             .current_dir(conversion_root)

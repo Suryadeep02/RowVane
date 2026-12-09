@@ -174,6 +174,19 @@ fn incomplete() -> Error {
     )
 }
 
+pub(crate) fn verify_results(input: &Path, expected_digest: Option<&str>) -> Result<Completion> {
+    let mut pair = pair::Pair::open(input)?;
+    while pair.next()?.is_some() {}
+    let completion = pair.finish()?;
+    if expected_digest.is_some_and(|digest| digest != completion.sha256) {
+        return Err(Error::new(
+            "EXPORT_DIGEST_MISMATCH",
+            "verified export does not match the expected SHA-256 digest",
+        ));
+    }
+    Ok(completion)
+}
+
 pub(crate) fn export_files(
     source: &ColdSource,
     data_dir: &Path,

@@ -124,6 +124,11 @@ serve_and_check() {
     /usr/bin/grep -Fq '"value":"117"' "$runtime/watch-after.json"
     printf '%s\n' 'Installed view discovery and named watching followed a batch across two checked cuts.'
 
+    "$daemon" export-live-results --runtime-dir "$runtime" --view-name "$view_name" --name watched.ndjson > "$runtime/exported.json"
+    "$daemon" verify-results --input "$runtime/exports/watched.ndjson" \
+      --sha256 "$(field sha256 "$runtime/exported.json")" > "$runtime/verified-export.json"
+    /usr/bin/cmp "$runtime/exported.json" "$runtime/verified-export.json"
+
     local orders=11111111-1111-4111-8111-111111111111
     "$daemon" table-schema --runtime-dir "$runtime" --table "$orders" > "$runtime/schema-before.json"
     [[ $(field schema_version "$runtime/schema-before.json") == 1 ]]

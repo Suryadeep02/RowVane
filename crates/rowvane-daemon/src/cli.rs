@@ -54,6 +54,7 @@ rowvane-daemon list-views --runtime-dir PATH
 rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--confirm-plaintext yes]
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH
+rowvane-daemon verify-results --input FILE [--sha256 DIGEST]
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
 rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
@@ -118,6 +119,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--confirm-plaintext",
         ],
         "convert-results" => &["--input", "--output"],
+        "verify-results" => &["--input", "--sha256"],
         "compare-results" => &["--before", "--after", "--output"],
         "compare-catalog" => &["--before", "--after"],
         "table-schema" => &["--runtime-dir", "--table"],
@@ -257,6 +259,21 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--input")?),
             Path::new(get("--output")?),
         )?)?;
+        return Ok(());
+    }
+    if command == "verify-results" {
+        let expected_digest = flags
+            .get("--sha256")
+            .map(|value| {
+                value
+                    .to_str()
+                    .filter(|digest| client_submit::is_digest(digest))
+                    .ok_or("--sha256 requires 64 lowercase hexadecimal digits")
+            })
+            .transpose()?;
+        let completion =
+            snapshot_export::verify_results(Path::new(get("--input")?), expected_digest)?;
+        output(serde_json::to_value(completion)?)?;
         return Ok(());
     }
     if command == "prepare-import" {

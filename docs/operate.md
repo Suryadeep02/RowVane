@@ -66,6 +66,16 @@ The command reads one published result while writes continue. It verifies the st
 
 An encrypted workspace requires `--confirm-plaintext yes`. Consume an export only when both files exist and the data matches the manifest. A killed process can leave a partial file with no manifest. Copy completed pairs to private storage before clearing the runtime directory. Workspace backups do not include this directory. For Linux, use the [qualified ext4 workspace](#build-on-arm64-linux).
 
+## Verify a received export
+
+Keep the NDJSON and its sibling `.manifest.json` together. Verification checks both files and prints the completion metadata. It runs offline and makes no new files.
+
+```sh
+rowvane-daemon verify-results --input revenue.ndjson
+```
+
+Add `--sha256 DIGEST` if your export job or sender supplied the expected SHA-256 separately. This checks that the files are the exact export you expected. A failed check exits without printing completion metadata.
+
 ## Convert a verified export to CSV
 
 In the console, open a paged snapshot and select **Prepare export**. Once the verified result is ready, select **Prepare CSV** and then **Download CSV**. The CSV uses the same pinned commit as the result rows and completion manifest. The browser limits CSV files to 64 MiB. To convert an existing export without the browser, use the command below.

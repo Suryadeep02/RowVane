@@ -393,6 +393,64 @@ fn export_results_spools_the_exact_stopped_cut_without_overwriting_files() {
     assert_eq!(reported, manifest);
     assert_eq!(manifest["sha256"], format!("{:x}", Sha256::digest(&bytes)));
     assert_eq!(manifest["bytes"], bytes.len().to_string());
+    let verify = |path, digest| {
+        let mut args = vec!["verify-results", "--input", path];
+        if let Some(digest) = digest {
+            args.extend(["--sha256", digest]);
+        }
+        run(&root.0, &args)
+    };
+    let expected_digest = manifest["sha256"].as_str().unwrap();
+    let files_before = fs::read_dir(&root.0).unwrap().count();
+    assert_eq!(success(verify("result.ndjson", None)), manifest);
+    assert_eq!(
+        success(verify("result.ndjson", Some(expected_digest))),
+        manifest
+    );
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), files_before);
+
+    let candidate = |contents: &[u8], completion: &Value| {
+        fs::write(root.0.join("candidate.ndjson"), contents).unwrap();
+        fs::write(
+            root.0.join("candidate.ndjson.manifest.json"),
+            serde_json::to_vec(completion).unwrap(),
+        )
+        .unwrap();
+    };
+    let changed = |value: &str| {
+        let mut row = lines[1].clone();
+        row["values"][0]["value"] = value.into();
+        let data = format!("{}\n{row}\n", text.lines().next().unwrap());
+        let mut completion = manifest.clone();
+        completion["bytes"] = data.len().to_string().into();
+        completion["sha256"] = format!("{:x}", Sha256::digest(data.as_bytes())).into();
+        (data, completion)
+    };
+    let refused = |result: Output, code: &str| {
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(code), "{error}");
+    };
+    let (other, other_manifest) = changed("1");
+    candidate(other.as_bytes(), &other_manifest);
+    assert_eq!(success(verify("candidate.ndjson", None)), other_manifest);
+    refused(
+        verify("candidate.ndjson", Some(expected_digest)),
+        "EXPORT_DIGEST_MISMATCH",
+    );
+    refused(
+        verify("result.ndjson", Some("not-a-digest")),
+        "64 lowercase hexadecimal",
+    );
+    candidate(&bytes, &other_manifest);
+    refused(verify("candidate.ndjson", None), "EXPORT_INCOMPLETE");
+    candidate(&bytes[..bytes.len() - 1], &manifest);
+    refused(verify("candidate.ndjson", None), "EXPORT_INCOMPLETE");
+    let (invalid, invalid_manifest) = changed("01");
+    candidate(invalid.as_bytes(), &invalid_manifest);
+    refused(verify("candidate.ndjson", None), "EXPORT_INCOMPLETE");
+
     let converted = success(run(
         &root.0,
         &[
