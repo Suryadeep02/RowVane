@@ -351,6 +351,8 @@ Use a fresh outbox installation to follow an existing table such as `warehouse.s
 
 Timestamp capture requires PostgreSQL 14 or later. The adapter captures the instant as exact Unix microseconds regardless of the session time zone. It rejects timestamps without a time zone, infinities, and instants outside the signed 64-bit microsecond range. Changing a mapped timestamp's precision invalidates its capture mapping. [PostgreSQL timestamp conversion](https://www.postgresql.org/docs/14/functions-datetime.html#FUNCTIONS-DATETIME-EXTRACT)
 
+A non-key PostgreSQL `NUMERIC(p,s)` maps to RowVane `DECIMAL(p,s)`. Use precision 1–28 and scale 0–9 with scale at most the precision. The adapter preserves trailing zeros and uses text to carry the exact value. It refuses unconstrained `NUMERIC` and non-finite values. Changing a mapped column's precision or scale invalidates its mapping. [PostgreSQL numeric types](https://www.postgresql.org/docs/18/datatype-numeric.html)
+
 ```sh
 psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
   --set=capture_mapping='{"schema":"warehouse","table":"stock","key":"sku_id","columns":[{"source":"sku_id","target":"sku"},{"source":"quantity","target":"on_hand"},{"source":"active","target":"active"}]}' \

@@ -5,6 +5,7 @@ from hashlib import sha256
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -76,6 +77,11 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
             if value is not None and type(value) is not bool:
                 raise RuntimeError("PostgreSQL outbox row contains an invalid BOOLEAN")
             return {"type": "bool", "value": value}
+        if kind.startswith("decimal("):
+            shape = decimal_type(kind)
+            if shape is None or (value is not None and not decimal_text(value, *shape)):
+                raise RuntimeError("PostgreSQL outbox row contains an invalid fixed-scale NUMERIC")
+            return {"type": kind, "value": value}
         if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
             sql_type = "TIMESTAMPTZ" if kind == "timestamp_utc" else "BIGINT"
             raise RuntimeError(f"PostgreSQL outbox row contains an invalid {sql_type}")
@@ -117,12 +123,34 @@ def mapped_columns(pg):
     return projection_columns(pg("SELECT rowvane_orders.checked_projection();"))
 
 
+def decimal_type(kind):
+    if not isinstance(kind, str):
+        return None
+    match = re.fullmatch(r"decimal\(([1-9][0-9]?),([0-9])\)", kind)
+    if match is None:
+        return None
+    precision, scale = map(int, match.groups())
+    return (precision, scale) if scale <= precision <= 28 else None
+
+
+def decimal_text(value, precision, scale):
+    if not isinstance(value, str) or len(value) > precision + 3:
+        return False
+    whole, point, fraction = value.removeprefix("-").partition(".")
+    digits = whole + fraction
+    significant = digits.lstrip("0")
+    return (bool(whole) and (len(whole) == 1 or not whole.startswith("0"))
+            and bool(point) == (scale > 0) and len(fraction) == scale
+            and digits.isascii() and digits.isdecimal() and len(significant) <= precision
+            and (bool(significant) or not value.startswith("-")))
+
+
 def projection_columns(projection):
     if not isinstance(projection, list) or not 1 <= len(projection) <= 8:
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
     if any(not isinstance(column, dict) or set(column) != {"name", "type", "nullable"}
            or not isinstance(column["name"], str) or not column["name"]
-           or column["type"] not in ("int64", "bool", "timestamp_utc")
+           or (column["type"] not in ("int64", "bool", "timestamp_utc") and decimal_type(column["type"]) is None)
            or type(column["nullable"]) is not bool for column in projection):
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
     if (projection[0]["type"] != "int64" or projection[0]["nullable"]

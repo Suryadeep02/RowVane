@@ -292,12 +292,117 @@ class MappedPostgresCaptureTest(unittest.TestCase):
             self.assertEqual(self.pg("SELECT to_json(max(position)) FROM rowvane_orders.change_log"), 2)
             self.assertEqual(self.pg('SELECT to_json("On Hand") FROM "Warehouse Read"."Stock Items" WHERE "SKU" = 19'), 5)
 
+    def test_mapped_decimals_preserve_scale_and_exact_receipt(self):
+        sql(PSQL, """
+            ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Unit Cost" TYPE numeric(28,4),
+                ADD COLUMN "Whole Units" numeric(9,0) NOT NULL DEFAULT 0,
+                ADD COLUMN "Fraction" numeric(3,3) NOT NULL DEFAULT 0.5;
+            UPDATE "Warehouse Read"."Stock Items" SET "Unit Cost" = 9007199254740993.0001 WHERE "SKU" = -3;
+        """)
+        self.install({**MAPPING, "columns": [*MAPPING["columns"],
+            {"source": "Whole Units", "target": "whole_units"}, {"source": "Fraction", "target": "fraction"},
+        ]})
+        self.assertEqual(self.pg("""SELECT json_agg(json_build_array(image->'unit_cost', image->'whole_units',
+                                  image->'fraction') ORDER BY id) FROM rowvane_orders.change_log"""),
+                         [["9007199254740993.0001", "0", "0.500"], [None, "0", "0.500"]])
+        with self.fresh_daemon() as restart:
+            session = restart()
+            table, view = str(uuid4()), str(uuid4())
+            columns = [
+                {"column_id": str(uuid4()), "name": name, "type": kind, "nullable": nullable}
+                for name, kind, nullable in [("sku", "int64", False), ("on_hand", "int64", False),
+                                             ("unit_cost", "decimal(28,4)", True),
+                                             ("whole_units", "decimal(9,0)", False),
+                                             ("fraction", "decimal(3,3)", False)]
+            ]
+
+            def send(method, path, payload=None):
+                status, result = request(session, method, path, payload)
+                self.assertEqual(status, 200, (method, path, result))
+                return result
+
+            def total():
+                return send("GET", f"/views/{view}/snapshot")["rows"][0]["values"][0]["value"]
+
+            send("POST", "/catalog/tables", {"table_id": table, "definition": {
+                "name": "exact_inventory", "primary_key_column_id": columns[0]["column_id"],
+                "columns": columns,
+            }})
+            send("POST", "/catalog/views", {"view_id": view, "name": "inventory_cost",
+                                            "sql": "SELECT SUM(unit_cost) AS total FROM exact_inventory"})
+            self.assertEqual(drain(self.pg, send, table, mapped=True)["confirmed_position"], "1")
+            self.assertEqual(total(), "9007199254740993.0001")
+            sql(PSQL, """
+                BEGIN;
+                UPDATE "Warehouse Read"."Stock Items" SET "Unit Cost" = 9007199254740993.01 WHERE "SKU" = -3;
+                UPDATE "Warehouse Read"."Stock Items" SET "Unit Cost" = -0.0001 WHERE "SKU" = 19;
+                COMMIT;
+            """)
+            self.assertEqual(self.pg("""SELECT json_agg(image->'unit_cost' ORDER BY id)
+                                       FROM rowvane_orders.change_log WHERE position = 2"""),
+                             ["9007199254740993.0100", "-0.0001"])
+
+            def lose_reply(method, path, payload=None):
+                result = send(method, path, payload)
+                if path == "/source-batches" and not result["replayed_receipt"]:
+                    self.assertEqual(result["receipt"]["offset"], "2")
+                    raise ConnectionError("lost decimal correction reply")
+                return result
+
+            with self.assertRaisesRegex(ConnectionError, "lost decimal correction reply"):
+                drain(self.pg, lose_reply, table, mapped=True)
+            session = restart()
+            inspection = postgres_outbox.inspect_outbox(self.pg, send, table, mapped=True)
+            self.assertTrue(inspection["receipt_verified"])
+            self.assertEqual((inspection["state"], inspection["confirmed_position"], inspection["rowvane_offset"]),
+                             ("one_ahead", "1", "2"))
+            cut = send("GET", "/status")["published_commit"]
+            self.assertEqual(drain(self.pg, send, table, mapped=True)["confirmed_position"], "2")
+            self.assertEqual(total(), "9007199254740993.0099")
+            self.assertEqual(total(), self.pg('SELECT to_json(SUM("Unit Cost")::text) '
+                                             'FROM "Warehouse Read"."Stock Items"'))
+            sql(PSQL, 'ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Unit Cost" TYPE numeric(28,3)')
+            with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+                postgres_outbox.inspect_outbox(self.pg, send, table, mapped=True)
+            with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+                drain(self.pg, send, table, mapped=True)
+            self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"), 2)
+            self.assertEqual(send("GET", "/status")["published_commit"], cut)
+
+    def test_mapped_decimals_refuse_unsupported_types_and_nonfinite_values(self):
+        declarations = ["numeric", "numeric(29,4)", "numeric(28,10)"]
+        if self.pg("SELECT to_json(current_setting('server_version_num')::integer)") >= 150000:
+            declarations.extend(["numeric(3,4)", "numeric(3,-1)"])
+        for declaration in declarations:
+            sql(PSQL, f'ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Unit Cost" '
+                      f'TYPE {declaration} USING NULL')
+            self.install(error="requires NUMERIC precision from 1 to 28 and scale from 0 to 9")
+            self.assertTrue(self.pg("SELECT to_json(to_regnamespace('rowvane_orders') IS NULL)"))
+        sql(PSQL, """
+            ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Unit Cost" TYPE numeric(28,4);
+            UPDATE "Warehouse Read"."Stock Items" SET "Unit Cost" = 'NaN' WHERE "SKU" = -3;
+        """)
+        self.install(error="requires a finite NUMERIC value")
+        self.assertTrue(self.pg("SELECT to_json(to_regnamespace('rowvane_orders') IS NULL)"))
+        sql(PSQL, 'UPDATE "Warehouse Read"."Stock Items" SET "Unit Cost" = NULL')
+        self.install()
+        refused = sql(PSQL, """
+            BEGIN;
+            UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 7 WHERE "SKU" = 19;
+            UPDATE "Warehouse Read"."Stock Items" SET "Unit Cost" = 'NaN' WHERE "SKU" = -3;
+            COMMIT;
+        """, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("requires a finite NUMERIC value", refused.stderr)
+        self.assertEqual(self.pg("SELECT to_json(position) FROM rowvane_orders.feed"), 1)
+        self.assertEqual(self.pg('SELECT to_json("On Hand") FROM "Warehouse Read"."Stock Items" WHERE "SKU" = 19'), 5)
+
     def test_mapping_refuses_integer_domains_and_boolean_keys(self):
         sql(PSQL, """
             CREATE DOMAIN "Warehouse Read".cents AS bigint;
             ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Unit Cost" TYPE "Warehouse Read".cents;
         """)
-        self.install(error="requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN or TIMESTAMPTZ columns")
+        self.install(error="requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN, TIMESTAMPTZ or fixed NUMERIC columns")
         sql(PSQL, """
             ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "SKU" TYPE boolean USING ("SKU" > 0);
         """)

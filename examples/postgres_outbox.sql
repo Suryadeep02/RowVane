@@ -124,6 +124,19 @@ CREATE TABLE rowvane_orders.capture_mapping (
     triggers jsonb NOT NULL DEFAULT '[]'
 );
 
+CREATE FUNCTION rowvane_orders.fixed_decimal_type(type_modifier integer) RETURNS text
+LANGUAGE plpgsql STABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    fields text[] := regexp_match(format_type('numeric'::regtype, type_modifier), '^numeric[(]([0-9]+),([0-9]+)[)]$');
+BEGIN
+    IF fields IS NULL OR fields[1]::integer NOT BETWEEN 1 AND 28
+       OR fields[2]::integer > LEAST(9, fields[1]::integer) THEN
+        RAISE EXCEPTION 'RowVane capture requires NUMERIC precision from 1 to 28 and scale from 0 to 9 within the precision';
+    END IF;
+    RETURN format('decimal(%s,%s)', fields[1], fields[2]);
+END;
+$$;
+
 CREATE FUNCTION rowvane_orders.capture_identity(relation_id oid, mapping jsonb) RETURNS jsonb
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -149,15 +162,17 @@ BEGIN
 
     SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('source', a.attname, 'target', col.entry->>'target',
         'attribute', a.attnum, 'type_id', a.atttypid, 'nullable', NOT a.attnotnull,
-        'type_modifier', CASE WHEN a.atttypid = 'timestamptz'::regtype THEN a.atttypmod END)) ORDER BY col.position)
+        'type_modifier', CASE WHEN a.atttypid IN ('timestamptz'::regtype, 'numeric'::regtype) THEN a.atttypmod END,
+        'decimal_type', CASE WHEN a.atttypid = 'numeric'::regtype THEN rowvane_orders.fixed_decimal_type(a.atttypmod) END))
+        ORDER BY col.position)
     INTO attributes
     FROM jsonb_array_elements(mapping->'columns') WITH ORDINALITY AS col(entry, position)
     JOIN pg_attribute a ON a.attrelid = relation_id AND a.attname::text = col.entry->>'source'
       AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
       AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype,
-                        'boolean'::regtype, 'timestamptz'::regtype);
+                        'boolean'::regtype, 'timestamptz'::regtype, 'numeric'::regtype);
     IF jsonb_array_length(attributes) IS DISTINCT FROM jsonb_array_length(mapping->'columns') THEN
-        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN or TIMESTAMPTZ columns';
+        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN, TIMESTAMPTZ or fixed NUMERIC columns';
     END IF;
     IF current_setting('server_version_num')::integer < 140000 AND EXISTS (
         SELECT FROM jsonb_array_elements(attributes) AS col(entry)
@@ -189,11 +204,24 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION rowvane_orders.fixed_decimal_text(amount numeric) RETURNS text
+LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    rendered text := amount::text;
+BEGIN
+    IF rendered IN ('NaN', 'Infinity', '-Infinity') THEN
+        RAISE EXCEPTION 'RowVane capture requires a finite NUMERIC value';
+    END IF;
+    RETURN rendered;
+END;
+$$;
+
 CREATE FUNCTION rowvane_orders.capture_projection(attributes jsonb, trigger_row boolean) RETURNS text
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT string_agg(format('%L, %s', entry->>'target',
-        CASE WHEN (entry->>'type_id')::oid = 'timestamptz'::regtype
-            THEN format('rowvane_orders.timestamp_micros(%s)', reference)
+        CASE (entry->>'type_id')::oid
+            WHEN 'timestamptz'::regtype THEN format('rowvane_orders.timestamp_micros(%s)', reference)
+            WHEN 'numeric'::regtype THEN format('rowvane_orders.fixed_decimal_text(%s)', reference)
             ELSE reference END), ', ' ORDER BY position)
     FROM jsonb_array_elements(attributes) WITH ORDINALITY AS col(entry, position)
     CROSS JOIN LATERAL (
@@ -304,6 +332,7 @@ BEGIN
                     'type', CASE (entry->>'type_id')::oid
                         WHEN 'boolean'::regtype THEN 'bool'
                         WHEN 'timestamptz'::regtype THEN 'timestamp_utc'
+                        WHEN 'numeric'::regtype THEN entry->>'decimal_type'
                         ELSE 'int64' END,
                     'nullable', entry->'nullable') ORDER BY position)
         FROM jsonb_array_elements(mapped.identity->'attributes') WITH ORDINALITY AS col(entry, position)
@@ -312,6 +341,8 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION rowvane_orders.capture_identity(oid, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rowvane_orders.fixed_decimal_type(integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rowvane_orders.fixed_decimal_text(numeric) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rowvane_orders.timestamp_micros(timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rowvane_orders.capture_projection(jsonb, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rowvane_orders.trigger_identity(oid) FROM PUBLIC;
