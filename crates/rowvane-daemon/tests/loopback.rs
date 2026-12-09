@@ -3654,6 +3654,24 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
         )
         .await
     };
+    let root = &roots.0;
+    let prepare = |partition, option, value| async move {
+        run_cli(
+            root,
+            &[
+                "prepare-source-control",
+                "--runtime-dir",
+                "runtime",
+                "--source",
+                source,
+                "--partition",
+                partition,
+                option,
+                value,
+            ],
+        )
+        .await
+    };
     fs::write(roots.0.join("catalog.json"), json!({
         "format_version":"2",
         "tables":[{"table_id":table,"definition":{"name":"samples","primary_key_column_id":key,
@@ -3673,6 +3691,8 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     assert_eq!(first["high_water"], "0");
     assert_eq!(first["control_sequence"], "0");
     assert_eq!(first["clock"]["watermark"], Value::Null);
+    let stale = submit_receipt(prepare("1", "--watermark", "5").await);
+    assert_eq!(stale, control(1, "1", "0", watermark("5")));
     for (partition, row) in [(0, "1"), (1, "2")] {
         catalog_fixture_post(address, &auth, "source-batches", json!({
             "source_id":source,"epoch":"1","partition":partition,"offset":"1","events":[{
@@ -3680,11 +3700,59 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
             }],
         })).await;
     }
-    let first_control = control(0, "1", "1", watermark("30")).to_string();
-    fs::write(&request_path, &first_control).unwrap();
+    fs::write(&request_path, stale.to_string()).unwrap();
+    let raced = run_control().await;
+    assert!(!raced.status.success() && raced.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&raced.stderr).contains("SOURCE_OFFSET_CONFLICT"));
+    assert_eq!(submit_receipt(clock_zero().await)["published_commit"], "5");
+
     let session = roots.0.join("runtime/session.json");
+    let live_session = fs::read(&session).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut relayed: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+    let mut relayed: Value = serde_json::from_slice(&live_session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session, relayed.to_string()).unwrap();
+    let authorization = auth.to_ascii_lowercase();
+    let partition_route = format!("GET /api/v1/sources/{source}/partitions/0 HTTP/1.1\r\n");
+    let read_only = tokio::spawn(async move {
+        for exhausted in [false, true] {
+            for expected in ["GET /api/v1/status HTTP/1.1\r\n", &partition_route] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, line, forwarded) = relay_request(socket, address).await;
+                assert_eq!(line, expected);
+                assert!(
+                    forwarded
+                        .to_ascii_lowercase()
+                        .contains(authorization.trim())
+                );
+                let (code, mut reply) = exchange(address, &forwarded).await;
+                assert_eq!(code, 200);
+                if exhausted && line == partition_route {
+                    let maximum = u64::MAX.to_string();
+                    reply["published_commit"] = json!(maximum);
+                    reply["control_sequence"] = json!(maximum);
+                    reply["latest_control_sha256"] = json!("a".repeat(64));
+                    reply["latest_control_receipt"] = json!({"commit":maximum});
+                    reply["partition_watermark"] = time("-1");
+                }
+                relay_reply(socket, code, &reply.to_string()).await;
+            }
+        }
+    });
+    let prepared = prepare("0", "--watermark", "1970-01-01T05:30:00.000030+05:30").await;
+    let first_control = String::from_utf8(prepared.stdout.clone()).unwrap();
+    assert_eq!(
+        submit_receipt(prepared),
+        control(0, "1", "1", watermark("30"))
+    );
+    let overflow = prepare("0", "--watermark", "30").await;
+    assert!(!overflow.status.success() && overflow.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&overflow.stderr).contains("SOURCE_CONTROL_LIMIT"));
+    read_only.await.unwrap();
+    fs::write(&session, live_session).unwrap();
+    assert_eq!(submit_receipt(clock_zero().await)["published_commit"], "5");
+    fs::write(&request_path, &first_control).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     relayed["address"] = json!(listener.local_addr().unwrap().to_string());
     fs::write(&session, relayed.to_string()).unwrap();
     let relay = tokio::spawn(drop_first_reply(
@@ -3713,16 +3781,11 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     assert_eq!(report["partition_watermark"], time("30"));
     assert_eq!(report["clock"]["watermark"], Value::Null);
     assert_eq!(report["latest_control_receipt"]["commit"], "6");
-    let second = control(1, "1", "1", watermark("5"));
-    fs::write(
-        &request_path,
-        control(1, "1", "0", watermark("5")).to_string(),
-    )
-    .unwrap();
-    let offset = run_control().await;
-    assert!(!offset.status.success());
-    assert!(String::from_utf8_lossy(&offset.stderr).contains("SOURCE_OFFSET_CONFLICT"));
-    fs::write(&request_path, second.to_string()).unwrap();
+    let second_request = prepare("1", "--watermark", "5").await;
+    let second_bytes = second_request.stdout.clone();
+    let second = submit_receipt(second_request);
+    assert_eq!(second, control(1, "1", "1", watermark("5")));
+    fs::write(&request_path, second_bytes).unwrap();
     assert_eq!(submit_receipt(run_control().await)["commit_id"], "7");
     let report = submit_receipt(clock_zero().await);
     assert_eq!(report["clock"]["watermark"], time("5"));
@@ -3740,18 +3803,29 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     let backward = run_control().await;
     assert!(!backward.status.success());
     assert!(String::from_utf8_lossy(&backward.stderr).contains("WATERMARK_REGRESSION"));
+    let premature = prepare("1", "--watermark", "4").await;
+    assert!(!premature.status.success() && premature.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&premature.stderr).contains("WATERMARK_REGRESSION"));
+    let missing_offset = prepare("1", "--watermark", "1970-01-01T00:00:00").await;
+    assert!(!missing_offset.status.success() && missing_offset.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing_offset.stderr).contains("explicit offset"));
 
-    fs::write(
-        &request_path,
-        control(1, "2", "1", json!({"op":"end_partition"})).to_string(),
-    )
-    .unwrap();
+    let end = prepare("1", "--end-partition", "yes").await;
+    let end_bytes = end.stdout.clone();
+    assert_eq!(
+        submit_receipt(end),
+        control(1, "2", "1", json!({"op":"end_partition"}))
+    );
+    fs::write(&request_path, end_bytes).unwrap();
     assert_eq!(submit_receipt(run_control().await)["commit_id"], "8");
     assert_eq!(
         submit_receipt(clock_zero().await)["clock"]["watermark"],
         time("30")
     );
     assert_eq!(exchange(address, &query).await.1["rows"], json!([]));
+    let ended = prepare("1", "--watermark", "31").await;
+    assert!(!ended.status.success() && ended.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&ended.stderr).contains("SOURCE_PARTITION_ENDED"));
     for (request, code) in [
         (second, "SOURCE_CONTROL_EXPIRED"),
         (
@@ -3870,6 +3944,11 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     let checkpoint = run_cli(&roots.0, &["checkpoint", "--runtime-dir", "runtime"]).await;
     assert!(!checkpoint.status.success() && checkpoint.stdout.is_empty());
     assert!(String::from_utf8_lossy(&checkpoint.stderr).contains("CHECKPOINT_UNAVAILABLE"));
+    let guarded_prepare = prepare("0", "--watermark", "31").await;
+    assert!(!guarded_prepare.status.success() && guarded_prepare.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&guarded_prepare.stderr).contains("SOURCE_CONTROL_UNAVAILABLE")
+    );
     let before = submit_receipt(clock_zero().await);
     assert_eq!(before["clock"]["complete"], true);
     let inspect_schema = || async {

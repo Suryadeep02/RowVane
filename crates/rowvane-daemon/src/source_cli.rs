@@ -5,7 +5,10 @@ use crate::{
 };
 use rowvane_core::{
     Error, Result, Value,
-    durable::{CommitReceipt, DecimalU64, Id, RollingClock, RollingClockStatus, SourceControl},
+    durable::{
+        CommitReceipt, DecimalU64, Id, RollingClock, RollingClockStatus, SourceControl,
+        SourceControlAction,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -80,6 +83,72 @@ pub(crate) async fn status(
             "this daemon does not support source watermarks",
         ));
     }
+    let position = checked_partition(&client, &workspace, &source_id, partition).await?;
+    Ok(PartitionReport {
+        source_id,
+        position,
+    })
+}
+
+pub(crate) async fn prepare_control(
+    runtime_path: &Path,
+    source_id: Id,
+    partition: u32,
+    action: SourceControlAction,
+) -> Result<SourceControl> {
+    let (client, workspace) = open_workspace(runtime_path).await?;
+    if workspace.lifecycle != "ready" || !workspace.supports("source_watermarks") {
+        return Err(Error::new(
+            "SOURCE_CONTROL_UNAVAILABLE",
+            "preparing source control needs a ready workspace with watermark support",
+        ));
+    }
+    let position = checked_partition(&client, &workspace, &source_id, partition).await?;
+    if position.partition_ended {
+        return Err(Error::new(
+            "SOURCE_PARTITION_ENDED",
+            "source partition has ended",
+        ));
+    }
+    if let (
+        SourceControlAction::AdvanceWatermark {
+            watermark: Value::TimestampUtc(Some(next)),
+        },
+        Some(Value::TimestampUtc(Some(current))),
+    ) = (&action, &position.partition_watermark)
+        && next < current
+    {
+        return Err(Error::new(
+            "WATERMARK_REGRESSION",
+            "partition watermark cannot move backwards",
+        ));
+    }
+    let sequence = position
+        .control_sequence
+        .get()
+        .checked_add(1)
+        .ok_or_else(|| {
+            Error::new(
+                "SOURCE_CONTROL_LIMIT",
+                "the partition has exhausted its control sequence",
+            )
+        })?;
+    Ok(SourceControl {
+        source_id,
+        epoch: position.epoch,
+        partition,
+        sequence: DecimalU64::new(sequence),
+        expected_offset: position.high_water,
+        action,
+    })
+}
+
+async fn checked_partition(
+    client: &Client,
+    workspace: &Workspace,
+    source_id: &Id,
+    partition: u32,
+) -> Result<PartitionPosition> {
     let route = format!(
         "/api/v1/sources/{}/partitions/{partition}",
         source_id.as_str()
@@ -132,10 +201,7 @@ pub(crate) async fn status(
             "the daemon returned an inconsistent source partition",
         ));
     }
-    Ok(PartitionReport {
-        source_id,
-        position,
-    })
+    Ok(position)
 }
 
 fn valid_latest(

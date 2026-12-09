@@ -10,8 +10,8 @@ use crate::{
     ingest, live_workspace, session, snapshot_export, source_cli, view_cli, watch_view,
 };
 use rowvane_core::{
-    canonical,
-    durable::{DecimalU64, Id, SourceMode},
+    Value, canonical,
+    durable::{DecimalU64, Id, SourceControlAction, SourceMode},
     storage::{
         BackupLimits, BackupReport, CheckpointOutcome, ColdSource, EngineStore, StoreOptions,
         restore_backup, verify_backup_with_options,
@@ -73,6 +73,7 @@ rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes]
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
+rowvane-daemon prepare-source-control --runtime-dir PATH --source ID --partition N (--watermark TIME | --end-partition yes)
 rowvane-daemon source-control --runtime-dir PATH --request FILE
 rowvane-daemon source-clock --runtime-dir PATH --request FILE
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
@@ -147,6 +148,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "list-sources" | "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
+        "prepare-source-control" => &[
+            "--runtime-dir",
+            "--source",
+            "--partition",
+            "--watermark",
+            "--end-partition",
+        ],
         "inspect-import" | "source-status" => &["--runtime-dir", "--source", "--partition"],
         "serve" | "doctor" => &[
             "--data-dir",
@@ -290,7 +298,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(serde_json::to_value(receipt)?)?;
         return Ok(());
     }
-    if matches!(command, "inspect-import" | "source-status") {
+    if matches!(
+        command,
+        "inspect-import" | "source-status" | "prepare-source-control"
+    ) {
         let source = Id::new(get("--source")?.to_str().ok_or("source ID must be UTF-8")?)?;
         let partition = get("--partition")?
             .to_str()
@@ -298,12 +309,28 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .filter(|&partition| partition < 32)
             .ok_or("partition must be an integer from 0 through 31")?;
         let runtime = Path::new(get("--runtime-dir")?);
-        let result = if command == "source-status" {
-            let report =
-                server_runtime()?.block_on(source_cli::status(runtime, source, partition))?;
-            serde_json::to_value(report)?
-        } else {
-            server_runtime()?.block_on(ingest::inspect_import(runtime, &source, partition))?
+        let executor = server_runtime()?;
+        let result = match command {
+            "source-status" => serde_json::to_value(
+                executor.block_on(source_cli::status(runtime, source, partition))?,
+            )?,
+            "prepare-source-control" => {
+                let action = match (flags.get("--watermark"), flags.get("--end-partition")) {
+                    (Some(value), None) => {
+                        let time = value.to_str().ok_or("watermark must be UTF-8")?;
+                        let watermark = Value::parse_timestamp_utc(time)
+                            .or_else(|_| Value::parse_timestamp_text(time))
+                            .map_err(|_| "use signed Unix microseconds or a timestamp with an explicit offset")?;
+                        SourceControlAction::AdvanceWatermark { watermark }
+                    }
+                    (None, Some(value)) if value == "yes" => SourceControlAction::EndPartition,
+                    _ => return Err("choose --watermark TIME or --end-partition yes".into()),
+                };
+                serde_json::to_value(executor.block_on(source_cli::prepare_control(
+                    runtime, source, partition, action,
+                ))?)?
+            }
+            _ => executor.block_on(ingest::inspect_import(runtime, &source, partition))?,
         };
         output(result)?;
         return Ok(());

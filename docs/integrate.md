@@ -186,7 +186,17 @@ For a tumbling report, give the target table a non-null `timestamp_utc` column a
 
 ### Advance a source watermark
 
-Read the partition's current data offset, control sequence, and watermark from the running daemon.
+Use the running daemon to prepare a request from the partition's current offset and next control sequence. Give the watermark as signed Unix microseconds or as a timestamp with an explicit offset.
+
+```sh
+rowvane-daemon prepare-source-control --runtime-dir ./runtime --source SOURCE_ID \
+  --partition 0 --watermark 2024-01-01T00:00:00Z > control.json
+rowvane-daemon source-control --runtime-dir ./runtime --request control.json
+```
+
+Use `--end-partition yes` in place of `--watermark` to prepare an end request. Preparation reads the current source position. Send the file to the same workspace. If the source offset changed and the daemon refused your request, inspect the new position before preparing another. After a lost reply, reconnect and rerun the original request file so the daemon can return its retained receipt.
+
+To inspect the partition or compose a control file directly, read the current data offset, control sequence and watermark.
 
 ```sh
 rowvane-daemon list-sources --runtime-dir ./runtime
@@ -210,7 +220,7 @@ Save the control you want to apply in `control.json`. Use the registered source 
 rowvane-daemon source-control --runtime-dir ./runtime --request control.json
 ```
 
-Use `{"op": "end_partition"}` as the action when the partition has finished. RowVane keeps one effective watermark across active partitions and waits for each active partition to report one. If a reply is lost, reconnect and rerun the original request file. Keep its sequence and offset until you resolve the outcome.
+Use `{"op": "end_partition"}` as the action when the partition has finished. RowVane keeps one effective watermark across active partitions and waits for each active partition to report one.
 
 ### Set the clock for a rolling report
 
