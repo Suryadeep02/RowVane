@@ -13,10 +13,11 @@ import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport } from "./snapshot-export.ts";
+import { SourcesPanel } from "./source-inventory.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
 import "./style.css";
 
-const pages = ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"] as const;
+const pages = ["Overview", "Workspace", "Sources", "Trace", "Recovery lab", "Evidence"] as const;
 type Page = (typeof pages)[number];
 
 function errorText(error: unknown): string {
@@ -185,6 +186,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const [refreshError, setRefreshError] = useState<string>();
   const [observed, setObserved] = useState<Cut>();
   const [traceUncertain, setTraceUncertain] = useState(false);
+  const [sourcesRefresh, setSourcesRefresh] = useState(0);
   const active = useRef<AbortController | null>(null);
   const content = useRef<HTMLElement | null>(null);
   const observeCommit = useCallback((candidate: Cut) => {
@@ -328,7 +330,10 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
         <main id="content" ref={content} tabIndex={-1} aria-labelledby="page-title">
           <div className="page-header">
             <h1 id="page-title">{page}</h1>
-            <button type="button" aria-disabled={busy} onClick={() => { if (!busy) void refresh(); }}>Refresh</button>
+            <button type="button" aria-disabled={page !== "Sources" && busy} onClick={() => {
+              if (page === "Sources") setSourcesRefresh((revision) => revision + 1);
+              else if (!busy) void refresh();
+            }}>Refresh</button>
           </div>
           {refreshError && (
             <p role="alert" className="error">
@@ -421,6 +426,11 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   tableCreation={tableCreation} onTableCreated={tableCreated}
                   onChanged={(id) => { void refresh(id); }} />}
           </div>
+
+          {page === "Sources" && (writerStatus.capabilities.includes("source_inventory")
+            ? <SourcesPanel client={client} cut={cut} refresh={sourcesRefresh}
+                tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []} />
+            : <p className="panel">This daemon does not provide source inventory.</p>)}
 
           <div hidden={page !== "Trace"}>
             <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status}

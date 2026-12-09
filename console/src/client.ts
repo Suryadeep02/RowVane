@@ -40,6 +40,22 @@ export type TableDefinition = { name: string; primary_key_column_id: string; col
 export type TableCreation = { table_id: string; definition: TableDefinition };
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition; schema_version?: string };
 type CurrentTable = { table_id: string; definition: TableDefinition; schema_version: string };
+export type SourcePartition = {
+  partition: number;
+  high_water: string;
+  partition_ended: boolean;
+  control_sequence: string;
+};
+export type SourceSummary = {
+  source_id: string;
+  table_id: string;
+  epoch: string;
+  schema_version: string;
+  mode: "arrival_order" | "versioned";
+  retention: "keep_rows" | "window_only";
+  partitions: SourcePartition[];
+};
+export type SourceInventory = Cut & { sources: SourceSummary[] };
 export type SchemaVersions = Record<string, string>;
 export type RelationshipColumn = { table_id: string; column_id: string };
 export type Relationship = { fact: RelationshipColumn; dimension: RelationshipColumn };
@@ -172,6 +188,7 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{1
 const MAX_U64 = (1n << 64n) - 1n;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
+const SOURCE_INVENTORY_BYTES = 128 * 1024;
 
 function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
   if (typeof kind !== "string" || kind.length > 14) return;
@@ -292,6 +309,63 @@ function cut(value: unknown, expected?: Cut): Record<string, unknown> {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
   return document;
+}
+
+function checkedSourceInventory(document: unknown, expected: Cut): SourceInventory {
+  const value = cut(document, expected);
+  const { instance_id, run_id, published_commit } = value as Cut;
+  const commit = BigInt(published_commit);
+  const { sources } = value;
+  if (!Array.isArray(sources) || sources.length > 32 || (sources.length > 0 && commit === 0n)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  let previous = "";
+  const tables = new Set<string>();
+  for (const raw of sources) {
+    const source = object(raw);
+    const { source_id, table_id, epoch, schema_version, mode, retention, partitions } = source;
+    if (Object.keys(source).length !== 7 || typeof source_id !== "string" || !id(source_id) || source_id <= previous ||
+        typeof table_id !== "string" || !id(table_id) || tables.has(table_id) ||
+        !integer(epoch, 1n, MAX_U64) || !integer(schema_version, 1n, MAX_U64) ||
+        (mode !== "arrival_order" && mode !== "versioned") ||
+        (retention !== "keep_rows" && (retention !== "window_only" || mode !== "versioned")) ||
+        !Array.isArray(partitions) || partitions.length < 1 || partitions.length > 32) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    previous = source_id;
+    tables.add(table_id);
+    for (const [index, rawPartition] of partitions.entries()) {
+      const partition = object(rawPartition);
+      if (Object.keys(partition).length !== 4 || partition.partition !== index ||
+          !integer(partition.high_water, 0n, commit) || !integer(partition.control_sequence, 0n, commit) ||
+          typeof partition.partition_ended !== "boolean" ||
+          (partition.partition_ended && partition.control_sequence === "0")) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+    }
+  }
+  return { instance_id, run_id, published_commit, sources: sources as SourceSummary[] };
+}
+
+async function boundedJson(response: Response, limit: number): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new ApiFailure("PROTOCOL_ERROR");
+  const bytes = new Uint8Array(limit);
+  let length = 0;
+  try {
+    for (;;) {
+      const read = await reader.read();
+      if (read.done) break;
+      if (read.value.length > limit - length) throw new ApiFailure("PROTOCOL_ERROR");
+      bytes.set(read.value, length);
+      length += read.value.length;
+    }
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length));
+    return JSON.parse(decoded);
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 function materializedResult(value: Record<string, unknown>, maxRows: number): MaterializedResult {
@@ -427,11 +501,11 @@ export class LocalClient {
     return this.#readJson(await this.#fetch(path, signal, body), signal);
   }
 
-  async #readJson(response: Response, signal?: AbortSignal): Promise<unknown> {
+  async #readJson(response: Response, signal?: AbortSignal, limit?: number): Promise<unknown> {
     if (response.status === 401) throw new ApiFailure("UNAUTHORIZED", undefined, 401);
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = limit === undefined ? await response.json() : await boundedJson(response, limit);
     } catch (error) {
       if (signal?.aborted) throw error;
       throw new ApiFailure("PROTOCOL_ERROR");
@@ -519,6 +593,11 @@ export class LocalClient {
     }
     this.#writeEpoch = epoch;
     return value as unknown as Status;
+  }
+
+  async sourceInventory(expected: Cut, signal?: AbortSignal): Promise<SourceInventory> {
+    const response = await this.#fetch("/sources", signal);
+    return checkedSourceInventory(await this.#readJson(response, signal, SOURCE_INVENTORY_BYTES), expected);
   }
 
   async catalog(expected: Cut, signal?: AbortSignal): Promise<Catalog> {
