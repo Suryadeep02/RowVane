@@ -233,6 +233,42 @@ serve_and_check() {
     "$daemon" verify-results --input "$runtime/exports/checked.ndjson" > "$runtime/verified-handoff.json"
     /usr/bin/cmp "$runtime/checked-export.json" "$runtime/verified-handoff.json"
     printf '%s\n' 'Installed source wait and guarded export passed at one checked cut.'
+
+    {
+      printf '%s\n' 'op,revision,id'
+      for ((key_number = 3; key_number <= 23; key_number++)); do
+        printf 'upsert,1,%d\n' "$key_number"
+      done
+    } > "$runtime/series-page.csv"
+    "$daemon" prepare-import --runtime-dir "$runtime" --table "$series_table" --source "$series_source" \
+      --format csv --mode versioned --segment 3 --previous-offset 2 --batch-rows 21 \
+      --input "$runtime/series-page.csv" > "$runtime/series-page-import.json"
+    "$daemon" ingest-live-file --runtime-dir "$runtime" --manifest "$runtime/series-page-import.json" \
+      --input "$runtime/series-page.csv" > "$runtime/series-page-receipt.json"
+    [[ $(field high_water "$runtime/series-page-receipt.json") == 3 ]]
+    "$daemon" inspect-table --runtime-dir "$runtime" --table "$series_table" > "$runtime/series-first-page.json"
+    local first_page="$runtime/series-first-page.json" last_page="$runtime/series-last-page.json"
+    [[ $(field total_rows "$first_page") == 23 ]]
+    [[ $(field rows.0.0.value "$first_page") == 1 ]]
+    [[ $(field rows.19.0.value "$first_page") == 20 ]]
+    [[ $(field truncated "$first_page") == true ]]
+    [[ $(field next.after.value "$first_page") == 20 ]]
+    printf '{"table_id":"%s","expected":{"instance_id":"%s","run_id":"%s","published_commit":"%s"},"after":{"type":"int64","value":"%s"}}\n' \
+      "$(field next.table_id "$first_page")" "$(field next.expected.instance_id "$first_page")" \
+      "$(field next.expected.run_id "$first_page")" "$(field next.expected.published_commit "$first_page")" \
+      "$(field next.after.value "$first_page")" > "$runtime/series-next.json"
+    "$daemon" inspect-table --runtime-dir "$runtime" --table "$series_table" \
+      --after "$runtime/series-next.json" > "$last_page"
+    [[ $(field published_commit "$last_page") == "$(field published_commit "$first_page")" ]]
+    [[ $(field rows.0.0.value "$last_page") == 21 ]]
+    [[ $(field rows.2.0.value "$last_page") == 23 ]]
+    [[ $(field truncated "$last_page") == false ]]
+    printf '%s\n' '{"type":"int64","value":"22"}' > "$runtime/series-after-key.json"
+    "$daemon" inspect-table --runtime-dir "$runtime" --table "$series_table" \
+      --after-key-file "$runtime/series-after-key.json" > "$runtime/series-sought.json"
+    [[ $(field rows.0.0.value "$runtime/series-sought.json") == 23 ]]
+    [[ $(field truncated "$runtime/series-sought.json") == false ]]
+    printf '%s\n' 'Installed table paging verified an exclusive continuation and direct key seek.'
   fi
   kill -TERM "$server"
   wait "$server"

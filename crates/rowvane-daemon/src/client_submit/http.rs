@@ -152,6 +152,22 @@ impl Client {
             .await
     }
 
+    pub(crate) async fn inspect_table<T: DeserializeOwned>(
+        &self,
+        table: &rowvane_core::durable::Id,
+        request: &crate::api::table_inspection::Request,
+    ) -> Result<T> {
+        let bytes = serde_json::to_vec(request).map_err(|_| protocol())?;
+        self.exchange(
+            Method::POST,
+            &format!("/api/v1/tables/{}/inspect", table.as_str()),
+            bytes,
+            crate::api::table_inspection::MAX_REPLY_BYTES,
+            JsonReply::Large,
+        )
+        .await
+    }
+
     pub(crate) async fn checked_long_post<T: DeserializeOwned>(
         &self,
         route: &str,

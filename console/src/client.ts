@@ -48,7 +48,7 @@ export type ColumnMigration = {
 };
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition; schema_version?: string };
 export type TableKey = { type: "int64" | "text"; value: string };
-export type TableQuery = { kind: "preview" } | { kind: "lookup"; key: TableKey };
+export type TableQuery = { kind: "preview" } | { kind: "lookup"; key: TableKey } | { kind: "page"; after?: TableKey };
 export type TableInspection = Cut & {
   table_id: string;
   definition: TableDefinition;
@@ -601,13 +601,17 @@ function checkedTableInspection(value: Record<string, unknown>, table: string, q
   }
   const { columns, primary_key_column_id } = checkTableDefinition(definition);
   const primary = columns.findIndex((column) => column.column_id === primary_key_column_id);
+  const after = query.kind === "page" ? query.after : undefined;
+  const key = query.kind === "lookup" ? query.key : after;
+  if (key && columns[primary]?.type !== key.type) throw new ApiFailure("PROTOCOL_ERROR");
   if (storage === "disk" ? truncated || rows.length !== 0
-    : query.kind === "lookup" ? truncated || rows.length > 1 || columns[primary]?.type !== query.key.type
+    : query.kind === "lookup" ? truncated || rows.length > 1
+    : after ? truncated && (rows.length === 0 || BigInt(rows.length) >= BigInt(total_rows))
     : truncated !== (BigInt(rows.length) < BigInt(total_rows)) || (rows.length === 0 && total_rows !== "0")) {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
   const encoder = new TextEncoder();
-  let previous: ReturnType<typeof cellSortKey> | undefined;
+  let previous = after && cellSortKey(after, encoder);
   for (const row of rows) {
     if (!Array.isArray(row) || row.length !== columns.length || columns.some((column, index) =>
       !cellMatches(row[index], column.type, column.nullable) ||
@@ -909,7 +913,8 @@ export class LocalClient {
 
   async inspectTable(table: string, query: TableQuery, expected: Cut, signal?: AbortSignal): Promise<TableInspection> {
     if (!id(table)) throw new ApiFailure("PROTOCOL_ERROR");
-    if (query.kind === "lookup" && !validTableKey(query.key)) throw new ApiFailure("TABLE_KEY_TYPE");
+    const key = query.kind === "lookup" ? query.key : query.kind === "page" ? query.after : undefined;
+    if (key !== undefined && (!key || !validTableKey(key))) throw new ApiFailure("TABLE_KEY_TYPE");
     const { instance_id, run_id, published_commit } = expected;
     const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, query });
     const response = await this.#fetch(`/tables/${table}/inspect`, signal, body);

@@ -8,6 +8,7 @@ type BrowserProps = {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
+  paging: boolean;
   encrypted: boolean;
   disk: boolean;
 };
@@ -32,43 +33,77 @@ export function TableBrowser({ tables, ...connection }: BrowserProps) {
   </section>;
 }
 
-type Read = { kind: TableQuery["kind"]; result: TableInspection };
+type Read = { query: TableQuery; result: TableInspection };
+type ActiveRead = { controller: AbortController; from?: TableInspection };
+const changedCut = "The published cut changed. Read the first rows at the current cut.";
 
-function TableInspectionPanel({ client, cut, table, encrypted, disk }: Omit<BrowserProps, "tables"> & { table: CatalogTable }) {
+function sameRun(left: Cut, right: Cut) {
+  return left.instance_id === right.instance_id && left.run_id === right.run_id;
+}
+
+function isOlder(candidate: Cut, latest: Cut) {
+  return !sameRun(candidate, latest) || BigInt(candidate.published_commit) < BigInt(latest.published_commit);
+}
+
+function TableInspectionPanel({ client, cut, table, paging, encrypted, disk }: Omit<BrowserProps, "tables"> & { table: CatalogTable }) {
   const [read, setRead] = useState<Read>();
   const [pending, setPending] = useState(false);
   const [problem, setProblem] = useState("");
-  const active = useRef<AbortController | undefined>(undefined);
+  const [refusedCommit, setRefusedCommit] = useState<string>();
+  const active = useRef<ActiveRead | undefined>(undefined);
 
   useLayoutEffect(() => () => {
-    active.current?.abort();
+    active.current?.controller.abort();
     active.current = undefined;
   }, [client]);
+
+  useLayoutEffect(() => {
+    const request = active.current;
+    if (request?.from && isOlder(request.from, cut)) {
+      active.current = undefined;
+      request.controller.abort();
+      setPending(false);
+      setProblem(changedCut);
+    }
+  }, [cut]);
 
   const { definition } = table;
   const primary = definition.columns.find((column) => column.column_id === definition.primary_key_column_id);
   const keyType = primary?.type;
 
   function changeKey() {
-    active.current?.abort();
+    active.current?.controller.abort();
     active.current = undefined;
     setPending(false);
     setProblem("");
-    setRead((current) => current?.kind === "preview" ? current : undefined);
+    setRead((current) => current?.query.kind === "lookup" ? undefined : current);
   }
 
-  async function inspect(query: TableQuery) {
+  async function inspect(query: TableQuery, from?: TableInspection) {
     if (active.current) return;
-    const request = new AbortController();
+    const request: ActiveRead = { controller: new AbortController(), from };
     active.current = request;
     setPending(true);
-    setRead(undefined);
+    if (query.kind !== "page") setRead(undefined);
     setProblem("");
     try {
-      const result = await client.inspectTable(table.catalog_id, query, cut, request.signal);
-      if (active.current === request) setRead({ kind: query.kind, result });
+      const { signal } = request.controller;
+      const expected = from ?? (paging && !disk ? await client.status(signal) : cut);
+      if (active.current !== request) return;
+      if (isOlder(expected, cut)) throw new ApiFailure("TABLE_CUT_CHANGED");
+      const result = await client.inspectTable(table.catalog_id, query, expected, signal);
+      if (active.current !== request) return;
+      if (from && (from.schema_version !== result.schema_version || from.total_rows !== result.total_rows ||
+          from.storage !== result.storage)) throw new ApiFailure("PROTOCOL_ERROR");
+      setRefusedCommit(undefined);
+      setRead({ query, result });
     } catch (error) {
-      if (active.current === request) setProblem(inspectionError(error));
+      if (active.current === request) {
+        if (from && error instanceof ApiFailure && error.code === "TABLE_CUT_CHANGED") {
+          setRefusedCommit(from.published_commit);
+        }
+        setProblem(inspectionError(error));
+      }
     } finally {
       if (active.current === request) {
         active.current = undefined;
@@ -76,6 +111,13 @@ function TableInspectionPanel({ client, cut, table, encrypted, disk }: Omit<Brow
       }
     }
   }
+
+  const page = read?.query.kind === "page" ? read.result : undefined;
+  const lastKey = page?.rows.at(-1)?.[page.definition.columns.findIndex((column) =>
+    column.column_id === page.definition.primary_key_column_id)];
+  const nextKey = lastKey && (lastKey.type === "int64" || lastKey.type === "text") && typeof lastKey.value === "string"
+    ? { type: lastKey.type, value: lastKey.value } : undefined;
+  const canContinue = !!page && page.truncated && !pending && !isOlder(page, cut) && page.published_commit !== refusedCommit;
 
   return <>
     <details className="source-details">
@@ -89,11 +131,14 @@ function TableInspectionPanel({ client, cut, table, encrypted, disk }: Omit<Brow
     </details>
     {disk && <p>Disk-backed tables provide a row count and schema.</p>}
     {!disk && encrypted && <p>Requesting rows decrypts them for this local tab.</p>}
-    <button type="button" disabled={pending} onClick={() => void inspect({ kind: "preview" })}>
-      {disk ? "Read row count" : "Read first rows"}
+    <button type="button" aria-disabled={pending} onClick={() => void inspect({ kind: paging && !disk ? "page" : "preview" })}>
+      {disk ? "Read row count" : page ? "Start over" : "Read first rows"}
     </button>
+    {page && <button type="button" aria-disabled={!canContinue || !nextKey}
+      onClick={() => canContinue && nextKey && void inspect({ kind: "page", after: nextKey }, page)}>Next rows</button>}
     {!disk && (keyType === "int64" || keyType === "text") &&
       <ExactKeyForm type={keyType} pending={pending} action="Find row" onEdit={changeKey}
+        onAfter={paging ? (after) => void inspect({ kind: "page", after }) : undefined}
         onKey={(key) => void inspect({ kind: "lookup", key })} />}
     {pending && <p role="status">Reading source table…</p>}
     {problem && <p role="alert">{problem}</p>}
@@ -104,7 +149,7 @@ function TableInspectionPanel({ client, cut, table, encrypted, disk }: Omit<Brow
 function inspectionError(error: unknown): string {
   if (error instanceof ApiFailure) {
     switch (error.code) {
-      case "TABLE_CUT_CHANGED": return "The published cut changed. Refresh the workspace and try again.";
+      case "TABLE_CUT_CHANGED": return changedCut;
       case "RESPONSE_LIMIT": return "The table schema or a row exceeds the inspection size limit.";
       case "UNAUTHORIZED": return "Reconnect with the current workspace capability.";
     }
@@ -113,10 +158,12 @@ function inspectionError(error: unknown): string {
 }
 
 function InspectedRows({ read, latest }: { read: Read; latest: Cut }) {
-  const { result, kind } = read;
+  const { result, query } = read;
   const { rows, total_rows: total, truncated, definition } = result;
   const label = result.storage === "disk" ? `${total} rows in disk-backed storage.`
-    : kind === "lookup" ? (rows.length ? `Found 1 row in a table of ${total}.` : "No row has that primary key.")
+    : query.kind === "lookup" ? (rows.length ? `Found 1 row in a table of ${total}.` : "No row has that primary key.")
+    : query.kind === "page" && query.after ? (rows.length
+      ? `${rows.length} rows on this page. ${total} rows in the table.` : "No rows follow that key.")
     : truncated ? `Showing the first ${rows.length} of ${total} rows by primary key.`
     : total === "0" ? "This table has no rows." : `Showing all ${total} rows by primary key.`;
   const newer = BigInt(latest.published_commit) > BigInt(result.published_commit);

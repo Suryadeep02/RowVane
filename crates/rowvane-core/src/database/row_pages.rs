@@ -38,6 +38,12 @@ impl TableRows {
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &Row> {
         self.0.values()
     }
+    pub fn values_after<'a>(&'a self, key: &'a Value) -> impl Iterator<Item = &'a Row> + 'a {
+        self.0
+            .range(key, None)
+            .skip_while(move |(candidate, _)| *candidate == key)
+            .map(|(_, row)| row)
+    }
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &Value> {
         self.0.keys()
     }
@@ -148,5 +154,45 @@ mod tests {
         assert_eq!(failure.code, "MEMORY_LIMIT");
         assert!(table.0.shares_directory_with(&pinned.0));
         assert_eq!(table.estimated_bytes(), pinned.estimated_bytes());
+    }
+
+    #[test]
+    fn exclusive_seek_crosses_directory_fences_and_missing_keys() {
+        let limits = Limits::default();
+        let mut table = TableRows::default();
+        for id in (0..4_096).rev().map(|id| id * 2) {
+            let key = number(id);
+            table
+                .insert(
+                    key.clone(),
+                    vec![key, Value::Text(Some("payload".repeat(16)))],
+                    &mut WorkBudget::new(&limits),
+                )
+                .unwrap();
+        }
+        assert!(table.0.page_count() > 32);
+        for after in [
+            -1,
+            0,
+            1,
+            63,
+            64,
+            4_097,
+            7_999,
+            8_000,
+            8_189,
+            8_192,
+            i64::MAX,
+        ] {
+            let key = number(after);
+            assert!(
+                table.values_after(&key).take(21).eq(table
+                    .iter()
+                    .filter(|(candidate, _)| *candidate > &key)
+                    .map(|(_, row)| row)
+                    .take(21)),
+                "after {after}",
+            );
+        }
     }
 }

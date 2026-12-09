@@ -12,12 +12,13 @@ function textKey(input: string, json: boolean): string | undefined {
   }
 }
 
-export function ExactKeyForm({ type, pending, action, onEdit, onKey }: {
+export function ExactKeyForm({ type, pending, action, onEdit, onKey, onAfter }: {
   type: TableKey["type"];
   pending: boolean;
   action: string;
   onEdit: () => void;
   onKey: (key: TableKey) => void;
+  onAfter?: (key: TableKey) => void;
 }) {
   const inputId = useId();
   const [input, setInput] = useState("");
@@ -50,6 +51,8 @@ export function ExactKeyForm({ type, pending, action, onEdit, onKey }: {
     </label>}
     <div className="editor-actions">
       <button type="submit" disabled={pending || value === undefined}>{action}</button>
+      {onAfter && <button type="button" disabled={pending || value === undefined}
+        onClick={() => value !== undefined && onAfter({ type, value })}>Browse after key</button>}
       {value === undefined && input !== "" && <span>{type === "int64"
         ? "Enter an exact signed 64-bit integer."
         : json ? "Enter a quoted JSON string with up to 16 KiB of UTF-8 text."

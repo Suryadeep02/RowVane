@@ -7,7 +7,7 @@ use crate::{
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
         restore_workspace, verify_workspace_backup,
     },
-    ingest, live_workspace, session, snapshot_export, source_cli, view_cli, watch_view,
+    ingest, live_workspace, session, snapshot_export, source_cli, table_cli, view_cli, watch_view,
 };
 use rowvane_core::{
     Value, canonical,
@@ -66,6 +66,7 @@ rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-pl
 rowvane-daemon compare-catalog --before FILE --after FILE
 rowvane-daemon list-tables --runtime-dir PATH
 rowvane-daemon table-schema --runtime-dir PATH (--table ID | --table-name NAME)
+rowvane-daemon inspect-table --runtime-dir PATH --table ID [--key-file FILE | --after-key-file FILE | --after FILE] [--confirm-plaintext yes]
 rowvane-daemon validate-query --runtime-dir PATH --input FILE
 rowvane-daemon preview-query --runtime-dir PATH --input FILE [--confirm-plaintext yes]
 rowvane-daemon add-column --runtime-dir PATH --request FILE
@@ -135,6 +136,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "compare-results" => &["--before", "--after", "--output", "--format"],
         "compare-catalog" => &["--before", "--after"],
         "table-schema" => &["--runtime-dir", "--table", "--table-name"],
+        "inspect-table" => &[
+            "--runtime-dir",
+            "--table",
+            "--key-file",
+            "--after-key-file",
+            "--after",
+            "--confirm-plaintext",
+        ],
         "validate-query" => &["--runtime-dir", "--input"],
         "preview-query" => &["--runtime-dir", "--input", "--confirm-plaintext"],
         "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
@@ -319,6 +328,28 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let report = server_runtime()?.block_on(view_cli::preview(
             Path::new(get("--runtime-dir")?),
             Path::new(get("--input")?),
+            plaintext_consent(flags.get("--confirm-plaintext"))?,
+        ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "inspect-table" {
+        let table = Id::new(get("--table")?.to_str().ok_or("table ID must be UTF-8")?)?;
+        let input = match (
+            flags.get("--key-file"),
+            flags.get("--after-key-file"),
+            flags.get("--after"),
+        ) {
+            (Some(file), None, None) => Some(table_cli::Input::Lookup(Path::new(file))),
+            (None, Some(file), None) => Some(table_cli::Input::AfterKey(Path::new(file))),
+            (None, None, Some(file)) => Some(table_cli::Input::Continuation(Path::new(file))),
+            (None, None, None) => None,
+            _ => return Err("choose one of --key-file, --after-key-file or --after".into()),
+        };
+        let report = server_runtime()?.block_on(table_cli::inspect(
+            Path::new(get("--runtime-dir")?),
+            table,
+            input,
             plaintext_consent(flags.get("--confirm-plaintext"))?,
         ))?;
         output(serde_json::to_value(report)?)?;

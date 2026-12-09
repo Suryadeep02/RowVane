@@ -117,3 +117,49 @@ test("lookup refuses malformed keys before fetching and stops overlong wire resp
     Response.json({ error: { code: "TABLE_CUT_CHANGED" } }, { status: 409 }));
   await assert.rejects(stale.inspectTable(table, preview, cut), { code: "TABLE_CUT_CHANGED", serverStatus: 409 });
 });
+
+test("page seeks strictly after the exact prior key and preserves a checked cut", async () => {
+  const query = { kind: "page", after: largeKey };
+  const following = row("9007199254740994");
+  const last = { ...sample, rows: [following], truncated: false };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, `/api/v1/tables/${table}/inspect`);
+    assert.deepEqual(JSON.parse(init.body), { expected: cut, query });
+    return Response.json(last);
+  });
+  assert.deepEqual(await client.inspectTable(table, query, cut), last);
+  for (const bad of [
+    { ...last, rows: [row(largeKey.value)] },
+    { ...last, rows: [row("9007199254740992")] },
+    { ...last, rows: [], truncated: true },
+    { ...last, total_rows: "1", truncated: true },
+    { ...last, run_id: id(9) },
+  ]) {
+    const rejected = new LocalClient(token, async () => Response.json(bad));
+    await assert.rejects(rejected.inspectTable(table, query, cut), { code: "PROTOCOL_ERROR" });
+  }
+  const empty = { ...last, rows: [] };
+  const beyond = new LocalClient(token, async () => Response.json(empty));
+  assert.deepEqual(await beyond.inspectTable(table, query, cut), empty);
+  const badKey = new LocalClient(token, async () => assert.fail("unexpected table request"));
+  await assert.rejects(badKey.inspectTable(table, { kind: "page", after: cell("int64", "01") }, cut),
+    { code: "TABLE_KEY_TYPE" });
+});
+
+test("text continuation checks UTF-8 order at the boundary and accepts CRLF", async () => {
+  const textDefinition = {
+    ...definition, columns: [definition.columns[0], { ...definition.columns[1], type: "text" }, definition.columns[2]],
+  };
+  const textRow = (key) => [cell("bool", true), cell("text", key), cell("decimal(28,2)", null)];
+  for (const [after, valid, invalid] of [
+    ["A\r", "A\r\n", "A\n"],
+    ["\uE000", "\u{10000}", "\uD7FF"],
+  ]) {
+    const query = { kind: "page", after: cell("text", after) };
+    const good = { ...sample, definition: textDefinition, rows: [textRow(valid)], truncated: false };
+    const next = new LocalClient(token, async () => Response.json(good));
+    assert.deepEqual(await next.inspectTable(table, query, cut), good);
+    const repeated = new LocalClient(token, async () => Response.json({ ...good, rows: [textRow(invalid)] }));
+    await assert.rejects(repeated.inspectTable(table, query, cut), { code: "PROTOCOL_ERROR" });
+  }
+});

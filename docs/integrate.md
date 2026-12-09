@@ -348,6 +348,19 @@ Use `{"kind":"preview"}` to read the first 20 rows in primary-key order. The com
 
 For `storage: "disk"`, the row count and schema are available and the row array is empty. HTTP 409 `TABLE_CUT_CHANGED` means get the current status and try again at that cut. HTTP 413 `RESPONSE_LIMIT` means the schema or first requested row could not fit. Authenticated callers receive requested memory rows as plaintext over loopback, including for encrypted workspaces.
 
+When status lists `table_paging`, use `{"kind":"page"}` to start browsing. If the response has `truncated: true`, get the primary-key cell from the last row using `definition.primary_key_column_id`. Send the same `expected` cut with `{"kind":"page","after": KEY_CELL}`. The next page starts strictly after that key, even if the key itself is absent. Each page keeps the row and byte limits. A continuation is valid only at its original cut. After a change or restart, read the first page again.
+
+In the Workspace tab, select a source table and choose **Read first rows**. Choose **Next rows** to continue at that commit or **Start over** to read the latest first page. Enter a primary key to **Find row** or choose **Browse after key** to start a new page after it, even when the table has no row with that key.
+
+```sh
+umask 077
+rowvane-daemon inspect-table --runtime-dir ./runtime --table TABLE_ID > page.json
+jq -e '.next // empty' page.json > next.json && \
+  rowvane-daemon inspect-table --runtime-dir ./runtime --table TABLE_ID --after next.json
+```
+
+The command returns `next: null` when there are no more rows. Use `--key-file` for an exact lookup or `--after-key-file` to start browsing after a key at the latest checked cut. Each option takes a file containing just the typed key cell. An encrypted in-memory workspace requires `--confirm-plaintext yes` for each command. The JSON can contain source data, including keys, and should stay in private local storage.
+
 ### Consume a result
 
 - Read `GET /api/v1/views/{view_id}/snapshot` for a small complete result. It includes the instance, generation, published commit and event cursor.

@@ -136,6 +136,47 @@ async fn table_inspection_reads_a_bounded_exact_cut_without_a_view_or_write_auth
         .collect();
     assert_eq!(sample["rows"], json!(ordered));
 
+    let page_after = |key| json!({"kind":"page", "after":key});
+    let (code, first) = inspect(address, &auth, &table, &expected, json!({"kind":"page"})).await;
+    assert_eq!(code, 200, "{first}");
+    assert_eq!(cut(&first), expected);
+    assert_eq!(first["rows"], sample["rows"]);
+    assert_eq!(first["truncated"], true);
+    let (code, second) = inspect(address, &auth, &table, &expected, page_after(integer(18))).await;
+    assert_eq!(code, 200, "{second}");
+    assert_eq!(cut(&second), expected);
+    assert_eq!(second["total_rows"], "23");
+    assert_eq!(second["truncated"], false);
+    assert_eq!(
+        second["rows"],
+        json!([
+            [integer(19), text(None)],
+            [integer(20), text(None)],
+            [integer(large), text(None)],
+        ])
+    );
+    let (code, last) = inspect(
+        address,
+        &auth,
+        &table,
+        &expected,
+        page_after(integer(large - 1)),
+    )
+    .await;
+    assert_eq!(code, 200, "{last}");
+    assert_eq!(last["rows"], json!([[integer(large), text(None)]]));
+    let (code, after_last) = inspect(
+        address,
+        &auth,
+        &table,
+        &expected,
+        page_after(integer(large)),
+    )
+    .await;
+    assert_eq!(code, 200, "{after_last}");
+    assert_eq!(after_last["rows"], json!([]));
+    assert_eq!(after_last["truncated"], false);
+
     let (code, found) = inspect(address, &auth, &table, &expected, lookup(integer(large))).await;
     assert_eq!(code, 200, "{found}");
     assert_eq!(cut(&found), expected);
@@ -160,6 +201,17 @@ async fn table_inspection_reads_a_bounded_exact_cut_without_a_view_or_write_auth
         assert_eq!(code, 400, "{reply}");
         assert!(!reply.to_string().contains("lookup-secret"));
     }
+    let (code, wrong) = inspect(
+        address,
+        &auth,
+        &table,
+        &expected,
+        page_after(text(Some("cursor-secret"))),
+    )
+    .await;
+    assert_eq!(code, 400, "{wrong}");
+    assert_eq!(wrong["error"]["code"], "TABLE_KEY_TYPE");
+    assert!(!wrong.to_string().contains("cursor-secret"));
 
     let migrated = catalog_fixture_post(
         address,
@@ -174,6 +226,11 @@ async fn table_inspection_reads_a_bounded_exact_cut_without_a_view_or_write_auth
     let (code, stale) = inspect(address, &auth, &table, &expected, preview()).await;
     assert_eq!(code, 409, "{stale}");
     assert!(stale.get("rows").is_none());
+    let (code, stale_page) =
+        inspect(address, &auth, &table, &expected, page_after(integer(18))).await;
+    assert_eq!(code, 409, "{stale_page}");
+    assert_eq!(stale_page["error"]["code"], "TABLE_CUT_CHANGED");
+    assert!(stale_page.get("rows").is_none());
     let (code, migrated_row) = inspect(
         address,
         &auth,
@@ -228,6 +285,12 @@ async fn table_inspection_reads_a_bounded_exact_cut_without_a_view_or_write_auth
             .as_array()
             .unwrap()
             .contains(&json!("table_inspection"))
+    );
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("table_paging"))
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -307,9 +370,78 @@ async fn table_inspection_text_keys_work_in_encrypted_memory_and_disk_keeps_meta
         if disk_state {
             assert_eq!(preview["storage"], "disk");
             assert_eq!(preview["rows"], json!([]));
+            let (code, page) = inspect(
+                address,
+                &auth,
+                &table,
+                &cut,
+                json!({"kind":"page", "after":text(Some(ordered[1]))}),
+            )
+            .await;
+            assert_eq!(code, 200, "{page}");
+            assert_eq!(page["storage"], "disk");
+            assert_eq!(page["rows"], json!([]));
+            assert_eq!(page["truncated"], false);
+            assert_eq!(page["total_rows"], "4");
+            let report = submit_receipt(
+                run_cli(
+                    &roots.0,
+                    &[
+                        "inspect-table",
+                        "--runtime-dir",
+                        "runtime",
+                        "--table",
+                        &table,
+                    ],
+                )
+                .await,
+            );
+            assert_eq!(report["storage"], "disk");
+            assert_eq!(report["total_rows"], "4");
+            assert_eq!(report["definition"], definition);
+            assert_eq!(report["rows"], json!([]));
+            assert!(report["next"].is_null());
         } else {
             assert_eq!(preview["storage"], "memory");
             assert_eq!(preview["rows"], json!(projected));
+            let args = [
+                "inspect-table",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                &table,
+            ];
+            let refused = run_cli(&roots.0, &args).await;
+            assert!(!refused.status.success() && refused.stdout.is_empty());
+            let error = String::from_utf8_lossy(&refused.stderr);
+            assert!(error.contains("PLAINTEXT_EXPORT_CONFIRMATION"), "{error}");
+            assert!(!error.contains(private_content));
+            fs::write(
+                roots.0.join("exact-key.json"),
+                text(Some(ordered[1])).to_string(),
+            )
+            .unwrap();
+            let allowed = [
+                args.as_slice(),
+                &["--key-file", "exact-key.json", "--confirm-plaintext", "yes"],
+            ]
+            .concat();
+            let inspected = submit_receipt(run_cli(&roots.0, &allowed).await);
+            assert_eq!(inspected["rows"], json!([projected[1]]));
+            assert!(inspected["next"].is_null());
+            let jump = [
+                args.as_slice(),
+                &[
+                    "--after-key-file",
+                    "exact-key.json",
+                    "--confirm-plaintext",
+                    "yes",
+                ],
+            ]
+            .concat();
+            let inspected = submit_receipt(run_cli(&roots.0, &jump).await);
+            assert_eq!(inspected["rows"], json!(projected[2..]));
+            assert!(inspected["next"].is_null());
         }
         for (index, key) in ordered.iter().enumerate() {
             let (code, reply) = inspect(
@@ -399,6 +531,80 @@ async fn table_inspection_caps_the_actual_encoded_prefix_and_preserves_later_loo
         assert_eq!(row[0], integer(key as i64));
         assert_eq!(row[1]["value"].as_str().unwrap(), payload);
     }
+    let next_request = inspect_request(
+        address,
+        &auth,
+        &table,
+        &cut,
+        json!({"kind":"page", "after":integer(9)}),
+    );
+    let (code, next_wire) = exchange_text(address, &next_request).await;
+    assert_eq!(code, 200, "{next_wire}");
+    assert!(next_wire.len() <= 1_048_576);
+    let next: Value = serde_json::from_str(&next_wire).unwrap();
+    assert_eq!(next["total_rows"], "12");
+    assert_eq!(next["truncated"], false);
+    assert_eq!(
+        next["rows"],
+        json!([
+            [integer(10), text(Some(&payload))],
+            [integer(11), text(Some(&payload))]
+        ])
+    );
+    let args = [
+        "inspect-table",
+        "--runtime-dir",
+        "runtime",
+        "--table",
+        &table,
+    ];
+    let installed = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(installed["rows"], reply["rows"]);
+    assert_eq!(
+        installed["next"],
+        json!({"table_id":table, "expected":cut, "after":integer(9)})
+    );
+    let continuation = roots.0.join("next.json");
+    fs::write(&continuation, installed["next"].to_string()).unwrap();
+    let args = [args.as_slice(), &["--after", "next.json"]].concat();
+    let advanced = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(advanced["rows"], next["rows"]);
+    assert!(advanced["next"].is_null());
+    fs::write(roots.0.join("floor.json"), integer(400).to_string()).unwrap();
+    let jump = [
+        "inspect-table",
+        "--runtime-dir",
+        "runtime",
+        "--table",
+        &table,
+        "--after-key-file",
+        "floor.json",
+    ];
+    let after_last = submit_receipt(run_cli(&roots.0, &jump).await);
+    assert_eq!(after_last["rows"], json!([]));
+    assert!(after_last["next"].is_null());
+    let invalid = [jump.as_slice(), &["--key-file", "floor.json"]].concat();
+    let rejected = run_cli(&roots.0, &invalid).await;
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    let mut foreign = installed["next"].clone();
+    foreign["table_id"] = json!(id(99));
+    fs::write(&continuation, foreign.to_string()).unwrap();
+    let refused = run_cli(&roots.0, &args).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("TABLE_INSPECTION_INPUT"));
+    for malformed in [
+        json!({"type":"int64","value":null}),
+        json!({"type":"text","value":"secret".repeat(30_000)}),
+    ] {
+        fs::write(roots.0.join("floor.json"), malformed.to_string()).unwrap();
+        let refused = run_cli(&roots.0, &jump).await;
+        assert!(!refused.status.success() && refused.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("TABLE_INSPECTION_INPUT") && !stderr.contains("secret"),
+            "{stderr}"
+        );
+    }
     let (code, last) = inspect(
         address,
         &auth,
@@ -409,6 +615,30 @@ async fn table_inspection_caps_the_actual_encoded_prefix_and_preserves_later_loo
     .await;
     assert_eq!(code, 200);
     assert_eq!(last["rows"], json!([[integer(11), text(Some(&payload))]]));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let request = format!("GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let (code, restarted) = exchange(address, &request).await;
+    assert_eq!(code, 200);
+    assert_eq!(restarted["instance_id"], cut["instance_id"]);
+    assert_eq!(restarted["published_commit"], cut["published_commit"]);
+    assert_ne!(restarted["run_id"], cut["run_id"]);
+    fs::write(&continuation, installed["next"].to_string()).unwrap();
+    let refused = run_cli(&roots.0, &args).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("TABLE_CUT_CHANGED"));
+    let (code, new_page) = inspect(
+        address,
+        &auth,
+        &table,
+        &super::table_inspection::cut(&restarted),
+        json!({"kind":"page", "after":integer(9)}),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(new_page["rows"], next["rows"]);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

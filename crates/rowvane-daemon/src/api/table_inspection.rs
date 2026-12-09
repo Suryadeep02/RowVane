@@ -6,26 +6,27 @@ use rowvane_core::{
 };
 use serde::{Deserialize, Serialize};
 
-const MAX_ROWS: usize = 20;
-const MAX_REPLY_BYTES: usize = 1_048_576;
+pub(crate) const MAX_ROWS: usize = 20;
+pub(crate) const MAX_REPLY_BYTES: usize = 1_048_576;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    expected: ReadCut,
-    query: Query,
+pub(crate) struct Request {
+    pub(crate) expected: ReadCut,
+    pub(crate) query: Query,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
-enum Query {
+pub(crate) enum Query {
     Preview,
     Lookup { key: Value },
+    Page { after: Option<Value> },
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Storage {
+pub(crate) enum Storage {
     Memory,
     Disk,
 }
@@ -48,6 +49,32 @@ fn response_limit() -> Error {
     )
 }
 
+fn fill_page<'a>(
+    selected: &mut Vec<&'a Row>,
+    candidates: impl Iterator<Item = &'a Row>,
+    mut remaining: usize,
+) -> Result<bool> {
+    for row in candidates {
+        if selected.len() == MAX_ROWS {
+            return Ok(true);
+        }
+        let comma = usize::from(!selected.is_empty());
+        let Some(bytes) = remaining
+            .checked_sub(comma)
+            .and_then(|limit| wire_size(row, limit))
+        else {
+            return if selected.is_empty() {
+                Err(response_limit())
+            } else {
+                Ok(true)
+            };
+        };
+        remaining -= comma + bytes;
+        selected.push(row);
+    }
+    Ok(false)
+}
+
 impl PublishedRead {
     pub(super) fn inspect_table(
         &self,
@@ -68,7 +95,11 @@ impl PublishedRead {
         let database = self.state.database();
         let schema_version = self.state.table_schema_version(table_id)?;
         let definition = self.state.current_table_definition(table_id)?;
-        if let Query::Lookup { key } = &request.query {
+        let search_key = match &request.query {
+            Query::Lookup { key } | Query::Page { after: Some(key) } => Some(key),
+            Query::Preview | Query::Page { after: None } => None,
+        };
+        if let Some(key) = search_key {
             let primary = definition
                 .columns
                 .iter()
@@ -77,7 +108,7 @@ impl PublishedRead {
             if key.is_null() || key.data_type() != primary.data_type {
                 return Err(Error::new(
                     "TABLE_KEY_TYPE",
-                    "invalid table lookup key shape",
+                    "invalid table inspection key shape",
                 ));
             }
         }
@@ -101,33 +132,24 @@ impl PublishedRead {
                 truncated: false,
             },
         );
-        let mut remaining =
+        let remaining =
             MAX_REPLY_BYTES - wire_size(&reply, MAX_REPLY_BYTES).ok_or_else(response_limit)?;
         if self.options.disk_state {
             return Ok(encode_reply(reply));
         }
 
         let rows = database.table_rows(table_id.as_str())?;
-        let candidates = match &request.query {
-            Query::Preview => rows.values().take(MAX_ROWS).collect::<Vec<_>>(),
-            Query::Lookup { key } => rows.get(key).into_iter().collect(),
+        reply.body.truncated = match &request.query {
+            Query::Preview | Query::Page { after: None } => {
+                fill_page(&mut reply.body.rows, rows.values(), remaining)?
+            }
+            Query::Page { after: Some(key) } => {
+                fill_page(&mut reply.body.rows, rows.values_after(key), remaining)?
+            }
+            Query::Lookup { key } => {
+                fill_page(&mut reply.body.rows, rows.get(key).into_iter(), remaining)?
+            }
         };
-        for row in candidates {
-            let comma = usize::from(!reply.body.rows.is_empty());
-            let Some(bytes) = remaining
-                .checked_sub(comma)
-                .and_then(|limit| wire_size(row, limit))
-            else {
-                if reply.body.rows.is_empty() {
-                    return Err(response_limit());
-                }
-                break;
-            };
-            remaining -= comma + bytes;
-            reply.body.rows.push(row);
-        }
-        reply.body.truncated =
-            matches!(request.query, Query::Preview) && reply.body.rows.len() < total_rows;
         Ok(encode_reply(reply))
     }
 }

@@ -36,7 +36,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) mod query_preview;
 mod source_key;
-mod table_inspection;
+pub(crate) mod table_inspection;
 
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_LEASE_BYTES: u64 = 64 * 1024 * 1024;
@@ -331,7 +331,7 @@ struct PublishedReply<'a, T> {
     body: T,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadCut {
     pub(crate) instance_id: Id,
@@ -1495,6 +1495,7 @@ impl PublishedRead {
                     "producer_slots",
                     "source_inventory",
                     "table_inspection",
+                    "table_paging",
                     "source_clock_details",
                     "left_join",
                     "counted_aggregates",
