@@ -19,6 +19,77 @@ fn completed(outcome: CheckpointOutcome) -> CheckpointReport {
 }
 
 #[test]
+fn result_totals_reopen_with_duplicate_rows_and_stay_pinned_through_retraction() {
+    use rowvane_core::{Identifier, Value, database::Mutation};
+
+    let temp = Temp::new();
+    let mut store =
+        EngineStore::initialize(&temp.0, id(INSTANCE), StoreOptions::default()).unwrap();
+    success(store.create_table(id(TABLE), definition()));
+    success(store.register_view(
+        id(VIEW),
+        Identifier::new("report", false).unwrap(),
+        "SELECT amount FROM facts".into(),
+    ));
+    success(store.register_producer(
+        id(PRODUCER),
+        RegistrationDefinition {
+            label: "writer".into(),
+        },
+    ));
+    let submit = |store: &mut EngineStore, sequence, operations| {
+        success(store.submit(
+            &id(PRODUCER),
+            sequence,
+            Request {
+                schema_versions: Default::default(),
+                expected_commit: None,
+                operations,
+            },
+        ));
+    };
+    submit(
+        &mut store,
+        1,
+        (0..69)
+            .map(|key| Mutation::Insert {
+                table_id: TABLE.into(),
+                row: row(key, (key != 0).then_some(7)),
+            })
+            .collect(),
+    );
+    let old = store.snapshot(VIEW).unwrap().result;
+    assert_eq!(old.rows().len(), 2);
+    let sum = |result: &rowvane_core::bag::Relation| {
+        result
+            .rows()
+            .values()
+            .map(|&value| value as u128)
+            .sum::<u128>()
+    };
+    assert_eq!(old.total_multiplicity().unwrap(), sum(&old));
+    completed(store.checkpoint());
+    drop(store);
+    let mut recovered = EngineStore::open(&temp.0, StoreOptions::default()).unwrap();
+    let reopened = recovered.snapshot(VIEW).unwrap().result;
+    assert_eq!(reopened, old);
+    assert_eq!(reopened.total_multiplicity().unwrap(), 69);
+    submit(
+        &mut recovered,
+        2,
+        vec![Mutation::Delete {
+            table_id: TABLE.into(),
+            key: Value::Int64(Some(4)),
+        }],
+    );
+    let changed = recovered.snapshot(VIEW).unwrap().result;
+    assert_eq!(changed.rows().len(), 2);
+    assert_eq!(changed.total_multiplicity().unwrap(), 68);
+    assert_eq!(changed.total_multiplicity().unwrap(), sum(&changed));
+    assert_eq!(reopened.total_multiplicity().unwrap(), 69);
+}
+
+#[test]
 fn aggregate_and_join_history_reopens_at_the_established_budgets() {
     use rowvane_core::{Identifier, database::Mutation};
 

@@ -20,6 +20,8 @@ fn collisions_retain_multiplicity_when_one_copy_is_deleted() {
     let new = old.apply(&delta(&[("same", -1)])).unwrap();
     assert_eq!(new.rows().get(&row("same")), Some(&1));
     assert_eq!(old.rows().get(&row("same")), Some(&2));
+    assert_eq!(old.total_multiplicity().unwrap(), 2);
+    assert_eq!(new.total_multiplicity().unwrap(), 1);
 }
 
 #[test]
@@ -37,6 +39,41 @@ fn negative_final_multiplicity_rejects_the_complete_candidate() {
     let err = old.apply(&delta(&[("a", 1), ("z", -1)])).unwrap_err();
     assert_eq!(err.code, "NEGATIVE_MULTIPLICITY");
     assert_eq!(old, before);
+    assert_eq!(old.total_multiplicity().unwrap(), 1);
+}
+
+#[test]
+fn exact_totals_recover_after_multiple_carries_and_retractions() {
+    let max = i128::MAX;
+    let largest_exact = Relation::default()
+        .apply(&delta(&[("a", max), ("b", max), ("c", 1)]))
+        .unwrap();
+    assert_eq!(largest_exact.total_multiplicity().unwrap(), u128::MAX);
+    let wrapped = largest_exact.apply(&delta(&[("c", 1)])).unwrap();
+    assert_eq!(
+        wrapped.total_multiplicity().unwrap_err().code,
+        "NUMERIC_OVERFLOW"
+    );
+    let wider = wrapped
+        .apply(&delta(&[("d", max), ("e", max), ("f", max)]))
+        .unwrap();
+    assert_eq!(
+        wider.total_multiplicity().unwrap_err().code,
+        "NUMERIC_OVERFLOW"
+    );
+    let exact_again = wider
+        .apply(&delta(&[("a", -max), ("b", -max), ("c", -2), ("d", -max)]))
+        .unwrap();
+    assert_eq!(exact_again.total_multiplicity().unwrap(), u128::MAX - 1);
+    let empty = exact_again
+        .apply(&delta(&[("e", -max), ("f", -max)]))
+        .unwrap();
+    assert_eq!(empty.total_multiplicity().unwrap(), 0);
+    assert_eq!(largest_exact.total_multiplicity().unwrap(), u128::MAX);
+    assert_eq!(
+        wider.total_multiplicity().unwrap_err().code,
+        "NUMERIC_OVERFLOW"
+    );
 }
 
 #[test]

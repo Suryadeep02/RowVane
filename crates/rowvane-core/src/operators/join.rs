@@ -10,10 +10,17 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Bucket {
     rows: Relation,
-    weight: i128,
 }
 
 impl Bucket {
+    fn weight(&self) -> Result<i128> {
+        let total = self
+            .rows
+            .total_multiplicity()
+            .map_err(|_| bucket_overflow())?;
+        i128::try_from(total).map_err(|_| bucket_overflow())
+    }
+
     fn bytes(&self, key: &Value) -> u64 {
         crate::memory::value(key)
             .saturating_add(std::mem::size_of::<Relation>() as u64 + 64)
@@ -27,8 +34,7 @@ impl Bucket {
         work: &mut WorkBudget,
     ) -> Result<()> {
         self.rows.restore_add(row.clone(), 1, state, work)?;
-        self.weight = self.weight.checked_add(1).ok_or_else(bucket_overflow)?;
-        Ok(())
+        self.weight().map(|_| ())
     }
 }
 
@@ -88,7 +94,7 @@ impl Arrangement {
     pub(crate) fn check_bucket_limit(&self, budget: &mut WorkBudget) -> Result<()> {
         budget.charge(self.buckets.len() as u64)?;
         for (_, bucket) in self.buckets.iter() {
-            check_bucket_weight(bucket.weight, budget.limits.max_join_bucket)?;
+            check_bucket_weight(bucket.weight()?, budget.limits.max_join_bucket)?;
         }
         Ok(())
     }
@@ -127,22 +133,12 @@ impl Arrangement {
             let empty = Bucket::default();
             let old = self.buckets.get(&key).unwrap_or(&empty);
             let (rows, _) = old.rows.apply_counted(&change, budget)?;
-            let mut added: i128 = 0;
-            let mut retained = old.weight;
-            for (_, weight) in change.iter() {
-                budget.charge(1)?;
-                if *weight < 0 {
-                    retained = retained.checked_add(*weight).ok_or_else(bucket_overflow)?;
-                } else {
-                    added = added.checked_add(*weight).ok_or_else(bucket_overflow)?;
-                }
-            }
-            let weight = retained.checked_add(added).ok_or_else(bucket_overflow)?;
-            check_bucket_weight(weight, budget.limits.max_join_bucket)?;
-            if rows.rows().is_empty() {
+            let bucket = Bucket { rows };
+            budget.charge(change.len() as u64)?;
+            check_bucket_weight(bucket.weight()?, budget.limits.max_join_bucket)?;
+            if bucket.rows.rows().is_empty() {
                 next.buckets.remove_reserved(&key, budget)?;
             } else {
-                let bucket = Bucket { rows, weight };
                 let bytes = bucket.bytes(&key);
                 if building {
                     next.buckets.push_sorted(key, bucket, bytes, budget)?;
@@ -381,6 +377,14 @@ pub(crate) fn left_join_delta(
 mod left_join_tests {
     use super::*;
     use crate::{DataType, Identifier, limits::Limits};
+
+    #[test]
+    fn join_buckets_do_not_store_a_second_total() {
+        assert_eq!(
+            std::mem::size_of::<Bucket>(),
+            std::mem::size_of::<Relation>()
+        );
+    }
 
     #[test]
     fn exhausted_pair_work_is_refused_before_reserving_row_memory() {

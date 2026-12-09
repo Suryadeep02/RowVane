@@ -1,7 +1,7 @@
 use crate::events::{Cursor, Events};
 use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
 use crate::relationships::Relationship;
-use crate::snapshot_export::{MAX_EXPORT_BYTES, total_multiplicity};
+use crate::snapshot_export::MAX_EXPORT_BYTES;
 use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
 use hyper::{Method, StatusCode, body::Bytes};
 use rowvane_core::{
@@ -605,7 +605,7 @@ impl EngineAccess {
                 view_id: view,
                 generation: DecimalU64::new(generation),
                 total_rows: DecimalU64::new(result.rows().len() as u64),
-                total_multiplicity: total_multiplicity(&result)?.to_string(),
+                total_multiplicity: result.total_multiplicity()?.to_string(),
                 columns: &columns,
                 rows: SnapshotRows(&result, preview),
                 event_cursor: events.cursor(commit),

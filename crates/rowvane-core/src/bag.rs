@@ -52,7 +52,7 @@ impl Delta {
 
 #[derive(Clone, Debug, Default)]
 pub struct BagRows {
-    entries: PagedMap<Row, i128>,
+    entries: PagedMap<Row, i128, MultiplicityTotal>,
 }
 
 impl BagRows {
@@ -140,6 +140,35 @@ pub struct Relation {
     rows: BagRows,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct MultiplicityTotal {
+    // Split the low bits from the carry without increasing root alignment.
+    low: [u8; 16],
+    high: u64,
+}
+
+impl MultiplicityTotal {
+    fn apply(&mut self, change: i128) {
+        let low = u128::from_le_bytes(self.low);
+        let magnitude = change.unsigned_abs();
+        let (next, crossed) = if change < 0 {
+            low.overflowing_sub(magnitude)
+        } else {
+            low.overflowing_add(magnitude)
+        };
+        if crossed {
+            // At most usize::MAX rows each carry at most i128::MAX weight.
+            self.high = if change < 0 {
+                self.high.checked_sub(1)
+            } else {
+                self.high.checked_add(1)
+            }
+            .expect("relation total fits its accumulator");
+        }
+        self.low = next.to_le_bytes();
+    }
+}
+
 fn entry_bytes(row: &Row) -> u64 {
     memory::row(row).saturating_add(80)
 }
@@ -181,7 +210,9 @@ impl Relation {
         if !self.rows().contains_key(&row) {
             state.reserve(self.new_row_bytes(&row))?;
         }
-        self.rows.entries.build_insert(row, next, bytes, work)
+        self.rows.entries.build_insert(row, next, bytes, work)?;
+        self.rows.entries.metadata_mut().apply(weight);
+        Ok(())
     }
 
     pub fn apply(&self, delta: &Delta) -> Result<Self> {
@@ -236,8 +267,21 @@ impl Relation {
                         .insert_reserved(row, next, bytes, budget)?;
                 }
             }
+            candidate.rows.entries.metadata_mut().apply(*weight);
         }
         Ok((candidate, copied))
+    }
+
+    /// Return the exact total multiplicity when it fits the result transport.
+    pub fn total_multiplicity(&self) -> Result<u128> {
+        let total = self.rows.entries.metadata();
+        if total.high != 0 {
+            return Err(Error::new(
+                "NUMERIC_OVERFLOW",
+                "snapshot total multiplicity overflow",
+            ));
+        }
+        Ok(u128::from_le_bytes(total.low))
     }
 
     pub fn rows(&self) -> &BagRows {

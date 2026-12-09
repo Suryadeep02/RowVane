@@ -54,13 +54,28 @@ impl<K: Ord, V> Page<K, V> {
 }
 
 #[derive(Debug)]
-pub(crate) struct PagedMap<K, V> {
-    pages: Arc<Directory<K, V>>,
+struct Root<K, V, M> {
+    entries: Directory<K, V>,
+    metadata: M,
+}
+
+impl<K, V, M: Clone> Clone for Root<K, V, M> {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            metadata: self.metadata.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PagedMap<K, V, M = ()> {
+    pages: Arc<Root<K, V, M>>,
     len: usize,
     bytes: u64,
 }
 
-impl<K, V> Clone for PagedMap<K, V> {
+impl<K, V, M> Clone for PagedMap<K, V, M> {
     fn clone(&self) -> Self {
         Self {
             pages: self.pages.clone(),
@@ -70,23 +85,26 @@ impl<K, V> Clone for PagedMap<K, V> {
     }
 }
 
-impl<K, V> Default for PagedMap<K, V> {
+impl<K, V, M: Default> Default for PagedMap<K, V, M> {
     fn default() -> Self {
         Self {
-            pages: Arc::default(),
+            pages: Arc::new(Root {
+                entries: BTreeMap::new(),
+                metadata: M::default(),
+            }),
             len: 0,
             bytes: 0,
         }
     }
 }
 
-impl<K: Ord, V: PartialEq> PartialEq for PagedMap<K, V> {
+impl<K: Ord, V: PartialEq, M: Clone + Default> PartialEq for PagedMap<K, V, M> {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && self.iter().eq(other.iter())
     }
 }
 
-impl<K: Ord, V: Eq> Eq for PagedMap<K, V> {}
+impl<K: Ord, V: Eq, M: Clone + Default> Eq for PagedMap<K, V, M> {}
 
 pub(crate) struct PageIter<'a, K, V> {
     pages: btree_map::Values<'a, Arc<K>, Arc<Page<K, V>>>,
@@ -124,10 +142,21 @@ fn leaf_bound(len: usize) -> u64 {
     2 * (len / (LOW_WATER + 1)) as u64 + u64::from(len != 0)
 }
 
-impl<K: Ord, V> PagedMap<K, V> {
+impl<K: Ord, V, M: Clone + Default> PagedMap<K, V, M> {
+    pub(crate) fn metadata(&self) -> &M {
+        &self.pages.metadata
+    }
+
+    pub(crate) fn metadata_mut(&mut self) -> &mut M {
+        // A row edit has already staged the writable directory and paid for any copy.
+        &mut Arc::get_mut(&mut self.pages)
+            .expect("staged page directory")
+            .metadata
+    }
+
     #[cfg(test)]
     pub(crate) fn page_count(&self) -> usize {
-        self.pages.len()
+        self.pages.entries.len()
     }
 
     #[cfg(test)]
@@ -150,7 +179,7 @@ impl<K: Ord, V> PagedMap<K, V> {
         self.get(key).is_some()
     }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
-        self.pages.values().flat_map(|page| {
+        self.pages.entries.values().flat_map(|page| {
             page.rows
                 .iter()
                 .map(|(key, (value, _))| (key.as_ref(), value.as_ref()))
@@ -159,7 +188,7 @@ impl<K: Ord, V> PagedMap<K, V> {
     pub(crate) fn entries_from(&self, offset: usize) -> PageIter<'_, K, V> {
         let remaining = self.len.saturating_sub(offset);
         let mut offset = offset;
-        let mut pages = self.pages.values();
+        let mut pages = self.pages.entries.values();
         let entries = loop {
             let Some(page) = pages.next() else { break None };
             if offset < page.rows.len() {
@@ -187,6 +216,7 @@ impl<K: Ord, V> PagedMap<K, V> {
             .page_for(from)
             .map_or(Unbounded, |(key, _)| Included(key.as_ref()));
         self.pages
+            .entries
             .range::<K, _>((first, Unbounded))
             .take_while(move |(fence, _)| until.is_none_or(|until| fence.as_ref() < until))
             .flat_map(move |(_, page)| {
@@ -215,9 +245,10 @@ impl<K: Ord, V> PagedMap<K, V> {
 
     fn page_for(&self, key: &K) -> Option<PageRef<'_, K, V>> {
         self.pages
+            .entries
             .range::<K, _>((Unbounded, Included(key)))
             .next_back()
-            .or_else(|| self.pages.first_key_value())
+            .or_else(|| self.pages.entries.first_key_value())
     }
 
     pub(crate) fn additional_insert_bytes(&self, entry_bytes: u64) -> u64 {
@@ -267,7 +298,9 @@ impl<K: Ord, V> PagedMap<K, V> {
         budget: &mut WorkBudget,
     ) -> Result<()> {
         budget.charge(1)?;
-        let pages = Arc::get_mut(&mut self.pages).expect("new ordered pages");
+        let pages = &mut Arc::get_mut(&mut self.pages)
+            .expect("new ordered pages")
+            .entries;
         if let Some(mut entry) = pages.last_entry()
             && entry.get().rows.len() < PAGE_ROWS
         {
@@ -318,7 +351,7 @@ impl<K: Ord, V> PagedMap<K, V> {
             budget.charge(PAGE_ROWS as u64)?;
         }
         let old_fence = target.map(|(fence, _)| Arc::clone(fence));
-        let pages = Arc::make_mut(&mut self.pages);
+        let pages = &mut Arc::make_mut(&mut self.pages).entries;
         let mut page = old_fence
             .and_then(|fence| pages.remove(&fence))
             .unwrap_or_default();
@@ -359,7 +392,7 @@ impl<K: Ord, V> PagedMap<K, V> {
         };
         let fence = Arc::clone(fence);
         let unique = || Error::new("INVARIANT_VIOLATION", "rebuild must own its new pages");
-        let directory = Arc::get_mut(&mut self.pages).ok_or_else(unique)?;
+        let directory = &mut Arc::get_mut(&mut self.pages).ok_or_else(unique)?.entries;
         let outer = directory.get_mut(&fence).expect("indexed page");
         let page = Arc::get_mut(outer).ok_or_else(unique)?;
         let Some((value, entry_bytes)) = page.rows.get_mut(key) else {
@@ -429,11 +462,13 @@ impl<K: Ord, V> PagedMap<K, V> {
         let neighbor = (page.rows.len() > 1 && page.rows.len() <= LOW_WATER)
             .then(|| {
                 self.pages
+                    .entries
                     .range::<Arc<K>, _>((Excluded(fence), Unbounded))
                     .next()
                     .filter(|(_, other)| other.rows.len() + page.rows.len() <= PAGE_ROWS)
                     .or_else(|| {
                         self.pages
+                            .entries
                             .range::<Arc<K>, _>(..fence)
                             .next_back()
                             .filter(|(_, other)| other.rows.len() + page.rows.len() <= PAGE_ROWS)
@@ -449,7 +484,7 @@ impl<K: Ord, V> PagedMap<K, V> {
         }
         let fence = fence.clone();
         let neighbor = neighbor.map(|(key, _)| key.clone());
-        let pages = Arc::make_mut(&mut self.pages);
+        let pages = &mut Arc::make_mut(&mut self.pages).entries;
         let mut page = pages.remove(&fence).expect("indexed page");
         self.bytes -= page.bytes;
         let writable = Arc::make_mut(&mut page);
@@ -481,7 +516,7 @@ impl<K: Ord, V> PagedMap<K, V> {
 
         let mut remaining = count;
         let mut whole = 0;
-        let mut pages = self.pages.values();
+        let mut pages = self.pages.entries.values();
         let partial = loop {
             let page = pages.next().expect("prefix within map");
             if remaining < page.rows.len() {
@@ -521,7 +556,7 @@ impl<K: Ord, V> PagedMap<K, V> {
             None
         };
         let dropping = whole + usize::from(partial.is_some()) + usize::from(neighbor.is_some());
-        let pages = Arc::make_mut(&mut self.pages);
+        let pages = &mut Arc::make_mut(&mut self.pages).entries;
         for _ in 0..dropping {
             let (_, page) = pages.pop_first().expect("expired prefix leaf");
             self.bytes -= page.bytes;
@@ -556,7 +591,7 @@ impl<K: Ord, V> PagedMap<K, V> {
         let shared_directory = Arc::strong_count(&self.pages) > 1;
         budget.charge(1)?;
         if shared_directory {
-            budget.charge(self.pages.len() as u64)?;
+            budget.charge(self.pages.entries.len() as u64)?;
             budget.reserve_bytes(directory_bound(self.len))?;
         }
         let mut copied = 0;

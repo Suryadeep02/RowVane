@@ -1,6 +1,4 @@
-use crate::snapshot_export::{
-    Completion, ExportCut, ExportEncoder, MAX_EXPORT_BYTES, total_multiplicity,
-};
+use crate::snapshot_export::{Completion, ExportCut, ExportEncoder, MAX_EXPORT_BYTES};
 use rowvane_core::{
     Column, Error, Result, Row,
     bag::{BagRows, Relation},
@@ -228,7 +226,7 @@ impl SnapshotLeases {
                 "could not allocate a unique snapshot identity",
             ));
         }
-        let total = total_multiplicity(snapshot.result)?;
+        let total = snapshot.result.total_multiplicity()?;
         let mut lease = Lease {
             instance_id: instance_id.clone(),
             run_id: run_id.to_owned(),

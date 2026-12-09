@@ -2057,6 +2057,7 @@ async fn paged_lease_export(encrypted: bool) {
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["published_commit"], "4");
     assert_eq!(page["generation"], "1");
+    assert_eq!(page["total_multiplicity"], "5");
     assert_eq!(page["columns"][0]["name"], "amount");
     assert_eq!(
         page["rows"],
@@ -2067,6 +2068,12 @@ async fn paged_lease_export(encrypted: bool) {
     );
     let (_, repeated) = request("GET", &next, None, true).await;
     assert_eq!(repeated, page);
+    let (status, current) = request("GET", &format!("views/{view}/summary/0"), None, true).await;
+    assert_eq!(status, 200, "{current}");
+    assert_eq!(current["published_commit"], receipt["commit_id"]);
+    assert_eq!(current["generation"], "2");
+    assert_eq!(current["total_rows"], "1");
+    assert_eq!(current["total_multiplicity"], "1");
     assert_eq!(
         request("GET", &format!("{lease}/export"), None, false)
             .await
@@ -2094,10 +2101,18 @@ async fn paged_lease_export(encrypted: bool) {
     assert_eq!(records[0]["published_commit"], "4");
     assert_eq!(records[0]["generation"], "1");
     assert_eq!(records[0]["columns"], first["columns"]);
+    assert_eq!(
+        records[0]["total_multiplicity"],
+        first["total_multiplicity"]
+    );
     assert_eq!(records[1]["values"][0]["value"], Value::Null);
     assert_eq!(records[2]["multiplicity"], "2");
     assert_eq!(records[4]["values"][0]["value"], "10");
     assert_eq!(records[5]["kind"], "complete");
+    assert_eq!(
+        records[5]["total_multiplicity"],
+        first["total_multiplicity"]
+    );
     let data = export.split_inclusive('\n').take(5).collect::<String>();
     use sha2::{Digest, Sha256};
     assert_eq!(
