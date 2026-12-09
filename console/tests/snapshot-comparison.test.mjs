@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { ApiFailure } from "../src/client.ts";
 import { comparePinnedSnapshot } from "../src/snapshot-comparison.ts";
+import { createComparisonCsv } from "../src/snapshot-export.ts";
 
 const columns = [{ name: "label", data_type: "text", nullable: true }];
 const cut = {
@@ -54,6 +55,7 @@ test("compares complete typed result bags with exact multiplicity and releases o
   const result = await comparePinnedSnapshot(client, pinned, current, () => false);
   assert.equal(result.beforeCommit, "25");
   assert.equal(result.afterCommit, "28");
+  assert.equal(result.requiresPlaintextDownloadConsent, false);
   assert.deepEqual(result.rows.map(({ values, before, after }) => [values[0].value, before, after]), [
     ["added", "0", "4"], ["gone", "1", "0"], ["\ue000", "9007199254740993", "9007199254740994"],
     ["\u{10000}", "2", "1"],
@@ -101,7 +103,30 @@ test("encrypted comparison uses one explicit consent and closes the temporary le
   let prompts = 0;
   const result = await comparePinnedSnapshot(accepted.client, pinned, current, () => { prompts++; return true; });
   assert.equal(prompts, 1);
+  assert.equal(result.requiresPlaintextDownloadConsent, true);
   assert.equal(result.rows.length, 4);
   assert.deepEqual(accepted.seen, [[pinned.handle, false], [pinned.handle, true], [current.handle, true]]);
   assert.deepEqual(accepted.released, [current.handle]);
+});
+
+test("comparison CSV preserves typed changes, exact counts and unique column names within its byte limit", async () => {
+  const columns = [
+    { name: "rowvane_before_multiplicity", data_type: "text", nullable: true },
+    { name: "rowvane_before_multiplicity_", data_type: "bool", nullable: false },
+    { name: "rowvane_after_multiplicity", data_type: "decimal(28,4)", nullable: true },
+  ];
+  const rows = [
+    { values: [{ type: "text", value: null }, { type: "bool", value: false },
+      { type: "decimal(28,4)", value: "9007199254740993.0001" }], before: "0", after: "9007199254740994" },
+    { values: [{ type: "text", value: '\\N,"quoted"\r\nsecond' }, { type: "bool", value: true },
+      { type: "decimal(28,4)", value: null }], before: "2", after: "1" },
+  ];
+  const header = "rowvane_before_multiplicity,rowvane_before_multiplicity_,rowvane_after_multiplicity,"
+    + "rowvane_before_multiplicity__,rowvane_after_multiplicity_\r\n";
+  const expected = header + "\\N,false,9007199254740993.0001,0,9007199254740994\r\n"
+    + '"\\\\N,""quoted""\r\nsecond",true,\\N,2,1\r\n';
+  const bytes = Buffer.byteLength(expected);
+  assert.equal(await createComparisonCsv({ columns, rows }, bytes).text(), expected);
+  assert.throws(() => createComparisonCsv({ columns, rows }, bytes - 1), { code: "CSV_LIMIT" });
+  assert.equal(await createComparisonCsv({ columns, rows: [] }).text(), header);
 });

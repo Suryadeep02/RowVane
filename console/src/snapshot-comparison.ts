@@ -10,6 +10,7 @@ export type SnapshotComparison = {
   beforeCommit: string;
   afterCommit: string;
   generation: string;
+  requiresPlaintextDownloadConsent: boolean;
   columns: SnapshotPage["columns"];
   rows: { values: Cell[]; before: string; after: string }[];
 };
@@ -63,7 +64,8 @@ export async function comparePinnedSnapshot(
     signal?.throwIfAborted();
     return {
       beforeCommit: pinned.published_commit, afterCommit: current.published_commit,
-      generation: pinned.generation, columns: pinned.columns, rows: changedRows(before, after),
+      generation: pinned.generation, requiresPlaintextDownloadConsent: plaintextConfirmed,
+      columns: pinned.columns, rows: changedRows(before, after),
     };
   } finally {
     await client.releaseSnapshot(current, AbortSignal.timeout(LEASE_RELEASE_TIMEOUT)).catch(() => {});

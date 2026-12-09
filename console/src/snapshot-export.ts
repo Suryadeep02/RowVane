@@ -162,17 +162,14 @@ function csvValue(cell: Cell): string {
   return cell.type === "text" && text.startsWith("\\") ? "\\" + text : text;
 }
 
-export async function createSnapshotCsv(
-  verified: Awaited<ReturnType<typeof collectSnapshotExport>>,
-  signal?: AbortSignal,
-  maxBytes = MAX_CSV_BYTES,
-): Promise<Blob> {
-  signal?.throwIfAborted();
-  const columns = verified.columns.map((column) => column.name);
-  const names = new Set(columns);
-  let multiplicity = "rowvane_multiplicity";
-  while (names.has(multiplicity)) multiplicity += "_";
-  let output = [...columns, multiplicity].map(csvField).join(",") + "\r\n";
+function csvColumnName(columns: string[], base: string): string {
+  let name = base;
+  while (columns.includes(name)) name += "_";
+  return name;
+}
+
+function csvWriter(maxBytes: number) {
+  let output = "";
   const encoder = new TextEncoder();
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   let bytes = 0;
@@ -183,6 +180,38 @@ export async function createSnapshotCsv(
     chunks.push(chunk);
     output = "";
   };
+  return {
+    row(fields: string[]) {
+      output += fields.map(csvField).join(",") + "\r\n";
+      if (output.length >= CSV_CHUNK_CHARS) flush();
+    },
+    finish() {
+      if (output) flush();
+      return new Blob(chunks, { type: "text/csv;charset=utf-8" });
+    },
+  };
+}
+
+export function createComparisonCsv(comparison: {
+  columns: SnapshotPage["columns"];
+  rows: { values: Cell[]; before: string; after: string }[];
+}, maxBytes = MAX_CSV_BYTES): Blob {
+  const columns = comparison.columns.map((column) => column.name);
+  const csv = csvWriter(maxBytes);
+  csv.row([...columns, csvColumnName(columns, "rowvane_before_multiplicity"), csvColumnName(columns, "rowvane_after_multiplicity")]);
+  for (const row of comparison.rows) csv.row([...row.values.map(csvValue), row.before, row.after]);
+  return csv.finish();
+}
+
+export async function createSnapshotCsv(
+  verified: Awaited<ReturnType<typeof collectSnapshotExport>>,
+  signal?: AbortSignal,
+  maxBytes = MAX_CSV_BYTES,
+): Promise<Blob> {
+  signal?.throwIfAborted();
+  const columns = verified.columns.map((column) => column.name);
+  const csv = csvWriter(maxBytes);
+  csv.row([...columns, csvColumnName(columns, "rowvane_multiplicity")]);
 
   const reader = verified.data.stream().pipeThrough(new TextDecoderStream("utf-8", { fatal: true })).getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
@@ -201,16 +230,14 @@ export async function createSnapshotCsv(
           header = false;
         } else {
           const row = checkResultRow(JSON.parse(text.slice(start, newline)), verified.columns);
-          output += row.values.map((cell) => csvField(csvValue(cell))).join(",") + "," + row.multiplicity + "\r\n";
-          if (output.length >= CSV_CHUNK_CHARS) flush();
+          csv.row([...row.values.map(csvValue), row.multiplicity]);
         }
         start = newline + 1;
       }
       pending = text.slice(start);
     }
     if (header || pending) throw new ApiFailure("EXPORT_INCOMPLETE");
-    if (output) flush();
-    return new Blob(chunks, { type: "text/csv;charset=utf-8" });
+    return csv.finish();
   } catch (error) {
     cancel();
     if (signal?.aborted || error instanceof ApiFailure) throw error;

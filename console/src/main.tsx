@@ -13,7 +13,7 @@ import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
-import { cellSortKey, collectSnapshotExport, compareCellKeys, createSnapshotCsv } from "./snapshot-export.ts";
+import { cellSortKey, collectSnapshotExport, compareCellKeys, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
 import { comparePinnedSnapshot } from "./snapshot-comparison.ts";
 import type { SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
@@ -844,6 +844,7 @@ function ResultComparison({ comparison }: { comparison: SnapshotComparison }) {
     <p className="result-meta" role="status">
       Pinned commit {comparison.beforeCommit} · Current commit {comparison.afterCommit} · Generation {comparison.generation}
     </p>
+    <ComparisonDownload comparison={comparison} />
     {comparison.rows.length ? <div className="table-scroll" tabIndex={0} role="region" aria-label="Changed result rows">
       <table>
         <caption>{comparison.rows.length} changed result {comparison.rows.length === 1 ? "row" : "rows"}</caption>
@@ -862,6 +863,45 @@ function ResultComparison({ comparison }: { comparison: SnapshotComparison }) {
       </table>
     </div> : <p>No result changes at these commits.</p>}
   </section>;
+}
+
+function ComparisonDownload({ comparison }: { comparison: SnapshotComparison }) {
+  const [href, setHref] = useState<string>();
+  const [error, setError] = useState<string>();
+  const url = useRef<string | undefined>(undefined);
+  const prepare = useRef<HTMLButtonElement>(null);
+  const link = useRef<HTMLAnchorElement>(null);
+  const takeFocus = useRef(false);
+
+  useEffect(() => () => { if (url.current) URL.revokeObjectURL(url.current); }, []);
+  useEffect(() => {
+    if (href && takeFocus.current && document.activeElement === document.body) link.current?.focus();
+  }, [href]);
+
+  function prepareCsv() {
+    if (url.current) return;
+    if (comparison.requiresPlaintextDownloadConsent &&
+        !window.confirm("Download this comparison as an unencrypted CSV file?")) return;
+    setError(undefined);
+    try {
+      takeFocus.current = document.activeElement === prepare.current;
+      url.current = URL.createObjectURL(createComparisonCsv(comparison));
+      setHref(url.current);
+    } catch (error) {
+      setError(error instanceof ApiFailure && error.code === "CSV_LIMIT"
+        ? "CSV exceeds the browser download limit." : "Could not prepare the comparison CSV.");
+    }
+  }
+
+  return <>
+    <div className="editor-actions">
+      {href ? <a ref={link} href={href}
+        download={`rowvane-comparison-${comparison.beforeCommit}-${comparison.afterCommit}-g${comparison.generation}.csv`}>
+        Download comparison CSV
+      </a> : <button ref={prepare} type="button" onClick={prepareCsv}>Prepare comparison CSV</button>}
+    </div>
+    {error && <p role="alert">{error}</p>}
+  </>;
 }
 
 function CellValue({ cell }: { cell: Cell }) {

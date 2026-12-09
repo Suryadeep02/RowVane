@@ -38,7 +38,7 @@ The Retail total moves from **20,000** to **21,500** cents. Business stays at **
 
 To inspect a fixed result while newer writes arrive, choose **Open paged snapshot**. **Prepare export** offers result rows and a completion manifest for that same cut. Download both, then close the snapshot to release it.
 
-Use **Compare with current** while a result is pinned to see added rows, removed rows and changes in multiplicity. The two results must use the same view generation. The console compares up to 1,000 distinct rows and 4 MiB per snapshot, and keeps the original page open.
+Use **Compare with current** while a result is pinned to see added rows, removed rows and changes in multiplicity. The two results must use the same view generation. The console compares up to 1,000 distinct rows and 4 MiB per snapshot, and keeps the original page open. Choose **Prepare comparison CSV**, then **Download comparison CSV** to save those changes with the exact before and after counts. The file name includes both commits and the view generation. An encrypted workspace asks for separate permission to create the plaintext file.
 
 ## Create your own table
 
