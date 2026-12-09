@@ -90,22 +90,21 @@ async fn run_submit(root: &std::path::Path, request: bool) -> std::process::Outp
 }
 
 async fn run_catalog_apply(root: &std::path::Path) -> std::process::Output {
-    let root = root.to_owned();
-    tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
-            .current_dir(root)
-            .args([
-                "apply-catalog",
-                "--runtime-dir",
-                "runtime",
-                "--manifest",
-                "catalog.json",
-            ])
-            .output()
-            .unwrap()
-    })
+    run_catalog_command(root, "apply-catalog").await
+}
+
+async fn run_catalog_command(root: &std::path::Path, command: &str) -> std::process::Output {
+    run_cli(
+        root,
+        &[
+            command,
+            "--runtime-dir",
+            "runtime",
+            "--manifest",
+            "catalog.json",
+        ],
+    )
     .await
-    .unwrap()
 }
 
 async fn run_catalog_export(
@@ -143,7 +142,7 @@ async fn catalog_fixture_post(address: SocketAddr, auth: &str, route: &str, valu
     reply
 }
 
-async fn run_source_cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+async fn run_cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
     let root = root.to_owned();
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     tokio::task::spawn_blocking(move || {
@@ -749,14 +748,18 @@ async fn drop_first_reply(
 async fn relay_manifest_reads(
     listener: tokio::net::TcpListener,
     target: SocketAddr,
-    pairs: usize,
+    cuts: usize,
+    include_sources: bool,
     changes: Vec<String>,
 ) {
+    let definitions =
+        &["GET /api/v1/catalog ", "GET /api/v1/sources "][..1 + usize::from(include_sources)];
     let paths = std::iter::once("GET /api/v1/status ").chain(
-        ["GET /api/v1/catalog ", "GET /api/v1/sources "]
-            .into_iter()
+        definitions
+            .iter()
+            .copied()
             .cycle()
-            .take(pairs * 2),
+            .take(cuts * definitions.len()),
     );
     let mut changes = changes.into_iter();
     timeout(std::time::Duration::from_secs(10), async {
@@ -2372,6 +2375,171 @@ async fn native_live_export_reads_a_large_cut_while_writes_continue() {
 }
 
 #[tokio::test]
+async fn catalog_preflight_checks_names_and_sql_without_writing() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("0f1433ac-177f-4529-953f-{number:012x}");
+    let (table, source, view) = (id(1), id(2), id(3));
+    let definition = |table_id: &str, name, key| {
+        json!({
+            "table_id":table_id,"definition":{"name":name,"primary_key_column_id":key,
+            "columns":[{"column_id":key,"name":"id","type":"int64","nullable":false}]},
+        })
+    };
+    let mut manifest = json!({
+        "format_version":"2",
+        "tables":[definition(&table,"measurements",id(4))],
+        "sources":[{"source_id":source,"definition":{"table_id":table,"partitions":1,"mode":"versioned"}}],
+        "views":[{"view_id":view,"name":"measurements_view","sql":"SELECT missing FROM measurements"}],
+    });
+    let path = roots.0.join("catalog.json");
+    let check = || run_catalog_command(&roots.0, "check-catalog");
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let status = format!("GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    fs::write(&path, manifest.to_string()).unwrap();
+    let rejected = run_catalog_apply(&roots.0).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("UNKNOWN_COLUMN"));
+    assert_eq!(exchange(address, &status).await.1["published_commit"], "0");
+    let rejected = check().await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("UNKNOWN_COLUMN"));
+
+    manifest["views"][0]["sql"] = json!("SELECT id FROM measurements");
+    fs::write(&path, manifest.to_string()).unwrap();
+    let session_path = roots.0.join("runtime/session.json");
+    let original_session = fs::read(&session_path).unwrap();
+    let checked_at_relay = async |include_sources| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut relayed: Value = serde_json::from_slice(&original_session).unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&session_path, relayed.to_string()).unwrap();
+        let relay = tokio::spawn(relay_manifest_reads(
+            listener,
+            address,
+            1,
+            include_sources,
+            Vec::new(),
+        ));
+        let checked = submit_receipt(check().await);
+        relay.await.unwrap();
+        fs::write(&session_path, &original_session).unwrap();
+        checked
+    };
+    let checked = checked_at_relay(true).await;
+    assert_eq!(checked["would_apply"], 3);
+    assert_eq!(checked["unchanged"], 0);
+    assert_eq!(checked["published_commit"], "0");
+    assert_eq!(checked["write_ready"], true);
+    let applied = submit_receipt(run_catalog_apply(&roots.0).await);
+    assert_eq!(applied["applied"], checked["would_apply"]);
+    assert_eq!(applied["published_commit"], "3");
+    assert_eq!(submit_receipt(check().await)["unchanged"], 3);
+
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/migrations",
+        json!({
+            "operation_id":id(5),"table_id":table,"expected_schema_version":"1",
+            "column":{"column_id":id(6),"name":"quality","type":"bool","nullable":false},
+            "default":{"type":"bool","value":false},
+        }),
+    )
+    .await;
+    let later = json!({
+        "format_version":"1","tables":[],
+        "views":[{"view_id":id(7),"name":"quality_view","sql":"SELECT quality FROM measurements"}],
+    });
+    fs::write(&path, later.to_string()).unwrap();
+    let checked = checked_at_relay(false).await;
+    assert_eq!(checked["published_commit"], "4");
+    assert_eq!(checked["would_apply"], 1);
+    assert_eq!(
+        submit_receipt(run_catalog_apply(&roots.0).await)["applied"],
+        1
+    );
+    assert_eq!(exchange(address, &status).await.1["published_commit"], "5");
+
+    fs::write(
+        &path,
+        json!({
+            "format_version":"1","tables":[definition(&id(8),"quality_view",id(9))],"views":[],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for output in [check().await, run_catalog_apply(&roots.0).await] {
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("CATALOG_CONFLICT"));
+    }
+    assert_eq!(exchange(address, &status).await.1["published_commit"], "5");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_preflight_rejects_incompatible_source_ownership() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("3ab30726-773e-4a06-80ad-{number:012x}");
+    let table = id(1);
+    let key = id(2);
+    let mut manifest = json!({
+        "format_version":"2",
+        "tables":[{"table_id":table,"definition":{"name":"events","primary_key_column_id":key,
+            "columns":[
+                {"column_id":key,"name":"id","type":"int64","nullable":false},
+                {"column_id":id(3),"name":"seen_at","type":"timestamp_utc","nullable":false}
+            ]},
+        }],
+        "sources":[{"source_id":id(4),"definition":{"table_id":table,"partitions":1,
+            "mode":"versioned","retention":"window_only"}}],
+        "views":[{"view_id":id(5),"name":"event_log","sql":"SELECT id FROM events"}],
+    });
+    let path = roots.0.join("catalog.json");
+    let window_source = manifest["sources"][0].clone();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let status = format!("GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    for code in ["WINDOW_ONLY_SOURCE", "WINDOW_SOURCE_REQUIRED"] {
+        fs::write(&path, manifest.to_string()).unwrap();
+        for command in ["apply-catalog", "check-catalog"] {
+            let refused = run_catalog_command(&roots.0, command).await;
+            assert!(!refused.status.success());
+            assert!(String::from_utf8_lossy(&refused.stderr).contains(code));
+            assert_eq!(exchange(address, &status).await.1["published_commit"], "0");
+        }
+        manifest["format_version"] = json!("1");
+        manifest.as_object_mut().unwrap().remove("sources");
+        manifest["views"][0]["sql"] =
+            json!("SELECT id FROM events WHERE ROLLING_LAST(seen_at, 10, 5)");
+    }
+
+    manifest["views"][0]["sql"] = json!("SELECT id FROM events");
+    fs::write(&path, manifest.to_string()).unwrap();
+    assert_eq!(
+        submit_receipt(run_catalog_apply(&roots.0).await)["published_commit"],
+        "2",
+    );
+    manifest["format_version"] = json!("2");
+    manifest["sources"] = json!([window_source]);
+    manifest["tables"][0]["table_id"] = json!(id(6));
+    manifest["tables"][0]["definition"]["name"] = json!("unrelated");
+    manifest["views"] = json!([]);
+    fs::write(&path, manifest.to_string()).unwrap();
+    for command in ["check-catalog", "apply-catalog"] {
+        let refused = run_catalog_command(&roots.0, command).await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("WINDOW_ONLY_SOURCE"));
+        assert_eq!(exchange(address, &status).await.1["published_commit"], "2");
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
     use serde_json::json;
 
@@ -2405,7 +2573,7 @@ async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
     }).to_string()).unwrap();
     let path = roots.0.join("clock.json");
     let apply = || {
-        run_source_cli(
+        run_cli(
             &roots.0,
             &[
                 "source-clock",
@@ -2418,7 +2586,7 @@ async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
     };
     let status = || async {
         submit_receipt(
-            run_source_cli(
+            run_cli(
                 &roots.0,
                 &[
                     "source-status",
@@ -2444,16 +2612,24 @@ async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
     assert_eq!(seeded["commit_id"], "5");
     assert!(seeded.get("partition").is_none());
     assert_eq!(status().await["rolling_clock"]["time"], time("100"));
-    catalog_fixture_post(
-        address,
-        &auth,
-        "catalog/views",
+    fs::write(
+        roots.0.join("catalog.json"),
         json!({
-            "view_id":view,"name":"rolling_report",
-            "sql":"SELECT id FROM observations WHERE ROLLING_LAST(seen_at, 10, 5)",
-        }),
+            "format_version":"1","tables":[],"views":[{
+                "view_id":view,"name":"rolling_report",
+                "sql":"SELECT id FROM observations WHERE ROLLING_LAST(seen_at, 10, 5)",
+            }],
+        })
+        .to_string(),
     )
-    .await;
+    .unwrap();
+    let checked = submit_receipt(run_catalog_command(&roots.0, "check-catalog").await);
+    assert_eq!(checked["would_apply"], 1);
+    assert_eq!(checked["published_commit"], "5");
+    assert_eq!(
+        submit_receipt(run_catalog_apply(&roots.0).await)["published_commit"],
+        "6"
+    );
     catalog_fixture_post(address,&auth,"source-batches",json!({
         "source_id":source,"epoch":"1","partition":0,"offset":"1","events":[
             {"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":"1"},time("91")]}},
@@ -2536,7 +2712,7 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     };
     let request_path = roots.0.join("control.json");
     let run_control = || {
-        run_source_cli(
+        run_cli(
             &roots.0,
             &[
                 "source-control",
@@ -2548,7 +2724,7 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
         )
     };
     let clock_zero = || async {
-        run_source_cli(
+        run_cli(
             &roots.0,
             &[
                 "source-status",
@@ -2703,7 +2879,7 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     submit_receipt(
-        run_source_cli(
+        run_cli(
             &roots.0,
             &[
                 "backup-workspace",
@@ -2718,7 +2894,7 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
         .await,
     );
     submit_receipt(
-        run_source_cli(
+        run_cli(
             &roots.0,
             &[
                 "restore-workspace",
@@ -2741,6 +2917,17 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     let (_, _, stop, task) = start_submit_server(guarded, &roots.0).await;
     let before = submit_receipt(clock_zero().await);
     assert_eq!(before["clock"]["complete"], true);
+    fs::write(
+        roots.0.join("catalog.json"),
+        r#"{"format_version":"1","tables":[],"views":[]}"#,
+    )
+    .unwrap();
+    let checked = submit_receipt(run_catalog_command(&roots.0, "check-catalog").await);
+    assert_eq!(checked["write_ready"], false);
+    assert_eq!(checked["published_commit"], before["published_commit"]);
+    let refused = run_catalog_apply(&roots.0).await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("CATALOG_UNAVAILABLE"));
     let refused = run_control().await;
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("SOURCE_CONTROL_UNAVAILABLE"));
@@ -2752,7 +2939,7 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     task.await.unwrap().unwrap();
 
     let report = submit_receipt(
-        run_source_cli(
+        run_cli(
             &roots.0,
             &["inspect-workspace-recovery", "--workspace-dir", "restored"],
         )
@@ -2768,7 +2955,7 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     )
     .unwrap();
     let decision = submit_receipt(
-        run_source_cli(
+        run_cli(
             &roots.0,
             &[
                 "record-workspace-decisions",
@@ -2781,7 +2968,7 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
         .await,
     );
     submit_receipt(
-        run_source_cli(
+        run_cli(
             &roots.0,
             &[
                 "release-workspace",
@@ -2871,7 +3058,7 @@ async fn source_control_cli_status_accepts_a_large_committed_data_receipt() {
     assert_eq!(code, 200);
     assert!(reply.len() > 128 * 1024);
     let status = submit_receipt(
-        run_source_cli(
+        run_cli(
             &roots.0,
             &[
                 "source-status",
@@ -3344,7 +3531,9 @@ async fn catalog_source_manifest_recovers_registration_and_deploys_a_window() {
                 "action":{"op":"advance_watermark","watermark":{"type":"timestamp_utc","value":(29 + sequence).to_string()}},
             }))
         }).collect();
-        let relay = tokio::spawn(relay_manifest_reads(listener, address, pairs, changes));
+        let relay = tokio::spawn(relay_manifest_reads(
+            listener, address, pairs, true, changes,
+        ));
         let output = run_catalog_apply(&roots.0).await;
         relay.await.unwrap();
         if pairs == 3 {
@@ -4591,6 +4780,7 @@ async fn snapshot_cursor_replays_only_new_durable_changes_and_preserves_wide_val
     let (_, catalog) = exchange(address, &get("catalog")).await;
     assert!(catalog["views"].as_array().unwrap().contains(&json!({
         "view_id": loaded, "name": "loaded", "sql": "SELECT COUNT(*) AS n FROM items", "generation": "2",
+        "bound_table_ids": [table],
     })));
     let changed = timeout(std::time::Duration::from_secs(5), stream_event(5))
         .await

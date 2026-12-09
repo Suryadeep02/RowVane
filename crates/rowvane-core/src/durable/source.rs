@@ -38,6 +38,34 @@ impl SourceRetention {
     fn keeps_rows(&self) -> bool {
         *self == Self::KeepRows
     }
+
+    /// Check a view against the source ownership of one known input table.
+    pub fn validate_view_input(retention: Option<Self>, plan: &crate::sql::Plan) -> Result<()> {
+        if retention.is_none() && (plan.window.is_some() || plan.rolling.is_some()) {
+            return Err(Error::new(
+                "WINDOW_SOURCE_REQUIRED",
+                "a durable window view requires a registered source",
+            ));
+        }
+        if retention == Some(Self::WindowOnly) && plan.window.is_none() {
+            return Err(Error::new(
+                "WINDOW_ONLY_SOURCE",
+                "this source only supports event-time window views",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check whether a newly declared source may own a table with dependent views.
+    pub fn validate_new_source(self, has_dependent_views: bool) -> Result<()> {
+        if self == Self::WindowOnly && has_dependent_views {
+            return Err(Error::new(
+                "WINDOW_ONLY_SOURCE",
+                "declare window-only retention before attaching dependent views",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -399,9 +427,15 @@ impl DurableState {
     }
 
     pub(super) fn owns_source_table(&self, table: &str) -> bool {
+        self.source_retention(table).is_some()
+    }
+
+    pub(super) fn source_retention(&self, table: &str) -> Option<SourceRetention> {
         self.sources
             .values()
-            .any(|source| source.registration.definition.table_id.as_str() == table)
+            .map(|source| &source.registration.definition)
+            .find(|definition| definition.table_id.as_str() == table)
+            .map(|definition| definition.retention)
     }
 
     fn source_schema(&self, table: &Id) -> Result<Schema> {
@@ -446,14 +480,9 @@ impl DurableState {
                 "source needs an unclaimed empty table",
             ));
         }
-        if definition.retention == SourceRetention::WindowOnly
-            && self.database.has_view_on(definition.table_id.as_str())
-        {
-            return Err(Error::new(
-                "WINDOW_ONLY_SOURCE",
-                "declare window-only retention before attaching dependent views",
-            ));
-        }
+        definition
+            .retention
+            .validate_new_source(self.database.has_view_on(definition.table_id.as_str()))?;
         self.source_schema(&definition.table_id)?;
         let commit = self
             .commit()

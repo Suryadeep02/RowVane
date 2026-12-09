@@ -167,8 +167,13 @@ impl TableDefinition {
     }
 }
 impl ViewDefinition {
+    /// Check a view name against the durable identifier limit.
+    pub fn validate_name(identifier: &Identifier) -> Result<()> {
+        name(identifier)
+    }
+
     fn validate(&self) -> Result<()> {
-        name(&self.name)?;
+        Self::validate_name(&self.name)?;
         if !matches!(
             self.plan_semantic_version.as_str(),
             "1" | "2" | "3" | "4" | "5" | "7" | "9"

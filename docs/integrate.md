@@ -67,10 +67,13 @@ Save your table and view definitions in a JSON file. Use UUIDv4 IDs you will kee
 Point the command at the private runtime directory of your running daemon.
 
 ```sh
+rowvane-daemon check-catalog --runtime-dir ./runtime --manifest catalog.json
 rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest catalog.json
 ```
 
-The command creates tables before their initial views and prints the number of applied and unchanged definitions. Use it before loading data. Each definition commits separately. If setup is interrupted, run the same file again to continue. Definitions already applied with the same IDs and effective schema stay at their existing commits. A migrated table or a view built or replaced through the view lifecycle is reported as a conflict. Use the [write commands](#write-explicit-row-changes) to load data once setup succeeds.
+`check-catalog` reads the catalog and reports the checked commit, the number of new and unchanged definitions, and whether the daemon is ready for writes. It checks names, IDs and view SQL against current schemas and new tables in the manifest. When the manifest registers sources, it also checks ownership and window retention against the source inventory. `apply-catalog` runs the same checks before creating anything. When applying, the daemon still checks for changes since the read, empty inputs, initialized clocks and available resources.
+
+`apply-catalog` creates tables before their initial views and prints the number of applied and unchanged definitions. Use it before loading data. Each definition commits separately. If setup is interrupted, run the same file again to continue. Definitions already applied with the same IDs and effective schema stay at their existing commits. A migrated table or a view built or replaced through the view lifecycle is reported as a conflict. Use the [write commands](#write-explicit-row-changes) to load data once setup succeeds.
 
 ### Register sources in the same manifest
 

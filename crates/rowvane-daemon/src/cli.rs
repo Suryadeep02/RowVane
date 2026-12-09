@@ -53,6 +53,7 @@ rowvane-daemon export-results --data-dir PATH --view ID --commit current --outpu
 rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
+rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
@@ -96,7 +97,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
         "convert-results" => &["--input", "--output"],
         "compare-results" => &["--before", "--after", "--output"],
-        "apply-catalog" => &["--runtime-dir", "--manifest"],
+        "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
         "list-sources" => &["--runtime-dir"],
@@ -230,6 +231,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--manifest")?),
             Path::new(get("--input")?),
         ))?)?;
+        return Ok(());
+    }
+    if command == "check-catalog" {
+        let report = server_runtime()?.block_on(catalog_apply::check(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--manifest")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if command == "apply-catalog" {

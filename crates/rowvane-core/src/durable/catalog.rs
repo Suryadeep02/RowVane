@@ -160,26 +160,16 @@ impl DurableState {
     }
 
     fn require_window_source(&self, plan: &crate::sql::Plan, replaced: Option<&str>) -> Result<()> {
-        if (plan.window.is_some() || plan.rolling.is_some())
-            && !self.owns_source_table(&plan.inputs[0].id)
-        {
-            return Err(Error::new(
-                "WINDOW_SOURCE_REQUIRED",
-                "a durable window view requires a registered source",
-            ));
+        for input in &plan.inputs {
+            SourceRetention::validate_view_input(self.source_retention(&input.id), plan)?;
         }
         for source in self.sources.values().filter(|source| {
             source.registration.definition.retention == SourceRetention::WindowOnly
         }) {
             let table = source.registration.definition.table_id.as_str();
             if plan.inputs.iter().any(|input| input.id == table) {
-                let Some(window) = plan.window.as_deref() else {
-                    return Err(Error::new(
-                        "WINDOW_ONLY_SOURCE",
-                        "this source only supports event-time window views",
-                    ));
-                };
-                if source.retired_count > 0
+                if let Some(window) = plan.window.as_deref()
+                    && source.retired_count > 0
                     && !self.database.windows_on(table).any(|previous| {
                         window.input_column == previous.input_column
                             && window.geometry.retains_no_more_than(previous.geometry)

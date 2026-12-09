@@ -8,12 +8,16 @@ use rowvane_core::{
     Error, Identifier, Result,
     durable::{
         CatalogDefinition, CatalogOperation, DecimalU64, Id, MAX_SOURCES, SourceDefinition,
-        SourceMode, SourceRetention, TableDefinition,
+        SourceMode, SourceRetention, TableDefinition, ViewDefinition,
     },
     sql,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io::Write, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    path::Path,
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "format_version", deny_unknown_fields)]
@@ -140,6 +144,8 @@ struct CurrentView {
     view_id: Id,
     name: Identifier,
     sql: String,
+    #[serde(default)]
+    bound_table_ids: Vec<Id>,
     generation: DecimalU64,
 }
 
@@ -236,11 +242,23 @@ impl Catalog {
         }
     }
 
-    fn contains_table(&self, input: &TableInput) -> Result<bool> {
-        if self
-            .tables
+    fn effective_tables(&self) -> impl Iterator<Item = Result<(&Id, &TableDefinition)>> {
+        self.operations
             .iter()
-            .any(|table| table.table_id == input.table_id)
+            .filter(|record| record.operation == CatalogOperation::CreateTable)
+            .map(|record| {
+                let id = &record.catalog_id;
+                let (definition, _) = self.effective_table(id).ok_or_else(incompatible)?;
+                Ok((id, definition))
+            })
+    }
+
+    fn contains_table(&self, input: &TableInput) -> Result<bool> {
+        if self.views.iter().any(|view| view.view_id == input.table_id)
+            || self
+                .tables
+                .iter()
+                .any(|table| table.table_id == input.table_id)
         {
             return Err(conflict(&input.table_id));
         }
@@ -365,17 +383,27 @@ async fn read_definitions(
     ))
 }
 
-pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<Report> {
-    let manifest = Manifest::read(manifest_path)?;
+async fn connect(runtime_path: &Path) -> Result<(Client, Status)> {
     let runtime = open_private_directory(runtime_path)?;
-    let mut client = Client::new(read_session(&runtime)?)?;
+    let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
-    if status.api_major != 1 || status.lifecycle != "ready" {
+    if status.api_major != 1 {
         return Err(Error::new(
             "CATALOG_UNAVAILABLE",
-            "catalog setup needs a ready daemon",
+            "catalog setup needs daemon API version 1",
         ));
     }
+    Ok((client, status))
+}
+
+struct Preparation {
+    published_commit: DecimalU64,
+    tables: Vec<bool>,
+    sources: Vec<bool>,
+    views: Vec<bool>,
+}
+
+async fn prepare(client: &Client, status: &Status, manifest: &Manifest) -> Result<Preparation> {
     let include_sources = !manifest.sources.is_empty();
     if include_sources
         && !["ordered_sources", "source_inventory"]
@@ -392,9 +420,8 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
             "manifest sources need ordered sources and source inventory",
         ));
     }
-    client.write_epoch = status.authority_epoch;
     let (catalog, inventory) = read_definitions(
-        &client,
+        client,
         &status.instance_id,
         status.published_commit,
         include_sources,
@@ -418,10 +445,19 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
                     "source target table is missing",
                 ));
             }
-            inventory
+            let present = inventory
                 .as_ref()
                 .ok_or_else(incompatible)?
-                .contains_source(source)
+                .contains_source(source)?;
+            if !present {
+                source.definition.retention.validate_new_source(
+                    catalog
+                        .views
+                        .iter()
+                        .any(|view| view.bound_table_ids.contains(table)),
+                )?;
+            }
+            Ok(present)
         })
         .collect::<Result<Vec<_>>>()?;
     if inventory.as_ref().is_some_and(|inventory| {
@@ -437,13 +473,63 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
         .iter()
         .map(|view| catalog.contains_view(view))
         .collect::<Result<Vec<_>>>()?;
+    validate_definitions(&catalog, inventory.as_ref(), manifest, &tables, &views)?;
+    Ok(Preparation {
+        published_commit: catalog.published_commit,
+        tables,
+        sources,
+        views,
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct CheckReport {
+    instance_id: Id,
+    published_commit: DecimalU64,
+    would_apply: usize,
+    unchanged: usize,
+    write_ready: bool,
+}
+
+pub(crate) async fn check(runtime_path: &Path, manifest_path: &Path) -> Result<CheckReport> {
+    let manifest = Manifest::read(manifest_path)?;
+    let (client, status) = connect(runtime_path).await?;
+    let prepared = prepare(&client, &status, &manifest).await?;
+    let unchanged = prepared
+        .tables
+        .into_iter()
+        .chain(prepared.sources)
+        .chain(prepared.views)
+        .filter(|&present| present)
+        .count();
+    Ok(CheckReport {
+        instance_id: status.instance_id,
+        published_commit: prepared.published_commit,
+        would_apply: manifest.tables.len() + manifest.sources.len() + manifest.views.len()
+            - unchanged,
+        unchanged,
+        write_ready: status.lifecycle == "ready",
+    })
+}
+
+pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<Report> {
+    let manifest = Manifest::read(manifest_path)?;
+    let (mut client, status) = connect(runtime_path).await?;
+    if status.lifecycle != "ready" {
+        return Err(Error::new(
+            "CATALOG_UNAVAILABLE",
+            "catalog setup needs a ready daemon",
+        ));
+    }
+    let prepared = prepare(&client, &status, &manifest).await?;
+    client.write_epoch = status.authority_epoch;
     let mut report = Report {
         instance_id: status.instance_id,
-        published_commit: catalog.published_commit,
+        published_commit: prepared.published_commit,
         applied: 0,
         unchanged: 0,
     };
-    for (table, present) in manifest.tables.iter().zip(tables) {
+    for (table, present) in manifest.tables.iter().zip(prepared.tables) {
         if present {
             report.unchanged += 1;
         } else {
@@ -454,7 +540,7 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
             report.record(reply, DefinitionId::Table(&table.table_id))?;
         }
     }
-    for (source, present) in manifest.sources.iter().zip(sources) {
+    for (source, present) in manifest.sources.iter().zip(prepared.sources) {
         if present {
             report.unchanged += 1;
         } else {
@@ -465,7 +551,7 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
             report.record(reply, DefinitionId::Source(&source.source_id))?;
         }
     }
-    for (view, present) in manifest.views.iter().zip(views) {
+    for (view, present) in manifest.views.iter().zip(prepared.views) {
         if present {
             report.unchanged += 1;
         } else {
@@ -480,7 +566,7 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
         &client,
         &report.instance_id,
         report.published_commit,
-        include_sources,
+        !manifest.sources.is_empty(),
     )
     .await?;
     for table in &manifest.tables {
@@ -504,6 +590,101 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
     }
     report.published_commit = verified.published_commit;
     Ok(report)
+}
+
+fn validate_definitions(
+    catalog: &Catalog,
+    inventory: Option<&SourceInventory>,
+    manifest: &Manifest,
+    tables: &[bool],
+    views: &[bool],
+) -> Result<()> {
+    if tables.iter().chain(views).all(|&present| present) {
+        return Ok(());
+    }
+    let mut bind_catalog = sql::Catalog::default();
+    let mut names: BTreeSet<_> = catalog.views.iter().map(|view| &view.name).collect();
+    for table in catalog.effective_tables() {
+        let (id, definition) = table?;
+        names.insert(&definition.name);
+        register_binding(&mut bind_catalog, id, definition)?;
+    }
+    let new_tables = manifest
+        .tables
+        .iter()
+        .zip(tables)
+        .filter(|(_, present)| !**present);
+    let new_views = manifest
+        .views
+        .iter()
+        .zip(views)
+        .filter(|(_, present)| !**present);
+    for name in new_tables
+        .clone()
+        .map(|(table, _)| &table.definition.name)
+        .chain(new_views.clone().map(|(view, _)| &view.name))
+    {
+        if !names.insert(name) {
+            return Err(Error::new(
+                "CATALOG_CONFLICT",
+                format!("catalog name {:?} is already in use", name.as_str()),
+            ));
+        }
+    }
+    let mut new_table_ids = BTreeSet::new();
+    for (table, _) in new_tables {
+        register_binding(&mut bind_catalog, &table.table_id, &table.definition)?;
+        new_table_ids.insert(table.table_id.as_str());
+    }
+    let retention = manifest
+        .sources
+        .iter()
+        .map(|source| (&source.definition.table_id, source.definition.retention))
+        .chain(
+            inventory
+                .into_iter()
+                .flat_map(|inventory| inventory.sources.iter())
+                .map(|source| (&source.table_id, source.retention)),
+        )
+        .map(|(id, retention)| (id.as_str(), retention))
+        .collect::<BTreeMap<_, _>>();
+    for (view, _) in new_views {
+        ViewDefinition::validate_name(&view.name)?;
+        let plan = sql::bind(&view.sql, &bind_catalog).map_err(|mut error| {
+            error.message = format!(
+                "view {} could not bind. {}",
+                view.view_id.as_str(),
+                error.message
+            );
+            error
+        })?;
+        ViewDefinition::validate_output_column_names(
+            plan.output_schema.iter().map(|column| &column.name),
+        )?;
+        for input in &plan.inputs {
+            let table = input.id.as_str();
+            if inventory.is_some() || new_table_ids.contains(table) {
+                SourceRetention::validate_view_input(retention.get(table).copied(), &plan)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn register_binding(
+    catalog: &mut sql::Catalog,
+    id: &Id,
+    definition: &TableDefinition,
+) -> Result<()> {
+    let table = sql::CatalogTable {
+        id: id.as_str().to_owned(),
+        name: definition.name.clone(),
+        schema: definition.schema()?,
+    };
+    if catalog.tables.insert(table.name.clone(), table).is_some() {
+        return Err(incompatible());
+    }
+    Ok(())
 }
 
 fn conflict(id: &Id) -> Error {
@@ -588,24 +769,9 @@ fn export_manifest(
 ) -> Result<ManifestFormat> {
     let mut bind_catalog = sql::Catalog::default();
     let mut tables = Vec::new();
-    for record in &catalog.operations {
-        if record.operation != CatalogOperation::CreateTable {
-            continue;
-        }
-        let table_id = &record.catalog_id;
-        let (definition, _) = catalog.effective_table(table_id).ok_or_else(incompatible)?;
-        let table = sql::CatalogTable {
-            id: table_id.as_str().to_owned(),
-            name: definition.name.clone(),
-            schema: definition.schema()?,
-        };
-        if bind_catalog
-            .tables
-            .insert(table.name.clone(), table)
-            .is_some()
-        {
-            return Err(incompatible());
-        }
+    for table in catalog.effective_tables() {
+        let (table_id, definition) = table?;
+        register_binding(&mut bind_catalog, table_id, definition)?;
         tables.push(TableInput {
             table_id: table_id.clone(),
             definition: definition.clone(),

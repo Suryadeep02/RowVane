@@ -1424,6 +1424,7 @@ impl PublishedRead {
                     view_id: &'a Id,
                     name: &'a Identifier,
                     sql: &'a str,
+                    bound_table_ids: &'a [Id],
                     generation: DecimalU64,
                 }
                 let state = &self.state;
@@ -1457,6 +1458,7 @@ impl PublishedRead {
                                 view_id,
                                 name: &definition.name,
                                 sql: &definition.sql,
+                                bound_table_ids: &definition.bound_table_ids,
                                 generation: DecimalU64::new(generation),
                             })
                             .collect(),
