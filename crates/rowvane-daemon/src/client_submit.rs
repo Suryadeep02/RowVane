@@ -3,7 +3,8 @@ mod http;
 
 use crate::{api::decode, session::random_id, transport::BODY_LIMIT};
 use files::{ClientFiles, input_bytes};
-use http::Client;
+pub(crate) use files::{open_private_directory, read_session};
+pub(crate) use http::Client;
 use rowvane_core::{
     Error, Result,
     database::Mutation,

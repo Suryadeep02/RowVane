@@ -50,6 +50,7 @@ rowvane-daemon record-workspace-decisions --workspace-dir PATH --decisions FILE 
 rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
+rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--confirm-plaintext yes]
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
@@ -82,6 +83,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "demo-trace" => &["--sample"],
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
         "register-client" => &["--runtime-dir", "--client-dir"],
+        "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
         "serve" | "doctor" => &[
             "--data-dir",
             "--runtime-dir",
@@ -154,6 +156,24 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if command == "export-live-results" {
+        let view = Id::new(get("--view")?.to_str().ok_or("view ID must be UTF-8")?)?;
+        let consent = match flags.get("--confirm-plaintext") {
+            None => false,
+            Some(value) if value == "yes" => true,
+            Some(_) => {
+                return Err("use --confirm-plaintext yes to consent to plaintext export".into());
+            }
+        };
+        let manifest = server_runtime()?.block_on(snapshot_export::export_live(
+            Path::new(get("--runtime-dir")?),
+            &view,
+            get("--name")?,
+            consent,
+        ))?;
+        output(serde_json::to_value(manifest)?)?;
+        return Ok(());
+    }
     if matches!(command, "submit" | "register-client") {
         let action = if command == "register-client" {
             client_submit::Action::Register

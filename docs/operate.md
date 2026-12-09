@@ -52,6 +52,19 @@ TMPDIR=/path/on/ext4 scripts/check-offline-install output/RowVane-linux-arm64.ta
 
 Extract the verified archive and run its `RowVane/rowvane-daemon` with `--console-dir` pointing to `RowVane/console`. The tested build uses the AArch64 glibc loader at `/lib/ld-linux-aarch64.so.1` and references symbols through `GLIBC_2.34`. The install check used Debian 12.15 with glibc 2.36 and ext4. Build and verify on a Linux release compatible with the target machine. [Docker loopback-only networking](https://docs.docker.com/engine/network/drivers/none/)
 
+## Export a result while RowVane is running
+
+Use the same private runtime directory as the daemon and choose a new filename for each run. Get the view ID from the console or the authenticated catalog.
+
+```sh
+rowvane-daemon export-live-results --runtime-dir ./runtime \
+  --view VIEW_ID --name "revenue-$(date -u +%Y%m%dT%H%M%SZ).ndjson"
+```
+
+The command reads one published result while writes continue. It verifies the stream and writes the NDJSON data and a sibling `.manifest.json` file under `runtime/exports/`. Both files are owner-only. Existing files are kept, and the command prints the completion manifest on success.
+
+An encrypted workspace requires `--confirm-plaintext yes`. Consume an export only when both files exist and the data matches the manifest. A killed process can leave a partial file with no manifest. Copy completed pairs to private storage before clearing the runtime directory. Workspace backups do not include this directory. For Linux, use the [qualified ext4 workspace](#build-on-arm64-linux).
+
 ## Diagnose startup
 
 With the daemon stopped, run `doctor` with the same options you pass to `serve`.

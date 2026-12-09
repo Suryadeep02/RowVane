@@ -89,6 +89,33 @@ async fn run_submit(root: &std::path::Path, request: bool) -> std::process::Outp
     run_client(root, "submit", request).await
 }
 
+async fn run_live_export(
+    root: &std::path::Path,
+    view: &str,
+    name: &str,
+    confirm: bool,
+) -> std::process::Output {
+    let (root, view, name) = (root.to_owned(), view.to_owned(), name.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"));
+        command.current_dir(root).args([
+            "export-live-results",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            &view,
+            "--name",
+            &name,
+        ]);
+        if confirm {
+            command.args(["--confirm-plaintext", "yes"]);
+        }
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 async fn run_client(
     root: &std::path::Path,
     command_name: &'static str,
@@ -1480,6 +1507,64 @@ async fn paged_lease_export(encrypted: bool) {
         let (status, body) = request("POST", path, Some(body), true).await;
         assert_eq!(status, 200, "{body}");
     }
+    let session_file = roots.0.join("runtime/session.json");
+    let original_session = fs::read(&session_file).unwrap();
+    let data_path = roots.0.join("runtime/exports/report.ndjson");
+    let manifest_path = roots.0.join("runtime/exports/report.ndjson.manifest.json");
+    if encrypted {
+        let refused = run_live_export(&roots.0, view, "report.ndjson", false).await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("PLAINTEXT_EXPORT_CONFIRMATION"));
+        assert!(!data_path.exists());
+        assert!(!manifest_path.exists());
+    }
+    let published = run_live_export(&roots.0, view, "report.ndjson", encrypted).await;
+    assert!(
+        published.status.success(),
+        "{}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+    let file = fs::read(&data_path).unwrap();
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let header: Value =
+        serde_json::from_slice(file.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
+    assert_eq!(manifest["published_commit"], "4");
+    assert_eq!(manifest["run_id"], session["run_id"]);
+    assert_eq!(manifest["total_rows"], "4");
+    assert_eq!(manifest["total_multiplicity"], "5");
+    assert_eq!(manifest["bytes"], file.len().to_string());
+    assert_eq!(manifest["sha256"], format!("{:x}", Sha256::digest(&file)));
+    assert_eq!(header["columns"][0]["name"], "amount");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&published.stdout).unwrap(),
+        manifest
+    );
+    let duplicate = run_live_export(&roots.0, view, "report.ndjson", encrypted).await;
+    assert!(!duplicate.status.success());
+    assert_eq!(fs::read(&data_path).unwrap(), file);
+    for name in ["../escaped.ndjson", "nested/report.ndjson"] {
+        let unsafe_name = run_live_export(&roots.0, view, name, encrypted).await;
+        assert!(!unsafe_name.status.success());
+        assert!(String::from_utf8_lossy(&unsafe_name.stderr).contains("EXPORT_DESTINATION"));
+    }
+    assert!(!roots.0.join("runtime/escaped.ndjson").exists());
+    let exports = roots.0.join("runtime/exports");
+    let original_exports = roots.0.join("runtime/original-exports");
+    fs::rename(&exports, &original_exports).unwrap();
+    std::os::unix::fs::symlink(roots.0.join("data"), &exports).unwrap();
+    let unsafe_directory = run_live_export(&roots.0, view, "escaped.ndjson", encrypted).await;
+    assert!(!unsafe_directory.status.success());
+    assert!(!roots.0.join("data/escaped.ndjson").exists());
+    fs::remove_file(&exports).unwrap();
+    fs::rename(&original_exports, &exports).unwrap();
+    assert_eq!(fs::read(&session_file).unwrap(), original_session);
+    use std::os::unix::fs::PermissionsExt;
+    for file in [data_path, manifest_path, session_file] {
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     let path = format!("views/{view}/snapshot-handles");
     let open = json!({"page_size":"2"});
     assert_eq!(
@@ -1608,6 +1693,10 @@ async fn paged_lease_export(encrypted: bool) {
     let old_handle = current["handle"].as_str().unwrap();
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+    let stale = run_live_export(&roots.0, view, "stale.ndjson", encrypted).await;
+    assert!(!stale.status.success());
+    assert!(!exports.join("stale.ndjson").exists());
+    assert!(!exports.join("stale.ndjson.manifest.json").exists());
 
     let server = Server::bind_options(
         "127.0.0.1:0".parse().unwrap(),
@@ -1632,6 +1721,17 @@ async fn paged_lease_export(encrypted: bool) {
     }));
     wait_open(address, &auth).await;
     assert_ne!(session["run_id"], current["run_id"]);
+    let next_export = run_live_export(&roots.0, view, "new-run.ndjson", encrypted).await;
+    assert!(
+        next_export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next_export.stderr)
+    );
+    let next_completion: Value = serde_json::from_slice(&next_export.stdout).unwrap();
+    assert_eq!(next_completion["run_id"], session["run_id"]);
+    assert_eq!(next_completion["published_commit"], "7");
+    assert_eq!(next_completion["generation"], "2");
+    assert_eq!(fs::read(exports.join("report.ndjson")).unwrap(), file);
     let request = format!(
         "DELETE /api/v1/snapshot-handles/{old_handle} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"
     );
@@ -1640,6 +1740,218 @@ async fn paged_lease_export(encrypted: bool) {
     assert_eq!(expired["error"]["code"], "SNAPSHOT_EXPIRED");
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn live_export_releases_its_lease_when_the_stream_has_no_completion() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use serde_json::json;
+    use std::{convert::Infallible, io::Write, os::unix::fs::OpenOptionsExt};
+
+    let roots = Roots::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let instance = "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74";
+    let run = "2d933afa-55d6-4ed0-a1ee-d5d3364dd4e1";
+    let view = "2d933afa-55d6-4ed0-a1ee-d5d3364dd4e2";
+    let handle = "2d933afa-55d6-4ed0-a1ee-d5d3364dd4e3";
+    let token = "ab".repeat(32);
+    let mut credential = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(roots.0.join("runtime/session.json"))
+        .unwrap();
+    write!(
+        credential,
+        "{}",
+        json!({"api_major":1,"address":address,"run_id":run,"bearer_token":token})
+    )
+    .unwrap();
+    drop(credential);
+    let cut = json!({
+        "instance_id":instance,"run_id":run,"view_id":view,"published_commit":"4","generation":"1",
+        "columns":[{"name":"v","data_type":"int64","nullable":false}],"total_rows":"0","total_multiplicity":"0",
+    });
+    let mut page = cut.clone();
+    page["handle"] = json!(handle);
+    page["offset"] = json!("0");
+    page["rows"] = json!([]);
+    let mut header = cut;
+    header["kind"] = json!("header");
+    header["format"] = json!("rowvane-results-v1");
+    let replies = [
+        ("GET", "/api/v1/status".into(), "application/json", json!({
+            "api_major":1,"instance_id":instance,"run_id":run,"published_commit":"4",
+            "capabilities":["snapshot_export","snapshot_paging"],"limits":{"snapshot_export_bytes":"4096"},
+        }).to_string()),
+        ("POST", format!("/api/v1/views/{view}/snapshot-handles"), "application/json", page.to_string()),
+        ("GET", format!("/api/v1/snapshot-handles/{handle}/export"), "application/x-ndjson", format!("{header}\n")),
+        ("DELETE", format!("/api/v1/snapshot-handles/{handle}"), "application/json", json!({"run_id":run,"released":true}).to_string()),
+    ];
+    let fake = tokio::spawn(async move {
+        for (method, path, content_type, reply) in replies {
+            let (socket, _) = listener.accept().await.unwrap();
+            let authorization = format!("Bearer {token}");
+            http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(
+                    TokioIo::new(socket),
+                    service_fn(move |request: Request<Incoming>| {
+                        assert_eq!(request.method().as_str(), method);
+                        assert_eq!(request.uri().path(), path);
+                        assert!(
+                            request
+                                .headers()
+                                .get("authorization")
+                                .is_some_and(|header| header.as_bytes() == authorization.as_bytes())
+                        );
+                        let reply = reply.clone();
+                        async move {
+                            request.into_body().collect().await.unwrap();
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header("content-type", content_type)
+                                    .body(Full::new(hyper::body::Bytes::from(reply)))
+                                    .unwrap(),
+                            )
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let rejected = run_live_export(&roots.0, view, "unfinished.ndjson", false).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("EXPORT_INCOMPLETE"));
+    timeout(std::time::Duration::from_secs(5), fake)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read_dir(roots.0.join("runtime/exports"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn native_live_export_reads_a_large_cut_while_writes_continue() {
+    use rowvane_core::{
+        Identifier, Value as Cell,
+        database::Mutation,
+        durable::{RegistrationDefinition, Request},
+        storage::CommitOutcome,
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let roots = Roots::new();
+    let mut store = EngineStore::open(roots.0.join("data"), StoreOptions::default()).unwrap();
+    let table = Id::new("b549dd7f-1abb-4afd-87ba-6fa6d1a9fc90").unwrap();
+    let key = Id::new("6ed74b65-c495-401e-aa0d-cedd65b103b6").unwrap();
+    let view = Id::new("2d6f549d-f544-43bb-85a3-0cafbf928bb8").unwrap();
+    let producer = Id::new("3cb75afa-9b8f-44be-9b80-4a4384978a5a").unwrap();
+    let definition = serde_json::from_value(json!({
+        "name":"items","primary_key_column_id":key,
+        "columns":[{"column_id":key,"name":"id","type":"int64","nullable":false}],
+    }))
+    .unwrap();
+    assert!(matches!(
+        store.create_table(table.clone(), definition),
+        CommitOutcome::Committed(_)
+    ));
+    assert!(matches!(
+        store.register_view(
+            view.clone(),
+            Identifier::new("all_items", false).unwrap(),
+            "SELECT id FROM items".into()
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    assert!(matches!(
+        store.register_producer(
+            producer.clone(),
+            RegistrationDefinition {
+                label: "fixture".into()
+            }
+        ),
+        CommitOutcome::Committed(_)
+    ));
+    for (index, start) in (0..10_001).step_by(1000).enumerate() {
+        let operations = (start..10_001.min(start + 1000))
+            .map(|id| Mutation::Insert {
+                table_id: table.as_str().into(),
+                row: vec![Cell::Int64(Some(id))],
+            })
+            .collect();
+        assert!(matches!(
+            store.submit(
+                &producer,
+                index as u64 + 1,
+                Request {
+                    schema_versions: Default::default(),
+                    expected_commit: None,
+                    operations,
+                }
+            ),
+            CommitOutcome::Committed(_)
+        ));
+    }
+    let prior = store.published_commit().to_string();
+    drop(store);
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let legacy = format!(
+        "GET /api/v1/views/{}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n",
+        view.as_str()
+    );
+    let (status, refusal) = exchange(address, &legacy).await;
+    assert_eq!(status, 413);
+    assert_eq!(refusal["error"]["code"], "SNAPSHOT_LIMIT");
+    let mutation = json!({"producer_id":producer,"sequence":"12","expected_commit":prior,
+        "mutations":[{"op":"insert","table_id":table,"row":[{"type":"int64","value":"10001"}]}]})
+    .to_string();
+    let write = format!(
+        "POST /api/v1/transactions HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{mutation}",
+        mutation.len()
+    );
+    let (export, (status, receipt)) = tokio::join!(
+        run_live_export(&roots.0, view.as_str(), "large.ndjson", false),
+        exchange(address, &write),
+    );
+    assert_eq!(status, 200, "{receipt}");
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let completion: Value = serde_json::from_slice(&export.stdout).unwrap();
+    let rows = if completion["published_commit"] == prior {
+        10_001
+    } else {
+        assert_eq!(completion["published_commit"], receipt["commit_id"]);
+        10_002
+    };
+    let bytes = fs::read(roots.0.join("runtime/exports/large.ndjson")).unwrap();
+    assert_eq!(
+        completion["sha256"],
+        format!("{:x}", Sha256::digest(&bytes))
+    );
+    assert_eq!(completion["total_rows"], rows.to_string());
+    let result = std::str::from_utf8(&bytes).unwrap().lines().skip(1);
+    assert_eq!(result.clone().count(), rows);
+    for (index, line) in result.enumerate() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["values"][0]["value"], index.to_string());
+        assert_eq!(row["multiplicity"], "1");
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

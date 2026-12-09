@@ -1,36 +1,38 @@
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
-    Method, Request, StatusCode,
-    body::Bytes,
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
     client::conn::http1,
     header::{self, HeaderValue},
 };
 use hyper_util::rt::TokioIo;
-use rowvane_core::{Error, Result, durable::Id};
+use rowvane_core::{Error, Result, canonical, durable::Id};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use zeroize::Zeroizing;
 
+const JSON_LIMIT: usize = 128 * 1024;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Session {
+pub(crate) struct Session {
     api_major: u16,
     address: SocketAddr,
     bearer_token: String,
     run_id: Id,
 }
 
-pub(super) struct Client {
+pub(crate) struct Client {
     address: SocketAddr,
     authorization: HeaderValue,
-    pub(super) run_id: Id,
+    pub(crate) run_id: Id,
     pub(super) write_epoch: Option<Id>,
 }
 
 impl Client {
-    pub(super) fn new(session: Session) -> Result<Self> {
+    pub(crate) fn new(session: Session) -> Result<Self> {
         let token = Zeroizing::new(session.bearer_token);
         if session.api_major != 1
             || !session.address.ip().is_loopback()
@@ -54,20 +56,64 @@ impl Client {
     }
 
     pub(super) async fn get<T: DeserializeOwned>(&self, route: &str) -> Result<T> {
-        self.exchange(Method::GET, route, Vec::new()).await
+        self.exchange(Method::GET, route, Vec::new(), JSON_LIMIT, false)
+            .await
     }
 
     pub(super) async fn post<T: DeserializeOwned>(&self, route: &str, body: &Value) -> Result<T> {
         let bytes = serde_json::to_vec(body).map_err(|_| protocol())?;
-        self.exchange(Method::POST, route, bytes).await
+        self.exchange(Method::POST, route, bytes, JSON_LIMIT, false)
+            .await
     }
 
-    async fn exchange<T: DeserializeOwned>(
+    pub(crate) async fn snapshot_status<T: DeserializeOwned>(&self) -> Result<T> {
+        self.exchange(Method::GET, "/api/v1/status", Vec::new(), JSON_LIMIT, true)
+            .await
+    }
+
+    pub(crate) async fn open_snapshot(&self, route: &str) -> Result<Value> {
+        self.exchange(
+            Method::POST,
+            route,
+            br#"{"page_size":"1"}"#.to_vec(),
+            crate::api::LARGE_REPLY_BYTES,
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn delete(&self, route: &str) -> Result<()> {
+        self.exchange::<Value>(Method::DELETE, route, Vec::new(), JSON_LIMIT, true)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn export(
+        &self,
+        route: &str,
+        confirm_plaintext: bool,
+    ) -> Result<(Incoming, ConnectionTask)> {
+        let request = self.request(Method::GET, route, Vec::new(), confirm_plaintext)?;
+        let (response, connection) = self.receive(request).await?;
+        if response.status() != StatusCode::OK {
+            let (_, bytes) = json_body(response, JSON_LIMIT).await?;
+            return Err(refusal(&bytes)?);
+        }
+        if response.headers().get(header::CONTENT_TYPE)
+            != Some(&HeaderValue::from_static("application/x-ndjson"))
+        {
+            return Err(protocol());
+        }
+        Ok((response.into_body(), connection))
+    }
+
+    fn request(
         &self,
         method: Method,
         route: &str,
         bytes: Vec<u8>,
-    ) -> Result<T> {
+        confirm_plaintext: bool,
+    ) -> Result<Request<Full<Bytes>>> {
         let mut request = Request::builder()
             .method(method)
             .uri(route)
@@ -78,57 +124,96 @@ impl Client {
         if let Some(epoch) = &self.write_epoch {
             request = request.header("x-rowvane-write-epoch", epoch.as_str());
         }
-        let request = request
+        if confirm_plaintext {
+            request = request.header("x-rowvane-plaintext-export", "yes");
+        }
+        request
             .body(Full::new(Bytes::from(bytes)))
-            .map_err(|_| protocol())?;
+            .map_err(|_| protocol())
+    }
+
+    async fn receive(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<(Response<Incoming>, ConnectionTask)> {
+        let stream = TcpStream::connect(self.address)
+            .await
+            .map_err(|_| network())?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|_| network())?;
+        let connection = ConnectionTask(tokio::spawn(connection).abort_handle());
+        let response = sender.send_request(request).await.map_err(|_| network())?;
+        Ok((response, connection))
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        route: &str,
+        bytes: Vec<u8>,
+        limit: usize,
+        strict: bool,
+    ) -> Result<T> {
+        let request = self.request(method, route, bytes, false)?;
         let (code, bytes) = timeout(Duration::from_secs(10), async {
-            let stream = TcpStream::connect(self.address)
-                .await
-                .map_err(|_| network())?;
-            let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
-                .await
-                .map_err(|_| network())?;
-            let connection = tokio::spawn(connection);
-            let response = async {
-                let response = sender.send_request(request).await.map_err(|_| network())?;
-                let code = response.status();
-                let bytes = Limited::new(response.into_body(), 128 * 1024)
-                    .collect()
-                    .await
-                    .map_err(|_| protocol())?
-                    .to_bytes();
-                Ok((code, bytes))
-            }
-            .await;
-            connection.abort();
-            response
+            let (response, _connection) = self.receive(request).await?;
+            json_body(response, limit).await
         })
         .await
         .map_err(|_| network())??;
-        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| protocol())?;
         if code != StatusCode::OK {
-            let code = reply["error"]["code"]
-                .as_str()
-                .filter(|code| {
-                    !code.is_empty()
-                        && code.len() <= 64
-                        && code.bytes().all(|byte| {
-                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
-                        })
-                })
-                .ok_or_else(protocol)?;
-            let message = if code == "PRODUCER_LIMIT" {
-                "producer slots are exhausted; reuse an existing client or explicitly free a slot"
-            } else {
-                "the daemon refused or could not complete this request"
-            };
-            return Err(Error::new(code, message));
+            return Err(refusal(&bytes)?);
         }
+        let reply: Value = if strict {
+            let json = std::str::from_utf8(&bytes).map_err(|_| protocol())?;
+            canonical::parse_json_with_byte_limit(json, limit).map_err(|_| protocol())?
+        } else {
+            serde_json::from_slice(&bytes).map_err(|_| protocol())?
+        };
         if reply["run_id"].as_str() != Some(self.run_id.as_str()) {
             return Err(protocol());
         }
         serde_json::from_value(reply).map_err(|_| protocol())
     }
+}
+
+pub(crate) struct ConnectionTask(tokio::task::AbortHandle);
+
+impl Drop for ConnectionTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn json_body(response: Response<Incoming>, limit: usize) -> Result<(StatusCode, Bytes)> {
+    let code = response.status();
+    let bytes = Limited::new(response.into_body(), limit)
+        .collect()
+        .await
+        .map_err(|_| protocol())?
+        .to_bytes();
+    Ok((code, bytes))
+}
+
+fn refusal(bytes: &[u8]) -> Result<Error> {
+    let reply: Value = serde_json::from_slice(bytes).map_err(|_| protocol())?;
+    let code = reply["error"]["code"]
+        .as_str()
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        })
+        .ok_or_else(protocol)?;
+    let message = if code == "PRODUCER_LIMIT" {
+        "producer slots are exhausted; reuse an existing client or explicitly free a slot"
+    } else {
+        "the daemon refused or could not complete this request"
+    };
+    Ok(Error::new(code, message))
 }
 
 pub(super) fn is_digest(value: &str) -> bool {

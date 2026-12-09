@@ -1,6 +1,6 @@
 use crate::session;
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     fs::{File, OpenOptions},
     io,
     os::{
@@ -10,16 +10,18 @@ use std::{
             fs::{MetadataExt, OpenOptionsExt},
         },
     },
-    path::Path,
+    path::{Component, Path},
 };
 
 const DIRECTORY_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const ROWS: &CStr = c"rows";
 const MANIFEST: &CStr = c"manifest";
+const EXPORTS: &CStr = c"exports";
 
 pub(super) struct Publication {
     parent: File,
+    runtime: Option<File>,
     stage: File,
     stage_name: CString,
     target_name: CString,
@@ -44,6 +46,49 @@ impl Publication {
                 "export must be outside the engine data directory",
             ));
         }
+        Self::stage(parent, None, name)
+    }
+
+    pub(super) fn in_runtime(runtime: &File, name: &OsStr) -> io::Result<Self> {
+        if !matches!(
+            Path::new(name).components().next(),
+            Some(Component::Normal(_))
+        ) || name.as_bytes().contains(&b'/')
+        {
+            return Err(io::Error::other("provide a filename without a directory"));
+        }
+        // SAFETY: the descriptor and fixed child name are live.
+        let created =
+            from_zero(unsafe { libc::mkdirat(runtime.as_raw_fd(), EXPORTS.as_ptr(), 0o700) });
+        if let Err(error) = created
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        let parent = open_at(runtime, EXPORTS, DIRECTORY_FLAGS, 0)?;
+        Self::check_parent(runtime, &parent)?;
+        runtime.sync_all()?;
+        Self::stage(parent, Some(runtime.try_clone()?), name)
+    }
+
+    fn check_parent(runtime: &File, parent: &File) -> io::Result<()> {
+        let metadata = parent.metadata()?;
+        if !session::private(&metadata, 0o700)
+            || entry_identity(runtime, EXPORTS)? != identity(parent)?
+            || runtime.metadata()?.dev() != metadata.dev()
+        {
+            return Err(io::Error::other(
+                "exports must be a private directory within the runtime",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if !session::mount_id(runtime).is_some_and(|id| session::mount_id(parent) == Some(id)) {
+            return Err(io::Error::other("exports must share the runtime mount"));
+        }
+        session::require_no_extended_acl(parent)
+    }
+
+    fn stage(parent: File, runtime: Option<File>, name: &OsStr) -> io::Result<Self> {
         let target_name = CString::new(name.as_bytes())?;
         let mut sibling = name.to_os_string();
         sibling.push(".manifest.json");
@@ -64,6 +109,7 @@ impl Publication {
         };
         let publication = Self {
             parent,
+            runtime,
             stage,
             stage_name,
             target_name,
@@ -79,6 +125,9 @@ impl Publication {
     }
 
     pub(super) fn data_file(&mut self, explicit_plaintext_output: bool) -> io::Result<File> {
+        if let Some(runtime) = &self.runtime {
+            Self::check_parent(runtime, &self.parent)?;
+        }
         if explicit_plaintext_output {
             let file = Self::create_leaf(&self.parent, &self.target_name)?;
             self.direct_target = Some(identity(&file)?);
@@ -104,6 +153,9 @@ impl Publication {
     }
 
     pub(super) fn publish(&mut self, data: &File, manifest: &File) -> io::Result<()> {
+        if let Some(runtime) = &self.runtime {
+            Self::check_parent(runtime, &self.parent)?;
+        }
         if let Some(expected) = self.direct_target {
             if expected != identity(data)?
                 || entry_identity(&self.parent, &self.target_name)? != expected
@@ -313,6 +365,26 @@ mod tests {
             b"manifest"
         );
         assert_eq!(fs::read_dir(moved).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn live_publication_refuses_a_replaced_exports_directory() {
+        let root = Root::new();
+        let chosen = root.0.join("chosen");
+        let runtime = open_directory(&chosen).unwrap();
+        let mut publication = Publication::in_runtime(&runtime, OsStr::new("result")).unwrap();
+        let mut data = publication.data_file(false).unwrap();
+        let manifest = publication.manifest_file().unwrap();
+        data.write_all(b"pinned rows").unwrap();
+
+        let exports = chosen.join("exports");
+        let moved = chosen.join("moved");
+        fs::rename(&exports, &moved).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&exports).unwrap();
+        assert!(publication.publish(&data, &manifest).is_err());
+        drop(publication);
+        assert_eq!(fs::read_dir(exports).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
     }
 
     #[test]

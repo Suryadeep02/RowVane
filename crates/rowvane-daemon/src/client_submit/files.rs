@@ -27,8 +27,8 @@ pub(super) struct ClientFiles {
 
 impl ClientFiles {
     pub(super) fn open(path: &Path, runtime: &Path) -> Result<(Self, Session)> {
-        let directory = private_directory(path)?;
-        let runtime = private_directory(runtime)?;
+        let directory = open_private_directory(path)?;
+        let runtime = open_private_directory(runtime)?;
         if contains_directory(&directory.path, &runtime.path).map_err(|_| storage())?
             || contains_directory(&runtime.path, &directory.path).map_err(|_| storage())?
         {
@@ -57,17 +57,7 @@ impl ClientFiles {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Err(storage()),
         }
-        let session = entry(&runtime.folder, c"session.json", libc::O_RDONLY)
-            .and_then(|file| bounded(file, 4096))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .ok_or_else(|| {
-                Error::new(
-                    "CLIENT_SESSION",
-                    "read the running daemon's private session file",
-                )
-            })?;
-        runtime.verify().map_err(|_| storage())?;
+        let session = read_session(&runtime)?;
         Ok((
             Self {
                 directory,
@@ -128,13 +118,28 @@ fn remove_stage(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn private_directory(path: &Path) -> Result<GatewayDirectory> {
+pub(crate) fn open_private_directory(path: &Path) -> Result<GatewayDirectory> {
     let directory = GatewayDirectory::open(path).map_err(|_| storage())?;
     if !private(&directory.folder.metadata().map_err(|_| storage())?, 0o700) {
         return Err(storage());
     }
     require_no_extended_acl(&directory.folder).map_err(|_| storage())?;
     Ok(directory)
+}
+
+pub(crate) fn read_session(runtime: &GatewayDirectory) -> Result<Session> {
+    let session = entry(&runtime.folder, c"session.json", libc::O_RDONLY)
+        .and_then(|file| bounded(file, 4096))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| {
+            Error::new(
+                "CLIENT_SESSION",
+                "read the running daemon's private session file",
+            )
+        })?;
+    runtime.verify().map_err(|_| storage())?;
+    Ok(session)
 }
 
 fn entry(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {

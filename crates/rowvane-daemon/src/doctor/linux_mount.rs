@@ -1,5 +1,5 @@
-use crate::{cli::ServeConfig, gateway::GatewayDirectory};
-use std::{fs, io, os::fd::AsRawFd, os::unix::ffi::OsStrExt, path::Path};
+use crate::{cli::ServeConfig, gateway::GatewayDirectory, session::mount_id};
+use std::{fs, io, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) fn qualifies(config: &ServeConfig) -> bool {
     let roots = [config.data_dir.as_path(), config.runtime_dir.as_path()]
@@ -18,29 +18,15 @@ pub(super) fn qualifies(config: &ServeConfig) -> bool {
     let Some((engine, other)) = directories.split_first() else {
         return false;
     };
-    let Some(selected) = mount_id(engine) else {
+    let Some(selected) = mount_id(&engine.folder) else {
         return false;
     };
     // Distinct ext4 mounts can alias a directory despite disjoint visible paths.
     mount_qualifies(&mounts, &selected, &engine.path)
         && other.iter().all(|directory| {
-            mount_id(directory).as_deref() == Some(selected.as_slice())
+            mount_id(&directory.folder).as_deref() == Some(selected.as_slice())
                 && mount_qualifies(&mounts, &selected, &directory.path)
         })
-}
-
-fn mount_id(directory: &GatewayDirectory) -> Option<Vec<u8>> {
-    let fd = directory.folder.as_raw_fd();
-    let fdinfo = fs::read(format!("/proc/self/fdinfo/{fd}")).ok()?;
-    fdinfo
-        .split(|&byte| byte == b'\n')
-        .find_map(|line| line.strip_prefix(b"mnt_id:"))
-        .and_then(|field| {
-            field
-                .split(u8::is_ascii_whitespace)
-                .find(|id| !id.is_empty())
-        })
-        .map(ToOwned::to_owned)
 }
 
 fn descendant_prefix(root: &Path) -> Vec<u8> {

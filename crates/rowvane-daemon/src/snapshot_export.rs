@@ -3,19 +3,22 @@ use rowvane_core::{
     durable::{DecimalU64, Id},
     storage::ColdSource,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
     path::Path,
 };
 
+mod live;
 mod spool;
+
+pub(crate) use live::export_live;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 const FORMAT: &str = "rowvane-results-v1";
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ExportCut {
     pub(crate) instance_id: Id,
     pub(crate) run_id: Option<String>,

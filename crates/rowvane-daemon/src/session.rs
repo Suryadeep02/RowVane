@@ -33,6 +33,23 @@ pub(crate) fn private(metadata: &fs::Metadata, mode: u32) -> bool {
     metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == mode
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn mount_id(directory: &File) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+
+    let fd = directory.as_raw_fd();
+    let fdinfo = fs::read(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    fdinfo
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"mnt_id:"))
+        .and_then(|field| {
+            field
+                .split(u8::is_ascii_whitespace)
+                .find(|id| !id.is_empty())
+        })
+        .map(ToOwned::to_owned)
+}
+
 fn permission(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
