@@ -3,6 +3,7 @@ import type { ChangeEvent } from "react";
 import type { Cut, Snapshot } from "./client.ts";
 import { evidenceState, INDEPENDENT_REPORT_BYTES, liveEvidence, parseIndependentReport } from "./evidence.ts";
 import type { EvidenceState, IndependentReport } from "./evidence.ts";
+import { downloadJson } from "./download-json.ts";
 
 const stateText: Record<EvidenceState, string> = {
   unavailable: "Select a materialized view to inspect its published cut.",
@@ -13,15 +14,6 @@ const stateText: Record<EvidenceState, string> = {
   mismatch: "The independent comparison disagreed with this snapshot.",
   checker_failed: "DuckDB did not complete the check for this snapshot.",
 };
-
-function downloadJson(filename: string, value: unknown) {
-  const link = document.createElement("a");
-  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2) + "\n"], { type: "application/json" }));
-  link.href = url;
-  link.download = filename;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1_000);
-}
 
 export function EvidencePanel({ snapshot, latest, connected, traceUncertain }: {
   snapshot?: Snapshot; latest: Cut; connected: boolean; traceUncertain: boolean;

@@ -1,43 +1,42 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { Cut, LocalClient, SourceBatchCheck, SourceSummary } from "./client.ts";
+import type { Cut, LocalClient, SourceBatchCheck, SourceBatchIntent, SourceSummary } from "./client.ts";
+import { SourceBatchOutcomes, SourceBatchReceiptDisplay, sourceBatchProblem, sourceReceiptDocument } from "./source-batch-receipt.tsx";
+import type { SourceBatchDelivery } from "./source-batch-tracking.ts";
 
-const outcomes = { applied: "Applied", duplicate: "Duplicate", stale: "Stale" } as const;
-
-function failure(error: unknown): string {
-  if (error instanceof ApiFailure) {
-    switch (error.code) {
-      case "SOURCE_BATCH_CHECK_INPUT": case "INVALID_BODY": return "Choose a UTF-8 JSON file containing one source batch.";
-      case "SOURCE_BATCH_CHECK_SCOPE": return "The file names a different source.";
-      case "SOURCE_BATCH_CHECK_LIMIT": case "FRAME_LIMIT": return "The batch exceeds the check or journal size limit.";
-      case "SOURCE_BATCH_CUT_CHANGED": return "The workspace advanced. Check this file again at the current commit.";
-      case "SOURCE_BATCH_CHECK_BUSY": case "VIEW_BUILDING": return "The engine is busy. Check the file again when it is ready.";
-      case "SOURCE_OFFSET_GAP": return "The offset must follow the last accepted offset for this partition.";
-      case "SOURCE_OFFSET_CONFLICT": return "This offset already has a different accepted batch.";
-      case "SOURCE_OFFSET_EXPIRED": return "A newer offset has taken the place of this batch's receipt.";
-      case "SOURCE_REVISION_CONFLICT": return "An accepted revision already has different values.";
-      case "SOURCE_EPOCH_STALE": case "SCHEMA_VERSION_STALE": return "Use the source epoch and schema shown in the current inventory.";
-      case "SOURCE_PARTITION_ENDED": return "This partition has ended.";
-      case "WINDOW_FINAL": case "WINDOW_EXPIRED": return "This change would modify a finalized window.";
-      case "RESTORE_RECONCILIATION_REQUIRED": return "Reconcile the restored workspace before checking delivery.";
-      case "UNAUTHORIZED": return "Reconnect using the current session capability.";
-    }
-  }
-  return "Could not check this source batch.";
+function sameBatch(pending: SourceBatchIntent, report: SourceBatchCheck) {
+  return pending.instance_id === report.instance_id && pending.source_id === report.source_id &&
+    pending.epoch === report.epoch && pending.partition === report.partition && pending.offset === report.offset &&
+    pending.request_sha256 === report.request_sha256 && pending.event_count === report.outcomes.length;
 }
 
-export function SourceBatchChecker({ client, source, cut }: { client: LocalClient; source: SourceSummary; cut: Cut }) {
+export function SourceBatchChecker({ client, source, cut, delivery }: {
+  client: LocalClient;
+  source: SourceSummary;
+  cut: Cut;
+  delivery?: SourceBatchDelivery;
+}) {
   const [file, setFile] = useState<File>();
   const [pending, setPending] = useState(false);
   const [problem, setProblem] = useState("");
   const [report, setReport] = useState<SourceBatchCheck>();
+  const [submitting, setSubmitting] = useState(false);
+  const [settled, setSettled] = useState<ReturnType<typeof sourceReceiptDocument>>();
   const active = useRef<AbortController | undefined>(undefined);
   const latest = useRef(cut);
   latest.current = cut;
+  const tracked = delivery?.session.pending;
+  const outstanding = tracked?.source_id === source.source_id ? tracked : undefined;
+  const submitReady = delivery?.access?.ready && !delivery.access.busy && !delivery.session.active &&
+    !pending && !submitting && report?.state === "would_apply" && !!report.request_sha256 &&
+    BigInt(report.published_commit) >= BigInt(cut.published_commit) && (!tracked || sameBatch(tracked, report));
+
   useLayoutEffect(() => {
     setReport(undefined);
     setPending(false);
     setProblem("");
+    setSettled(undefined);
+    setSubmitting(false);
     return () => {
       active.current?.abort();
       active.current = undefined;
@@ -45,12 +44,14 @@ export function SourceBatchChecker({ client, source, cut }: { client: LocalClien
   }, [client, source.source_id, source.epoch, cut.instance_id, cut.run_id]);
 
   function selectFile(next: File | undefined) {
+    if (submitting) return;
     active.current?.abort();
     active.current = undefined;
     setFile(next);
     setPending(false);
     setReport(undefined);
     setProblem("");
+    setSettled(undefined);
   }
 
   async function check() {
@@ -59,6 +60,7 @@ export function SourceBatchChecker({ client, source, cut }: { client: LocalClien
     active.current = request;
     setReport(undefined);
     setProblem("");
+    setSettled(undefined);
     setPending(true);
     try {
       if (file.size > 1_048_576) throw new ApiFailure("SOURCE_BATCH_CHECK_LIMIT");
@@ -83,7 +85,7 @@ export function SourceBatchChecker({ client, source, cut }: { client: LocalClien
         setReport(checked);
       }
     } catch (error) {
-      if (active.current === request) setProblem(failure(error));
+      if (active.current === request) setProblem(sourceBatchProblem(error));
     } finally {
       if (active.current === request) {
         active.current = undefined;
@@ -92,14 +94,75 @@ export function SourceBatchChecker({ client, source, cut }: { client: LocalClien
     }
   }
 
+  async function submit() {
+    const access = delivery?.access;
+    if (!delivery || !access || !report || !submitReady || active.current) return;
+    const release = delivery.session.claim();
+    if (!release) return;
+    const request = new AbortController();
+    active.current = request;
+    setSubmitting(true);
+    setProblem("");
+    setSettled(undefined);
+    access.onWriting(true);
+    let sent: SourceBatchIntent | undefined;
+    try {
+      const authorized = await access.authorize();
+      request.signal.throwIfAborted();
+      const current = await client.status(request.signal);
+      if (current.instance_id !== authorized.instance_id || current.run_id !== authorized.run_id ||
+          BigInt(current.published_commit) < BigInt(authorized.published_commit) ||
+          BigInt(current.published_commit) < BigInt(latest.current.published_commit)) {
+        throw new ApiFailure("SOURCE_BATCH_CHECK_CUT_CHANGED");
+      }
+      const intent = client.checkedSourceIntent(report, current);
+      if (tracked) {
+        if (tracked.authority_epoch !== intent.authority_epoch) throw new ApiFailure("SOURCE_BATCH_WORKSPACE_CHANGED");
+        if (!sameBatch(tracked, report)) throw new ApiFailure("SOURCE_BATCH_FILE_CHANGED");
+      }
+      const attempt = tracked ?? intent;
+      delivery.session.remember(attempt, true);
+      sent = attempt;
+      const result = await client.submitCheckedSourceBatch(report, current, request.signal);
+      delivery.session.remember(sent, false);
+      if (active.current === request) {
+        setReport(undefined);
+        setSettled(sourceReceiptDocument(sent, result));
+        delivery.onChanged(result);
+      }
+    } catch (error) {
+      const refused = error instanceof ApiFailure && error.serverStatus !== undefined && error.code !== "OUTCOME_UNKNOWN";
+      if (sent && refused && !tracked) delivery.session.remember(sent, false);
+      if (active.current === request) {
+        if (sent || (error instanceof ApiFailure && error.code === "SOURCE_BATCH_CHECK_CUT_CHANGED")) setReport(undefined);
+        setProblem(sent && !refused
+          ? "The batch outcome is unknown. Check its receipt before trying again."
+          : sourceBatchProblem(error, "The workspace could not submit this source batch."));
+      }
+    } finally {
+      if (active.current === request) {
+        active.current = undefined;
+        setSubmitting(false);
+      }
+      access.onWriting(false);
+      release();
+    }
+  }
+
   return <section className="source-key-inspector" aria-label="Check a source batch">
     <label className="typed-field">Batch JSON file
-      <input type="file" accept=".json,application/json" onChange={(event) => selectFile(event.target.files?.[0])} />
+      <input type="file" accept=".json,application/json" disabled={submitting} onChange={(event) => selectFile(event.target.files?.[0])} />
     </label>
     <div className="editor-actions">
-      <button type="button" aria-disabled={!file || pending} onClick={() => void check()}>Check batch</button>
+      <button type="button" aria-disabled={!file || pending || submitting} onClick={() => void check()}>Check batch</button>
+      {delivery && report?.request_sha256 && report.state === "would_apply" && <button type="button"
+        disabled={!submitReady} onClick={() => void submit()}>{tracked ? "Retry checked batch" : "Submit checked batch"}</button>}
     </div>
     {pending && <p role="status">Checking the batch…</p>}
+    {submitting && <p role="status">Submitting the checked batch…</p>}
+    {delivery && report?.state === "would_apply" && !delivery.access?.ready && <p>Enable or resume writes in Workspace to submit the batch.</p>}
+    {outstanding && report?.state === "would_apply" && !sameBatch(outstanding, report) && <p>Check the original saved file before retrying.</p>}
+    {settled && <SourceBatchReceiptDisplay document={settled} />}
     {problem && <p role="alert" className="error">{problem}</p>}
     {report && <>
       <div role="status">
@@ -107,15 +170,7 @@ export function SourceBatchChecker({ client, source, cut }: { client: LocalClien
         <p>Partition {report.partition} · Offset {report.offset} · Changed keys {report.changed_key_count}</p>
         {BigInt(report.published_commit) < BigInt(cut.published_commit) && <p>A newer commit is available.</p>}
       </div>
-      <div className="table-scroll source-batch-outcomes" tabIndex={0} role="region" aria-label="Event outcomes">
-        <table>
-          <caption>Outcomes in file order</caption>
-          <thead><tr><th scope="col">Event</th><th scope="col">Outcome</th></tr></thead>
-          <tbody>{report.outcomes.map((outcome, index) => <tr key={index}>
-            <th scope="row" className="numeric">{index + 1}</th><td>{outcomes[outcome]}</td>
-          </tr>)}</tbody>
-        </table>
-      </div>
+      <SourceBatchOutcomes label="Event outcomes" events={report.outcomes} />
     </>}
   </section>;
 }

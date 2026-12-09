@@ -84,6 +84,10 @@ impl Report {
             || result.epoch != batch.epoch
             || result.partition != batch.partition
             || result.offset != batch.offset
+            || result
+                .request_sha256
+                .as_ref()
+                .is_some_and(|observed| batch.fingerprint().as_ref() != Ok(observed))
             || result.outcomes.len() != batch.events.len()
             || result.changed_key_count.get() > applied as u64
             || !valid_receipt

@@ -61,7 +61,10 @@ check_ordered_source_cli() {
     "$source" > ordered-batch.json
   "$daemon" prepare-source-batch --runtime-dir "$runtime" --request ordered-batch.json \
     --output ordered-binding.json > ordered-prepared.json
+  "$daemon" check-source-batch --runtime-dir "$runtime" --request ordered-batch.json > ordered-proposed.json
   [[ $(field request_sha256 ordered-prepared.json) == "$(field request_sha256 ordered-binding.json)" ]]
+  [[ $(field request_sha256 ordered-proposed.json) == "$(field request_sha256 ordered-binding.json)" ]]
+  [[ $(field state ordered-proposed.json) == would_apply ]]
   [[ $(field instance_id ordered-binding.json) == "$(field instance_id ordered.json)" ]]
   [[ $(field source_id ordered-binding.json) == "$source" ]]
   [[ $(field published_commit ordered-binding.json) == "$(field published_commit ordered-before.json)" ]]
@@ -81,10 +84,14 @@ check_ordered_source_cli() {
   "$daemon" status --runtime-dir "$runtime" --wait-ready 10 > ordered-after.json
   "$daemon" submit-source-batch --runtime-dir "$runtime" --request ordered-batch.json \
     --binding ordered-binding.json > ordered-replayed.json
+  "$daemon" check-source-batch --runtime-dir "$runtime" --request ordered-batch.json > ordered-retained.json
   [[ $(field instance_id ordered-replayed.json) == "$(field instance_id ordered-receipt.json)" ]]
   [[ $(field run_id ordered-replayed.json) != "$(field run_id ordered-receipt.json)" ]]
   [[ $(field replayed_receipt ordered-replayed.json) == true ]]
   [[ $(field receipt.commit ordered-replayed.json) == "$(field receipt.commit ordered-receipt.json)" ]]
+  [[ $(field request_sha256 ordered-retained.json) == "$(field request_sha256 ordered-proposed.json)" ]]
+  [[ $(field state ordered-retained.json) == already_committed ]]
+  [[ $(field receipt_commit ordered-retained.json) == "$(field receipt.commit ordered-receipt.json)" ]]
   [[ $(field published_commit ordered-after.json) == "$(field receipt.commit ordered-receipt.json)" ]]
   kill -TERM "$server"
   wait "$server"

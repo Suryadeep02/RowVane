@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, Ref } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
-import type { Catalog, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
+import type { Catalog, Cut, MaterializedResult, Snapshot, SnapshotPage, SourceBatchIntent, Status } from "./client.ts";
 import { CellValue } from "./cell-value.tsx";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import type { ColumnMigrationSession, PendingColumnMigration } from "./column-editor.tsx";
@@ -19,6 +19,8 @@ import { cellSortKey, compareCellKeys } from "./cell-order.ts";
 import { comparePinnedSnapshot, comparisonKey } from "./snapshot-comparison.ts";
 import type { ComparisonRows, KeyedChange, SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
+import type { SourceBatchSession } from "./source-batch-tracking.ts";
+import { clearSourceBatchTracking, readSourceBatchTracking, saveSourceBatchTracking, tabSourceBatchStorage } from "./source-batch-tracking.ts";
 import { TableBrowser } from "./table-browser.tsx";
 import { FollowResult } from "./follow-result.tsx";
 import type { PendingWatermark, SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
@@ -67,6 +69,8 @@ function App() {
   const [pendingColumns, setPendingColumns] = useState(() => new Map<string, PendingColumnMigration>());
   const [pendingViews, setPendingViews] = useState(() => new Map<string, PendingViewOperation>());
   const [pendingWatermarks, setPendingWatermarks] = useState(() => new Map<string, PendingWatermark>());
+  const sourceBatchTracking = useRef(new Map<string, SourceBatchIntent>());
+  const [pendingSourceBatches, setPendingSourceBatches] = useState(sourceBatchTracking.current);
   const catalogFlights = useRef(new Set<string>());
   const [activeCatalog, setActiveCatalog] = useState(catalogFlights.current);
   const attempt = useRef<AbortController | null>(null);
@@ -123,6 +127,38 @@ function App() {
     });
   }
 
+  function rememberSourceBatch(attempt: SourceBatchIntent, retain: boolean) {
+    const current = sourceBatchTracking.current;
+    const existing = current.get(attempt.instance_id);
+    if ((existing && existing !== attempt) || retain === Boolean(existing)) return;
+    const next = new Map(current);
+    const storage = tabSourceBatchStorage();
+    if (retain) {
+      saveSourceBatchTracking(storage, attempt);
+      next.set(attempt.instance_id, attempt);
+    } else {
+      clearSourceBatchTracking(storage, attempt);
+      next.delete(attempt.instance_id);
+    }
+    sourceBatchTracking.current = next;
+    setPendingSourceBatches(next);
+  }
+
+  function restoreSourceBatchTracking(instance: string) {
+    if (sourceBatchTracking.current.has(instance)) return;
+    // A storage fault blocks new tracked batches at submission and still permits reads.
+    let saved: SourceBatchIntent | null;
+    try {
+      saved = readSourceBatchTracking(tabSourceBatchStorage(), instance);
+    } catch {
+      return;
+    }
+    if (!saved) return;
+    const next = new Map(sourceBatchTracking.current).set(instance, saved);
+    sourceBatchTracking.current = next;
+    setPendingSourceBatches(next);
+  }
+
   function claimCatalog(instance: string) {
     if (catalogFlights.current.has(instance)) return null;
     catalogFlights.current = new Set(catalogFlights.current).add(instance);
@@ -152,6 +188,7 @@ function App() {
         throw new ApiFailure("ENGINE_INSTANCE_CHANGED");
       }
       if (!current.signal.aborted) {
+        restoreSourceBatchTracking(status.instance_id);
         setSession((prior) => ({ client, status, connection: (prior?.connection ?? 0) + 1 }));
         if (reconnecting) reconnectButton.current?.focus();
         setReconnecting(false);
@@ -213,6 +250,9 @@ function App() {
     const watermarkSession: WatermarkSession = {
       pending: pendingWatermarks.get(scope) ?? null, active, claim, remember: rememberWatermark,
     };
+    const sourceBatchSession: SourceBatchSession = {
+      pending: pendingSourceBatches.get(instance) ?? null, active, claim, remember: rememberSourceBatch,
+    };
     return <>
       {reconnecting && <section className="reconnect panel" aria-labelledby="reconnect-title">
         <h2 id="reconnect-title">Reconnect to this engine</h2>
@@ -220,7 +260,7 @@ function App() {
         {connectionForm}
       </section>}
       <WorkspaceApp {...session} tableCreation={tableCreation} columnMigration={columnMigration} viewOperation={viewOperation}
-        watermarkSession={watermarkSession}
+        watermarkSession={watermarkSession} sourceBatchSession={sourceBatchSession}
         reconnectButton={reconnectButton} reconnect={() => setReconnecting(true)} disconnect={() => {
       attempt.current?.abort();
       setSession(null);
@@ -249,7 +289,7 @@ type Inspection = {
 };
 type WorkspaceRefresh = TraceCursor & { catalogCommit: string };
 
-function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation, columnMigration, viewOperation, watermarkSession }: {
+function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation, columnMigration, viewOperation, watermarkSession, sourceBatchSession }: {
   client: LocalClient;
   status: Status;
   connection: number;
@@ -260,6 +300,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   columnMigration: ColumnMigrationSession;
   viewOperation: ViewOperationSession;
   watermarkSession: WatermarkSession;
+  sourceBatchSession: SourceBatchSession;
 }) {
   const [page, setPage] = useState<Page>("Overview");
   const [inspection, setInspection] = useState<Inspection>({ status, selected: "" });
@@ -412,6 +453,13 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   function renderSources(access?: SourceWriteAccess) {
     if (page !== "Sources") return null;
     if (!writerStatus.capabilities.includes("source_inventory")) return <p className="panel">This daemon does not provide source inventory.</p>;
+    function onSourceChanged(confirmed?: Cut) {
+      if (confirmed) {
+        observeCommit(confirmed);
+        void resnapshot(confirmed.published_commit);
+      }
+      setSourcesRefresh((revision) => revision + 1);
+    }
     return <SourcesPanel client={client} cut={cut} refresh={sourcesRefresh}
       clockDetails={writerStatus.capabilities.includes("source_clock_details")}
       keyInspection={writerStatus.capabilities.includes("source_key_inspection")}
@@ -419,15 +467,12 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       reportRequirements={writerStatus.capabilities.includes("source_progress")}
       readinessAvailable={writerStatus.capabilities.includes("source_progress_check")}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
+      batchDelivery={writerStatus.capabilities.includes("checked_source_submission") ? {
+        access, session: sourceBatchSession, onChanged: onSourceChanged,
+      } : undefined}
       watermark={writerStatus.capabilities.includes("source_watermarks") ? {
         authority: status.authority_epoch, access, session: watermarkSession,
-        onChanged: (confirmed) => {
-          if (confirmed) {
-            observeCommit(confirmed);
-            void resnapshot(confirmed.published_commit);
-          }
-          setSourcesRefresh((revision) => revision + 1);
-        },
+        onChanged: onSourceChanged,
       } : undefined} />;
   }
 

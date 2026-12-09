@@ -118,6 +118,12 @@ async fn source_batch_check_matches_publication_without_advancing_source_or_wal(
     assert_eq!(preview["state"], "would_apply");
     assert_eq!(preview["source_id"], source);
     assert_eq!(preview["offset"], "2");
+    let expected_digest =
+        serde_json::from_value::<rowvane_core::durable::SourceBatch>(proposed.clone())
+            .unwrap()
+            .fingerprint()
+            .unwrap();
+    assert_eq!(preview["request_sha256"], expected_digest);
     assert_eq!(
         preview["outcomes"],
         json!(["duplicate", "stale", "applied"])
@@ -162,6 +168,7 @@ async fn source_batch_check_matches_publication_without_advancing_source_or_wal(
     assert_eq!(code, 200, "{exact}");
     assert_eq!(exact["state"], "already_committed");
     assert_eq!(exact["receipt_commit"], published["receipt"]["commit"]);
+    assert_eq!(exact["request_sha256"], expected_digest);
     let retained = submit_receipt(run_cli(&roots.0, &args).await);
     assert_eq!(retained["state"], "already_committed");
     assert_eq!(retained["receipt_commit"], published["receipt"]["commit"]);

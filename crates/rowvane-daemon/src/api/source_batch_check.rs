@@ -29,6 +29,8 @@ pub(crate) struct Observation {
     pub(crate) epoch: DecimalU64,
     pub(crate) partition: u32,
     pub(crate) offset: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) request_sha256: Option<String>,
     pub(crate) outcomes: Vec<SourceOutcome>,
     pub(crate) changed_key_count: DecimalU64,
     pub(crate) receipt_commit: Option<DecimalU64>,
@@ -72,6 +74,7 @@ impl EngineAccess {
         let source_id = request.source_id.clone();
         let epoch = request.epoch;
         let partition = request.partition;
+        let request_sha256 = request.fingerprint()?;
         let observation =
             options
                 .check_source_batch(&state, request)
@@ -99,6 +102,7 @@ impl EngineAccess {
                 epoch,
                 partition,
                 offset: receipt.offset,
+                request_sha256: Some(request_sha256),
                 outcomes: receipt.outcomes,
                 changed_key_count: receipt.changed_key_count,
                 receipt_commit,

@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
 import type { CatalogTable, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary, TableKey } from "./client.ts";
 import { SourceBatchChecker } from "./source-batch-check.tsx";
+import { PendingSourceBatch } from "./source-batch-receipt.tsx";
+import type { SourceBatchDelivery } from "./source-batch-tracking.ts";
 import { SourceKeyInspector } from "./source-key-inspector.tsx";
 import { SourceRequirementsPanel } from "./source-requirements-panel.tsx";
 import { SourceWatermark } from "./source-watermark.tsx";
@@ -87,7 +89,7 @@ function ClockDetails({ client, source, cut, refresh, label }: {
   </section>;
 }
 
-function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType, batchCheck }: {
+function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType, batchCheck, batchDelivery }: {
   source: SourceSummary;
   name?: string;
   client: LocalClient;
@@ -96,6 +98,7 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   clockDetails: boolean;
   keyType?: TableKey["type"];
   batchCheck: boolean;
+  batchDelivery?: SourceBatchDelivery;
 }) {
   const label = name ?? "Source " + source.source_id;
   const [showClocks, setShowClocks] = useState(false);
@@ -147,12 +150,12 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
       <button className="source-key-toggle" type="button" aria-expanded={showBatch} onClick={() => setShowBatch(!showBatch)}>
         {showBatch ? "Hide batch check" : "Check a source batch"}
       </button>
-      {showBatch && <SourceBatchChecker key={cut.run_id} client={client} source={source} cut={cut} />}
+      {showBatch && <SourceBatchChecker key={cut.run_id} client={client} source={source} cut={cut} delivery={batchDelivery} />}
     </>}
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, reportRequirements, readinessAvailable, watermark }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, batchDelivery, reportRequirements, readinessAvailable, watermark }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -160,6 +163,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
   clockDetails: boolean;
   keyInspection: boolean;
   batchCheck: boolean;
+  batchDelivery?: SourceBatchDelivery;
   reportRequirements: boolean;
   readinessAvailable: boolean;
   watermark?: {
@@ -214,6 +218,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
       {error && <p role="alert" className="error">{error}{visible && " Showing the last checked inventory."}</p>}
       {visible?.sources.length === 0 && <p>No sources registered.</p>}
     </section>
+    {batchDelivery && <PendingSourceBatch client={client} cut={detailsCut} delivery={batchDelivery} />}
     {reportRequirements && <SourceRequirementsPanel client={client} cut={detailsCut} names={names}
       readinessAvailable={readinessAvailable} />}
     {watermark && <SourceWatermark client={client} cut={cut} sources={writableSources}
@@ -223,7 +228,8 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
       const kind = definition?.columns.find((column) => column.column_id === definition.primary_key_column_id)?.type;
       const keyType = keyInspection && source.mode === "versioned" && (kind === "int64" || kind === "text") ? kind : undefined;
       return <SourceDetails key={source.source_id + ":" + source.epoch} source={source} name={names.get(source.table_id)}
-        client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} keyType={keyType} batchCheck={batchCheck} />;
+        client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} keyType={keyType}
+        batchCheck={batchCheck} batchDelivery={batchDelivery} />;
     })}
   </>;
 }

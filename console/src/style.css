@@ -153,8 +153,10 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .source-requirements label, .source-requirements select, .source-requirements input { max-width: 100%; }
 .source-requirements label > input:not([type="checkbox"]) { display: block; margin-top: .3rem; }
 .source-requirements button { justify-self: start; }
-.source-key-inspector { display: grid; gap: .65rem; min-inline-size: 0; margin-top: .8rem; }
+.source-key-inspector { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; min-inline-size: 0; margin-top: .8rem; }
 .source-key-inspector p { margin: 0; }
+.source-key-inspector input[type="file"] { min-inline-size: 0; max-inline-size: 100%; }
+.source-key-inspector > .numeric { overflow-wrap: anywhere; }
 .source-batch-outcomes { max-height: 22rem; overflow: auto; }
 .editable-grid { display: grid; gap: .85rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
 .editable-grid > label, .typed-field { display: grid; gap: .35rem; align-content: start; }

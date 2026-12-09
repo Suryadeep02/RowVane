@@ -1709,6 +1709,7 @@ impl PublishedRead {
                         "ordered_sources",
                         "query_preview",
                         "source_batch_check",
+                        "checked_source_submission",
                         transaction_check::CAPABILITY,
                         transaction_check::SLOT_CAPABILITY,
                         "source_watermarks",

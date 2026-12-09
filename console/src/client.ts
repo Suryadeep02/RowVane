@@ -15,6 +15,7 @@ export type Status = Cut & {
   replayed_frames?: string;
   restore_base_commit?: string;
   authority_epoch?: string;
+  write_lineage?: unknown;
   limits?: { producer_slots: number; max_batch_ops: string };
   usage?: { registered_producers: number };
   event_cursor?: { run_id: string; sequence: string };
@@ -72,10 +73,28 @@ export type SourceBatchCheck = Cut & {
   partition: number;
   offset: string;
   state: "would_apply" | "already_committed";
-  outcomes: SourceBatchOutcome[];
+  outcomes: readonly SourceBatchOutcome[];
   changed_key_count: string;
   receipt_commit: string | null;
+  request_sha256?: string;
 };
+export type SourceBatchIntent = Pick<SourceBatchCheck,
+  "instance_id" | "published_commit" | "source_id" | "epoch" | "partition" | "offset"> & {
+  authority_epoch?: string;
+  request_sha256: string;
+  event_count: number;
+  schema_version: string;
+};
+type SourceBatchReceipt = {
+  offset: string;
+  commit: string;
+  outcomes: SourceBatchOutcome[];
+  changed_key_count: string;
+};
+export type SourceBatchCommit = Cut & { receipt: SourceBatchReceipt; replayed_receipt: boolean };
+export type SourceBatchReceiptCheck = Cut & (
+  { state: "retained"; receipt: SourceBatchReceipt } | { state: "not_observed" }
+);
 export type SourceSummary = {
   source_id: string;
   table_id: string;
@@ -497,6 +516,33 @@ function checkedSourceLineage(raw: unknown): SourceLineage {
   throw new ApiFailure("PROTOCOL_ERROR");
 }
 
+function sourceBatchAuthority(status: Status): string | undefined {
+  if (!status.capabilities.includes("checked_source_submission")) {
+    throw new ApiFailure("SOURCE_BATCH_SUBMISSION_UNSUPPORTED");
+  }
+  const lineage = checkedSourceLineage(status.write_lineage);
+  if (status.lifecycle !== "reconciliation_required") {
+    if (lineage.kind === "original" && status.authority_epoch === undefined) return undefined;
+    if (lineage.kind === "released" && lineage.authority_epoch === status.authority_epoch) return lineage.authority_epoch;
+  }
+  throw new ApiFailure("SOURCE_BATCH_WORKSPACE_CHANGED");
+}
+
+function sourceOutcomes(value: unknown): value is SourceBatchOutcome[] {
+  return Array.isArray(value) && value.length > 0 &&
+    value.every((outcome) => outcome === "applied" || outcome === "duplicate" || outcome === "stale");
+}
+
+function checkedSourceReceipt(raw: unknown, offset: string, published: string): SourceBatchReceipt {
+  const value = object(raw);
+  if (value.offset !== offset || !integer(value.commit, BigInt(offset), BigInt(published)) ||
+      !sourceOutcomes(value.outcomes) || !integer(value.changed_key_count, 0n,
+        BigInt(value.outcomes.filter((outcome) => outcome === "applied").length))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { offset, commit: value.commit, outcomes: value.outcomes, changed_key_count: value.changed_key_count };
+}
+
 function checkedSourceProgress(document: unknown, expected: Cut): SourceProgressInventory {
   const inventory = checkedSourceInventory(document, expected);
   const { clocks, lineage } = object(document);
@@ -891,6 +937,23 @@ function digest(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
+export function checkedSourceBatchIntent(raw: unknown, instance: string): SourceBatchIntent {
+  const value = object(raw);
+  const { instance_id, published_commit, source_id, epoch, partition, offset, authority_epoch,
+    request_sha256, event_count, schema_version } = value;
+  if (instance_id !== instance || !id(instance_id) || !id(source_id) ||
+      !integer(published_commit, 1n, MAX_U64) || !integer(epoch, 1n, MAX_U64) ||
+      !integer(offset, 1n, MAX_U64) || !integer(schema_version, 1n, MAX_U64) ||
+      typeof partition !== "number" || !Number.isInteger(partition) ||
+      partition < 0 || partition >= 32 || (authority_epoch !== undefined && !id(authority_epoch)) ||
+      !digest(request_sha256) || typeof event_count !== "number" || !Number.isInteger(event_count) ||
+      event_count < 1 || event_count > 1_000) {
+    throw new ApiFailure("SOURCE_BATCH_TRACKING_INVALID");
+  }
+  return { instance_id, published_commit, source_id, epoch, partition, offset, authority_epoch,
+    request_sha256, event_count, schema_version };
+}
+
 function committedCut(value: Record<string, unknown>, field: string, identity: string) {
   if (
     value.outcome !== "committed" || value[field] !== identity ||
@@ -906,6 +969,7 @@ export class LocalClient {
   #token: string;
   #fetcher: typeof fetch;
   #writeEpoch?: string;
+  #checkedSourceRequests = new WeakMap<SourceBatchCheck, { body: string; schema_version: string }>();
 
   constructor(token: string, fetcher: typeof fetch = globalThis.fetch.bind(globalThis)) {
     if (!/^[a-f0-9]{64}$/.test(token)) throw new ApiFailure("INVALID_CAPABILITY");
@@ -1162,7 +1226,9 @@ export class LocalClient {
       throw new ApiFailure("SOURCE_BATCH_CHECK_INPUT");
     }
     const { source_id, epoch, partition, offset, events } = input;
+    const schema_version = input.schema_version ?? "1";
     if (!id(source_id) || !integer(epoch, 1n, MAX_U64) || !integer(offset, 1n, MAX_U64) ||
+        !integer(schema_version, 1n, MAX_U64) ||
         typeof partition !== "number" || !Number.isSafeInteger(partition) || partition < 0 || partition >= 32 ||
         !Array.isArray(events) || !events.length) throw new ApiFailure("SOURCE_BATCH_CHECK_INPUT");
     if (source_id !== source) throw new ApiFailure("SOURCE_BATCH_CHECK_SCOPE");
@@ -1174,17 +1240,87 @@ export class LocalClient {
     }
     const response = await this.#fetch("/source-batches/check", signal, body);
     const result = cut(await this.#readJson(response, signal, 32 * 1024), expected);
-    const { state, outcomes, changed_key_count, receipt_commit } = result;
+    const { state, outcomes, changed_key_count, receipt_commit, request_sha256 } = result;
     if (result.published_commit !== published_commit || result.source_id !== source_id || result.epoch !== epoch ||
-        result.partition !== partition || result.offset !== offset || !Array.isArray(outcomes) ||
-        outcomes.length !== events.length || !outcomes.every((outcome) => ["applied", "duplicate", "stale"].includes(outcome)) ||
+        result.partition !== partition || result.offset !== offset || !sourceOutcomes(outcomes) ||
+        outcomes.length !== events.length || (request_sha256 !== undefined && !digest(request_sha256)) ||
         !integer(changed_key_count, 0n, BigInt(outcomes.filter((outcome) => outcome === "applied").length)) ||
         (state === "would_apply" ? receipt_commit !== null
           : state !== "already_committed" || !integer(receipt_commit, 1n, BigInt(published_commit)))) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
-    return { instance_id, run_id, published_commit, source_id, epoch, partition, offset, state,
-      outcomes, changed_key_count, receipt_commit } as SourceBatchCheck;
+    const review = Object.freeze({ instance_id, run_id, published_commit, source_id, epoch, partition, offset, state,
+      outcomes: Object.freeze(outcomes), changed_key_count, receipt_commit,
+      ...(request_sha256 === undefined ? {} : { request_sha256 }),
+    }) as SourceBatchCheck;
+    if (request_sha256 !== undefined && state === "would_apply") {
+      this.#checkedSourceRequests.set(review, { body: savedJson, schema_version });
+    }
+    return review;
+  }
+
+  checkedSourceIntent(review: SourceBatchCheck, current: Status): SourceBatchIntent {
+    const authority_epoch = sourceBatchAuthority(current);
+    const request = this.#checkedSourceRequests.get(review);
+    if (!request || !review.request_sha256 ||
+        current.lifecycle !== "ready" || current.instance_id !== review.instance_id ||
+        current.run_id !== review.run_id || current.published_commit !== review.published_commit ||
+        this.#writeEpoch !== authority_epoch) {
+      throw new ApiFailure("SOURCE_BATCH_CHECK_CUT_CHANGED");
+    }
+    const { instance_id, published_commit, source_id, epoch, partition, offset, request_sha256 } = review;
+    return { instance_id, published_commit, source_id, epoch, partition, offset, request_sha256,
+      authority_epoch, event_count: review.outcomes.length, schema_version: request.schema_version };
+  }
+
+  async submitCheckedSourceBatch(review: SourceBatchCheck, current: Status, signal?: AbortSignal): Promise<SourceBatchCommit> {
+    const prepared = this.checkedSourceIntent(review, current);
+    const { body } = this.#checkedSourceRequests.get(review)!;
+    const response = await this.#fetch("/source-batches", signal, body);
+    const value = cut(await this.#readJson(response, signal, 32 * 1024), current);
+    const published_commit = value.published_commit as string;
+    const receipt = checkedSourceReceipt(value.receipt, prepared.offset, published_commit);
+    if (value.outcome !== "committed" || value.source_id !== prepared.source_id ||
+        value.partition !== prepared.partition || value.commit_id !== receipt.commit ||
+        typeof value.replayed_receipt !== "boolean" || receipt.outcomes.length !== prepared.event_count ||
+        BigInt(receipt.commit) <= BigInt(prepared.published_commit)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { instance_id: current.instance_id, run_id: current.run_id, published_commit,
+      receipt, replayed_receipt: value.replayed_receipt };
+  }
+
+  async inspectSourceBatchReceipt(intent: SourceBatchIntent, current: Status, signal?: AbortSignal): Promise<SourceBatchReceiptCheck> {
+    if (!id(intent.source_id) || current.instance_id !== intent.instance_id ||
+        sourceBatchAuthority(current) !== intent.authority_epoch ||
+        BigInt(current.published_commit) < BigInt(intent.published_commit)) {
+      throw new ApiFailure("SOURCE_BATCH_WORKSPACE_CHANGED");
+    }
+    const response = await this.#fetch(`/sources/${intent.source_id}/partitions/${intent.partition}`, signal);
+    const value = cut(await this.#readJson(response, signal, 1_048_576), current);
+    const published_commit = value.published_commit as string;
+    const at = { instance_id: current.instance_id, run_id: current.run_id, published_commit };
+    const { high_water, latest_request_sha256, latest_receipt } = value;
+    if (value.partition !== intent.partition || !integer(high_water, 0n, BigInt(published_commit)) ||
+        typeof value.partition_ended !== "boolean") throw new ApiFailure("PROTOCOL_ERROR");
+    if (value.epoch !== intent.epoch) throw new ApiFailure("SOURCE_EPOCH_STALE");
+    const latest = high_water === "0" ? null : checkedSourceReceipt(latest_receipt, high_water, published_commit);
+    if (latest ? !digest(latest_request_sha256) : latest_request_sha256 !== null || latest_receipt !== null) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    if (high_water === intent.offset) {
+      if (latest_request_sha256 !== intent.request_sha256) throw new ApiFailure("SOURCE_OFFSET_CONFLICT");
+      if (!latest || latest.outcomes.length !== intent.event_count ||
+          BigInt(latest.commit) <= BigInt(intent.published_commit)) throw new ApiFailure("PROTOCOL_ERROR");
+      return { ...at, state: "retained", receipt: latest };
+    }
+    if (BigInt(high_water) > BigInt(intent.offset)) throw new ApiFailure("SOURCE_OFFSET_EXPIRED");
+    if (BigInt(high_water) + 1n !== BigInt(intent.offset)) throw new ApiFailure("SOURCE_OFFSET_GAP");
+    if (value.partition_ended) throw new ApiFailure("SOURCE_PARTITION_ENDED");
+    const schema_version = value.schema_version ?? "1";
+    if (!integer(schema_version, 1n, BigInt(published_commit))) throw new ApiFailure("PROTOCOL_ERROR");
+    if (schema_version !== intent.schema_version) throw new ApiFailure("SCHEMA_VERSION_STALE");
+    return { ...at, state: "not_observed" };
   }
 
   async previewQuery(sql: string, expected: Cut, signal?: AbortSignal): Promise<QueryPreview> {
