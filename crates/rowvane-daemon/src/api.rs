@@ -1389,6 +1389,20 @@ impl TransactionInput {
     }
 }
 
+impl SlotTransactionInput {
+    fn into_parts(self) -> (ProducerSlotKey, DecimalU64, Request) {
+        (
+            self.key,
+            self.sequence,
+            Request {
+                schema_versions: self.schema_versions,
+                expected_commit: self.expected_commit,
+                operations: self.mutations,
+            },
+        )
+    }
+}
+
 fn data_submission(
     store: &EngineStore,
     route: &Route,
@@ -1408,19 +1422,9 @@ fn data_submission(
             )
         }
         Route::ProducerSlotSubmit => {
-            let input: SlotTransactionInput = decode(body)?;
-            let request = Request {
-                schema_versions: input.schema_versions,
-                expected_commit: input.expected_commit,
-                operations: input.mutations,
-            };
-            let fields = json!({"key":input.key,"sequence":input.sequence});
-            (
-                GroupOrigin::Slot(input.key),
-                input.sequence,
-                request,
-                fields,
-            )
+            let (key, sequence, request) = decode::<SlotTransactionInput>(body)?.into_parts();
+            let fields = json!({"key":key,"sequence":sequence});
+            (GroupOrigin::Slot(key), sequence, request, fields)
         }
         _ => unreachable!("only data transactions are groupable"),
     };
@@ -1564,6 +1568,7 @@ impl PublishedRead {
                     "snapshot_export",
                     "view_summary",
                     "producer_slots",
+                    "producer_slot_identity",
                     "source_inventory",
                     "table_inspection",
                     "table_paging",
@@ -1584,6 +1589,7 @@ impl PublishedRead {
                         "query_preview",
                         "source_batch_check",
                         transaction_check::CAPABILITY,
+                        transaction_check::SLOT_CAPABILITY,
                         "source_watermarks",
                         "source_key_inspection",
                         "tumbling_windows",
@@ -1816,8 +1822,9 @@ impl PublishedRead {
                 json!({"producers": self.state.producer_inventory().collect::<Vec<_>>()}),
             ),
             Route::ProducerSlotStatus(key) => {
+                let producer_id = self.state.slot_producer(key)?;
                 let info = self.state.producer_status_in_slot(key)?;
-                self.reply(run, id, json!({"key": key, "high_water_sequence": info.high_water_sequence.to_string(),
+                self.reply(run, id, json!({"key": key, "producer_id": producer_id,"high_water_sequence": info.high_water_sequence.to_string(),
                     "latest_request_sha256": info.latest_request_sha256, "latest_receipt": info.latest_receipt}))
             }
             Route::Sources {

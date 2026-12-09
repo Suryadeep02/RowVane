@@ -351,6 +351,27 @@ For a direct HTTP integration, check the `transaction_check` capability and send
 
 Use `inspect-client --runtime-dir ./runtime --client-dir ./rowvane-client` to see the saved sequence, the daemon lifecycle, and any matching retained receipt. A `synchronized` client matches the current producer cursor. A `pending_unconfirmed` result means the outcome is still unknown. To resolve it, run `submit` with the same client directory and omit `--request`. It checks the retained receipt or retries the original batch. Keep the client directory between invocations. Pending payloads in it are plaintext and require private local storage. A direct HTTP writer that bypasses the CLI must persist its producer, sequence and exact request until it resolves the outcome.
 
+### Reuse a producer slot
+
+Managed producer slots suit apps that periodically replace a local writer. Use `list-producer-slots` to see allocated slots and remaining capacity for new producers. An unallocated slot starts at generation 1. To start a managed client, choose a slot and generation and use a new private directory.
+
+```sh
+rowvane-daemon list-producer-slots --runtime-dir ./runtime
+mkdir -m 700 ./managed-client
+rowvane-daemon register-client --runtime-dir ./runtime --client-dir ./managed-client --slot 1 --generation 1
+rowvane-daemon submit --runtime-dir ./runtime --client-dir ./managed-client --request batch.json
+```
+
+The client saves its slot, generation, and exact pending operations. If registration loses its reply, repeat it with the same directory and options. Use `check-transaction` and `inspect-client` with that directory as you would with a direct client. Existing direct client directories keep their original registration mode.
+
+When you're done with a managed client, resolve its last pending transaction before retiring it. Repeat `retire-client` with the same directory if its reply is lost. The next generation uses the same reserved producer ID and starts again at sequence 1. Create a new private directory for that generation.
+
+```sh
+rowvane-daemon retire-client --runtime-dir ./runtime --client-dir ./managed-client
+mkdir -m 700 ./next-client
+rowvane-daemon register-client --runtime-dir ./runtime --client-dir ./next-client --slot 1 --generation 2
+```
+
 ### Inspect a source table
 
 When status lists `table_inspection`, send an authenticated `POST /api/v1/tables/{table_id}/inspect`. Get the table ID from the catalog and the instance, run and published commit from status. Use the regular session bearer. The operation reads a single published cut and requires no write epoch.

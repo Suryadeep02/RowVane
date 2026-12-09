@@ -5,7 +5,7 @@ use super::{
 use crate::{
     api::{
         ReadCut,
-        transaction_check::{CAPABILITY, CheckState, Observation},
+        transaction_check::{CAPABILITY, CheckState, Observation, SLOT_CAPABILITY},
     },
     gateway::GatewayDirectory,
     transport::BODY_LIMIT,
@@ -48,6 +48,9 @@ impl ReadOnlyClient {
     }
 
     async fn producer(&self) -> Result<Option<ProducerStatus>> {
+        if self.state.key().is_some() {
+            super::managed::require_identity(&self.status)?;
+        }
         let found = self.state.find_producer(&self.client).await?;
         if found.as_ref().is_some_and(|producer| {
             producer.cut.published_commit < self.status.cut.published_commit
@@ -72,12 +75,21 @@ impl ReadOnlyClient {
 pub(crate) async fn inspect_client(runtime: &Path, directory: &Path) -> Result<Value> {
     let observed = ReadOnlyClient::open(runtime, directory).await?;
     let state = &observed.state;
-    let producer = observed.producer().await?;
+    let lifecycle = state
+        .managed
+        .as_ref()
+        .and_then(|managed| managed.local_observation());
+    let producer = if lifecycle.is_some() {
+        None
+    } else {
+        observed.producer().await?
+    };
     let mut pending_receipt = None;
-    let outcome = match (state.registered, &producer) {
-        (false, None) => "registration_unconfirmed",
-        (false, Some(producer)) if state.matches_confirmed(producer) => "producer_present",
-        (true, Some(producer)) if state.pending.is_some() => {
+    let outcome = match (lifecycle, state.registered, &producer) {
+        (Some((outcome, _)), _, _) => outcome,
+        (None, false, None) => "registration_unconfirmed",
+        (None, false, Some(producer)) if state.matches_confirmed(producer) => "producer_present",
+        (None, true, Some(producer)) if state.pending.is_some() => {
             if state.matches_confirmed(producer) {
                 "pending_unconfirmed"
             } else {
@@ -85,11 +97,11 @@ pub(crate) async fn inspect_client(runtime: &Path, directory: &Path) -> Result<V
                 "pending_committed"
             }
         }
-        (true, Some(producer)) if state.matches_confirmed(producer) => "synchronized",
+        (None, true, Some(producer)) if state.matches_confirmed(producer) => "synchronized",
         _ => return Err(reconcile()),
     };
     observed.verify_session(runtime, directory)?;
-    Ok(json!({
+    let mut result = json!({
         "state":outcome, "instance_id":state.instance_id, "run_id":observed.client.run_id,
         "published_commit":producer.as_ref().map_or(observed.status.cut.published_commit, |producer| producer.cut.published_commit),
         "producer_id":state.producer_id, "authority_epoch":state.authority_epoch, "lifecycle":observed.status.lifecycle,
@@ -97,7 +109,14 @@ pub(crate) async fn inspect_client(runtime: &Path, directory: &Path) -> Result<V
         "pending":state.pending.as_ref().map(|pending| json!({
             "sequence":pending.sequence, "request_sha256":pending.sha256, "receipt":pending_receipt,
         })),
-    }))
+    });
+    if let Some(key) = state.key() {
+        result["key"] = json!(key);
+        if let Some((_, Some(receipt))) = lifecycle {
+            result["lifecycle_receipt"] = json!(receipt);
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -115,6 +134,9 @@ pub(crate) async fn check_transaction(
 ) -> Result<CheckReport> {
     let observed = ReadOnlyClient::open(runtime, directory).await?;
     let state = &observed.state;
+    if let Some(managed) = &state.managed {
+        managed.require_active()?;
+    }
     if !state.registered {
         return Err(not_registered());
     }
@@ -130,11 +152,16 @@ pub(crate) async fn check_transaction(
             "the engine is not ready to admit writes",
         ));
     }
+    let capability = if state.key().is_some() {
+        SLOT_CAPABILITY
+    } else {
+        CAPABILITY
+    };
     if !observed
         .status
         .capabilities
         .iter()
-        .any(|capability| capability == CAPABILITY)
+        .any(|name| name == capability)
     {
         return Err(Error::new(
             "TRANSACTION_CHECK_UNSUPPORTED",
@@ -151,7 +178,7 @@ pub(crate) async fn check_transaction(
         published_commit: producer.cut.published_commit,
     };
     let candidate = prepare(state, file, &observed.client.run_id)?;
-    let proposal = json!({"expected":expected,"request":candidate.wire(&state.producer_id)});
+    let proposal = json!({"expected":expected,"request":candidate.wire(state)});
     if proposal.to_string().len() > BODY_LIMIT {
         return Err(Error::new(
             "TRANSACTION_CHECK_LIMIT",
@@ -165,6 +192,7 @@ pub(crate) async fn check_transaction(
     let check = &result.observation;
     if result.cut != expected
         || check.producer_id != state.producer_id
+        || check.key != state.key()
         || check.sequence != candidate.sequence
         || check.request_sha256 != candidate.sha256
         || check.state != CheckState::WouldCommit

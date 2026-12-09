@@ -99,7 +99,9 @@ rowvane-daemon fingerprint-request --request FILE
 rowvane-daemon check-transaction --runtime-dir PATH --client-dir PATH --request FILE
 rowvane-daemon inspect-client --runtime-dir PATH --client-dir PATH
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
-rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
+rowvane-daemon list-producer-slots --runtime-dir PATH
+rowvane-daemon register-client --runtime-dir PATH --client-dir PATH [--slot N --generation N]
+rowvane-daemon retire-client --runtime-dir PATH --client-dir PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -128,7 +130,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "demo-init" => &["--data-dir", "--sample"],
         "demo-trace" => &["--sample"],
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
-        "register-client" => &["--runtime-dir", "--client-dir"],
+        "register-client" => &["--runtime-dir", "--client-dir", "--slot", "--generation"],
+        "retire-client" => &["--runtime-dir", "--client-dir"],
+        "list-producer-slots" => &["--runtime-dir"],
         "export-live-results" => &[
             "--runtime-dir",
             "--view",
@@ -359,6 +363,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--runtime-dir")?),
             Path::new(get("--client-dir")?),
         ))?)?;
+        return Ok(());
+    }
+    if command == "list-producer-slots" {
+        output(
+            server_runtime()?.block_on(client_submit::list_producer_slots(Path::new(get(
+                "--runtime-dir",
+            )?)))?,
+        )?;
         return Ok(());
     }
     if command == "list-workspace-reapplications" {
@@ -968,11 +980,24 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(serde_json::to_value(report)?)?;
         return Ok(());
     }
-    if matches!(command, "submit" | "register-client") {
-        let action = if command == "register-client" {
-            client_submit::Action::Register
-        } else {
-            client_submit::Action::Submit(flags.get("--request").map(Path::new))
+    if matches!(command, "submit" | "register-client" | "retire-client") {
+        let action = match command {
+            "register-client" => {
+                let key = match (flags.get("--slot"), flags.get("--generation")) {
+                    (None, None) => None,
+                    (Some(slot), Some(generation)) => {
+                        Some(client_submit::parse_slot(slot, generation)?)
+                    }
+                    _ => {
+                        return Err(
+                            "provide both --slot and --generation for managed registration".into(),
+                        );
+                    }
+                };
+                client_submit::Action::Register(key)
+            }
+            "retire-client" => client_submit::Action::Retire,
+            _ => client_submit::Action::Submit(flags.get("--request").map(Path::new)),
         };
         let receipt = server_runtime()?.block_on(client_submit::run(
             Path::new(get("--runtime-dir")?),

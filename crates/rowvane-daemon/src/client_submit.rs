@@ -1,6 +1,7 @@
 mod files;
 mod http;
 mod inspection;
+mod managed;
 
 use crate::{api::decode, session::random_id, transport::BODY_LIMIT};
 use files::ClientFiles;
@@ -10,10 +11,12 @@ pub(crate) use files::{
 };
 pub(crate) use http::{Client, is_digest};
 pub(crate) use inspection::{check_transaction, inspect_client};
+use managed::ManagedClient;
+pub(crate) use managed::{list_producer_slots, parse_slot};
 use rowvane_core::{
     Error, Result,
     database::Mutation,
-    durable::{DecimalU64, Id, Request, StableReceipt, request_sha256},
+    durable::{DecimalU64, Id, ProducerSlotKey, Request, StableReceipt, request_sha256},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -39,7 +42,8 @@ struct Status {
 struct ProducerStatus {
     #[serde(flatten)]
     cut: Cut,
-    producer_id: Id,
+    producer_id: Option<Id>,
+    key: Option<ProducerSlotKey>,
     high_water_sequence: DecimalU64,
     #[serde(deserialize_with = "required_option")]
     latest_request_sha256: Option<String>,
@@ -60,7 +64,8 @@ struct RegistrationReply {
 struct CommitReply {
     #[serde(flatten)]
     cut: Cut,
-    producer_id: Id,
+    producer_id: Option<Id>,
+    key: Option<ProducerSlotKey>,
     sequence: DecimalU64,
     commit_id: DecimalU64,
     outcome: String,
@@ -86,13 +91,17 @@ struct Pending {
 }
 
 impl Pending {
-    fn wire(&self, producer_id: &Id) -> Value {
+    fn wire(&self, state: &State) -> Value {
         let mut wire = json!({
-            "producer_id":producer_id,
             "sequence":self.sequence,
             "expected_commit":self.request.expected_commit,
             "mutations":self.request.operations,
         });
+        if let Some(key) = state.key() {
+            wire["key"] = json!(key);
+        } else {
+            wire["producer_id"] = json!(state.producer_id);
+        }
         if !self.request.schema_versions.is_empty() {
             wire["schema_versions"] = json!(self.request.schema_versions);
         }
@@ -136,9 +145,24 @@ struct State {
     confirmed: Option<Confirmed>,
     #[serde(deserialize_with = "required_option")]
     pending: Option<Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<ManagedClient>,
 }
 
 impl State {
+    fn key(&self) -> Option<ProducerSlotKey> {
+        self.managed.as_ref().map(|managed| managed.key)
+    }
+
+    fn matches_producer(&self, producer_id: Option<&Id>, key: Option<ProducerSlotKey>) -> bool {
+        match self.key() {
+            Some(expected) => {
+                key == Some(expected) && producer_id.is_none_or(|id| id == &self.producer_id)
+            }
+            None => key.is_none() && producer_id == Some(&self.producer_id),
+        }
+    }
+
     fn high_water(&self) -> DecimalU64 {
         self.confirmed
             .as_ref()
@@ -155,7 +179,12 @@ impl State {
 
     fn verify(&self, status: &Status) -> Result<()> {
         self.verify_cut(&status.cut)?;
-        if self.version != 1
+        let versioned = match (self.version, &self.managed) {
+            (1, None) => true,
+            (2, Some(managed)) => managed.valid(self),
+            _ => false,
+        };
+        if !versioned
             || self.authority_epoch != status.authority_epoch
             || (!self.registered && (self.confirmed.is_some() || self.pending.is_some()))
             || self.confirmed.as_ref().is_some_and(|record| {
@@ -189,14 +218,21 @@ impl State {
     }
 
     async fn find_producer(&self, client: &Client) -> Result<Option<ProducerStatus>> {
-        let route = format!("/api/v1/producers/{}/status", self.producer_id.as_str());
+        let route = match self.key() {
+            Some(key) => format!(
+                "/api/v1/producer-slots/{}/{}/status",
+                key.slot,
+                key.generation.get()
+            ),
+            None => format!("/api/v1/producers/{}/status", self.producer_id.as_str()),
+        };
         let status: ProducerStatus = match client.checked_get(&route).await {
             Ok(status) => status,
             Err(error) if error.code == "UNKNOWN_PRODUCER" => return Ok(None),
             Err(error) => return Err(error),
         };
         self.verify_cut(&status.cut)?;
-        if status.producer_id != self.producer_id {
+        if status.producer_id.as_ref() != Some(&self.producer_id) || status.key != self.key() {
             return Err(reconcile());
         }
         Ok(Some(status))
@@ -237,13 +273,17 @@ impl State {
 
     fn result(&self) -> Result<Value> {
         let record = self.confirmed.as_ref().ok_or_else(no_receipt)?;
-        Ok(json!({
+        let mut result = json!({
             "instance_id":self.instance_id,
             "producer_id":self.producer_id,
             "sequence":record.sequence,
             "request_sha256":record.sha256,
             "receipt":record.receipt,
-        }))
+        });
+        if let Some(key) = self.key() {
+            result["key"] = json!(key);
+        }
+        Ok(result)
     }
 }
 
@@ -255,8 +295,9 @@ fn not_registered() -> Error {
 }
 
 pub(crate) enum Action<'a> {
-    Register,
+    Register(Option<ProducerSlotKey>),
     Submit(Option<&'a Path>),
+    Retire,
 }
 
 pub(crate) async fn run(runtime: &Path, directory: &Path, action: Action<'_>) -> Result<Value> {
@@ -278,13 +319,24 @@ pub(crate) async fn run(runtime: &Path, directory: &Path, action: Action<'_>) ->
         ));
     }
     client.write_epoch.clone_from(&status.authority_epoch);
-    let register = matches!(action, Action::Register);
-    let request = match action {
-        Action::Register => None,
-        Action::Submit(path) => path,
-    };
-    let mut state = if let Some(state) = files.load()? {
+    let existing = files.load()?;
+    if let Some(state) = &existing {
         state.verify(&status)?;
+    }
+    match action {
+        Action::Register(Some(key)) => {
+            return managed::register(&client, &status, &files, existing, key).await;
+        }
+        Action::Retire => return managed::retire(&client, &status, &files, existing).await,
+        _ => {}
+    }
+    let register = matches!(action, Action::Register(None));
+    let request = match action {
+        Action::Register(None) => None,
+        Action::Submit(path) => path,
+        _ => unreachable!("managed lifecycle has its own path"),
+    };
+    let mut state = if let Some(state) = existing {
         state
     } else {
         if !register && request.is_none() {
@@ -292,17 +344,28 @@ pub(crate) async fn run(runtime: &Path, directory: &Path, action: Action<'_>) ->
         }
         let state = State {
             version: 1,
-            instance_id: status.cut.instance_id,
-            authority_epoch: status.authority_epoch,
+            instance_id: status.cut.instance_id.clone(),
+            authority_epoch: status.authority_epoch.clone(),
             producer_id: Id::new(&random_id().map_err(|_| files::storage())?)?,
             published_commit: status.cut.published_commit,
             registered: false,
             confirmed: None,
             pending: None,
+            managed: None,
         };
         files.save(&state)?;
         state
     };
+    if let Some(managed) = &state.managed {
+        managed.require_active()?;
+        managed::require_identity(&status)?;
+        if register {
+            return Err(Error::new(
+                "CLIENT_SLOT_SELECTION",
+                "provide this managed client's slot and generation",
+            ));
+        }
+    }
     if (register || request.is_some()) && state.pending.is_some() {
         return Err(Error::new(
             "PENDING_REQUEST",
@@ -384,10 +447,12 @@ pub(crate) async fn run(runtime: &Path, directory: &Path, action: Action<'_>) ->
         files.save(&state)?;
     }
     if let Some(pending) = &state.pending {
-        let written: CommitReply = match client
-            .post("/api/v1/transactions", &pending.wire(&state.producer_id))
-            .await
-        {
+        let route = if state.key().is_some() {
+            "/api/v1/producer-slots/transactions"
+        } else {
+            "/api/v1/transactions"
+        };
+        let written: CommitReply = match client.post(route, &pending.wire(&state)).await {
             Ok(written) => written,
             Err(error) => {
                 if sole_attempt && definitive_rejection(&error.code) {
@@ -403,7 +468,7 @@ pub(crate) async fn run(runtime: &Path, directory: &Path, action: Action<'_>) ->
             }
         };
         state.verify_cut(&written.cut)?;
-        if written.producer_id != state.producer_id
+        if !state.matches_producer(written.producer_id.as_ref(), written.key)
             || written.sequence != pending.sequence
             || written.outcome != "committed"
             || written.commit_id != written.receipt.commit
@@ -435,7 +500,7 @@ fn prepare(state: &State, path: &Path, run_id: &Id) -> Result<Pending> {
         request,
         attempted_run: run_id.clone(),
     };
-    if pending.wire(&state.producer_id).to_string().len() > BODY_LIMIT {
+    if pending.wire(state).to_string().len() > BODY_LIMIT {
         return Err(Error::new(
             "BODY_LIMIT",
             "the prepared transaction exceeds the request limit",

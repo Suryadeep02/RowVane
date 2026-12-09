@@ -1,21 +1,29 @@
 use super::{
-    EngineAccess, Envelope, PublishedRead, ReadCut, Reply, StoreLifecycle, TransactionInput,
-    decode, encode_reply, published_reply,
+    EngineAccess, Envelope, GroupOrigin, PublishedRead, ReadCut, Reply, SlotTransactionInput,
+    StoreLifecycle, TransactionInput, decode, encode_reply, published_reply,
 };
 use rowvane_core::{
     Error, Result,
-    durable::{DecimalU64, Id},
+    durable::{DecimalU64, Id, ProducerSlotKey},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub(crate) const CAPABILITY: &str = "transaction_check";
+pub(crate) const SLOT_CAPABILITY: &str = "producer_slot_transaction_check";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckRequest {
     expected: ReadCut,
-    request: TransactionInput,
+    request: CheckInput,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CheckInput {
+    Direct(TransactionInput),
+    Managed(SlotTransactionInput),
 }
 
 #[derive(Deserialize, Serialize, Eq, PartialEq)]
@@ -28,6 +36,8 @@ pub(crate) enum CheckState {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Observation {
     pub(crate) producer_id: Id,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<ProducerSlotKey>,
     pub(crate) sequence: DecimalU64,
     pub(crate) request_sha256: String,
     pub(crate) state: CheckState,
@@ -45,7 +55,16 @@ impl EngineAccess {
             )
         })?;
         let CheckRequest { expected, request } = decode(&command.body)?;
-        let (producer_id, sequence, request) = request.into_parts();
+        let (origin, sequence, request) = match request {
+            CheckInput::Direct(input) => {
+                let (producer, sequence, request) = input.into_parts();
+                (GroupOrigin::Producer(producer), sequence, request)
+            }
+            CheckInput::Managed(input) => {
+                let (key, sequence, request) = input.into_parts();
+                (GroupOrigin::Slot(key), sequence, request)
+            }
+        };
         let (state, options) = {
             let published = self.published.read().expect("published read root");
             let (root, events) = published.as_ref().expect("initialized published read root");
@@ -55,17 +74,25 @@ impl EngineAccess {
             }
             (Arc::clone(&root.state), root.options.clone())
         };
-        let observation = options
-            .check_transaction(&state, &producer_id, sequence.get(), request)
-            .map_err(|error| match error.code.as_str() {
-                "BATCH_LIMIT" | "WORK_LIMIT" | "MEMORY_LIMIT" | "GROUP_LIMIT" | "DELTA_LIMIT" => {
-                    Error::new(
-                        "TRANSACTION_CHECK_LIMIT",
-                        "transaction exceeded the check budget",
-                    )
-                }
-                _ => error,
-            });
+        let observation = match origin {
+            GroupOrigin::Producer(producer) => options
+                .check_transaction(&state, &producer, sequence.get(), request)
+                .map(|checked| (producer, None, checked)),
+            GroupOrigin::Slot(key) => state.slot_producer(key).and_then(|producer| {
+                options
+                    .check_transaction_in_slot(&state, key, sequence.get(), request)
+                    .map(|checked| (producer.clone(), Some(key), checked))
+            }),
+        }
+        .map_err(|error| match error.code.as_str() {
+            "BATCH_LIMIT" | "WORK_LIMIT" | "MEMORY_LIMIT" | "GROUP_LIMIT" | "DELTA_LIMIT" => {
+                Error::new(
+                    "TRANSACTION_CHECK_LIMIT",
+                    "transaction exceeded the check budget",
+                )
+            }
+            _ => error,
+        });
         drop(state);
 
         let published = self.published.read().expect("published read root");
@@ -74,7 +101,7 @@ impl EngineAccess {
         if self.active.lock().expect("writer admission").is_some() {
             return Ok(super::view_building());
         }
-        let observation = observation?;
+        let (producer_id, key, observation) = observation?;
         let receipt = observation.receipt;
         Ok(encode_reply(published_reply(
             &expected.instance_id,
@@ -83,6 +110,7 @@ impl EngineAccess {
             command.id,
             Observation {
                 producer_id,
+                key,
                 sequence,
                 request_sha256: observation.request_sha256,
                 state: if observation.already_committed {

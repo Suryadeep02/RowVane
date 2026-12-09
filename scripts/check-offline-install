@@ -604,10 +604,30 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   fi
   [[ ! -s released-runtime/review.json ]]
   /usr/bin/grep -Fq REAPPLICATION_NOT_FOUND released-runtime/review.err
+  /bin/mkdir -m 700 managed-client next-client
+  "$daemon" register-client --runtime-dir released-runtime --client-dir managed-client --slot 1 --generation 1 > managed-client/registration.json
+  "$daemon" check-transaction --runtime-dir released-runtime --client-dir managed-client --request recovery-batch.json > managed-client/check.json
+  "$daemon" submit --runtime-dir released-runtime --client-dir managed-client --request recovery-batch.json > managed-client/receipt.json
+  [[ $(field key.generation managed-client/receipt.json) == 1 && $(field sequence managed-client/receipt.json) == 1 ]]
+  [[ $(field request_sha256 managed-client/check.json) == "$(field request_sha256 managed-client/receipt.json)" ]]
+  "$daemon" retire-client --runtime-dir released-runtime --client-dir managed-client > managed-client/retirement.json
+  [[ $(field receipt.active managed-client/retirement.json) == false ]]
+  "$daemon" register-client --runtime-dir released-runtime --client-dir next-client --slot 1 --generation 2 > next-client/registration.json
+  [[ $(field producer_id next-client/registration.json) == "$(field producer_id managed-client/registration.json)" ]]
+  "$daemon" submit --runtime-dir released-runtime --client-dir next-client --request recovery-batch.json > next-client/receipt.json
+  [[ $(field key.generation next-client/receipt.json) == 2 && $(field sequence next-client/receipt.json) == 1 ]]
+  "$daemon" list-producer-slots --runtime-dir released-runtime > released-runtime/producer-slots.json
+  [[ $(field slots.0.key.generation released-runtime/producer-slots.json) == 2 ]]
+  if "$daemon" submit --runtime-dir released-runtime --client-dir managed-client --request recovery-batch.json > managed-client/stale.json 2> managed-client/stale.err; then
+    fail 'A retired managed client submitted to the new slot generation.'
+  fi
+  [[ ! -s managed-client/stale.json ]]
+  /usr/bin/grep -Fq CLIENT_RETIRED managed-client/stale.err
   kill -TERM "$server"
   wait "$server"
   server=
   printf '%s\n' 'Installed recovery draft, receipt check, typed fingerprint and released review listing passed.'
+  printf '%s\n' 'Installed native slot activation, checked delivery, retirement and generation reuse passed.'
   exit 0
 fi
 

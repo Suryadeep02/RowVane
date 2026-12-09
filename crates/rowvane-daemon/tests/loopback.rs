@@ -5,6 +5,8 @@ mod oracle_support;
 
 #[path = "loopback/keyed_result_comparison.rs"]
 mod keyed_result_comparison;
+#[path = "loopback/managed_client.rs"]
+mod managed_client;
 #[path = "loopback/prepare_csv_snapshot.rs"]
 mod prepare_csv_snapshot;
 #[path = "loopback/prepare_view.rs"]
@@ -1217,6 +1219,32 @@ async fn native_submit_preserves_identity_when_producer_slots_are_full() {
     drop(engine);
     let (address, auth, stop, task) = start_client_server(&roots).await;
     let client_file = roots.0.join("client/client-state.json");
+    let listed = submit_receipt(
+        run_cli(
+            &roots.0,
+            &["list-producer-slots", "--runtime-dir", "runtime"],
+        )
+        .await,
+    );
+    assert_eq!(listed["unallocated_capacity"], 0);
+    let refused = run_cli(
+        &roots.0,
+        &[
+            "register-client",
+            "--runtime-dir",
+            "runtime",
+            "--client-dir",
+            "client",
+            "--slot",
+            "1",
+            "--generation",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("PRODUCER_LIMIT"));
+    assert!(!client_file.exists());
     let first = run_submit(&roots.0, true).await;
     assert!(!first.status.success());
     assert!(String::from_utf8_lossy(&first.stderr).contains("PRODUCER_LIMIT"));

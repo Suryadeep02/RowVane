@@ -242,7 +242,7 @@ impl DurableState {
         Ok(slot)
     }
 
-    pub(crate) fn slot_producer(&self, key: ProducerSlotKey) -> Result<&Id> {
+    pub fn slot_producer(&self, key: ProducerSlotKey) -> Result<&Id> {
         let slot = self.owned_slot(key)?;
         if !slot.receipt.active {
             return Err(vacant());

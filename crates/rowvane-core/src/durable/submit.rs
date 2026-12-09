@@ -81,13 +81,14 @@ impl DurableState {
     pub(crate) fn prepare_submit_check(
         &self,
         id: &Id,
+        slot: Option<ProducerSlotKey>,
         sequence: u64,
         request: Request,
         max_staged_bytes: u64,
     ) -> Result<DurablePreparation> {
         self.prepare_submit_bounded(
             id,
-            None,
+            slot,
             sequence,
             request,
             SubmitScope {

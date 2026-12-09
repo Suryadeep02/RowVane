@@ -54,6 +54,28 @@ impl StoreOptions {
         sequence: u64,
         request: Request,
     ) -> Result<TransactionCheck> {
+        self.check_transaction_origin(state, producer, None, sequence, request)
+    }
+
+    pub fn check_transaction_in_slot(
+        &self,
+        state: &DurableState,
+        key: ProducerSlotKey,
+        sequence: u64,
+        request: Request,
+    ) -> Result<TransactionCheck> {
+        let producer = state.slot_producer(key)?;
+        self.check_transaction_origin(state, producer, Some(key), sequence, request)
+    }
+
+    fn check_transaction_origin(
+        &self,
+        state: &DurableState,
+        producer: &Id,
+        slot: Option<ProducerSlotKey>,
+        sequence: u64,
+        request: Request,
+    ) -> Result<TransactionCheck> {
         if self.disk_state || state.database().uses_cold_rows() {
             return Err(Error::new(
                 "TRANSACTION_CHECK_UNSUPPORTED",
@@ -76,7 +98,7 @@ impl StoreOptions {
                 "direct transaction check receipt is unavailable",
             )
         };
-        match state.prepare_submit_check(producer, sequence, request, staged_limit)? {
+        match state.prepare_submit_check(producer, slot, sequence, request, staged_limit)? {
             DurablePreparation::Pending(candidate) => {
                 let payload = self.frame_payload(&candidate, staged_limit)?;
                 if self.workspace_key.is_some() {
@@ -92,10 +114,11 @@ impl StoreOptions {
                 })
             }
             DurablePreparation::Existing(DurableReceipt::Data(receipt)) => {
-                let request_sha256 = state
-                    .producer_status(producer)?
-                    .latest_request_sha256
-                    .ok_or_else(invariant)?;
+                let position = match slot {
+                    Some(key) => state.producer_status_in_slot(key)?,
+                    None => state.producer_status(producer)?,
+                };
+                let request_sha256 = position.latest_request_sha256.ok_or_else(invariant)?;
                 Ok(TransactionCheck {
                     already_committed: true,
                     request_sha256,
