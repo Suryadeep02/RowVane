@@ -19,11 +19,27 @@ pub(crate) use workspace_release::release_workspace;
 pub(crate) use workspace_restore::{WorkspaceRestore, restore_workspace, workspace_restore_marker};
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+
+struct GatewayLock(File);
+
+impl GatewayLock {
+    fn acquire(file: File) -> Result<Self, TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for GatewayLock {
+    fn drop(&mut self) {
+        // A child between fork and exec may still share this open file description.
+        let _ = self.0.unlock();
+    }
+}
 
 pub(crate) struct GatewayDirectory {
     pub(crate) path: PathBuf,

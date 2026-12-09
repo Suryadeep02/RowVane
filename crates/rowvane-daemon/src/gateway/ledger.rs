@@ -1,5 +1,5 @@
 use super::{
-    GatewayDirectory,
+    GatewayDirectory, GatewayLock,
     cold::{GatewayFile, RESTORED_DATABASE, existing_file, verify_guarded_files},
     workspace_decisions::ReviewedReapplication,
     workspace_restore::GATEWAY_GUARD,
@@ -115,7 +115,7 @@ pub(super) enum Receipt {
 
 pub(super) struct Ledger {
     connection: Connection,
-    _lock: LedgerLock,
+    _lock: GatewayLock,
     format: u32,
     authority_epoch: Option<Id>,
     encryption: Option<LedgerCipher>,
@@ -219,16 +219,6 @@ fn stored_label(
             .label_for_storage(key, label)
             .map(rusqlite::types::Value::Blob),
         None => Ok(rusqlite::types::Value::Text(label.to_owned())),
-    }
-}
-
-struct LedgerLock(File);
-
-impl Drop for LedgerLock {
-    fn drop(&mut self) {
-        // Release after the connection closes, even if a forking child still
-        // holds an inherited descriptor while it is entering exec.
-        let _ = self.0.unlock();
     }
 }
 
@@ -447,14 +437,13 @@ impl Ledger {
         session::require_no_extended_acl(folder).map_err(storage)?;
         let (path, sidecars) = ledger_paths(directory, protected.is_some());
         check_ledger_presence(&path, &sidecars, producer.is_some())?;
-        let lock = private_file(&directory.path.join(LOCK_FILE), true).map_err(storage)?;
-        lock.try_lock().map_err(|error| match error {
+        let lock_file = private_file(&directory.path.join(LOCK_FILE), true).map_err(storage)?;
+        let lock = GatewayLock::acquire(lock_file).map_err(|error| match error {
             fs::TryLockError::WouldBlock => {
                 Error::new("GATEWAY_IN_USE", "gateway ledger is already open")
             }
             fs::TryLockError::Error(error) => storage(error),
         })?;
-        let lock = LedgerLock(lock);
         directory.verify().map_err(storage)?;
         check_restore_guard(directory, protected.is_some())?;
         private_file(&path, producer.is_none()).map_err(storage)?;

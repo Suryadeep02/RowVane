@@ -1,5 +1,5 @@
 use super::{
-    GatewayDirectory, contains_directory,
+    GatewayDirectory, GatewayLock, contains_directory,
     ledger::{
         DeliveryState, Ledger, Receipt, check_ledger_presence, check_restore_guard, ledger_paths,
     },
@@ -41,15 +41,15 @@ pub(crate) fn preflight(directory: &GatewayDirectory, protected: Option<bool>) -
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(permission()),
     };
-    let lock = private_file(LOCK)?;
-    if let Some(lock) = &lock {
-        lock.try_lock().map_err(|error| match error {
+    let _lock = private_file(LOCK)?
+        .map(GatewayLock::acquire)
+        .transpose()
+        .map_err(|error| match error {
             fs::TryLockError::WouldBlock => {
                 Error::new("GATEWAY_IN_USE", "gateway ledger is already open")
             }
             fs::TryLockError::Error(_) => permission(),
         })?;
-    }
     if let Some(protected) = protected {
         let (path, sidecars) = ledger_paths(directory, protected);
         check_ledger_presence(&path, &sidecars, protected)?;
@@ -109,7 +109,7 @@ pub(super) struct GatewayCapture {
 
 pub(super) struct ColdGateway {
     directory: GatewayDirectory,
-    _lock: File,
+    _lock: GatewayLock,
 }
 
 impl ColdGateway {
@@ -120,8 +120,8 @@ impl ColdGateway {
     pub(super) fn lock(path: &Path) -> Result<Self> {
         let directory = GatewayDirectory::open(path).map_err(io_error)?;
         owner_directory(&directory)?;
-        let lock = existing_file(&directory, LOCK, libc::O_RDWR).map_err(io_error)?;
-        lock.try_lock().map_err(|error| match error {
+        let lock_file = existing_file(&directory, LOCK, libc::O_RDWR).map_err(io_error)?;
+        let lock = GatewayLock::acquire(lock_file).map_err(|error| match error {
             fs::TryLockError::WouldBlock => Error::new(
                 "GATEWAY_IN_USE",
                 "stop the delivery gateway before backing it up",
@@ -701,4 +701,34 @@ fn resource() -> Error {
         "BACKUP_RESOURCE_LIMIT",
         "gateway backup files exceed the configured budget",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_gateway_releases_its_lock_while_an_inherited_descriptor_remains() {
+        let scratch = Scratch::new(&[]).unwrap();
+        let directory = &scratch.0;
+        open_at(directory, LOCK, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR).unwrap();
+
+        let owner = ColdGateway::lock(&directory.path).unwrap();
+        // A child between fork and exec holds the same open file description.
+        let inherited = owner._lock.0.try_clone().unwrap();
+        assert_eq!(
+            ColdGateway::lock(&directory.path).err().unwrap().code,
+            "GATEWAY_IN_USE"
+        );
+        drop(owner);
+
+        let next_owner = ColdGateway::lock(&directory.path).unwrap();
+        drop(inherited);
+        assert_eq!(
+            ColdGateway::lock(&directory.path).err().unwrap().code,
+            "GATEWAY_IN_USE"
+        );
+        drop(next_owner);
+        assert!(ColdGateway::lock(&directory.path).is_ok());
+    }
 }
