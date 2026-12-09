@@ -684,6 +684,134 @@ fn server_config_refuses_unknown_keys_before_opening_paths() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("unknown field"));
 }
 
+#[test]
+fn stopped_configuration_resolves_paths_from_the_selected_base() {
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+
+    let root = Root::new();
+    let cwd = root.0.join("caller");
+    let configs = root.0.join("configuration files");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(&configs).unwrap();
+    let file = configs.join("options.json");
+    let alias = cwd.join("config-alias.json");
+    symlink(&file, &alias).unwrap();
+    let write = |document: &Value| fs::write(&file, document.to_string()).unwrap();
+    let invoke = |command| run(&cwd, &[command, "--config", "config-alias.json"]);
+    let mut document = json!({
+        "bind":"127.0.0.1:0","data_dir":"engine","runtime_dir":"runtime",
+    });
+
+    write(&document);
+    let legacy = success(invoke("init"));
+    assert!(cwd.join("engine").is_dir());
+    assert!(!configs.join("engine").exists());
+    assert_eq!(
+        success(invoke("inspect-log"))["instance_id"],
+        legacy["instance_id"]
+    );
+
+    document["path_base"] = json!("config_directory");
+    write(&document);
+    let relative = success(invoke("init"));
+    assert_ne!(relative["instance_id"], legacy["instance_id"]);
+    assert!(configs.join("engine").is_dir());
+    assert_eq!(
+        success(invoke("inspect-log"))["instance_id"],
+        relative["instance_id"]
+    );
+
+    document["data_dir"] = json!(cwd.join("engine"));
+    write(&document);
+    assert_eq!(
+        success(invoke("inspect-log"))["instance_id"],
+        legacy["instance_id"]
+    );
+
+    document["data_dir"] = json!("uncreated");
+    document["path_base"] = json!("unknown_base");
+    write(&document);
+    let refused = invoke("init");
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown variant"));
+    assert!(!cwd.join("uncreated").exists());
+    assert!(!configs.join("uncreated").exists());
+}
+
+#[test]
+fn file_based_doctor_finds_an_external_recovery_key_from_another_directory() {
+    use rowvane_core::{
+        durable::Id,
+        privacy::WorkspaceKey,
+        storage::{EngineStore, StoreOptions},
+    };
+    use serde_json::json;
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+    let root = Root::new();
+    let config_parent = root.0.join("workspace");
+    let actual_keys = root.0.join("recovery");
+    let cwd = root.0.join("other/caller");
+    for directory in [
+        &config_parent,
+        &actual_keys,
+        &cwd,
+        &root.0.join("other/recovery"),
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    let runtime = config_parent.join("runtime");
+    fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    let instance = Id::new("66f2e50f-6611-452e-978a-f8d41a345a45").unwrap();
+    let key = Arc::new(WorkspaceKey::generate().unwrap());
+    let data = config_parent.join("data");
+    drop(
+        EngineStore::initialize(
+            &data,
+            instance,
+            StoreOptions {
+                workspace_key: Some(Arc::clone(&key)),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let actual_key = actual_keys.join("wrapped.key");
+    let instance_bytes = 0x66f2_e50f_6611_452e_978a_f8d4_1a34_5a45u128.to_be_bytes();
+    let packet = key
+        .wrap_recovery_key(instance_bytes, b"fixture passphrase")
+        .unwrap();
+    fs::write(&actual_key, &packet).unwrap();
+    fs::set_permissions(&actual_key, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(root.0.join("other/recovery/wrapped.key"), b"unrelated").unwrap();
+    let file = config_parent.join("config.json");
+    let mut config = json!({
+        "path_base":"config_directory","bind":"127.0.0.1:0","data_dir":data,
+        "runtime_dir":"runtime","key_file":"../recovery/wrapped.key",
+    });
+    fs::write(&file, config.to_string()).unwrap();
+    let doctor = || {
+        let result = run(&cwd, &["doctor", "--config", file.to_str().unwrap()]);
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let observed = doctor();
+    assert_eq!(
+        observed["checks"]["engine"]["authentication"],
+        "pending_unlock"
+    );
+    assert_eq!(observed["checks"]["runtime"]["code"], "OK");
+    assert_eq!(observed["checks"]["key"]["code"], "UNLOCK_REQUIRED");
+    assert_eq!(fs::read(&actual_key).unwrap(), packet);
+    assert!(!runtime.join("session.json").exists());
+
+    config["key_file"] = json!(actual_key);
+    fs::write(&file, config.to_string()).unwrap();
+    assert_eq!(doctor()["checks"]["key"]["code"], "UNLOCK_REQUIRED");
+    fs::set_permissions(&actual_key, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(doctor()["checks"]["key"]["code"], "PERMISSIONS");
+}
+
 #[tokio::test]
 async fn binary_serves_from_strict_config_with_private_runtime() {
     use std::{

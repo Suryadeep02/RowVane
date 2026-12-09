@@ -64,23 +64,34 @@ pub(crate) fn initialize(data: &Path, sample: &OsStr, options: StoreOptions) -> 
         })?;
     let id = Id::new(&session::random_id()?)?;
     let mut store = EngineStore::initialize(data, id, options)?;
-    for table in fixture.tables {
-        match store.create_table(table.table_id, table.definition) {
-            CommitOutcome::Committed(_) => {}
-            CommitOutcome::Rejected(error) => return Err(error.into()),
-            CommitOutcome::Unknown(_) => {
-                return Err(rowvane_core::Error::new(
-                    "OUTCOME_UNKNOWN",
-                    "recover and inspect the sample directory before continuing",
-                )
-                .into());
-            }
-        }
-    }
+    install_tables(&mut store, fixture.tables)?;
     Ok(json!({
         "sample":"revenue", "instance_id":store.instance_id(),
         "published_commit":store.published_commit().to_string(), "source_rows":"0",
     }))
+}
+
+pub(crate) fn install_revenue_tables(store: &mut EngineStore) -> rowvane_core::Result<()> {
+    let fixture = fixture(OsStr::new("revenue")).map_err(|_| {
+        rowvane_core::Error::new("DEMO_FIXTURE", "the bundled revenue sample is invalid")
+    })?;
+    install_tables(store, fixture.tables)
+}
+
+fn install_tables(store: &mut EngineStore, tables: Vec<SampleTable>) -> rowvane_core::Result<()> {
+    for table in tables {
+        match store.create_table(table.table_id, table.definition) {
+            CommitOutcome::Committed(_) => {}
+            CommitOutcome::Rejected(error) => return Err(error),
+            CommitOutcome::Unknown(_) => {
+                return Err(rowvane_core::Error::new(
+                    "OUTCOME_UNKNOWN",
+                    "recover and inspect the sample directory before continuing",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn record_trace(sample: &OsStr) -> Result<Value> {

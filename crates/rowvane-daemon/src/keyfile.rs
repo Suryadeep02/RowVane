@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX_KEY_PACKET_BYTES: u64 = 512;
 
-fn anchored_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn anchored_path(path: &Path) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::other("provide a file name"))?;

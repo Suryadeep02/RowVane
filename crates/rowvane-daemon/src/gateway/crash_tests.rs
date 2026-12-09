@@ -74,12 +74,14 @@ fn encrypted_workspace_backup_verifies_engine_and_gateway_with_one_key() {
     use super::super::{
         backup_workspace, check_reconciliation_decisions, gateway_retention,
         inspect_reconciliation, prepare_reconciliation_decisions, record_reconciliation_decisions,
-        restore_workspace, verify_workspace_backup,
+        restore_workspace_with_startup, verify_workspace_backup,
     };
+    use crate::{cli::ApiLimits, startup_config::StartupConfig};
     use rowvane_core::{
         privacy::WorkspaceKey,
         storage::{BackupLimits, CheckpointOutcome, ColdSource},
     };
+    use std::os::unix::fs::OpenOptionsExt;
     let options = StoreOptions {
         disk_state: true,
         workspace_key: Some(std::sync::Arc::new(WorkspaceKey::generate().unwrap())),
@@ -128,11 +130,45 @@ fn encrypted_workspace_backup_verifies_engine_and_gateway_with_one_key() {
     );
     assert!(verify_workspace_backup(&package, &StoreOptions::default(), &limits).is_err());
     let output = root.0.join("restored-workspace");
-    assert!(
-        restore_workspace(&package, &output, &options, &limits)
-            .unwrap()
-            .reconciliation_required
-    );
+    let key_path = root.0.join("wrapped.key");
+    let instance = u128::from_str_radix(&id(900).as_str().replace('-', ""), 16).unwrap();
+    let packet = options
+        .workspace_key
+        .as_ref()
+        .unwrap()
+        .wrap_recovery_key(instance.to_be_bytes(), b"fixture passphrase")
+        .unwrap();
+    let mut key_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&key_path)
+        .unwrap();
+    key_file.write_all(&packet).unwrap();
+    key_file.sync_all().unwrap();
+    let settings: ApiLimits =
+        serde_json::from_value(serde_json::json!({"disk_state":true})).unwrap();
+    let key_path = crate::keyfile::anchored_path(&key_path).unwrap();
+    let startup = StartupConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        None,
+        Some(&key_path),
+        Some(&settings),
+    )
+    .unwrap();
+    let prepared =
+        restore_workspace_with_startup(&package, &output, &options, &limits, &startup).unwrap();
+    let receipt = serde_json::to_value(prepared).unwrap();
+    assert_eq!(receipt["reconciliation_required"], true);
+    let config_path = output.join("config.json").canonicalize().unwrap();
+    assert_eq!(receipt["config_path"], config_path.to_str().unwrap());
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    assert_eq!(config["key_file"], key_path.to_str().unwrap());
+    assert_eq!(config["limits"]["disk_state"], true);
+    assert_eq!(fs::read(&key_path).unwrap(), packet);
+    assert_eq!(fs::read_dir(output.join("runtime")).unwrap().count(), 0);
     let store = EngineStore::open(output.join("engine"), options.clone()).unwrap();
     assert_eq!(store.lifecycle(), StoreLifecycle::ReconciliationRequired);
     assert_eq!(store.published_commit(), captured_cut);

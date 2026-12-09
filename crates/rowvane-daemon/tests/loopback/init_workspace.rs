@@ -60,6 +60,58 @@ async fn ready(root: &Path, runtime: &Path) -> Value {
     )
 }
 
+fn endpoint(runtime: &Path) -> (SocketAddr, String) {
+    let session: Value =
+        serde_json::from_slice(&fs::read(runtime.join("session.json")).unwrap()).unwrap();
+    let address = session["address"].as_str().unwrap().parse().unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        session["bearer_token"].as_str().unwrap()
+    );
+    (address, auth)
+}
+
+async fn readable(root: &Path, runtime: &Path) -> Value {
+    timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let result = run_cli(
+                root,
+                &["status", "--runtime-dir", runtime.to_str().unwrap()],
+            )
+            .await;
+            if result.status.success() {
+                return submit_receipt(result);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn submit_item(root: &Path, runtime: &Path, client: &str, id: &str) -> std::process::Output {
+    fs::write(
+        root.join("restore-item.json"),
+        json!({"mutations":[{"op":"insert","table_id":TABLE,
+            "row":[{"type":"int64","value":id}]}]})
+        .to_string(),
+    )
+    .unwrap();
+    run_cli(
+        root,
+        &[
+            "submit",
+            "--runtime-dir",
+            runtime.to_str().unwrap(),
+            "--client-dir",
+            client,
+            "--request",
+            "restore-item.json",
+        ],
+    )
+    .await
+}
+
 #[tokio::test]
 async fn initialized_workspace_runs_from_an_unrelated_directory_and_keeps_its_instance() {
     let roots = Roots::new();
@@ -112,13 +164,7 @@ async fn initialized_workspace_runs_from_an_unrelated_directory_and_keeps_its_in
     let daemon = ServerProcess::start(&alternate, &config);
     let status = ready(&alternate, &runtime).await;
     assert_eq!(status["instance_id"], output["instance_id"]);
-    let session: Value =
-        serde_json::from_slice(&fs::read(runtime.join("session.json")).unwrap()).unwrap();
-    let address: SocketAddr = session["address"].as_str().unwrap().parse().unwrap();
-    let auth = format!(
-        "Authorization: Bearer {}\r\n",
-        session["bearer_token"].as_str().unwrap()
-    );
+    let (address, auth) = endpoint(&runtime);
     catalog_fixture_post(
         address,
         &auth,
@@ -173,16 +219,423 @@ async fn initialized_workspace_runs_from_an_unrelated_directory_and_keeps_its_in
     assert_eq!(rows["rows"][0]["values"][0]["value"], "41");
     daemon.stop();
 
-    let restart = ServerProcess::start(root, &config);
-    let status_after = ready(root, &runtime).await;
+    let moved = root.join("moved workspace");
+    fs::rename(&target, &moved).unwrap();
+    let moved_config = moved.join("config.json");
+    let moved_runtime = moved.join("runtime");
+    let restart = ServerProcess::start(&alternate, &moved_config);
+    let status_after = ready(&alternate, &moved_runtime).await;
     assert_eq!(status_after["instance_id"], status["instance_id"]);
     assert_eq!(
         status_after["published_commit"],
         receipt["receipt"]["commit"]
     );
     assert_ne!(status_after["run_id"], status["run_id"]);
-    assert_eq!(fs::read(&config).unwrap(), original_config);
+    assert_eq!(fs::read(&moved_config).unwrap(), original_config);
+    assert!(status_after["delivery_gateway"].is_object());
+    let (address, auth) = endpoint(&moved_runtime);
+    let (code, rows) = exchange(
+        address,
+        &format!("GET /api/v1/views/{VIEW}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(rows["rows"][0]["values"][0]["value"], "41");
+    assert!(!target.exists());
     restart.stop();
+}
+
+#[tokio::test]
+async fn initialized_revenue_workspace_installs_the_existing_sample_tables() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let original = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "demo-init",
+                "--sample",
+                "revenue",
+                "--data-dir",
+                "legacy-sample",
+            ],
+        )
+        .await,
+    );
+    let initialized = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "init-workspace",
+                "--workspace-dir",
+                "sample",
+                "--sample",
+                "revenue",
+            ],
+        )
+        .await,
+    );
+    let workspace = root.join("sample");
+    let config = workspace.join("config.json");
+    let runtime = workspace.join("runtime");
+    assert_eq!(initialized["sample"], "revenue");
+    assert_ne!(initialized["instance_id"], original["instance_id"]);
+    assert_eq!(
+        initialized["published_commit"],
+        original["published_commit"]
+    );
+    let daemon = ServerProcess::start(root, &config);
+    assert_eq!(
+        ready(root, &runtime).await["instance_id"],
+        initialized["instance_id"]
+    );
+    let (address, auth) = endpoint(&runtime);
+    let (code, catalog) = exchange(
+        address,
+        &format!("GET /api/v1/catalog HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(catalog["operations"].as_array().unwrap().len(), 2);
+    assert!(catalog["views"].as_array().unwrap().is_empty());
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/revenue.json")).unwrap();
+    let view = fixture["view"]["view_id"].as_str().unwrap();
+    catalog_fixture_post(address, &auth, "catalog/views", fixture["view"].clone()).await;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("sample-client"))
+        .unwrap();
+    for (step, total) in [(0, "20000"), (1, "21500")] {
+        fs::write(
+            root.join("sample-batch.json"),
+            json!({"mutations":fixture["batches"][step]["mutations"]}).to_string(),
+        )
+        .unwrap();
+        let receipt = submit_receipt(
+            run_cli(
+                root,
+                &[
+                    "submit",
+                    "--runtime-dir",
+                    "sample/runtime",
+                    "--client-dir",
+                    "sample-client",
+                    "--request",
+                    "sample-batch.json",
+                ],
+            )
+            .await,
+        );
+        let (code, snapshot) = exchange(
+            address,
+            &format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(snapshot["published_commit"], receipt["receipt"]["commit"]);
+        let rows = snapshot["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (segment, expected) in [("Retail", total), ("Business", "20000")] {
+            let row = rows
+                .iter()
+                .find(|row| row["values"][0]["value"] == segment)
+                .unwrap();
+            assert_eq!(row["values"][1]["value"], expected);
+        }
+    }
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_release() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    for directory in ["original-client", "released-client", "elsewhere"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.join(directory))
+            .unwrap();
+    }
+    submit_receipt(
+        run_cli(
+            root,
+            &[
+                "init-workspace",
+                "--workspace-dir",
+                "original",
+                "--gateway",
+                "yes",
+            ],
+        )
+        .await,
+    );
+    let original = root.join("original");
+    let runtime = original.join("runtime");
+    let original_config = original.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&original_config).unwrap()).unwrap();
+    document["limits"] = json!({"max_batch_ops":7,"checkpoint_commits":"128"});
+    fs::write(&original_config, document.to_string()).unwrap();
+    let daemon = ServerProcess::start(root, &original_config);
+    let status = ready(root, &runtime).await;
+    let (address, auth) = endpoint(&runtime);
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/tables",
+        json!({
+            "table_id":TABLE,"definition":{"name":"items","primary_key_column_id":KEY,"columns":[
+                {"column_id":KEY,"name":"id","type":"int64","nullable":false}
+            ]},
+        }),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":VIEW,"name":"Items","sql":"SELECT id FROM items",
+        }),
+    )
+    .await;
+    let first = submit_receipt(submit_item(root, &runtime, "original-client", "41").await);
+    daemon.stop();
+
+    submit_receipt(
+        run_cli(
+            root,
+            &[
+                "backup-workspace",
+                "--data-dir",
+                "original/engine",
+                "--gateway-dir",
+                "original/gateway",
+                "--package",
+                "paired-backup",
+            ],
+        )
+        .await,
+    );
+    let legacy = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "restore-workspace",
+                "--package",
+                "paired-backup",
+                "--workspace-dir",
+                "legacy",
+            ],
+        )
+        .await,
+    );
+    let prepared = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "restore-workspace",
+                "--package",
+                "paired-backup",
+                "--workspace-dir",
+                "prepared",
+                "--prepare-startup",
+                "yes",
+                "--config",
+                "original/config.json",
+            ],
+        )
+        .await,
+    );
+    let prepared_root = root.join("prepared");
+    let config = prepared_root.join("config.json");
+    assert_eq!(
+        prepared["config_path"],
+        config.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        config.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        prepared_root
+            .join("runtime")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::read_dir(prepared_root.join("runtime")).unwrap().count(),
+        0
+    );
+    assert_eq!(
+        fs::read(prepared_root.join("WORKSPACE_RESTORE")).unwrap(),
+        fs::read(root.join("legacy/WORKSPACE_RESTORE")).unwrap()
+    );
+    assert!(legacy.get("config_path").is_none());
+    assert!(!root.join("legacy/config.json").exists());
+    assert!(!root.join("legacy/runtime").exists());
+    let config_bytes = fs::read(&config).unwrap();
+    let config_body: Value = serde_json::from_slice(&config_bytes).unwrap();
+    assert_eq!(config_body["path_base"], "config_directory");
+    assert_eq!(config_body["data_dir"], "engine");
+    assert_eq!(config_body["runtime_dir"], "runtime");
+    assert_eq!(config_body["gateway_dir"], "gateway");
+    assert_eq!(config_body["limits"]["max_batch_ops"], 7);
+    assert_eq!(config_body["limits"]["checkpoint_commits"], "128");
+
+    let existing = run_cli(
+        root,
+        &[
+            "restore-workspace",
+            "--package",
+            "paired-backup",
+            "--workspace-dir",
+            "prepared",
+            "--prepare-startup",
+            "yes",
+        ],
+    )
+    .await;
+    assert!(!existing.status.success() && existing.stdout.is_empty());
+    assert_eq!(fs::read(&config).unwrap(), config_bytes);
+
+    fs::create_dir(root.join("incomplete-assets")).unwrap();
+    let incomplete = run_cli(
+        root,
+        &[
+            "restore-workspace",
+            "--package",
+            "paired-backup",
+            "--workspace-dir",
+            "incomplete",
+            "--prepare-startup",
+            "yes",
+            "--console-dir",
+            "incomplete-assets",
+        ],
+    )
+    .await;
+    assert!(!incomplete.status.success() && incomplete.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("ASSETS_UNAVAILABLE"));
+    assert!(root.join("incomplete/WORKSPACE_RESTORE_PENDING").is_file());
+    assert!(!root.join("incomplete/WORKSPACE_RESTORE").exists());
+    assert!(!root.join("incomplete/config.json").exists());
+    let blocked_start = run_cli(
+        root,
+        &[
+            "serve",
+            "--data-dir",
+            "incomplete/engine",
+            "--runtime-dir",
+            "incomplete/runtime",
+            "--gateway-dir",
+            "incomplete/gateway",
+            "--bind",
+            "127.0.0.1:0",
+        ],
+    )
+    .await;
+    assert!(!blocked_start.status.success() && blocked_start.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&blocked_start.stderr)
+            .contains("paired workspace restore is incomplete")
+    );
+    assert!(!root.join("incomplete/runtime/session.json").exists());
+
+    let moved = root.join("moved");
+    fs::rename(&prepared_root, &moved).unwrap();
+    let runtime = moved.join("runtime");
+    let config = moved.join("config.json");
+    let cwd = root.join("elsewhere");
+    let guarded = ServerProcess::start(&cwd, &config);
+    let read_status = readable(&cwd, &runtime).await;
+    assert_eq!(read_status["lifecycle"], "reconciliation_required");
+    assert_eq!(read_status["published_commit"], first["receipt"]["commit"]);
+    assert_eq!(read_status["instance_id"], status["instance_id"]);
+    assert_eq!(read_status["limits"]["max_batch_ops"], "7");
+    let (address, auth) = endpoint(&runtime);
+    let (code, snapshot) = exchange(
+        address,
+        &format!("GET /api/v1/views/{VIEW}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(snapshot["rows"][0]["values"][0]["value"], "41");
+    let blocked = submit_item(root, &runtime, "released-client", "42").await;
+    assert!(!blocked.status.success() && blocked.stdout.is_empty());
+    assert_eq!(
+        readable(&cwd, &runtime).await["published_commit"],
+        first["receipt"]["commit"]
+    );
+    guarded.stop();
+
+    submit_receipt(
+        run_cli(
+            root,
+            &[
+                "prepare-workspace-decisions",
+                "--workspace-dir",
+                "moved",
+                "--config",
+                "moved/config.json",
+                "--output",
+                "decisions.json",
+            ],
+        )
+        .await,
+    );
+    let decision = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "record-workspace-decisions",
+                "--workspace-dir",
+                "moved",
+                "--config",
+                "moved/config.json",
+                "--decisions",
+                "decisions.json",
+            ],
+        )
+        .await,
+    );
+    submit_receipt(
+        run_cli(
+            root,
+            &[
+                "release-workspace",
+                "--workspace-dir",
+                "moved",
+                "--config",
+                "moved/config.json",
+                "--receipt-sha256",
+                decision["receipt_sha256"].as_str().unwrap(),
+            ],
+        )
+        .await,
+    );
+    let released = ServerProcess::start(&cwd, &config);
+    let released_status = ready(&cwd, &runtime).await;
+    assert_eq!(released_status["instance_id"], status["instance_id"]);
+    assert_ne!(released_status["run_id"], read_status["run_id"]);
+    let second = submit_receipt(submit_item(root, &runtime, "released-client", "42").await);
+    let (address, auth) = endpoint(&runtime);
+    let (code, snapshot) = exchange(
+        address,
+        &format!("GET /api/v1/views/{VIEW}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(snapshot["published_commit"], second["receipt"]["commit"]);
+    assert_eq!(snapshot["rows"][0]["values"][0]["value"], "41");
+    assert_eq!(snapshot["rows"][1]["values"][0]["value"], "42");
+    assert_eq!(fs::read(&config).unwrap(), config_bytes);
+    assert!(!prepared_root.exists());
+    released.stop();
 }
 
 #[tokio::test]
@@ -289,11 +742,9 @@ async fn workspace_initialization_accepts_an_alias_to_a_trusted_parent() {
     let config = workspace.join("config.json");
     assert_eq!(receipt["config_path"], config.to_str().unwrap());
     let body: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
-    assert_eq!(body["data_dir"], workspace.join("engine").to_str().unwrap());
-    assert_eq!(
-        body["runtime_dir"],
-        workspace.join("runtime").to_str().unwrap()
-    );
+    assert_eq!(body["path_base"], "config_directory");
+    assert_eq!(body["data_dir"], "engine");
+    assert_eq!(body["runtime_dir"], "runtime");
 }
 
 #[tokio::test]

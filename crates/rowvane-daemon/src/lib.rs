@@ -21,6 +21,7 @@ mod snapshot_export;
 mod snapshot_leases;
 mod source_cli;
 mod source_handoff;
+mod startup_config;
 mod table_cli;
 mod transport;
 mod view_cli;

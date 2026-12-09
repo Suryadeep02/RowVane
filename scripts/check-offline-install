@@ -132,24 +132,28 @@ check_initialized_workspace() {
   kill -TERM "$server"
   wait "$server"
   server=
+  local original_workspace="$workspace"
+  workspace="$PWD/moved workspace"
+  /bin/mv "$original_workspace" "$workspace"
+  config="$workspace/config.json"
+  runtime="$workspace/runtime"
   (cd second-cwd && exec "$daemon" serve --config "$config") > created-restart.json &
   server=$!
   "$daemon" status --runtime-dir "$runtime" --wait-ready 10 > "$ready_second"
   [[ $(field run_id "$ready_second") != "$(field run_id "$ready_first")" ]]
   [[ $(field instance_id "$ready_second") == "$(field instance_id "$ready_first")" ]]
   [[ $(field published_commit "$ready_second") == "$(field receipt.commit created-receipt.json)" ]]
+  [[ ! -e "$original_workspace" ]]
+  /usr/bin/cmp "$config" created-config-before.json
   kill -TERM "$server"
   wait "$server"
   server=
-  printf '%s\n' 'Installed workspace initialization loaded a catalog offline and kept its report row and instance across two startup directories.'
+  printf '%s\n' 'Installed workspace initialization loaded a catalog offline and kept its report row and instance after moving the stopped workspace.'
 }
 
 serve_and_check() {
-  local engine=$1 runtime=$2 gateway=$3 expected=$4 address bearer
-  /bin/mkdir -m 700 "$runtime"
-  local options=(--data-dir "$engine" --runtime-dir "$runtime" --gateway-dir "$gateway"
-    --bind 127.0.0.1:0 --console-dir "$assets")
-  "$daemon" doctor "${options[@]}" > "$runtime/doctor.json"
+  local config=$1 runtime=$2 expected=$3 address bearer
+  (cd first-cwd && "$daemon" doctor --config "$config") > "$runtime/doctor.json"
   [[ $(field ok "$runtime/doctor.json") == true ]]
   if [[ "$platform" == 'Linux aarch64' ]]; then
     [[ $(field checks.platform.details.architecture "$runtime/doctor.json") == aarch64 ]]
@@ -160,7 +164,7 @@ serve_and_check() {
   fi
   [[ $(field checks.engine.reconciliation_required "$runtime/doctor.json") == "$expected" ]]
   [[ ! -e "$runtime/session.json" && ! -e "$runtime/session.lock" ]]
-  "$daemon" serve "${options[@]}" > "$runtime/listen.json" &
+  (cd first-cwd && exec "$daemon" serve --config "$config") > "$runtime/listen.json" &
   server=$!
   for ((attempt = 0; attempt < 100; attempt++)); do
     [[ -s "$runtime/session.json" ]] && break
@@ -676,15 +680,24 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   done' EXIT
   check_initialized_workspace
   check_ordered_source_cli
-  /bin/mkdir -m 700 gateway
-  "$daemon" demo-init --sample revenue --data-dir engine > sample.json
-  serve_and_check engine runtime gateway false
-  printf '%s\n' 'Native doctor, served assets, API authentication and stopped sample passed.'
-  "$daemon" backup-workspace --data-dir engine --gateway-dir gateway --package backup > backup.json
+  "$daemon" init-workspace --workspace-dir sample-workspace --sample revenue --gateway yes \
+    --console-dir "$assets" > sample.json
+  [[ $(field sample sample.json) == revenue && $(field published_commit sample.json) == 2 ]]
+  serve_and_check "$PWD/sample-workspace/config.json" sample-workspace/runtime false
+  printf '%s\n' 'Native doctor, served assets, API authentication and configured sample passed.'
+  "$daemon" backup-workspace --data-dir sample-workspace/engine --gateway-dir sample-workspace/gateway \
+    --package backup > backup.json
   "$daemon" verify-workspace-backup --package backup > verified.json
-  "$daemon" restore-workspace --package backup --workspace-dir restored > restored.json
-  serve_and_check restored/engine restored-runtime restored/gateway true
-  printf '%s\n' 'Verified paired backup, restored doctor and guarded offline startup passed.'
+  "$daemon" restore-workspace --package backup --workspace-dir prepared-restore \
+    --prepare-startup yes --console-dir "$assets" > restored.json
+  [[ ! -e prepared-restore/runtime/session.json && ! -e prepared-restore/runtime/session.lock ]]
+  [[ $(field path_base prepared-restore/config.json) == config_directory ]]
+  /bin/mv prepared-restore restored
+  restored_config="$PWD/restored/config.json"
+  /bin/cp "$restored_config" guarded-config.json
+  serve_and_check "$restored_config" restored/runtime true
+  [[ ! -e prepared-restore ]]
+  printf '%s\n' 'Verified paired backup and guarded startup from a moved restore configuration passed.'
 
   "$daemon" inspect-workspace-recovery --workspace-dir restored > recovery-report.json
   "$daemon" prepare-workspace-decisions --workspace-dir restored --output decisions.json > recovery-draft.json
@@ -707,67 +720,66 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   [[ $(field request_sha256 recovery-fingerprint.json) =~ ^[0-9a-f]{64}$ ]]
 
   "$daemon" release-workspace --workspace-dir restored --receipt-sha256 "$receipt_sha256" > recovery-release.json
-  /bin/mkdir -m 700 released-runtime
-  "$daemon" serve --data-dir restored/engine --gateway-dir restored/gateway --runtime-dir released-runtime \
-    --bind 127.0.0.1:0 --console-dir "$assets" > released-runtime/listen.json &
+  /usr/bin/cmp "$restored_config" guarded-config.json
+  (cd second-cwd && exec "$daemon" serve --config "$restored_config") > restored/runtime/released-listen.json &
   server=$!
-  "$daemon" status --runtime-dir released-runtime --wait-ready 10 > released-runtime/status.json
-  "$daemon" list-workspace-reapplications --runtime-dir released-runtime > released-runtime/reviews.json
-  [[ $(field authority_epoch released-runtime/reviews.json) == "$(field authority_epoch recovery-release.json)" ]]
-  [[ $(field run_id released-runtime/reviews.json) == "$(field run_id released-runtime/status.json)" ]]
-  /usr/bin/grep -Fq '"reapplications":[]' released-runtime/reviews.json
-  if "$daemon" inspect-workspace-reapplication --runtime-dir released-runtime --review 1 \
-    > released-runtime/review.json 2> released-runtime/review.err; then
+  "$daemon" status --runtime-dir restored/runtime --wait-ready 10 > restored/runtime/status.json
+  "$daemon" list-workspace-reapplications --runtime-dir restored/runtime > restored/runtime/reviews.json
+  [[ $(field authority_epoch restored/runtime/reviews.json) == "$(field authority_epoch recovery-release.json)" ]]
+  [[ $(field run_id restored/runtime/reviews.json) == "$(field run_id restored/runtime/status.json)" ]]
+  /usr/bin/grep -Fq '"reapplications":[]' restored/runtime/reviews.json
+  if "$daemon" inspect-workspace-reapplication --runtime-dir restored/runtime --review 1 \
+    > restored/runtime/review.json 2> restored/runtime/review.err; then
     fail 'A nonexistent review returned a delivery outcome.'
   fi
-  [[ ! -s released-runtime/review.json ]]
-  /usr/bin/grep -Fq REAPPLICATION_NOT_FOUND released-runtime/review.err
+  [[ ! -s restored/runtime/review.json ]]
+  /usr/bin/grep -Fq REAPPLICATION_NOT_FOUND restored/runtime/review.err
   /bin/mkdir -m 700 managed-client next-client
-  "$daemon" register-client --runtime-dir released-runtime --client-dir managed-client --slot 1 --generation 1 > managed-client/registration.json
-  "$daemon" check-transaction --runtime-dir released-runtime --client-dir managed-client --request recovery-batch.json > managed-client/check.json
-  "$daemon" submit --runtime-dir released-runtime --client-dir managed-client --request recovery-batch.json > managed-client/receipt.json
+  "$daemon" register-client --runtime-dir restored/runtime --client-dir managed-client --slot 1 --generation 1 > managed-client/registration.json
+  "$daemon" check-transaction --runtime-dir restored/runtime --client-dir managed-client --request recovery-batch.json > managed-client/check.json
+  "$daemon" submit --runtime-dir restored/runtime --client-dir managed-client --request recovery-batch.json > managed-client/receipt.json
   [[ $(field key.generation managed-client/receipt.json) == 1 && $(field sequence managed-client/receipt.json) == 1 ]]
   [[ $(field request_sha256 managed-client/check.json) == "$(field request_sha256 managed-client/receipt.json)" ]]
   /bin/cp managed-client/client-state.json managed-client/before-proof.json
-  "$daemon" prepare-write-proof --runtime-dir released-runtime --client-dir managed-client \
+  "$daemon" prepare-write-proof --runtime-dir restored/runtime --client-dir managed-client \
     --output write-proof.json > write-proof-report.json
   /usr/bin/cmp managed-client/before-proof.json managed-client/client-state.json
   /usr/bin/cmp write-proof.json write-proof-report.json
   [[ $(field lineage.kind write-proof.json) == released ]]
   [[ $(field lineage.authority_epoch write-proof.json) == "$(field authority_epoch recovery-release.json)" ]]
   [[ $(field receipt.commit write-proof.json) == "$(field receipt.commit managed-client/receipt.json)" ]]
-  "$daemon" check-write-proof --runtime-dir released-runtime --proof write-proof.json > checked-write-proof.json
+  "$daemon" check-write-proof --runtime-dir restored/runtime --proof write-proof.json > checked-write-proof.json
   [[ $(field state checked-write-proof.json) == retained ]]
   [[ $(field proof.receipt.commit checked-write-proof.json) == "$(field receipt.commit write-proof.json)" ]]
-  "$daemon" export-live-results --runtime-dir released-runtime --view-name 'Watched orders' \
+  "$daemon" export-live-results --runtime-dir restored/runtime --view-name 'Watched orders' \
     --expect-generation 1 --after-write write-proof.json --name after-write.ndjson > after-write.json
   [[ $(field published_commit after-write.json) == "$(field receipt.commit write-proof.json)" ]]
-  "$daemon" verify-results --input released-runtime/exports/after-write.ndjson \
+  "$daemon" verify-results --input restored/runtime/exports/after-write.ndjson \
     --expect-generation 1 --min-commit "$(field receipt.commit write-proof.json)" > checked-exact-write.json
   printf '%s\n' '{"format_version":"1","views":[{"view_id":"554ecd7b-100a-4c05-b0f9-dcd485809eb9","generation":"1"},{"view_id":"f145b140-c968-4567-a533-4de4409051b4","generation":"1"}]}' > report-pair.json
-  "$daemon" export-live-report-pair --runtime-dir released-runtime --request report-pair.json \
+  "$daemon" export-live-report-pair --runtime-dir restored/runtime --request report-pair.json \
     --after-write write-proof.json --name report-bundle > paired-export.json
-  [[ $(field published_commit released-runtime/exports/report-bundle/complete.json) == "$(field receipt.commit write-proof.json)" ]]
+  [[ $(field published_commit restored/runtime/exports/report-bundle/complete.json) == "$(field receipt.commit write-proof.json)" ]]
   for report_view in 554ecd7b-100a-4c05-b0f9-dcd485809eb9 f145b140-c968-4567-a533-4de4409051b4; do
-    "$daemon" verify-results --input "released-runtime/exports/report-bundle/$report_view.ndjson" --expect-view "$report_view" \
+    "$daemon" verify-results --input "restored/runtime/exports/report-bundle/$report_view.ndjson" --expect-view "$report_view" \
       --expect-generation 1 --min-commit "$(field published_commit paired-export.json)" > "$report_view.verified.json"
     [[ $(field published_commit "$report_view.verified.json") == "$(field published_commit paired-export.json)" ]]
   done
-  "$daemon" retire-client --runtime-dir released-runtime --client-dir managed-client > managed-client/retirement.json
+  "$daemon" retire-client --runtime-dir restored/runtime --client-dir managed-client > managed-client/retirement.json
   [[ $(field receipt.active managed-client/retirement.json) == false ]]
-  if "$daemon" export-live-results --runtime-dir released-runtime --view-name 'Watched orders' \
+  if "$daemon" export-live-results --runtime-dir restored/runtime --view-name 'Watched orders' \
     --after-write write-proof.json --name retired-write.ndjson > retired-write.json 2> retired-write.err; then
     fail 'An export accepted a retired producer receipt.'
   fi
-  [[ ! -s retired-write.json && ! -e released-runtime/exports/retired-write.ndjson ]]
+  [[ ! -s retired-write.json && ! -e restored/runtime/exports/retired-write.ndjson ]]
   /usr/bin/grep -Fq WRITE_PROOF_MISMATCH retired-write.err
-  "$daemon" register-client --runtime-dir released-runtime --client-dir next-client --slot 1 --generation 2 > next-client/registration.json
+  "$daemon" register-client --runtime-dir restored/runtime --client-dir next-client --slot 1 --generation 2 > next-client/registration.json
   [[ $(field producer_id next-client/registration.json) == "$(field producer_id managed-client/registration.json)" ]]
-  "$daemon" submit --runtime-dir released-runtime --client-dir next-client --request recovery-batch.json > next-client/receipt.json
+  "$daemon" submit --runtime-dir restored/runtime --client-dir next-client --request recovery-batch.json > next-client/receipt.json
   [[ $(field key.generation next-client/receipt.json) == 2 && $(field sequence next-client/receipt.json) == 1 ]]
-  "$daemon" list-producer-slots --runtime-dir released-runtime > released-runtime/producer-slots.json
-  [[ $(field slots.0.key.generation released-runtime/producer-slots.json) == 2 ]]
-  if "$daemon" submit --runtime-dir released-runtime --client-dir managed-client --request recovery-batch.json > managed-client/stale.json 2> managed-client/stale.err; then
+  "$daemon" list-producer-slots --runtime-dir restored/runtime > restored/runtime/producer-slots.json
+  [[ $(field slots.0.key.generation restored/runtime/producer-slots.json) == 2 ]]
+  if "$daemon" submit --runtime-dir restored/runtime --client-dir managed-client --request recovery-batch.json > managed-client/stale.json 2> managed-client/stale.err; then
     fail 'A retired managed client submitted to the new slot generation.'
   fi
   [[ ! -s managed-client/stale.json ]]
@@ -779,16 +791,16 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   printf '%s\n' 'Installed native slot activation, checked delivery, retirement and generation reuse passed.'
   printf '%s\n' 'Installed write proof guarded a verified export and refused a retired producer receipt.'
   printf '%s\n' 'Installed report pair verified both saved views at one published commit.'
-  "$daemon" verify-report-pair --input released-runtime/exports/report-bundle \
+  "$daemon" verify-report-pair --input restored/runtime/exports/report-bundle \
     --expect-request report-pair.json > verified-report-pair.json
   /usr/bin/cmp paired-export.json verified-report-pair.json
-  "$daemon" convert-report-pair --input released-runtime/exports/report-bundle \
+  "$daemon" convert-report-pair --input restored/runtime/exports/report-bundle \
     --expect-request report-pair.json --name report-csv > converted-report-pair.json
   [[ $(field published_commit converted-report-pair.json) == "$(field published_commit verified-report-pair.json)" ]]
   for report_view in 554ecd7b-100a-4c05-b0f9-dcd485809eb9 f145b140-c968-4567-a533-4de4409051b4; do
-    "$daemon" convert-results --input "released-runtime/exports/report-bundle/$report_view.ndjson" \
+    "$daemon" convert-results --input "restored/runtime/exports/report-bundle/$report_view.ndjson" \
       --output "$report_view.single.csv" > "$report_view.single.json"
-    /usr/bin/cmp "$report_view.single.csv" "released-runtime/exports/report-csv/$report_view.csv"
+    /usr/bin/cmp "$report_view.single.csv" "restored/runtime/exports/report-csv/$report_view.csv"
   done
   printf '%s\n' 'Installed offline bundle verification and paired CSV conversion matched both original report files.'
   exit 0

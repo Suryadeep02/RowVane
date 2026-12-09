@@ -18,11 +18,11 @@ Create an isolated workspace and start the daemon. Run these commands in the sam
 
 ```sh
 mkdir -p .tools
-sample_dir=$(mktemp -d "$PWD/.tools/revenue.XXXXXX")
-mkdir -m 700 "$sample_dir/runtime"
-target/debug/rowvane-daemon demo-init --sample revenue --data-dir "$sample_dir/data"
-target/debug/rowvane-daemon serve --data-dir "$sample_dir/data" \
-  --runtime-dir "$sample_dir/runtime" --bind 127.0.0.1:0 --console-dir console/dist
+sample_parent=$(mktemp -d "$PWD/.tools/revenue.XXXXXX")
+sample_dir="$sample_parent/workspace"
+target/debug/rowvane-daemon init-workspace --workspace-dir "$sample_dir" \
+  --sample revenue --console-dir console/dist
+target/debug/rowvane-daemon serve --config "$sample_dir/config.json"
 ```
 
 Open the address printed by the daemon. In a local editor, open `runtime/session.json` inside the sample directory and paste its `bearer_token` into **Session capability**. The capability is private and changes each time the daemon starts.
@@ -37,7 +37,7 @@ rowvane-daemon doctor --config ./orders/config.json
 rowvane-daemon serve --config ./orders/config.json
 ```
 
-Choose a new directory in a parent controlled by your account or a sticky temporary directory such as `/tmp`. On qualified ARM64 Linux use a writable ext4 location. The configuration can be passed to `serve` from a different working directory. When the daemon starts it prints a loopback address and writes the session in `orders/runtime`. Use that runtime directory in your integration commands. [Connect to a running daemon](integrate.md#connect-to-a-running-daemon)
+Choose a new directory in a parent controlled by your account or a sticky temporary directory such as `/tmp`. On qualified ARM64 Linux use a writable ext4 location. You can pass the configuration to `serve` from a different working directory, including after moving a stopped workspace. When the daemon starts it prints a loopback address and writes the session in `orders/runtime`. Use that runtime directory in your integration commands. [Connect to a running daemon](integrate.md#connect-to-a-running-daemon)
 
 To create a fresh workspace with an existing catalog, pass a portable `export-catalog` file as `--catalog-manifest catalog.json`. RowVane installs all table, source and view definitions before publishing the directory. The workspace has its own identity, empty tables and new source positions. [Copy a catalog to a fresh workspace](integrate.md#copy-a-catalog-to-a-fresh-workspace)
 

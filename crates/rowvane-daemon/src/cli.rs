@@ -6,10 +6,11 @@ use crate::{
         ComparisonPackage, backup_workspace, check_reconciliation_decisions, gateway_retention,
         inspect_reconciliation, inspect_reconciliation_decisions, prepare_reconciliation_decisions,
         record_reconciliation_decisions, release_workspace, restore_workspace,
-        verify_workspace_backup,
+        restore_workspace_with_startup, verify_workspace_backup,
     },
-    ingest, live_workspace, session, snapshot_export, source_cli, source_handoff, table_cli,
-    view_cli, watch_view, workspace_init,
+    ingest, live_workspace, session, snapshot_export, source_cli, source_handoff,
+    startup_config::{MAX_CONFIG_BYTES, StartupConfig},
+    table_cli, view_cli, watch_view, workspace_init,
     write_proof::{self, WriteProof},
 };
 use rowvane_core::{
@@ -20,7 +21,7 @@ use rowvane_core::{
         restore_backup, verify_backup_with_options,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -28,7 +29,7 @@ use std::{
     fs::OpenOptions,
     io::{self, Read, Write},
     net::SocketAddr,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
@@ -36,7 +37,7 @@ use std::{
 
 const USAGE: &str =
     "rowvane-daemon init|status|checkpoint|compact-history|inspect-log|export-diagnostics --data-dir PATH
-rowvane-daemon init-workspace --workspace-dir NEW_PATH [--bind IP:PORT] [--gateway yes] [--console-dir PATH] [--catalog-manifest FILE]
+rowvane-daemon init-workspace --workspace-dir NEW_PATH [--bind IP:PORT] [--gateway yes] [--console-dir PATH] [--catalog-manifest FILE | --sample revenue]
 rowvane-daemon retention-report --data-dir PATH [--gateway-dir PATH] [--package PATH] [--workspace-package PATH] [--output PATH]
 rowvane-daemon rotate-key|rewrap-key --config PATH --new-key-file NEW_PATH
 rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH
@@ -52,7 +53,7 @@ rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
 rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PATH
 rowvane-daemon verify-workspace-backup --package PATH
-rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_PATH
+rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_PATH [--prepare-startup yes [--console-dir PATH]]
 rowvane-daemon inspect-workspace-recovery --workspace-dir PATH [--comparison-package PATH] [--comparison-key-file PATH]
 rowvane-daemon prepare-workspace-decisions --workspace-dir PATH [--comparison-package PATH] [--comparison-key-file PATH] [--output NEW_PATH]
 rowvane-daemon check-workspace-decisions --workspace-dir PATH --decisions FILE [--comparison-package PATH] [--comparison-key-file PATH]
@@ -143,6 +144,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--gateway",
             "--console-dir",
             "--catalog-manifest",
+            "--sample",
         ],
         "demo-init" => &["--data-dir", "--sample"],
         "demo-trace" => &["--sample"],
@@ -288,7 +290,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "backup" | "restore" => &["--data-dir", "--package", "--config"],
         "backup-workspace" => &["--data-dir", "--gateway-dir", "--package", "--config"],
-        "restore-workspace" => &["--workspace-dir", "--package", "--config"],
+        "restore-workspace" => &[
+            "--workspace-dir",
+            "--package",
+            "--config",
+            "--prepare-startup",
+            "--console-dir",
+        ],
         "inspect-workspace-recovery" => &[
             "--workspace-dir",
             "--comparison-package",
@@ -1131,12 +1139,19 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             None if !flags.contains_key("--gateway") => false,
             _ => return Err("use --gateway yes to create a delivery gateway directory".into()),
         };
+        let seed = match (flags.get("--catalog-manifest"), flags.get("--sample")) {
+            (Some(path), None) => workspace_init::Seed::Catalog(Path::new(path)),
+            (None, Some(name)) if name == "revenue" => workspace_init::Seed::Revenue,
+            (None, Some(_)) => return Err("unknown sample; use revenue".into()),
+            (Some(_), Some(_)) => return Err("choose one of --catalog-manifest or --sample".into()),
+            (None, None) => workspace_init::Seed::Empty,
+        };
         let initialized = workspace_init::initialize(
             Path::new(get("--workspace-dir")?),
             bind,
             gateway,
             flags.get("--console-dir").map(Path::new),
-            flags.get("--catalog-manifest").map(Path::new),
+            seed,
         )?;
         output(serde_json::to_value(initialized)?)?;
         return Ok(());
@@ -1149,6 +1164,18 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if matches!(command, "serve" | "doctor") && flags.contains_key("--config") && flags.len() != 1 {
         return Err("use --config alone or supply explicit server options".into());
+    }
+    let prepare_restore = match flags.get("--prepare-startup") {
+        Some(value) if value == "yes" => true,
+        Some(_) => {
+            return Err(
+                "use --prepare-startup yes to create a restore runtime and configuration".into(),
+            );
+        }
+        None => false,
+    };
+    if command == "restore-workspace" && flags.contains_key("--console-dir") && !prepare_restore {
+        return Err("use --prepare-startup yes with --console-dir".into());
     }
     let config = flags
         .get("--config")
@@ -1186,6 +1213,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let key_file = config
         .as_ref()
         .and_then(|config| config.key_file.as_deref());
+    let restore_key = if prepare_restore {
+        key_file.map(crate::keyfile::anchored_path).transpose()?
+    } else {
+        None
+    };
+    let key_file = restore_key.as_deref().or(key_file);
     if let Some(path) = key_file
         && command != "init"
     {
@@ -1385,12 +1418,39 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             &options,
             &backup_limits,
         )?)?)?,
-        "restore-workspace" => output(serde_json::to_value(restore_workspace(
-            Path::new(get("--package")?),
-            Path::new(get("--workspace-dir")?),
-            &options,
-            &backup_limits,
-        )?)?)?,
+        "restore-workspace" => {
+            let package = Path::new(get("--package")?);
+            let destination = Path::new(get("--workspace-dir")?);
+            let report = if prepare_restore {
+                let console = flags.get("--console-dir").map(Path::new).or_else(|| {
+                    config
+                        .as_ref()
+                        .and_then(|config| config.console_dir.as_deref())
+                });
+                let startup = StartupConfig::new(
+                    SocketAddr::from(([127, 0, 0, 1], 0)),
+                    true,
+                    console,
+                    restore_key.as_deref(),
+                    config.as_ref().map(|config| &config.limits),
+                )?;
+                serde_json::to_value(restore_workspace_with_startup(
+                    package,
+                    destination,
+                    &options,
+                    &backup_limits,
+                    &startup,
+                )?)?
+            } else {
+                serde_json::to_value(restore_workspace(
+                    package,
+                    destination,
+                    &options,
+                    &backup_limits,
+                )?)?
+            };
+            output(report)?;
+        }
         "inspect-workspace-recovery" => output(serde_json::to_value(inspect_reconciliation(
             Path::new(get("--workspace-dir")?),
             comparison,
@@ -1597,10 +1657,18 @@ pub(crate) struct ServeConfig {
     pub(crate) console_dir: Option<PathBuf>,
     pub(crate) gateway_dir: Option<PathBuf>,
     pub(crate) key_file: Option<PathBuf>,
+    path_base: Option<PathBase>,
     #[serde(default)]
     pub(crate) limits: ApiLimits,
 }
-#[derive(Default, Deserialize)]
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PathBase {
+    ConfigDirectory,
+}
+
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ApiLimits {
     max_batch_ops: Option<usize>,
@@ -1619,14 +1687,38 @@ impl ServeConfig {
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)?;
-        if !file.metadata()?.is_file() {
+        let opened = file.metadata()?;
+        if !opened.is_file() {
             return Err("configuration must be a regular file".into());
         }
-        file.take(32769).read_to_string(&mut text)?;
-        if text.len() > 32768 {
+        (&file)
+            .take((MAX_CONFIG_BYTES + 1) as u64)
+            .read_to_string(&mut text)?;
+        if text.len() > MAX_CONFIG_BYTES {
             return Err("configuration exceeds 32 KiB".into());
         }
-        Ok(serde_json::from_value(canonical::parse_json(&text)?)?)
+        let mut config: Self = serde_json::from_value(canonical::parse_json(&text)?)?;
+        if matches!(config.path_base, Some(PathBase::ConfigDirectory)) {
+            let selected = path.canonicalize()?;
+            let named = selected.symlink_metadata()?;
+            if !named.is_file() || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+                return Err("configuration changed while reading the file-relative base".into());
+            }
+            let base = selected
+                .parent()
+                .ok_or("configuration must have a parent directory")?;
+            for selected in [&mut config.data_dir, &mut config.runtime_dir]
+                .into_iter()
+                .chain(&mut config.console_dir)
+                .chain(&mut config.gateway_dir)
+                .chain(&mut config.key_file)
+            {
+                if selected.is_relative() {
+                    *selected = base.join(&*selected);
+                }
+            }
+        }
+        Ok(config)
     }
 }
 
@@ -1677,6 +1769,7 @@ fn server_config(
         console_dir: flags.get("--console-dir").map(PathBuf::from),
         gateway_dir: flags.get("--gateway-dir").map(PathBuf::from),
         key_file: None,
+        path_base: None,
         limits: ApiLimits::default(),
     })
 }

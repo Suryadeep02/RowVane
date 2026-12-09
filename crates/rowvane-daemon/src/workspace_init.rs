@@ -1,9 +1,9 @@
 use crate::{
-    boundary,
     catalog_apply::{InstalledCatalog, Manifest},
-    console::ConsoleAssets,
+    demo,
     gateway::GatewayDirectory,
     session,
+    startup_config::{StartupConfig, config_path},
 };
 use rowvane_core::{
     Error, Result,
@@ -13,28 +13,14 @@ use rowvane_core::{
 use serde::Serialize;
 use std::{
     ffi::{CStr, CString},
-    fs::{self, File},
-    io::{self, Write},
+    fs, io,
     net::SocketAddr,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::AsRawFd,
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
 };
-
-const CONFIG: &str = "config.json";
-
-#[derive(Serialize)]
-struct Configuration<'a> {
-    data_dir: &'a Path,
-    runtime_dir: &'a Path,
-    bind: SocketAddr,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gateway_dir: Option<&'a Path>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    console_dir: Option<&'a Path>,
-}
 
 #[derive(Serialize)]
 pub(crate) struct InitializedWorkspace {
@@ -43,6 +29,14 @@ pub(crate) struct InitializedWorkspace {
     config_path: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     catalog: Option<InstalledCatalog>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample: Option<&'static str>,
+}
+
+pub(crate) enum Seed<'a> {
+    Empty,
+    Catalog(&'a Path),
+    Revenue,
 }
 
 pub(crate) fn initialize(
@@ -50,10 +44,8 @@ pub(crate) fn initialize(
     bind: SocketAddr,
     use_gateway: bool,
     console: Option<&Path>,
-    manifest: Option<&Path>,
+    seed: Seed<'_>,
 ) -> Result<InitializedWorkspace> {
-    let bind = boundary::loopback(bind)
-        .map_err(|_| Error::new("BIND_NON_LOOPBACK", "choose a numeric loopback address"))?;
     let parent = workspace
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -73,32 +65,16 @@ pub(crate) fn initialize(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => return Err(invalid_target()),
     }
-    let chosen_console = console
-        .map(GatewayDirectory::open)
-        .transpose()
-        .map_err(|_| invalid_console())?;
-    let manifest = manifest.map(Manifest::read).transpose()?;
-    let data_path = workspace.join("engine");
-    let runtime_path = workspace.join("runtime");
-    let gateway_path = use_gateway.then(|| workspace.join("gateway"));
-    let config_path = workspace.join(CONFIG);
-    let configuration = Configuration {
-        data_dir: &data_path,
-        runtime_dir: &runtime_path,
-        bind,
-        gateway_dir: gateway_path.as_deref(),
-        console_dir: chosen_console.as_ref().map(|path| path.path.as_path()),
+    let startup = StartupConfig::new(bind, use_gateway, console, None, None)?;
+    let manifest = match seed {
+        Seed::Catalog(path) => Some(Manifest::read(path)?),
+        Seed::Empty | Seed::Revenue => None,
     };
-    let body = serde_json::to_vec_pretty(&configuration).map_err(|_| {
-        Error::new(
-            "WORKSPACE_CONFIG",
-            "use directory paths that can be stored as UTF-8 JSON",
-        )
-    })?;
+    let revenue = matches!(seed, Seed::Revenue);
+    let config_path = config_path(&workspace)?;
 
     let mut stage = Stage::new(bound).map_err(staging_failed)?;
     let data = stage.directory.path.join("engine");
-    let runtime = session::private_child(&stage.directory, c"runtime").map_err(staging_failed)?;
     let gateway = use_gateway
         .then(|| session::private_child(&stage.directory, c"gateway"))
         .transpose()
@@ -108,23 +84,19 @@ pub(crate) fn initialize(
     let catalog = manifest
         .map(|manifest| manifest.install_fresh(&mut store))
         .transpose()?;
+    if revenue {
+        demo::install_revenue_tables(&mut store)?;
+    }
     let result = InitializedWorkspace {
         instance_id: store.instance_id().clone(),
         published_commit: DecimalU64::new(store.published_commit()),
         config_path,
         catalog,
+        sample: revenue.then_some("revenue"),
     };
     drop(store);
 
-    if let Some(console) = chosen_console {
-        console.verify().map_err(|_| invalid_console())?;
-        ConsoleAssets::load(&console.path, &data, &runtime.path).map_err(|_| invalid_console())?;
-    }
-    write_config(&stage.directory, &body).map_err(staging_failed)?;
-    runtime
-        .verify()
-        .and_then(|()| runtime.folder.sync_all())
-        .map_err(staging_failed)?;
+    startup.install(&stage.directory)?;
     if let Some(gateway) = &gateway {
         gateway
             .verify()
@@ -139,31 +111,6 @@ pub(crate) fn initialize(
         }
     })?;
     Ok(result)
-}
-
-fn write_config(directory: &GatewayDirectory, body: &[u8]) -> io::Result<()> {
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: the live stage descriptor and fixed C string remain valid throughout openat.
-    let fd = unsafe {
-        libc::openat(
-            directory.folder.as_raw_fd(),
-            c"config.json".as_ptr(),
-            flags,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a newly owned file descriptor.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    if !session::private(&file.metadata()?, 0o600) {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-    }
-    session::require_no_extended_acl(&file)?;
-    file.write_all(body)?;
-    file.write_all(b"\n")?;
-    file.sync_all()
 }
 
 struct Stage {
@@ -254,13 +201,6 @@ fn invalid_target() -> Error {
     )
 }
 
-fn invalid_console() -> Error {
-    Error::new(
-        "ASSETS_UNAVAILABLE",
-        "select a separate complete prebuilt console",
-    )
-}
-
 fn staging_failed(_: io::Error) -> Error {
     Error::new(
         "WORKSPACE_INITIALIZATION",
@@ -271,6 +211,7 @@ fn staging_failed(_: io::Error) -> Error {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+    use crate::startup_config::write_config;
     use std::os::unix::fs::{MetadataExt, symlink};
 
     struct Scratch(PathBuf);

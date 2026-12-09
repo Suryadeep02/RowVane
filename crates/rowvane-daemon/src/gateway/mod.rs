@@ -17,7 +17,9 @@ pub(crate) use workspace_decisions::{
 };
 pub(crate) use workspace_reconcile::{ComparisonPackage, inspect_reconciliation};
 pub(crate) use workspace_release::release_workspace;
-pub(crate) use workspace_restore::{WorkspaceRestore, restore_workspace, workspace_restore_marker};
+pub(crate) use workspace_restore::{
+    WorkspaceRestore, restore_workspace, restore_workspace_with_startup, workspace_restore_marker,
+};
 
 use std::{
     fs::{File, OpenOptions, TryLockError},

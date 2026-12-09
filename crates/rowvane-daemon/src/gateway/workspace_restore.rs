@@ -6,6 +6,7 @@ use super::{
     contains_directory,
     workspace_backup::{WorkspaceBackup, remaining_limits, verify_workspace_backup},
 };
+use crate::startup_config::{StartupConfig, config_path};
 use rowvane_core::{
     Error, Result, canonical,
     storage::{BackupLimits, ColdSource, StoreOptions, restore_backup},
@@ -16,7 +17,7 @@ use std::{
     ffi::CString,
     io::{Read, Write},
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -163,13 +164,57 @@ pub(crate) fn restore_workspace(
     restore_workspace_observed(package, destination, options, limits, |_| {})
 }
 
+#[derive(Serialize)]
+pub(crate) struct PreparedWorkspaceRestore {
+    #[serde(flatten)]
+    restore: WorkspaceRestore,
+    config_path: PathBuf,
+}
+
+pub(crate) fn restore_workspace_with_startup(
+    package: &Path,
+    destination: &Path,
+    options: &StoreOptions,
+    limits: &BackupLimits,
+    startup: &StartupConfig,
+) -> Result<PreparedWorkspaceRestore> {
+    let (restore, config_path) = restore_workspace_transaction(
+        package,
+        destination,
+        options,
+        limits,
+        |directory| {
+            let path = config_path(&directory.path)?;
+            startup.install(directory)?;
+            Ok(path)
+        },
+        |_| {},
+    )?;
+    Ok(PreparedWorkspaceRestore {
+        restore,
+        config_path,
+    })
+}
+
 pub(super) fn restore_workspace_observed(
     package: &Path,
     destination: &Path,
     options: &StoreOptions,
     limits: &BackupLimits,
-    mut observe: impl FnMut(WorkspaceRestorePoint),
+    observe: impl FnMut(WorkspaceRestorePoint),
 ) -> Result<WorkspaceRestore> {
+    restore_workspace_transaction(package, destination, options, limits, |_| Ok(()), observe)
+        .map(|(restore, ())| restore)
+}
+
+fn restore_workspace_transaction<T>(
+    package: &Path,
+    destination: &Path,
+    options: &StoreOptions,
+    limits: &BackupLimits,
+    prepare: impl FnOnce(&GatewayDirectory) -> Result<T>,
+    mut observe: impl FnMut(WorkspaceRestorePoint),
+) -> Result<(WorkspaceRestore, T)> {
     let package = GatewayDirectory::open(package).map_err(io)?;
     let backup = verify_workspace_backup(&package.path, options, limits)?;
     let package_gateway = GatewayDirectory::open(&package.path.join("gateway")).map_err(io)?;
@@ -224,12 +269,13 @@ pub(super) fn restore_workspace_observed(
     )?;
     synchronize_child_guard(&gateway, GATEWAY_GUARD, binding.as_bytes())?;
     observe(WorkspaceRestorePoint::GatewaySynchronized);
+    let prepared = prepare(&destination)?;
     engine_dir.verify().map_err(io)?;
     gateway.verify().map_err(io)?;
     package.verify().map_err(io)?;
     publish_guard(&parent, &destination, &encoded)?;
     observe(WorkspaceRestorePoint::Published);
-    Ok(report)
+    Ok((report, prepared))
 }
 
 fn synchronize_child_guard(

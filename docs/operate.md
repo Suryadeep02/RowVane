@@ -281,10 +281,13 @@ For a workspace with the optional delivery gateway, stop RowVane and back up the
 ```sh
 rowvane-daemon backup-workspace --data-dir ./data --gateway-dir ./gateway --package ./backup
 rowvane-daemon verify-workspace-backup --package ./backup
-rowvane-daemon restore-workspace --package ./backup --workspace-dir ./restored
+rowvane-daemon restore-workspace --package ./backup --workspace-dir ./restored --prepare-startup yes
+rowvane-daemon serve --config ./restored/config.json
 ```
 
-Start the restored workspace with `--data-dir ./restored/engine`, `--gateway-dir ./restored/gateway`, and a separate runtime directory. Reads are available while delivery and writes are paused for reconciliation.
+The prepared configuration starts on an assigned loopback port and uses a new private `restored/runtime` directory. Add `--console-dir PATH` to the restore command for the browser console. For protected backups, pass the input configuration with `--config PATH`. The generated file retains its storage limits and points to the external recovery key used for the restore. Reads are available while delivery and writes are paused for reconciliation.
+
+For a manual startup, omit `--prepare-startup yes` and use the restored engine and gateway with a separate private runtime directory.
 
 Before enabling writes, stop the restored daemon. Inspect the submissions retained at the restored cut and prepare a private decision draft.
 
@@ -314,16 +317,16 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir ./restored
 rowvane-daemon release-workspace --workspace-dir ./restored --receipt-sha256 SHA256
 ```
 
-Replace `SHA256` with `receipt_sha256` from the decision receipt. Restart the restored workspace using its engine, gateway, and runtime directories. List the reviews available in the released workspace.
+Replace `SHA256` with `receipt_sha256` from the decision receipt. Restart with the same configuration. In another terminal, list the reviews available in the released workspace.
 
 ```sh
-rowvane-daemon list-workspace-reapplications --runtime-dir ./restored-runtime
+rowvane-daemon list-workspace-reapplications --runtime-dir ./restored/runtime
 ```
 
 The list includes the current write authority, the published commit, and each review's original submission ID and replacement fingerprint. `submitted: true` means the gateway accepted a replacement for that review. For its exact replacement identity and any retained receipt, use the review number from the list.
 
 ```sh
-rowvane-daemon inspect-workspace-reapplication --runtime-dir ./restored-runtime --review 1
+rowvane-daemon inspect-workspace-reapplication --runtime-dir ./restored/runtime --review 1
 ```
 
 The command shows whether the review is awaiting a replacement, has a retained delivery, or has been superseded by a later sequence or slot generation. When a later delivery takes its place, the original replacement identity is still available. In the console, open **Review outcomes** to inspect the same information from a fresh browser. Keep the restored workspace and decision receipt while you verify that applications reconnect under the new write authority.
@@ -334,7 +337,7 @@ To apply an exact reviewed file from an integration, send an authenticated `POST
 
 ## Configure storage and delivery
 
-`serve --config config.json` accepts `data_dir`, `runtime_dir`, `bind` and optional `console_dir` and `gateway_dir` paths. The daemon also accepts the corresponding command-line options. Relative paths resolve from your current directory.
+`serve --config config.json` accepts `data_dir`, `runtime_dir`, `bind` and optional `console_dir` and `gateway_dir` paths. The daemon also accepts the corresponding command-line options. Relative paths in flags and older configuration files resolve from your current directory. Set `"path_base": "config_directory"` in JSON to resolve relative paths from the configuration file's actual directory, including when you open it through a symlink. This covers the engine, runtime, gateway, console and recovery key paths. Absolute paths keep their original locations.
 
 - For durable browser delivery, pass `--gateway-dir` at startup. The delivery ledger can accept a request before the engine commits it. Inspect the receipt for the engine outcome. Use **Manage client slots** to retire a slot after acknowledging its last result.
 - A new workspace can use disk-backed base tables with `limits.disk_state` set to `true`. Query results and indexes stay in memory. Use the default memory mode for ordered sources, windows, relationship scans, additive schema migration, and group commit.
@@ -342,6 +345,18 @@ To apply an exact reviewed file from an integration, send an authenticated `POST
 - For an encrypted workspace, set `key_file` to a new path outside the engine and gateway directories before `init`. Keep the wrapped key apart from the backup. With the daemon stopped, use `rotate-key`, `rewrap-key`, `retention-report`, and `compact-history` to manage keys and retained files. Keep key files that are still needed for earlier backups.
 
 Exporting from an encrypted workspace produces plaintext result rows. The console asks before preparing that export. The stopped `export-results` command requires `--confirm-plaintext yes`. Keep the completion manifest with the exported data and verify it before use.
+
+### Move a stopped workspace
+
+The configuration from `init-workspace` uses paths alongside the configuration file for the engine, runtime and optional gateway. Stop the daemon before moving the workspace directory as a unit, and keep the destination on a supported writable filesystem. The generated console path points to the original assets. Keep those assets in place or update their path in the moved configuration.
+
+```sh
+mv ./orders ./orders-moved
+rowvane-daemon doctor --config ./orders-moved/config.json
+rowvane-daemon serve --config ./orders-moved/config.json
+```
+
+The workspace keeps its instance and published data. Point the CLI at the moved runtime directory and reconnect the console to the current address and session capability.
 
 ## Measure source correction cost
 
