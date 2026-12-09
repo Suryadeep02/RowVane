@@ -106,7 +106,7 @@ struct Source {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct View {
+pub(super) struct View {
     view_id: Id,
     name: Identifier,
     generation: DecimalU64,
@@ -188,6 +188,34 @@ fn tables(state: &DurableState) -> impl Iterator<Item = (&Id, &Identifier)> {
         })
 }
 
+pub(super) fn dependent_views(state: &DurableState, table: &Id) -> Result<Vec<View>> {
+    let mut views = Vec::new();
+    let mut label_budget = BODY_LIMIT;
+    for (view_id, view, generation) in state
+        .catalog_views()
+        .filter(|(_, view, _)| view.bound_table_ids.contains(table))
+    {
+        // Bound owned labels and IDs before building the full wire document.
+        label_budget = label_budget
+            .checked_sub(view.name.as_str().len() + view_id.as_str().len())
+            .ok_or_else(|| {
+                Error::new(
+                    "RESPONSE_LIMIT",
+                    "the catalog dependency report exceeds the response limit",
+                )
+            })?;
+        views.push(View::capture(view_id, &view.name, generation));
+    }
+    Ok(views)
+}
+
+pub(super) fn valid_views(views: &[View], cut: DecimalU64) -> bool {
+    let mut seen = BTreeSet::new();
+    views
+        .iter()
+        .all(|view| view.valid(cut) && seen.insert(&view.view_id))
+}
+
 impl Target {
     fn observe(&self, state: &DurableState) -> Result<Details> {
         match self {
@@ -197,26 +225,9 @@ impl Target {
                     .ok_or_else(|| {
                         Error::new("TABLE_NOT_FOUND", "no table matches the selection")
                     })?;
-                let mut views = Vec::new();
-                let mut label_budget = BODY_LIMIT;
-                for (view_id, view, generation) in state
-                    .catalog_views()
-                    .filter(|(_, view, _)| view.bound_table_ids.contains(id))
-                {
-                    // Bound owned labels and IDs before building the full wire document.
-                    label_budget = label_budget
-                        .checked_sub(view.name.as_str().len() + view_id.as_str().len())
-                        .ok_or_else(|| {
-                            Error::new(
-                                "RESPONSE_LIMIT",
-                                "the catalog dependency report exceeds the response limit",
-                            )
-                        })?;
-                    views.push(View::capture(view_id, &view.name, generation));
-                }
                 Ok(Details::Table {
                     table: Table::capture(state, id, name)?,
-                    views,
+                    views: dependent_views(state, id)?,
                 })
             }
             Self::View { selector } => {
@@ -255,12 +266,9 @@ impl Report {
         let cut = self.cut.published_commit;
         match (&self.details, target) {
             (Details::Table { table, views }, Target::Table { selector }) => {
-                let mut seen = BTreeSet::new();
                 table.valid(cut)
                     && selector.matches(&table.table_id, &table.name)
-                    && views
-                        .iter()
-                        .all(|view| view.valid(cut) && seen.insert(&view.view_id))
+                    && valid_views(views, cut)
             }
             (Details::View { view, tables }, Target::View { selector }) => {
                 let mut seen = BTreeSet::new();

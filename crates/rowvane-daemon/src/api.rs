@@ -39,6 +39,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) mod catalog_dependencies;
 pub(crate) mod query_preview;
+pub(crate) mod schema_migration_check;
 pub(crate) mod source_batch_check;
 pub(crate) mod source_enrollment;
 mod source_key;
@@ -67,6 +68,7 @@ pub(crate) enum Route {
     BuildView,
     ReplaceView,
     AddColumn,
+    CheckAddColumn,
     RegisterProducer,
     RegisterSource,
     CheckSourceEnrollment,
@@ -143,6 +145,7 @@ impl Route {
             (&Method::POST, "/api/v1/catalog/view-builds") => Self::BuildView,
             (&Method::POST, "/api/v1/catalog/view-replacements") => Self::ReplaceView,
             (&Method::POST, "/api/v1/catalog/migrations") => Self::AddColumn,
+            (&Method::POST, schema_migration_check::ROUTE) => Self::CheckAddColumn,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
             (&Method::GET, "/api/v1/sources") => Self::Sources { clocks: false },
             (&Method::GET, "/api/v1/source-progress") => Self::Sources { clocks: true },
@@ -293,6 +296,7 @@ impl Route {
             self,
             Self::Catalog
                 | Self::CatalogDependencies
+                | Self::CheckAddColumn
                 | Self::TableInspection(_)
                 | Self::Sources { .. }
                 | Self::CheckSourceProgress
@@ -585,6 +589,7 @@ impl EngineAccess {
                 Route::ViewSummary { .. }
                     | Route::QueryPreview
                     | Route::CatalogDependencies
+                    | Route::CheckAddColumn
                     | Route::CheckSourceBatch
                     | Route::CheckTransaction
                     | Route::CheckSourceProgress
@@ -709,11 +714,15 @@ impl EngineAccess {
         }
         if matches!(
             command.route,
-            Route::QueryPreview | Route::CheckSourceBatch | Route::CheckTransaction
+            Route::QueryPreview
+                | Route::CheckSourceBatch
+                | Route::CheckTransaction
+                | Route::CheckAddColumn
         ) {
             let reply = match command.route {
                 Route::CheckSourceBatch => self.check_source_batch(&command),
                 Route::CheckTransaction => self.check_transaction(&command),
+                Route::CheckAddColumn => self.check_schema_migration(&command),
                 _ => self.preview_query(&command),
             }
             .unwrap_or_else(engine_error);
@@ -1746,6 +1755,7 @@ impl PublishedRead {
                         "window_source_retention",
                         "rolling_windows",
                         "additive_schema_migration",
+                        schema_migration_check::CAPABILITY,
                         "relationship_completeness",
                     ]);
                 }
@@ -2209,6 +2219,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "refresh the workspace before describing its catalog dependencies again",
             false,
         ),
+        "SCHEMA_MIGRATION_CHECK_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace before checking the column addition again",
+            false,
+        ),
         "TABLE_NOT_FOUND" | "VIEW_NOT_FOUND" => (
             StatusCode::NOT_FOUND,
             "no catalog entry matches the selection",
@@ -2274,10 +2289,15 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "the checked source progress report exceeds the byte limit",
             false,
         ),
-        "SOURCE_BATCH_CHECK_BUSY" | "TRANSACTION_CHECK_BUSY" => (
+        "SOURCE_BATCH_CHECK_BUSY" | "TRANSACTION_CHECK_BUSY" | "SCHEMA_MIGRATION_CHECK_BUSY" => (
             StatusCode::SERVICE_UNAVAILABLE,
             "another bounded evaluation is running",
             true,
+        ),
+        "SCHEMA_MIGRATION_CHECK_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the column addition exceeded the read-only check budget",
+            false,
         ),
         "SOURCE_BATCH_CHECK_LIMIT" => (
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -2507,7 +2527,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_dependencies_reads_the_published_cut_while_a_writer_is_held() {
+    fn catalog_checks_read_the_published_cut_while_a_writer_is_held() {
         let root = Root::new();
         let data = root.0.join("data");
         let instance = Id::new("6c574d76-6204-4d38-8a41-265caafd4140").unwrap();
@@ -2576,6 +2596,34 @@ mod tests {
         assert_eq!(report["published_commit"], "1");
         assert_eq!(report["table"]["table_id"], table.as_str());
         assert_eq!(report["views"], json!([]));
+
+        let migration = json!({
+            "expected":{"instance_id":instance,"run_id":run,"published_commit":"1"},
+            "request":{
+                "operation_id":"6c574d76-6204-4d38-8a41-265caafd4145","table_id":table,"expected_schema_version":"1",
+                "column":{"column_id":"6c574d76-6204-4d38-8a41-265caafd4146","name":"flag","type":"bool","nullable":true},
+            },
+        });
+        let read_migration = |id| {
+            let (read, _) = command(id, Route::CheckAddColumn, migration.clone());
+            let Ok(Some(direct)) = task.access.admit(&task.commands, read) else {
+                panic!("column addition check queued behind the held writer");
+            };
+            let (reply, _) = task.access.read(direct);
+            let (code, bytes) = reply.into_parts(id);
+            (code, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let (code, report) = read_migration(3);
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(report["state"], "would_commit");
+        assert_eq!(report["published_commit"], "1");
+        assert_eq!(report["proposed_schema_version"], "2");
+        {
+            let _evaluation = task.access.read_evaluation.lock().unwrap();
+            let (code, report) = read_migration(4);
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(report["error"]["code"], "SCHEMA_MIGRATION_CHECK_BUSY");
+        }
         release.send(()).unwrap();
         let (reply, _) = pending.blocking_recv().unwrap();
         assert_eq!(reply.into_parts(1).0, StatusCode::OK);

@@ -5,6 +5,8 @@ mod oracle_support;
 
 #[path = "loopback/catalog_dependencies.rs"]
 mod catalog_dependencies;
+#[path = "loopback/check_add_column.rs"]
+mod check_add_column;
 #[path = "loopback/init_workspace.rs"]
 mod init_workspace;
 #[path = "loopback/keyed_result_comparison.rs"]

@@ -2,13 +2,13 @@ use super::*;
 use serde_json::json;
 use std::{path::Path, process::Output, time::Duration};
 
-const STOCK: &str = "6c574d76-6204-4d38-8a41-265caafd4110";
-const CLOCK: &str = "6c574d76-6204-4d38-8a41-265caafd4111";
+pub(super) const STOCK: &str = "6c574d76-6204-4d38-8a41-265caafd4110";
+pub(super) const CLOCK: &str = "6c574d76-6204-4d38-8a41-265caafd4111";
 const ALTERNATE: &str = "6c574d76-6204-4d38-8a41-265caafd4112";
-const REPORT: &str = "6c574d76-6204-4d38-8a41-265caafd4113";
-const OWNER: &str = "6c574d76-6204-4d38-8a41-265caafd4114";
+pub(super) const REPORT: &str = "6c574d76-6204-4d38-8a41-265caafd4113";
+pub(super) const OWNER: &str = "6c574d76-6204-4d38-8a41-265caafd4114";
 
-async fn register_graph(address: SocketAddr, auth: &str) -> Value {
+pub(super) async fn register_graph(address: SocketAddr, auth: &str) -> Value {
     for (id, name) in [
         (STOCK, "Inventory stock"),
         (CLOCK, "store_clock"),

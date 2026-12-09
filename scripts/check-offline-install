@@ -364,8 +364,22 @@ serve_and_check() {
     "$daemon" table-schema --runtime-dir "$runtime" --table "$orders" > "$runtime/schema-before.json"
     [[ $(field schema_version "$runtime/schema-before.json") == 1 ]]
     printf '{"operation_id":"46075633-1537-4f2c-88e3-3771235e0e30","table_id":"%s","expected_schema_version":"1","column":{"column_id":"430bd58e-d789-4fb4-b35d-8e2743d26e7a","name":"reviewed","type":"bool","nullable":true}}\n' "$orders" > "$runtime/migration.json"
+    "$daemon" check-add-column --runtime-dir "$runtime" --request "$runtime/migration.json" > "$runtime/migration-check.json"
+    [[ $(field state "$runtime/migration-check.json") == would_commit ]]
+    [[ $(field published_commit "$runtime/migration-check.json") == "$watched_commit" ]]
+    [[ $(field operation_id "$runtime/migration-check.json") == "$(field operation_id "$runtime/migration.json")" ]]
+    [[ $(field proposed_schema_version "$runtime/migration-check.json") == 2 ]]
+    [[ $(field views.0.view_id "$runtime/migration-check.json") == "$view" ]]
+    [[ $(field views.0.generation "$runtime/migration-check.json") == 1 ]]
+    "$daemon" status --runtime-dir "$runtime" > "$runtime/after-migration-check.json"
+    [[ $(field published_commit "$runtime/after-migration-check.json") == "$watched_commit" ]]
     "$daemon" add-column --runtime-dir "$runtime" --request "$runtime/migration.json" > "$runtime/migrated.json"
     [[ $(field receipt.schema_version "$runtime/migrated.json") == 2 ]]
+    "$daemon" check-add-column --runtime-dir "$runtime" --request "$runtime/migration.json" > "$runtime/migration-retained.json"
+    [[ $(field state "$runtime/migration-retained.json") == already_committed ]]
+    [[ $(field receipt_commit "$runtime/migration-retained.json") == "$(field commit_id "$runtime/migrated.json")" ]]
+    [[ $(field proposed_schema_version "$runtime/migration-retained.json") == 2 ]]
+    printf '%s\n' 'Installed column addition check matched the applied schema and recovered its exact receipt.'
     "$daemon" table-schema --runtime-dir "$runtime" --table "$orders" > "$runtime/schema-after.json"
     [[ $(field schema_version "$runtime/schema-after.json") == 2 ]]
     [[ $(field definition.columns.3.name "$runtime/schema-after.json") == reviewed ]]

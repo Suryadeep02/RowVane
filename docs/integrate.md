@@ -141,7 +141,7 @@ Use `kind: "view"` for a saved report, or `selector: {"by":"id","id":"…"}` to 
 
 ### Add a column to an existing table
 
-In the console, enable writes in **Workspace**, open **Add a column**, and select the table. Choose the type and a default for existing rows, or allow NULL. If the reply is lost, use **Retry exact column addition** in the same tab. Clear any row preview made against the previous schema before composing a new batch.
+In the console, open **Workspace → Add a column**, select the table, and choose a type. Provide a default for existing rows or allow NULL. **Check column addition** shows the proposed schema version, current row count, and dependent reports without writing. Enable writes before applying the request, and check again if the draft or workspace cut changes. If the write reply is lost, use **Retry exact column addition** in the same tab. Clear any row preview made against the previous schema before composing a new batch.
 
 Read the current schema version with `table-schema` and use `describe-table` to see the saved reports that depend on the table. The example uses the inventory table from the manifest above.
 
@@ -163,8 +163,11 @@ Save a request such as `add-column.json`. Use a new operation UUID and column UU
 ```
 
 ```sh
+rowvane-daemon check-add-column --runtime-dir ./runtime --request add-column.json
 rowvane-daemon add-column --runtime-dir ./runtime --request add-column.json
 ```
+
+The check stages the migration in memory within a smaller budget than the writer. `would_commit` reports the staged work and byte estimates at the checked cut. `already_committed` returns the retained receipt's commit and schema version, with row and report information from the current cut. The apply command still checks the current schema, write authority, and storage.
 
 Existing rows receive the typed default. For a nullable column, omitting the default fills existing rows with typed NULL. If the command loses the reply, rerun the same request file to recover the receipt.
 

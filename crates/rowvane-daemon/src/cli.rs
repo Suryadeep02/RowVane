@@ -1,6 +1,6 @@
 use crate::{
     Server,
-    api::{CHECKPOINT_UNKNOWN, catalog_dependencies},
+    api::{CHECKPOINT_UNKNOWN, catalog_dependencies, schema_migration_check},
     catalog_apply, catalog_compare, client_submit, demo, doctor,
     gateway::{
         ComparisonPackage, backup_workspace, check_reconciliation_decisions, gateway_retention,
@@ -92,6 +92,7 @@ rowvane-daemon prepare-view --runtime-dir PATH --input FILE (--new-name NAME | -
 rowvane-daemon export-view-sql --runtime-dir PATH (--view ID | --view-name NAME) --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon preview-query --runtime-dir PATH --input FILE [--confirm-plaintext yes]
 rowvane-daemon add-column --runtime-dir PATH --request FILE
+rowvane-daemon check-add-column --runtime-dir PATH --request FILE
 rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
@@ -262,7 +263,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--confirm-plaintext",
         ],
         "preview-query" => &["--runtime-dir", "--input", "--confirm-plaintext"],
-        "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
+        "add-column" | "check-add-column" | "build-view" | "replace-view" => {
+            &["--runtime-dir", "--request"]
+        }
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest", "--plan"],
         "check-source-batch" => &["--runtime-dir", "--request"],
         "prepare-source-batch" => &["--runtime-dir", "--request", "--output"],
@@ -977,6 +980,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--request")?),
         ))?;
         output(serde_json::to_value(receipt)?)?;
+        return Ok(());
+    }
+    if command == "check-add-column" {
+        let report = server_runtime()?.block_on(schema_migration_check::check(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if matches!(command, "build-view" | "replace-view") {

@@ -69,7 +69,25 @@ fn migration_retries_and_historical_producer_receipts_survive_checkpoint() {
     let old_receipt = success(store.submit(&producer, 1, old.clone()));
     let append = append_paid();
     let pinned = store.pin_read_state();
+    assert_eq!(
+        pinned
+            .check_schema_migration(append.clone(), 1, u64::MAX)
+            .err()
+            .unwrap()
+            .code,
+        "WORK_LIMIT"
+    );
+    let prediction = pinned
+        .check_schema_migration(append.clone(), 250_000, 16 * 1_048_576)
+        .unwrap();
+    assert!(!prediction.already_committed);
+    assert_eq!(prediction.row_count.get(), 1);
+    assert_eq!(pinned.database().table_schema_version(TABLE).unwrap(), 1);
     let migration = success(store.apply_schema_migration(append.clone()));
+    assert_eq!(
+        migration,
+        DurableReceipt::SchemaMigration(prediction.receipt)
+    );
     assert_eq!(migration.commit(), old_receipt.commit() + 1);
     assert_eq!(pinned.database().table_schema_version(TABLE).unwrap(), 1);
     assert_eq!(

@@ -48,6 +48,16 @@ export type ColumnMigration = {
   column: InputColumn;
   default?: Cell;
 };
+export type ColumnMigrationCheck = Cut & {
+  operation_id: string;
+  table_id: string;
+  proposed_schema_version: string;
+  row_count: string;
+  views: TableDependencies["views"];
+} & (
+  { state: "would_commit"; receipt_commit: null; work_units: string; staged_bytes_estimate: string } |
+  { state: "already_committed"; receipt_commit: string; work_units: null; staged_bytes_estimate: null }
+);
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition; schema_version?: string };
 export type TableDependencies = Cut & {
   kind: "table";
@@ -345,6 +355,7 @@ const SOURCE_CLOCKS_BYTES = 8 * 1024;
 const SOURCE_KEY_BYTES = 8 * 1024;
 const TABLE_INSPECTION_BYTES = 1_048_576;
 const CATALOG_DEPENDENCIES_BYTES = 1_048_576;
+const COLUMN_MIGRATION_CHECK_BYTES = 1_048_576;
 const TABLE_PREVIEW_ROWS = 20;
 const QUERY_PREVIEW_BYTES = 1_048_576;
 const QUERY_PREVIEW_ROWS = 20;
@@ -833,14 +844,28 @@ function dependencyName(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !value.includes("\0") && validText(value);
 }
 
+function checkedDependencyViews(raw: unknown, limit: bigint): TableDependencies["views"] {
+  if (!Array.isArray(raw)) throw new ApiFailure("PROTOCOL_ERROR");
+  const views: TableDependencies["views"] = [];
+  const seen = new Set<string>();
+  for (const report of raw) {
+    const { view_id, name, generation } = object(report);
+    if (!id(view_id) || seen.has(view_id) || !dependencyName(name) || !integer(generation, 1n, limit)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    seen.add(view_id);
+    views.push({ view_id, name, generation });
+  }
+  return views;
+}
+
 function checkedTableDependencies(raw: unknown, tableId: string, expected: Cut): TableDependencies {
   const value = cut(raw, expected);
   const limit = BigInt(expected.published_commit);
   const table = object(value.table);
   if (value.kind !== "table" || value.published_commit !== expected.published_commit ||
       !integer(value.request_id, 1n, MAX_U64) || table.table_id !== tableId ||
-      !dependencyName(table.name) || !integer(table.schema_version, 1n, limit) ||
-      !Array.isArray(value.views)) throw new ApiFailure("PROTOCOL_ERROR");
+      !dependencyName(table.name) || !integer(table.schema_version, 1n, limit)) throw new ApiFailure("PROTOCOL_ERROR");
   let source: TableDependencies["table"]["source"] = null;
   if (table.source !== null) {
     const { source_id, mode, partitions } = object(table.source);
@@ -850,16 +875,7 @@ function checkedTableDependencies(raw: unknown, tableId: string, expected: Cut):
     }
     source = { source_id, mode, partitions };
   }
-  const views: TableDependencies["views"] = [];
-  const seen = new Set<string>();
-  for (const report of value.views) {
-    const { view_id, name, generation } = object(report);
-    if (!id(view_id) || seen.has(view_id) || !dependencyName(name) || !integer(generation, 1n, limit)) {
-      throw new ApiFailure("PROTOCOL_ERROR");
-    }
-    seen.add(view_id);
-    views.push({ view_id, name, generation });
-  }
+  const views = checkedDependencyViews(value.views, limit);
   const { instance_id, run_id, published_commit } = expected;
   return {
     instance_id, run_id, published_commit, kind: "table", views,
@@ -1627,6 +1643,34 @@ export class LocalClient {
   async createTable(input: TableCreation, expected: Cut, signal?: AbortSignal) {
     const value = cut(await this.#request("/catalog/tables", signal, JSON.stringify(input)), expected);
     return committedCut(value, "table_id", input.table_id);
+  }
+
+  async checkColumnAddition(input: ColumnMigration, expected: Cut, signal?: AbortSignal): Promise<ColumnMigrationCheck> {
+    if (!id(input.operation_id) || !id(input.table_id) || !integer(input.expected_schema_version, 1n, MAX_U64)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const { instance_id, run_id, published_commit } = expected;
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request: input });
+    const reply = await this.#fetch("/catalog/migrations/check", signal, body);
+    const value = cut(await this.#readJson(reply, signal, COLUMN_MIGRATION_CHECK_BYTES), expected);
+    const { operation_id, table_id, proposed_schema_version, row_count, state,
+      receipt_commit, work_units, staged_bytes_estimate } = value;
+    if (value.published_commit !== published_commit || !integer(value.request_id, 1n, MAX_U64) ||
+        operation_id !== input.operation_id || table_id !== input.table_id ||
+        !integer(proposed_schema_version, 1n, MAX_U64) ||
+        BigInt(proposed_schema_version) !== BigInt(input.expected_schema_version) + 1n ||
+        !integer(row_count, 0n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+    const views = checkedDependencyViews(value.views, BigInt(published_commit));
+    const report = { instance_id, run_id, published_commit, operation_id, table_id, proposed_schema_version, row_count, views };
+    if (state === "would_commit" && receipt_commit === null && integer(work_units, 1n, 250_000n) &&
+        integer(staged_bytes_estimate, 1n, 16_777_216n)) {
+      return { ...report, state, receipt_commit, work_units, staged_bytes_estimate };
+    }
+    if (state === "already_committed" && integer(receipt_commit, 1n, BigInt(published_commit)) &&
+        work_units === null && staged_bytes_estimate === null) {
+      return { ...report, state, receipt_commit, work_units, staged_bytes_estimate };
+    }
+    throw new ApiFailure("PROTOCOL_ERROR");
   }
 
   async addColumn(input: ColumnMigration, expected: Cut, signal?: AbortSignal) {

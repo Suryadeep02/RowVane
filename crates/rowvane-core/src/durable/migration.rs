@@ -67,6 +67,14 @@ pub struct SchemaMigrationReceipt {
     pub commit: DecimalU64,
 }
 
+pub struct SchemaMigrationCheck {
+    pub receipt: SchemaMigrationReceipt,
+    pub already_committed: bool,
+    pub row_count: DecimalU64,
+    pub work_units: Option<DecimalU64>,
+    pub staged_bytes_estimate: Option<DecimalU64>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaMigrationPayload {
@@ -150,6 +158,54 @@ impl DurableState {
         recovery: bool,
         before_staging: impl FnOnce() -> Result<()>,
     ) -> Result<DurablePreparation> {
+        let limits = if recovery {
+            self.limits.recovery()
+        } else {
+            self.limits.clone()
+        };
+        self.prepare_schema_migration_with_limits(request, limits, before_staging)
+    }
+
+    pub fn check_schema_migration(
+        &self,
+        request: AddColumnRequest,
+        max_work: u64,
+        max_staged_bytes: u64,
+    ) -> Result<SchemaMigrationCheck> {
+        let mut limits = self.limits.clone();
+        limits.max_work = limits.max_work.min(max_work);
+        limits.max_staged_bytes = limits.max_staged_bytes.min(max_staged_bytes);
+        let pending = self.prepare_schema_migration_with_limits(request, limits, || Ok(()))?;
+        let (receipt, work_units, staged_bytes_estimate) = match &pending {
+            DurablePreparation::Existing(receipt) => (receipt, None, None),
+            DurablePreparation::Pending(candidate) => (
+                candidate.receipt(),
+                Some(DecimalU64::new(candidate.work_units())),
+                Some(DecimalU64::new(candidate.staged_bytes_estimate())),
+            ),
+        };
+        let DurableReceipt::SchemaMigration(receipt) = receipt else {
+            return Err(Error::new(
+                "INVARIANT_VIOLATION",
+                "invalid prepared migration receipt",
+            ));
+        };
+        let rows = self.database.table_row_count(receipt.table_id.as_str())?;
+        Ok(SchemaMigrationCheck {
+            receipt: receipt.clone(),
+            already_committed: work_units.is_none(),
+            row_count: DecimalU64::new(rows as u64),
+            work_units,
+            staged_bytes_estimate,
+        })
+    }
+
+    fn prepare_schema_migration_with_limits(
+        &self,
+        request: AddColumnRequest,
+        limits: crate::limits::Limits,
+        before_staging: impl FnOnce() -> Result<()>,
+    ) -> Result<DurablePreparation> {
         if self.database.uses_cold_rows() {
             return Err(Error::new(
                 "UNSUPPORTED_STORAGE_FORMAT",
@@ -168,7 +224,7 @@ impl DurableState {
             ));
         }
         before_staging()?;
-        let mut budget = self.budget(recovery)?;
+        let mut budget = self.budget_with_limits(&limits)?;
         budget.charge(self.catalog.len() as u64)?;
         if column_id_exists(&self.catalog, &request.table_id, &request.column.column_id) {
             return Err(Error::new(
@@ -181,7 +237,7 @@ impl DurableState {
             request.expected_schema_version.get(),
             request.column(),
             request.default.clone(),
-            &self.core_limits(&budget, recovery),
+            &Self::remaining_limits(&budget, limits),
         )?;
         budget.reserve_bytes(engine.staged_bytes)?;
         budget.charge(engine.work_units)?;
