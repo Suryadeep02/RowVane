@@ -76,6 +76,35 @@ test("status rejects a lifecycle that is not a protocol string", async () => {
   await assert.rejects(bad.status(), (error) => error instanceof ApiFailure && error.code === "PROTOCOL_ERROR");
 });
 
+test("status keeps exact capacity counters with the checkpoint generation at its published cut", async () => {
+  const usage = { registered_producers: 1, estimated_state_bytes: "9007199254740993", active_wal_bytes: "18446744073709551615" };
+  const limits = { producer_slots: 64, max_batch_ops: "1000", max_state_bytes: "9007199254740994", max_wal_bytes: "1024" };
+  const checkpoint = { cut: "20", generation: "7" };
+  const capacity = { ...status, capabilities: [...status.capabilities, "workspace_capacity"], usage, limits, checkpoint };
+  const observe = (value) => new LocalClient(token, async () => reply(value)).status();
+  assert.deepEqual(await observe(capacity), capacity);
+  const guarded = { ...capacity, lifecycle: "reconciliation_required", restore_base_commit: "25" };
+  assert.equal((await observe(guarded)).usage.active_wal_bytes, "18446744073709551615");
+  const zeroWal = { ...capacity, limits: { ...limits, max_wal_bytes: "0" } };
+  assert.deepEqual(await observe(zeroWal), zeroWal);
+  const legacy = { ...status, usage: { registered_producers: 1 }, limits: { producer_slots: 64, max_batch_ops: "1000" } };
+  assert.deepEqual(await observe(legacy), legacy);
+  for (const bad of [
+    { ...capacity, usage: undefined },
+    { ...capacity, limits: undefined },
+    { ...capacity, checkpoint: undefined },
+    { ...capacity, usage: { ...usage, estimated_state_bytes: undefined } },
+    { ...capacity, usage: { ...usage, active_wal_bytes: 1024 } },
+    { ...capacity, usage: { ...usage, active_wal_bytes: "18446744073709551616" } },
+    { ...capacity, usage: { ...usage, estimated_state_bytes: "01" } },
+    { ...capacity, limits: { ...limits, max_state_bytes: "0" } },
+    { ...capacity, checkpoint: { ...checkpoint, cut: "26" } },
+    { ...capacity, checkpoint: { ...checkpoint, generation: "0" } },
+  ]) {
+    await assert.rejects(observe(bad), { code: "PROTOCOL_ERROR" });
+  }
+});
+
 test("guarded status validates independent engine and gateway progress", async () => {
   const position = {
     registration_commit: "3", engine_high_water: "2", ledger_high_water: "1", ledger_receipt_commit: "23",

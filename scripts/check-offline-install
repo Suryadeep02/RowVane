@@ -191,6 +191,12 @@ serve_and_check() {
   [[ $(field api_major "$runtime/status.json") == 1 ]]
   [[ $(field run_id "$runtime/operator-status.json") == "$(field run_id "$runtime/session.json")" ]]
   [[ $(field published_commit "$runtime/operator-status.json") == "$(field published_commit "$runtime/status.json")" ]]
+  local used_state used_wal
+  used_state=$(field usage.estimated_state_bytes "$runtime/operator-status.json")
+  used_wal=$(field usage.active_wal_bytes "$runtime/operator-status.json")
+  [[ "$used_state" =~ ^[1-9][0-9]*$ && "$used_wal" =~ ^[1-9][0-9]*$ ]]
+  [[ "$used_state" == "$(field usage.estimated_state_bytes "$runtime/status.json")" ]]
+  [[ "$used_wal" == "$(field usage.active_wal_bytes "$runtime/status.json")" ]]
   "$daemon" doctor --runtime-dir "$runtime" > "$runtime/live-doctor.json"
   [[ $(field run_id "$runtime/live-doctor.json") == "$(field run_id "$runtime/status.json")" ]]
   [[ $(field workspace.published_commit "$runtime/live-doctor.json") == "$(field published_commit "$runtime/status.json")" ]]
@@ -307,12 +313,40 @@ serve_and_check() {
     /usr/bin/grep -Fq '"value":"117"' "$runtime/watch-after.json"
     printf '%s\n' 'Installed named-row preparation and view watching matched the committed batch.'
 
+    "$daemon" status --runtime-dir "$runtime" > "$runtime/before-checkpoint-status.json"
+    "$daemon" watch-workspace --runtime-dir "$runtime" --expect-instance "$instance" --min-commit "$watched_commit" \
+      --wait-readable 10 --interval-ms 100 --count 2 > "$runtime/watch-workspace.ndjson" &
+    watcher=$!
+    for ((attempt = 0; attempt < 100; attempt++)); do
+      [[ $(/usr/bin/wc -l < "$runtime/watch-workspace.ndjson") -eq 1 ]] && break
+      kill -0 "$watcher" || fail 'Workspace watcher exited before its initial observation.'
+      /bin/sleep 0.1
+    done
+    [[ $(/usr/bin/wc -l < "$runtime/watch-workspace.ndjson") -eq 1 ]]
     "$daemon" checkpoint --runtime-dir "$runtime" > "$runtime/checkpoint.json"
     "$daemon" status --runtime-dir "$runtime" > "$runtime/checkpoint-status.json"
     [[ $(field cut "$runtime/checkpoint.json") == "$watched_commit" ]]
     [[ $(field generation "$runtime/checkpoint.json") == "$(field checkpoint.generation "$runtime/checkpoint-status.json")" ]]
+    local wal_leaf
+    printf -v wal_leaf 'wal-%020d.log' "$(field checkpoint.generation "$runtime/checkpoint-status.json")"
+    [[ $(field usage.active_wal_bytes "$runtime/checkpoint-status.json") -eq $(/usr/bin/wc -c < "$runtime/../engine/wal/$wal_leaf") ]]
+    [[ $(field usage.active_wal_bytes "$runtime/checkpoint-status.json") -lt $(field usage.active_wal_bytes "$runtime/before-checkpoint-status.json") ]]
+    [[ $(field usage.estimated_state_bytes "$runtime/checkpoint-status.json") -eq $(field usage.estimated_state_bytes "$runtime/before-checkpoint-status.json") ]]
+    for ((attempt = 0; attempt < 100; attempt++)); do
+      [[ $(/usr/bin/wc -l < "$runtime/watch-workspace.ndjson") -eq 2 ]] && break
+      kill -0 "$watcher" || fail 'Workspace watcher exited before observing WAL rotation.'
+      /bin/sleep 0.1
+    done
+    [[ $(/usr/bin/wc -l < "$runtime/watch-workspace.ndjson") -eq 2 ]]
+    wait "$watcher"
+    watcher=
+    /usr/bin/sed -n '2p' "$runtime/watch-workspace.ndjson" > "$runtime/watched-checkpoint.json"
+    [[ $(field published_commit "$runtime/watched-checkpoint.json") == "$watched_commit" ]]
+    [[ $(field usage.active_wal_bytes "$runtime/watched-checkpoint.json") == "$(field usage.active_wal_bytes "$runtime/checkpoint-status.json")" ]]
+    [[ $(field checkpoint.generation "$runtime/watched-checkpoint.json") == "$(field checkpoint.generation "$runtime/checkpoint-status.json")" ]]
     "$daemon" checkpoint --runtime-dir "$runtime" > "$runtime/checkpoint-again.json"
     [[ $(field already_current "$runtime/checkpoint-again.json") == true ]]
+    printf '%s\n' 'Installed capacity status and workspace watching matched WAL rotation at one commit.'
 
     "$daemon" export-live-results --runtime-dir "$runtime" --view-name "$view_name" --name watched.ndjson > "$runtime/exported.json"
     "$daemon" verify-results --input "$runtime/exports/watched.ndjson" \

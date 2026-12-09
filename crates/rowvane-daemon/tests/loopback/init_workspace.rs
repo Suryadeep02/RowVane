@@ -564,6 +564,22 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
     assert_eq!(read_status["limits"]["max_batch_ops"], "7");
     assert_eq!(read_status["readable"], true);
     assert_eq!(read_status["ready"], false);
+    assert!(
+        read_status["usage"]["estimated_state_bytes"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        read_status["usage"]["active_wal_bytes"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
     let write_wait = run_cli(
         &cwd,
         &[

@@ -289,6 +289,8 @@ pub(super) type CheckpointObserver = Box<dyn FnMut(CheckpointPoint, &DurableStat
 pub struct EngineStore<F: StorageFs = NativeFs> {
     pub(super) writer: JournalWriter<F::File>,
     pub(super) state: Arc<DurableState>,
+    pub(super) published_state_bytes: u64,
+    pub(super) published_wal_bytes: u64,
     pub(super) segment_root: Option<segments::SegmentRoot>,
     pub(super) checkpoint_segments: Option<segments::SegmentRoot>,
     pub(super) base_pins: Vec<Weak<segments::PinnedBase>>,
@@ -363,9 +365,8 @@ impl<F: StorageFs> EngineStore<F> {
         }
         let checkpoint_size =
             crate::checkpoint::CheckpointSize::new(&state, options.limits.max_staged_bytes)?;
-        if state
-            .state_bytes_estimate()
-            .saturating_add(checkpoint_size.estimated_bytes())
+        let published_state_bytes = state.state_bytes_estimate();
+        if published_state_bytes.saturating_add(checkpoint_size.estimated_bytes())
             > options.limits.max_state_bytes
         {
             return Err(Error::new(
@@ -377,6 +378,8 @@ impl<F: StorageFs> EngineStore<F> {
         Ok(Self {
             restore_status,
             checkpoint_size,
+            published_state_bytes,
+            published_wal_bytes: writer.position(),
             writer,
             state: Arc::new(state),
             segment_root,
@@ -790,6 +793,7 @@ impl<F: StorageFs> EngineStore<F> {
         let observation =
             observation.map(|(start, work, bytes)| (start, work, bytes, elapsed_us(start)));
         self.observe(CommitPoint::Synchronized);
+        let state_bytes = candidate.state_bytes_estimate();
         let (next, receipt) = match self.state.complete(*candidate) {
             Ok(published) => published,
             Err(_) => {
@@ -800,6 +804,8 @@ impl<F: StorageFs> EngineStore<F> {
             }
         };
         self.state = Arc::new(next);
+        self.published_state_bytes = state_bytes;
+        self.published_wal_bytes = self.writer.position();
         self.segment_root = next_segment_root;
         self.checkpoint_size = future_size;
         self.faulted = false;
@@ -875,7 +881,16 @@ impl<F: StorageFs> EngineStore<F> {
     }
     /// Logical bytes charged to this published state under the configured limits.
     pub fn published_state_bytes_estimate(&self) -> u64 {
-        self.state.state_bytes_estimate()
+        self.published_state_bytes
+    }
+    /// The state admission estimate including the retained checkpoint size index.
+    pub fn published_state_budget_bytes_estimate(&self) -> u64 {
+        self.published_state_bytes
+            .saturating_add(self.checkpoint_size.estimated_bytes())
+    }
+    /// Header and committed frame prefix covered by the current published cut.
+    pub fn published_active_wal_bytes(&self) -> u64 {
+        self.published_wal_bytes
     }
     pub fn base_snapshot(&self) -> Result<Vec<crate::database::BaseSnapshot>> {
         self.state.database().base_snapshot()

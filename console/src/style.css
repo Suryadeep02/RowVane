@@ -86,6 +86,11 @@ main#content { padding: clamp(1rem, 4vw, 3rem); max-width: 80rem; width: 100%; m
 .metrics { display: flex; flex-wrap: wrap; gap: 1.2rem 2.6rem; margin: 1.4rem 0; }
 .metrics dt { color: var(--muted); font-size: .9rem; }
 .metrics dd { margin: .3rem 0 0; font-size: 1.2rem; font-weight: 600; }
+.capacity-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem 1.6rem; margin: 1.2rem 0 0; }
+.capacity-metrics dt { color: var(--muted); font-size: .9rem; }
+.capacity-metrics dd { display: grid; gap: .3rem; margin: .4rem 0 0; overflow-wrap: anywhere; }
+.capacity-metrics meter { inline-size: 100%; max-inline-size: 26rem; }
+.capacity-metrics small { color: var(--muted); }
 .view-picker { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem 1rem; margin-bottom: 1rem; }
 .view-picker select { max-width: 100%; }
 .result-meta { margin-bottom: .7rem; }

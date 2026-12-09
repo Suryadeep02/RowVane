@@ -16,8 +16,9 @@ export type Status = Cut & {
   restore_base_commit?: string;
   authority_epoch?: string;
   write_lineage?: unknown;
-  limits?: { producer_slots: number; max_batch_ops: string };
-  usage?: { registered_producers: number };
+  limits?: { producer_slots: number; max_batch_ops: string; max_state_bytes?: string; max_wal_bytes?: string };
+  usage?: { registered_producers: number; estimated_state_bytes?: string; active_wal_bytes?: string };
+  checkpoint?: { cut: string; generation: string };
   event_cursor?: { run_id: string; sequence: string };
   view_build?: { operation_id: string; view_id?: string; table_id?: string; phase: "queued" | "building" | "committing" } | null;
   delivery_gateway?: {
@@ -1058,6 +1059,19 @@ export class LocalClient {
     }
     if (value.usage !== undefined && !Number.isSafeInteger(object(value.usage).registered_producers)) {
       throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    if (value.capabilities.includes("workspace_capacity")) {
+      const usage = object(value.usage);
+      const limits = object(value.limits);
+      const checkpoint = object(value.checkpoint);
+      if (!integer(usage.estimated_state_bytes, 1n, MAX_U64) ||
+          !integer(usage.active_wal_bytes, 1n, MAX_U64) ||
+          !integer(limits.max_state_bytes, 1n, MAX_U64) ||
+          !integer(limits.max_wal_bytes, 0n, MAX_U64) ||
+          !integer(checkpoint.cut, 0n, BigInt((value as Cut).published_commit)) ||
+          !integer(checkpoint.generation, 1n, MAX_U64)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
     }
     if (value.event_cursor !== undefined || value.capabilities.includes("live_commit_trace")) {
       const cursor = object(value.event_cursor);

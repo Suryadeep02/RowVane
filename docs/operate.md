@@ -234,6 +234,26 @@ A different workspace returns `WORKSPACE_INSTANCE_MISMATCH`. If the minimum cut 
 
 Use `status --data-dir ./data` to inspect a stopped workspace.
 
+### Read workspace capacity
+
+Open **Workspace capacity** in the console's Overview, or read the `usage` and `limits` objects from live status. The console shows the published commit, current WAL generation, and exact byte counters.
+
+- Compare `usage.estimated_state_bytes` with `limits.max_state_bytes`. This estimate includes maintained data, views, durable metadata and checkpoint size accounting charged to the published state. In-flight work uses the separate staging budget. Process memory and older pinned results can use additional space.
+- Compare `usage.active_wal_bytes` with `limits.max_wal_bytes`. This counts the header and synchronized journal prefix through the published commit in the current generation. When a checkpoint rotates the generation, the new WAL starts at its header again. Retained generations, checkpoint files and gateway storage use disk space outside this counter.
+
+Scripts can check for the `workspace_capacity` capability and read the corresponding counters as decimal strings. Use [live doctor](#diagnose-a-running-workspace) to check free space on the engine volume before manual maintenance.
+
+### Follow workspace status
+
+```sh
+rowvane-daemon watch-workspace --runtime-dir ./runtime \
+  --wait-readable 30 --expect-instance "$WORKSPACE_ID" --interval-ms 1000
+```
+
+The watcher prints one compact status object per line and waits for an observation to change before printing again. A checkpoint can change the WAL generation and usage at the same published commit. Writer readiness and session changes can also produce a new line. The watcher can skip changes that happen between polls.
+
+Add `--min-commit "$MINIMUM_COMMIT"` to require a known starting cut. Add `--count 3` for a command that exits after three observations. The default interval is one second and you can set it from 100 to 60,000 milliseconds. A restart in the same runtime can resume the stream. A different workspace or an earlier commit or journal cut makes the watcher exit. Press Ctrl+C or close the pipe to stop it.
+
 ## Checkpoint a running workspace
 
 ```sh

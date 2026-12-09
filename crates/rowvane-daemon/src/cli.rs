@@ -48,6 +48,7 @@ rowvane-daemon doctor --data-dir PATH --runtime-dir PATH --bind IP:PORT [--conso
 rowvane-daemon doctor --config PATH
 rowvane-daemon doctor --runtime-dir PATH
 rowvane-daemon status --runtime-dir PATH [--require-ready yes | --wait-ready SECONDS | --wait-readable SECONDS] [--expect-instance ID] [--min-commit N]
+rowvane-daemon watch-workspace --runtime-dir PATH [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--interval-ms MS] [--count FRAMES]
 rowvane-daemon checkpoint --runtime-dir PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
@@ -181,6 +182,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "wait-source" => &["--runtime-dir", "--requirements", "--timeout", "--output"],
         "check-source-progress" => &["--runtime-dir", "--requirements"],
+        "watch-workspace" => &[
+            "--runtime-dir",
+            "--wait-readable",
+            "--expect-instance",
+            "--min-commit",
+            "--interval-ms",
+            "--count",
+        ],
         "watch-view" => &[
             "--runtime-dir",
             "--view",
@@ -983,6 +992,29 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(serde_json::to_value(inventory)?)?;
         return Ok(());
     }
+    if command == "watch-workspace" {
+        let interval = flags
+            .get("--interval-ms")
+            .map(|raw| unsigned_decimal(raw, "--interval-ms").map(DecimalU64::get))
+            .transpose()?
+            .unwrap_or(1000);
+        if !(100..=60_000).contains(&interval) {
+            return Err("--interval-ms must be from 100 through 60000".into());
+        }
+        server_runtime()?.block_on(live_workspace::watch(
+            Path::new(get("--runtime-dir")?),
+            live_workspace::WatchOptions {
+                fence: status_fence(&flags)?,
+                wait: flags
+                    .get("--wait-readable")
+                    .map(|value| positive_wait(value, "--wait-readable"))
+                    .transpose()?,
+                interval: Duration::from_millis(interval),
+                count: watch_count(&flags)?,
+            },
+        ))?;
+        return Ok(());
+    }
     if command == "watch-view" {
         let view = view_selector(&flags)?;
         let fence = status_fence(&flags)?;
@@ -996,21 +1028,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             })
             .transpose()?
             .unwrap_or(0);
-        let count = flags
-            .get("--count")
-            .map(|raw| {
-                raw.to_str()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .filter(|&value| value != 0)
-                    .ok_or("count must be a positive integer")
-            })
-            .transpose()?;
         server_runtime()?.block_on(watch_view::watch(
             Path::new(get("--runtime-dir")?),
             &view,
             watch_view::WatchOptions {
                 preview,
-                limit: count,
+                limit: watch_count(&flags)?,
                 consent: plaintext_consent(flags.get("--confirm-plaintext"))?,
                 expected_instance: fence.instance,
                 expected_generation: expected_generation(&flags)?,
@@ -1591,6 +1614,18 @@ fn positive_wait(value: &OsString, flag: &str) -> Result<Duration> {
         .filter(|&seconds| seconds > 0)
         .ok_or_else(|| format!("{flag} needs a positive number of whole seconds"))?;
     Ok(Duration::from_secs(seconds))
+}
+
+fn watch_count(flags: &BTreeMap<String, OsString>) -> Result<Option<u64>> {
+    flags
+        .get("--count")
+        .map(|raw| {
+            raw.to_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|&value| value != 0)
+                .ok_or_else(|| "count must be a positive integer".into())
+        })
+        .transpose()
 }
 
 fn status_fence(flags: &BTreeMap<String, OsString>) -> Result<live_workspace::StatusFence> {

@@ -1122,6 +1122,8 @@ fn native_restart_and_simultaneous_same_producer_requests_have_one_accepted_orde
 
 #[test]
 fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() {
+    use rowvane_core::journal::{FrameContext, scan_journal};
+
     let disk = ModelFs::new();
     let mut store = ready(disk.clone());
     let invalid_writer = id("22222222-2222-4222-8222-222222222223");
@@ -1148,7 +1150,9 @@ fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() 
     let mut last = request(20);
     last.expected_commit = Some(DecimalU64::new(6));
 
+    let original_wal = disk.files()["wal/wal-00000000000000000001.log"].len();
     let before = disk.trace().len();
+    let mut reported_prefixes = Vec::new();
     let mut outcomes = submit_group(
         &mut store,
         vec![
@@ -1160,6 +1164,7 @@ fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() 
         |store, index, receipt, _| {
             assert_eq!(store.published_commit(), receipt.commit());
             assert_eq!(index, if receipt.commit() == 6 { 0 } else { 2 });
+            reported_prefixes.push((receipt.commit(), store.published_active_wal_bytes()));
         },
     )
     .into_iter();
@@ -1170,6 +1175,28 @@ fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() 
     assert_eq!(last_receipt.commit(), 7);
     assert_eq!(success(outcomes.next().unwrap()), first_receipt);
     assert!(outcomes.next().is_none());
+    let contents = &disk.files()["wal/wal-00000000000000000001.log"];
+    assert_eq!(reported_prefixes.len(), 2);
+    assert!(reported_prefixes[0].1 < reported_prefixes[1].1);
+    assert_eq!(reported_prefixes[1].1, contents.len() as u64);
+    let mut instance = [0x44; 16];
+    instance[8] = 0x84;
+    for (commit, end) in reported_prefixes {
+        let mut prefix = &contents[original_wal..usize::try_from(end).unwrap()];
+        let scanned = scan_journal(
+            &mut prefix,
+            FrameContext {
+                instance,
+                generation: 1,
+                next_commit: 6,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(scanned.last_commit, commit);
+        assert_eq!(scanned.valid_bytes, end - original_wal as u64);
+        assert!(scanned.incomplete_tail.is_empty());
+    }
     let trace = disk.trace();
     assert_eq!(
         trace[before..]
@@ -1266,6 +1293,10 @@ fn an_uncertain_group_sync_acknowledges_none_and_reconciles_exact_retries() {
         let offset = phases.iter().position(|step| step == &operation).unwrap();
         let disk = ModelFs::new();
         let mut writer = seed(disk.clone());
+        let before_capacity = (
+            writer.published_state_budget_bytes_estimate(),
+            writer.published_active_wal_bytes(),
+        );
         disk.fail_at(disk.trace().len() + offset);
         let outcomes = submit_group(&mut writer, group(), |_, _, _, _| {
             panic!("uncertain group published")
@@ -1277,12 +1308,24 @@ fn an_uncertain_group_sync_acknowledges_none_and_reconciles_exact_retries() {
         );
         assert_eq!(writer.lifecycle(), StoreLifecycle::Faulted);
         assert_eq!(writer.published_commit(), 4);
+        assert_eq!(
+            (
+                writer.published_state_budget_bytes_estimate(),
+                writer.published_active_wal_bytes()
+            ),
+            before_capacity,
+        );
         drop(writer);
         disk.crash();
-        let mut recovered = EngineStore::open_with_fs(disk, StoreOptions::default()).unwrap();
+        let mut recovered =
+            EngineStore::open_with_fs(disk.clone(), StoreOptions::default()).unwrap();
         assert_eq!(
             recovered.published_commit(),
             if prefix == "before" { 4 } else { 6 }
+        );
+        assert_eq!(
+            recovered.published_active_wal_bytes(),
+            disk.files()["wal/wal-00000000000000000001.log"].len() as u64,
         );
         let actual = submit_group(&mut recovered, group(), |_, _, _, _| {})
             .into_iter()

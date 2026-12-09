@@ -1599,6 +1599,8 @@ struct PublishedRead {
     options: StoreOptions,
     recovery: RecoveryReport,
     producer_count: usize,
+    estimated_state_bytes: DecimalU64,
+    active_wal_bytes: DecimalU64,
     checkpoint_cut: DecimalU64,
     checkpoint_reserve: u64,
     wal_generation: DecimalU64,
@@ -1626,6 +1628,8 @@ impl PublishedRead {
             options: store.options().clone(),
             recovery: store.recovery_report().clone(),
             producer_count: store.producer_count(),
+            estimated_state_bytes: DecimalU64::new(store.published_state_budget_bytes_estimate()),
+            active_wal_bytes: DecimalU64::new(store.published_active_wal_bytes()),
             checkpoint_cut: checkpoint.checkpoint.commit,
             checkpoint_reserve: store.native_checkpoint_reserve_bytes(),
             wal_generation: checkpoint.wal.generation,
@@ -1696,6 +1700,7 @@ impl PublishedRead {
                     crate::write_proof::CAPABILITY,
                     crate::snapshot_export::REPORT_PAIR_CAPABILITY,
                     crate::doctor::live::CAPABILITY,
+                    "workspace_capacity",
                     source_enrollment::CAPABILITY,
                     "left_join",
                     "counted_aggregates",
@@ -1754,7 +1759,11 @@ impl PublishedRead {
                         "snapshot_retained_bytes": SNAPSHOT_LEASE_BYTES.to_string(),
                         "snapshot_export_bytes": MAX_EXPORT_BYTES.to_string(),
                     },
-                    "usage":{"registered_producers":self.producer_count},
+                    "usage":{
+                        "registered_producers":self.producer_count,
+                        "estimated_state_bytes":self.estimated_state_bytes,
+                        "active_wal_bytes":self.active_wal_bytes,
+                    },
                     "checkpoint":{"cut": self.checkpoint_cut, "generation":self.wal_generation},
                     "replayed_frames":self.recovery.replayed_frames.to_string(),
                 });
@@ -2900,6 +2909,7 @@ mod tests {
             }),
             CommitOutcome::Committed(_)
         ));
+        let base_wal = store.published_active_wal_bytes();
 
         let (release, staged) = channel::channel();
         let (at_next_cut, next_cut) = channel::channel();
@@ -2958,6 +2968,10 @@ mod tests {
             let (root, events) = published.as_ref().unwrap();
             assert_eq!(root.state.commit(), 3);
             assert_eq!(root.lifecycle, StoreLifecycle::Ready);
+            let length = std::fs::metadata(data.join("wal/wal-00000000000000000001.log"))
+                .unwrap()
+                .len();
+            assert!(base_wal < root.active_wal_bytes.get() && root.active_wal_bytes.get() < length);
             events.clone()
         };
         let mut stream = events

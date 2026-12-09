@@ -39,6 +39,8 @@ mod source_key;
 mod table_inspection;
 #[path = "loopback/transaction_check.rs"]
 mod transaction_check;
+#[path = "loopback/workspace_capacity.rs"]
+mod workspace_capacity;
 #[path = "loopback/workspace_recovery.rs"]
 mod workspace_recovery;
 #[path = "loopback/write_export.rs"]

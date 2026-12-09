@@ -657,6 +657,7 @@ impl<F: StorageFs> EngineStore<F> {
         self.directory.metadata = authority;
         self.directory.wal_header_bytes = wal_header_bytes;
         self.directory.checkpoint_bytes = stored.bytes;
+        self.published_wal_bytes = writer.position();
         self.writer = writer;
         Ok(generation)
     }

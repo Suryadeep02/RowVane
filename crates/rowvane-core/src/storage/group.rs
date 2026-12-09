@@ -36,6 +36,8 @@ pub struct GroupSubmission {
 struct Pending {
     index: usize,
     state: Arc<DurableState>,
+    state_bytes: u64,
+    wal_end: u64,
     size: CheckpointSize,
     receipt: DurableReceipt,
     work_units: u64,
@@ -223,10 +225,10 @@ impl<F: StorageFs> EngineStore<F> {
             let Ok(size) = current_size.candidate(&current, &pending, available) else {
                 break;
             };
-            let state_bytes = pending
-                .state_bytes_estimate()
-                .saturating_add(size.estimated_bytes());
-            if state_bytes > self.options.limits.max_state_bytes {
+            let state_bytes = pending.state_bytes_estimate();
+            if state_bytes.saturating_add(size.estimated_bytes())
+                > self.options.limits.max_state_bytes
+            {
                 break;
             }
             let Ok(bytes) = size.bytes(available) else {
@@ -248,6 +250,8 @@ impl<F: StorageFs> EngineStore<F> {
             group.pending.push(Pending {
                 index,
                 state: current.clone(),
+                state_bytes,
+                wal_end: after,
                 size,
                 receipt,
                 work_units,
@@ -283,6 +287,8 @@ impl<F: StorageFs> EngineStore<F> {
                     self.observe(CommitPoint::Synchronized);
                     for pending in group.pending {
                         self.state = pending.state;
+                        self.published_state_bytes = pending.state_bytes;
+                        self.published_wal_bytes = pending.wal_end;
                         self.checkpoint_size = pending.size;
                         self.commit_summary =
                             synchronized.zip(started).map(|(synchronized, started)| {

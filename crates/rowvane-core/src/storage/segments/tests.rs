@@ -859,6 +859,78 @@ fn engine_coordinator_recovers_the_logical_commit_and_its_matching_segment_root(
     assert_eq!(error.code, "MISSING_REFERENCED_FILE");
 }
 
+#[test]
+fn published_budget_estimates_track_cold_encrypted_roots_and_history_replacement() {
+    use crate::{
+        privacy::WorkspaceKey,
+        storage::{CheckpointOutcome, CommitOutcome, EngineStore, StoreOptions},
+    };
+    use std::sync::Arc;
+
+    let disk = ModelFs::new();
+    let options = StoreOptions {
+        disk_state: true,
+        workspace_key: Some(Arc::new(WorkspaceKey::generate().unwrap())),
+        ..StoreOptions::default()
+    };
+    let (mut store, layout, writer, request) = seeded_engine(disk.clone(), options.clone());
+    let verify = |store: &EngineStore<ModelFs>| {
+        let uncached = store.state.state_bytes_estimate();
+        assert_eq!(store.published_state_bytes_estimate(), uncached);
+        assert_eq!(
+            store.published_state_budget_bytes_estimate(),
+            uncached + store.checkpoint_size.estimated_bytes(),
+        );
+        let generation = store.checkpoint_generation().wal.generation.get();
+        assert_eq!(
+            store.published_active_wal_bytes(),
+            disk.files()[&format!("wal/wal-{generation:020}.log")].len() as u64,
+        );
+        (
+            store.published_commit(),
+            generation,
+            store.published_active_wal_bytes(),
+        )
+    };
+    let before = verify(&store);
+    assert!(matches!(
+        store.submit(&writer, 1, request),
+        CommitOutcome::Committed(_)
+    ));
+    let appended = verify(&store);
+    assert_eq!(appended.0, before.0 + 1);
+    assert_eq!(appended.1, before.1);
+    assert!(appended.2 > before.2);
+    assert!(matches!(
+        store.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    let checkpoint = verify(&store);
+    assert_eq!(checkpoint.0, appended.0);
+    assert_ne!(checkpoint.1, appended.1);
+    assert!(checkpoint.2 < appended.2);
+    assert!(matches!(
+        store.compact_history(),
+        CheckpointOutcome::Completed(_)
+    ));
+    let replacement = verify(&store);
+    assert_eq!(replacement.0, checkpoint.0);
+    assert_ne!(replacement.1, checkpoint.1);
+    drop(store);
+    disk.crash();
+    let mut restored = EngineStore::open_with_fs(disk.clone(), options).unwrap();
+    assert_eq!(verify(&restored), replacement);
+    let mut read = Vec::new();
+    let pin = restored.pin_base_rows(&layout.relation).unwrap();
+    restored
+        .visit_pinned_base(&pin, |row| {
+            read.push(row.clone());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(read, [entry(1, Some("stored")).row.unwrap()]);
+}
+
 #[cfg(unix)]
 #[test]
 fn native_backup_reopens_a_checkpoint_and_tail_with_their_required_segments() {

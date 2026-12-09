@@ -5,6 +5,7 @@ import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.t
 import type { Catalog, Cut, MaterializedResult, Snapshot, SnapshotPage, SourceBatchIntent, Status } from "./client.ts";
 import { CellValue } from "./cell-value.tsx";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
+import { WorkspaceCapacity } from "./workspace-capacity.tsx";
 import type { ColumnMigrationSession, PendingColumnMigration } from "./column-editor.tsx";
 import { GatewayWorkspace, GuardedGatewayWorkspace } from "./gateway-workspace.tsx";
 import { hasGatewayHistory } from "./gateway-writer.ts";
@@ -529,6 +530,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   requestAnimationFrame(() => content.current?.focus());
                 }}>Open workspace</button>
               </section>
+              <WorkspaceCapacity status={writerStatus} />
               <section className="panel">
                 <h2>Revenue sample</h2>
                 <p>Start with empty synthetic Customers and Orders tables, then validate the query and explicitly load the sample rows in the workspace.</p>

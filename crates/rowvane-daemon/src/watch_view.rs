@@ -2,17 +2,14 @@ use crate::bag_prefix::{self, PreviewRow};
 use crate::client_submit::{Client, open_private_directory, read_session, same_live_session};
 use crate::live_workspace::{self, StatusFence, WaitFor};
 use crate::view_cli::{Selector, check_expected_generation};
+use crate::watch_output;
 use http_body_util::BodyExt;
 use rowvane_core::{
     Column, Error, Result, canonical,
     durable::{DecimalU64, Id},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{self, Write},
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(40);
@@ -73,23 +70,7 @@ pub(crate) async fn watch(
 ) -> Result<()> {
     tokio::select! {
         result = follow(runtime_path, selector, options) => result,
-        () = wait_for_stdout_close() => Ok(()),
-    }
-}
-
-async fn wait_for_stdout_close() {
-    let mut output = libc::pollfd {
-        fd: libc::STDOUT_FILENO,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: output is valid writable storage for one descriptor. The poll never blocks.
-        let ready = unsafe { libc::poll(&mut output, 1, 0) };
-        if ready > 0 && output.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return;
-        }
-        tokio::time::sleep(RETRY_DELAY).await;
+        () = watch_output::wait_for_close() => Ok(()),
     }
 }
 
@@ -249,7 +230,7 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
             ));
         }
         if previous != Some(position) && after_commit != Some(position.0) {
-            if !write_frame(&frame)? {
+            if !watch_output::write_frame(&frame)? {
                 return Ok(());
             }
             written += 1;
@@ -335,20 +316,6 @@ fn matches_next_event(line: &[u8], frame: &Frame) -> bool {
         && event.run_id == frame.run_id
         && frame.event_cursor.sequence.get().checked_add(1) == Some(event.event_sequence.get())
         && frame.published_commit.get().checked_add(1) == Some(event.commit_id.get())
-}
-
-fn write_frame(frame: &Frame) -> Result<bool> {
-    let result = (|| -> io::Result<()> {
-        let mut output = io::stdout().lock();
-        serde_json::to_writer(&mut output, frame)?;
-        writeln!(output)?;
-        output.flush()
-    })();
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
-        Err(error) => Err(Error::new("WATCH_OUTPUT", error.to_string())),
-    }
 }
 
 fn retryable(error: &Error) -> bool {

@@ -6,6 +6,7 @@ use crate::{
     },
     gateway::GatewayDirectory,
     gateway::{MAX_DECISIONS, Receipt},
+    watch_output,
 };
 use rowvane_core::{
     Error, Result,
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, ffi::OsStr, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Status {
     pub(crate) api_major: u16,
     pub(crate) instance_id: Id,
@@ -38,13 +39,13 @@ pub(crate) struct Status {
     delivery_gateway: Option<Gateway>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct Checkpoint {
     cut: DecimalU64,
     generation: DecimalU64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct ViewOperation {
     operation_id: Id,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,12 +55,16 @@ struct ViewOperation {
     phase: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct Usage {
     registered_producers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_state_bytes: Option<DecimalU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_wal_bytes: Option<DecimalU64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct Limits {
     producer_slots: usize,
     request_bytes: usize,
@@ -69,13 +74,13 @@ struct Limits {
     max_wal_bytes: DecimalU64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct Gateway {
     producer_id: Id,
     health: Availability,
 }
 
-#[derive(Deserialize, PartialEq, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Availability {
     Ready,
@@ -453,41 +458,122 @@ pub(crate) async fn wait_for_session(
     timeout_at(deadline, async {
         let mut observed = None;
         loop {
-            check_runtime_path(runtime_path, runtime)?;
-            if let Some(session) = read_session_if_present(runtime)? {
-                let client = Client::new(session)?;
-                let received = checked_status(&client).await;
-                if same_live_session(runtime_path, runtime, &client)? {
-                    match received {
-                        Ok(status) => {
-                        fence.check_instance(&status.instance_id)?;
-                        if observed.as_ref().is_some_and(|(instance, commit)| {
-                            status.instance_id != *instance || status.published_commit < *commit
-                        }) {
-                            return Err(Error::new(
-                                "WORKSPACE_CHANGED",
-                                "the workspace changed instance or moved to an earlier commit while waiting",
-                            ));
-                        }
-                        if target.reached(&status)? && fence.reached(status.published_commit) {
-                            if Instant::now() >= deadline {
-                                return Err(target.timeout());
-                            }
-                            return Ok((client, status));
-                        }
-                            observed = Some((status.instance_id, status.published_commit));
-                        }
-                        Err(error)
-                            if matches!(error.code.as_str(), "NOT_READY" | "CLIENT_NETWORK") => {}
-                        Err(error) => return Err(error),
-                    }
+            if let Some((client, status)) = observe_session(runtime_path, runtime).await? {
+                fence.check_instance(&status.instance_id)?;
+                if observed.as_ref().is_some_and(|(instance, commit)| {
+                    status.instance_id != *instance || status.published_commit < *commit
+                }) {
+                    return Err(Error::new(
+                        "WORKSPACE_CHANGED",
+                        "the workspace changed instance or moved to an earlier commit while waiting",
+                    ));
                 }
+                if target.reached(&status)? && fence.reached(status.published_commit) {
+                    if Instant::now() >= deadline {
+                        return Err(target.timeout());
+                    }
+                    return Ok((client, status));
+                }
+                observed = Some((status.instance_id, status.published_commit));
             }
             sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .map_err(|_| target.timeout())?
+}
+
+async fn observe_session(
+    runtime_path: &Path,
+    runtime: &GatewayDirectory,
+) -> Result<Option<(Client, Status)>> {
+    check_runtime_path(runtime_path, runtime)?;
+    let Some(session) = read_session_if_present(runtime)? else {
+        return Ok(None);
+    };
+    let client = Client::new(session)?;
+    let received = checked_status(&client).await;
+    if !same_live_session(runtime_path, runtime, &client)? {
+        return Ok(None);
+    }
+    match received {
+        Ok(status) => Ok(Some((client, status))),
+        Err(error) if matches!(error.code.as_str(), "NOT_READY" | "CLIENT_NETWORK") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) struct WatchOptions {
+    pub(crate) fence: StatusFence,
+    pub(crate) wait: Option<Duration>,
+    pub(crate) interval: Duration,
+    pub(crate) count: Option<u64>,
+}
+
+pub(crate) async fn watch(runtime_path: &Path, options: WatchOptions) -> Result<()> {
+    tokio::select! {
+        result = follow(runtime_path, options) => result,
+        () = watch_output::wait_for_close() => Ok(()),
+    }
+}
+
+async fn follow(runtime_path: &Path, options: WatchOptions) -> Result<()> {
+    let runtime = open_private_directory(runtime_path)?;
+    let (_, mut previous) = if let Some(wait) = options.wait {
+        wait_for_session(runtime_path, &runtime, wait, WaitFor::Read, &options.fence).await?
+    } else {
+        connect_current(runtime_path, &runtime).await?
+    };
+    options
+        .fence
+        .check(&previous.instance_id, previous.published_commit)?;
+    if !watch_output::write_frame(&previous)? {
+        return Ok(());
+    }
+    let mut count = 1;
+    while options.count != Some(count) {
+        sleep(options.interval).await;
+        let Some((_, status)) = observe_session(runtime_path, &runtime).await? else {
+            continue;
+        };
+        status.check_successor(&previous)?;
+        if status != previous {
+            if !watch_output::write_frame(&status)? {
+                return Ok(());
+            }
+            previous = status;
+            count += 1;
+        }
+    }
+    Ok(())
+}
+
+impl Status {
+    fn check_successor(&self, previous: &Self) -> Result<()> {
+        if self.instance_id != previous.instance_id {
+            return Err(Error::new(
+                "WORKSPACE_INSTANCE_MISMATCH",
+                "the running workspace has a different instance ID",
+            ));
+        }
+        let wal_shrank = self.checkpoint.generation == previous.checkpoint.generation
+            && self
+                .usage
+                .active_wal_bytes
+                .zip(previous.usage.active_wal_bytes)
+                .is_some_and(|(current, prior)| current < prior);
+        if self.published_commit < previous.published_commit
+            || self.checkpoint.cut < previous.checkpoint.cut
+            || self.checkpoint.generation < previous.checkpoint.generation
+            || wal_shrank
+        {
+            return Err(Error::new(
+                "WORKSPACE_CHANGED",
+                "the running workspace moved behind a reported commit or journal cut",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn not_ready() -> Error {
@@ -549,9 +635,16 @@ fn checkpoint_unknown() -> Error {
 
 async fn connect(runtime_path: &Path) -> Result<(Client, Status)> {
     let runtime = open_private_directory(runtime_path)?;
-    let client = Client::new(read_session(&runtime)?)?;
+    connect_current(runtime_path, &runtime).await
+}
+
+async fn connect_current(
+    runtime_path: &Path,
+    runtime: &GatewayDirectory,
+) -> Result<(Client, Status)> {
+    let client = Client::new(read_session(runtime)?)?;
     let status = checked_status(&client).await?;
-    if !same_live_session(runtime_path, &runtime, &client)? {
+    if !same_live_session(runtime_path, runtime, &client)? {
         return Err(Error::new(
             "WORKSPACE_CHANGED",
             "the live session changed during the status check",
@@ -566,9 +659,24 @@ async fn checked_status(client: &Client) -> Result<Status> {
         .capabilities
         .iter()
         .any(|name| name == "delivery_gateway");
+    let capacity = status
+        .capabilities
+        .iter()
+        .any(|name| name == "workspace_capacity");
     if status.api_major != 1
         || status.checkpoint.cut.get() > status.published_commit.get()
         || gateway_enabled != status.delivery_gateway.is_some()
+        || (capacity
+            && (status
+                .usage
+                .estimated_state_bytes
+                .is_none_or(|value| value.get() == 0)
+                || status
+                    .usage
+                    .active_wal_bytes
+                    .is_none_or(|value| value.get() == 0)
+                || status.limits.max_state_bytes.get() == 0
+                || status.checkpoint.generation.get() == 0))
     {
         return Err(Error::new(
             "CLIENT_PROTOCOL",
