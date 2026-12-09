@@ -38,6 +38,13 @@ export type Cell = { type: DataType; value: boolean | string | null };
 export type InputColumn = { column_id: string; name: string; type: Exclude<DataType, "int128">; nullable: boolean };
 export type TableDefinition = { name: string; primary_key_column_id: string; columns: InputColumn[] };
 export type TableCreation = { table_id: string; definition: TableDefinition };
+export type ColumnMigration = {
+  operation_id: string;
+  table_id: string;
+  expected_schema_version: string;
+  column: InputColumn;
+  default?: Cell;
+};
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition; schema_version?: string };
 type CurrentTable = { table_id: string; definition: TableDefinition; schema_version: string };
 export type SourcePartition = {
@@ -918,6 +925,22 @@ export class LocalClient {
   async createTable(input: TableCreation, expected: Cut, signal?: AbortSignal) {
     const value = cut(await this.#request("/catalog/tables", signal, JSON.stringify(input)), expected);
     return committedCut(value, "table_id", input.table_id);
+  }
+
+  async addColumn(input: ColumnMigration, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request("/catalog/migrations", signal, JSON.stringify(input)), expected);
+    const committed = committedCut(value, "table_id", input.table_id);
+    const receipt = object(value.receipt);
+    if (value.operation_id !== input.operation_id || typeof value.replayed_receipt !== "boolean" ||
+        receipt.operation_id !== input.operation_id || receipt.table_id !== input.table_id ||
+        receipt.commit !== committed.commit_id || !integer(receipt.schema_version, 1n, BigInt(committed.commit_id)) ||
+        BigInt(receipt.schema_version) !== BigInt(input.expected_schema_version) + 1n ||
+        (!value.replayed_receipt && BigInt(committed.commit_id) <= BigInt(expected.published_commit))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { ...committed, replayed_receipt: value.replayed_receipt, receipt: {
+      operation_id: input.operation_id, table_id: input.table_id, commit: committed.commit_id, schema_version: receipt.schema_version,
+    } };
   }
 
   async registerView(input: ViewRegistration, expected: Cut, signal?: AbortSignal) {

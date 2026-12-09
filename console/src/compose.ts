@@ -10,10 +10,9 @@ export class ComposeFieldError extends Error {
   }
 }
 
-function value(column: InputColumn, fields: Record<string, string>, nulls: readonly string[]): Cell {
-  const input = fields[column.column_id] ?? "";
+export function composeCell(column: InputColumn, input: string, isNull: boolean): Cell {
   const kind = column.type;
-  if (nulls.includes(column.column_id)) {
+  if (isNull) {
     if (!column.nullable) throw new ComposeFieldError(column.column_id, column.name + " cannot be NULL.");
     return { type: kind, value: null };
   }
@@ -41,10 +40,11 @@ export function composeMutation(
   nulls: readonly string[],
 ): Mutation {
   const { columns, primary_key_column_id } = table.definition;
+  const value = (column: InputColumn) => composeCell(column, fields[column.column_id] ?? "", nulls.includes(column.column_id));
   if (op === "delete") {
     const key = columns.find((column) => column.column_id === primary_key_column_id);
     if (!key) throw new Error("The selected table has no primary key.");
-    return { op, table_id: table.catalog_id, key: value(key, fields, nulls) };
+    return { op, table_id: table.catalog_id, key: value(key) };
   }
-  return { op, table_id: table.catalog_id, row: columns.map((column) => value(column, fields, nulls)) };
+  return { op, table_id: table.catalog_id, row: columns.map(value) };
 }

@@ -7,6 +7,8 @@ import { QueryEditor } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
 import { TableEditor } from "./table-editor.tsx";
 import type { TableCreationSession } from "./table-editor.tsx";
+import { ColumnEditor } from "./column-editor.tsx";
+import type { ColumnMigrationSession } from "./column-editor.tsx";
 
 const writerMessages: Record<string, string> = {
   WRITER_IN_ANOTHER_TAB: "Another tab holds this writer. This tab can still inspect the engine.",
@@ -48,10 +50,12 @@ export type WorkspaceWriteProps = {
   onChanged: (viewId?: string) => void;
   onTableCreated: (commit: string) => void;
   tableCreation: TableCreationSession;
+  onColumnMigrated: (cut: Cut) => Promise<boolean>;
+  columnMigration: ColumnMigrationSession;
 };
 
 export function WorkspaceWrites({
-  client, session, status, catalog, cut, selected, onChanged, onTableCreated, tableCreation,
+  client, session, status, catalog, cut, selected, onChanged, onTableCreated, tableCreation, onColumnMigrated, columnMigration,
 }: WorkspaceWriteProps) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
@@ -139,6 +143,7 @@ export function WorkspaceWrites({
   const ready = supported && attachedClient.current === client && status.lifecycle === "ready" &&
     (writer?.state === "ready" || writer?.state === "committed");
   const pending = writer?.metadata.pending;
+  const columnBusy = !!columnMigration.pending || columnMigration.active;
   const needsSetup = !writer || writer.state === "registration_required";
   function authorizeRegistration() {
     const writer = writerRef.current;
@@ -189,11 +194,17 @@ export function WorkspaceWrites({
         )}
       </section>
       <TableEditor client={client} cut={cut} authority={status.authority_epoch}
-        canWrite={ready && !pending && !viewPending} busy={!!busy || registering}
+        canWrite={ready && !pending && !viewPending && !columnBusy} busy={!!busy || registering}
         authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
+      {(status.capabilities.includes("additive_schema_migration") || columnMigration.pending) &&
+        <ColumnEditor client={client} cut={cut} authority={status.authority_epoch}
+          tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
+          canWrite={ready && !pending && !viewPending && !tableCreation.pending && status.capabilities.includes("additive_schema_migration")}
+          busy={!!busy || registering} authorize={authorizeRegistration} onWriting={setRegistering}
+          onChanged={onColumnMigrated} session={columnMigration} />}
       <QueryEditor client={client} cut={cut}
         tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
-        sample={sample} canWrite={ready && !pending}
+        sample={sample} canWrite={ready && !pending && !columnBusy}
         otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
         lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
         countedAggregates={status.capabilities.includes("counted_aggregates")}
@@ -205,7 +216,7 @@ export function WorkspaceWrites({
       <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
         confirmedSequence={writer?.metadata.high_water_sequence}
-        canSubmit={ready && !pending && !viewPending} busy={!!busy || registering || !!pending || viewPending}
+        canSubmit={ready && !pending && !viewPending && !columnBusy} busy={!!busy || registering || !!pending || viewPending || columnBusy}
         submit={(batch, expected, versions) =>
           action("Submitting batch", (writer) => writer.submit(batch, expected, versions))} />
     </>

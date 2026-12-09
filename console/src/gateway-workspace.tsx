@@ -7,6 +7,7 @@ import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
 import { TableEditor } from "./table-editor.tsx";
+import { ColumnEditor } from "./column-editor.tsx";
 import { writerMessage } from "./workspace-writes.tsx";
 import type { WorkspaceWriteProps } from "./workspace-writes.tsx";
 
@@ -53,7 +54,7 @@ export function GuardedGatewayWorkspace({ client, status }: { client: LocalClien
   </section>;
 }
 
-export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted, onTableCreated, tableCreation }:
+export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration }:
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
   const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
@@ -192,6 +193,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
 
   const { writer, busy, error } = view;
   const pending = writer?.pending;
+  const columnBusy = !!columnMigration.pending || columnMigration.active;
   const delivery = writer?.delivery;
   const delivering = delivery?.state === "accepted" || delivery?.state === "assigned";
 
@@ -279,9 +281,9 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
                 void run("Inspecting client generation", () => open({ slot: slot.slot, generation: slot.generation }), true)}>
                 Inspect generation
               </button>}
-              {slot.active && <button type="button" disabled={!writable || !safeToRetire}
+              {slot.active && <button type="button" disabled={!writable || !safeToRetire || columnBusy}
                 onClick={() => void run("Retiring client", () => retire(slot))}>Retire client</button>}
-              {!slot.active && <button type="button" disabled={!writable || !canAttach || slot.generation === "18446744073709551615"}
+              {!slot.active && <button type="button" disabled={!writable || !canAttach || columnBusy && ready || slot.generation === "18446744073709551615"}
                 onClick={() => void run("Activating next generation", async () => {
                   await open({ reuse: { slot: slot.slot, generation: slot.generation } });
                   await refreshSlots();
@@ -292,11 +294,17 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       </details>}
     </section>
     <TableEditor client={client} cut={cut} authority={status.authority_epoch}
-      canWrite={ready && !pending && !viewPending} busy={!!busy || registering}
+      canWrite={ready && !pending && !viewPending && !columnBusy} busy={!!busy || registering}
       authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
+    {(status.capabilities.includes("additive_schema_migration") || columnMigration.pending) &&
+      <ColumnEditor client={client} cut={cut} authority={status.authority_epoch}
+        tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
+        canWrite={ready && !pending && !viewPending && !tableCreation.pending && status.capabilities.includes("additive_schema_migration")}
+        busy={!!busy || registering} authorize={authorizeRegistration} onWriting={setRegistering}
+        onChanged={onColumnMigrated} session={columnMigration} />}
     <QueryEditor client={client} cut={cut}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
-      sample={sample} canWrite={ready}
+      sample={sample} canWrite={ready && !columnBusy}
       otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
       lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
       countedAggregates={status.capabilities.includes("counted_aggregates")}
@@ -318,7 +326,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
     <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
       sequence={ready ? writer?.nextSequence : undefined}
       confirmedSequence={delivery?.state === "acknowledged" && delivery.receipt?.outcome === "committed" ? delivery.sequence : undefined}
-      canSubmit={ready && !viewPending && !reviewUnavailable} busy={!!busy || registering || !!pending || viewPending}
+      canSubmit={ready && !viewPending && !reviewUnavailable && !columnBusy} busy={!!busy || registering || !!pending || viewPending || columnBusy}
       submit={(batch, expected, versions) => {
         setPaused(false);
         return run("Submitting batch", async () => {

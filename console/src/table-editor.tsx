@@ -3,11 +3,11 @@ import type { FormEvent } from "react";
 import { ApiFailure } from "./client.ts";
 import type { Cut, InputColumn, LocalClient, TableCreation, TableDefinition } from "./client.ts";
 
-const kinds = [
+export const kinds = [
   ["int64", "INT64"], ["text", "TEXT"], ["bool", "BOOL"], ["timestamp_utc", "TIMESTAMP_UTC"],
   ["decimal", "DECIMAL"],
 ] as const;
-type ColumnDraft = {
+export type ColumnDraft = {
   id: string;
   name: string;
   kind: typeof kinds[number][0];
@@ -24,7 +24,7 @@ export type TableCreationSession = {
   remember: (attempt: PendingTableCreation, retain: boolean) => void;
 };
 
-function newColumn(name = ""): ColumnDraft {
+export function newColumn(name = ""): ColumnDraft {
   return { id: crypto.randomUUID(), name, kind: "int64", nullable: false, precision: "12", scale: "2" };
 }
 
@@ -37,6 +37,19 @@ function canBeKey(column: ColumnDraft) {
   return !column.nullable && (column.kind === "int64" || column.kind === "text");
 }
 
+export function columnDefinition(column: ColumnDraft): InputColumn | string {
+  if (!column.name.trim() || column.name.includes("\0")) return "Enter a name for every column.";
+  const definition = { column_id: column.id, name: column.name, nullable: column.nullable };
+  if (column.kind !== "decimal") return { ...definition, type: column.kind };
+  const precision = Number(column.precision);
+  const scale = Number(column.scale);
+  if (!/^\d+$/.test(column.precision) || !/^\d+$/.test(column.scale) ||
+      precision < 1 || precision > 28 || scale > 9 || scale > precision) {
+    return "DECIMAL precision must be 1 through 28. Scale must be 0 through 9 and at most the precision.";
+  }
+  return { ...definition, type: `decimal(${precision},${scale})` };
+}
+
 function tableDefinition(draft: Draft): TableDefinition | string {
   const name = draft.name;
   if (!name.trim() || name.includes("\0")) return "Enter a table name.";
@@ -46,23 +59,11 @@ function tableDefinition(draft: Draft): TableDefinition | string {
   const names = new Set<string>();
   const columns: InputColumn[] = [];
   for (const column of draft.columns) {
-    const columnName = column.name;
-    if (!columnName.trim() || columnName.includes("\0")) return "Enter a name for every column.";
-    if (names.has(columnName)) return "Column names must be unique.";
-    names.add(columnName);
-    let type: InputColumn["type"];
-    if (column.kind === "decimal") {
-      const precision = Number(column.precision);
-      const scale = Number(column.scale);
-      if (!/^\d+$/.test(column.precision) || !/^\d+$/.test(column.scale) ||
-          precision < 1 || precision > 28 || scale > 9 || scale > precision) {
-        return "DECIMAL precision must be 1 through 28. Scale must be 0 through 9 and at most the precision.";
-      }
-      type = `decimal(${precision},${scale})`;
-    } else {
-      type = column.kind;
-    }
-    columns.push({ column_id: column.id, name: columnName, type, nullable: column.nullable });
+    if (names.has(column.name)) return "Column names must be unique.";
+    const definition = columnDefinition(column);
+    if (typeof definition === "string") return definition;
+    names.add(definition.name);
+    columns.push(definition);
   }
   return { name, primary_key_column_id: draft.key, columns };
 }

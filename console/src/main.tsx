@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
 import type { Catalog, Cell, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
+import type { ColumnMigrationSession, PendingColumnMigration } from "./column-editor.tsx";
 import { GatewayWorkspace, GuardedGatewayWorkspace } from "./gateway-workspace.tsx";
 import { hasGatewayHistory } from "./gateway-writer.ts";
 import { TraceTimeline } from "./trace-timeline.tsx";
@@ -39,12 +40,17 @@ function errorText(error: unknown): string {
   }
 }
 
+function columnScope(instance: string, authority?: string) {
+  return `${instance}:${authority ?? ""}`;
+}
+
 function App() {
   const [session, setSession] = useState<{ client: LocalClient; status: Status; connection: number } | null>(null);
   const [connectionError, setConnectionError] = useState<string>();
   const [connecting, setConnecting] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [pendingTables, setPendingTables] = useState(() => new Map<string, PendingTableCreation>());
+  const [pendingColumns, setPendingColumns] = useState(() => new Map<string, PendingColumnMigration>());
   const tableFlights = useRef(new Set<string>());
   const [activeTables, setActiveTables] = useState(tableFlights.current);
   const attempt = useRef<AbortController | null>(null);
@@ -60,6 +66,19 @@ function App() {
       const next = new Map(current);
       if (retain) next.set(table.instance, table);
       else next.delete(table.instance);
+      return next;
+    });
+  }
+
+  function rememberColumn(column: PendingColumnMigration, retain: boolean) {
+    const scope = columnScope(column.instance, column.authority);
+    setPendingColumns((current) => {
+      const previous = current.get(scope);
+      if (previous && previous.request.operation_id !== column.request.operation_id) return current;
+      if ((!retain && !previous) || (retain && previous === column)) return current;
+      const next = new Map(current);
+      if (retain) next.set(scope, column);
+      else next.delete(scope);
       return next;
     });
   }
@@ -136,13 +155,19 @@ function App() {
       claim: () => claimTable(instance),
       remember: rememberTable,
     };
+    const columnMigration: ColumnMigrationSession = {
+      pending: pendingColumns.get(columnScope(instance, session.status.authority_epoch)) ?? null,
+      active: activeTables.has(instance),
+      claim: () => claimTable(instance),
+      remember: rememberColumn,
+    };
     return <>
       {reconnecting && <section className="reconnect panel" aria-labelledby="reconnect-title">
         <h2 id="reconnect-title">Reconnect to this engine</h2>
         <p>Enter the current capability from the runtime directory.</p>
         {connectionForm}
       </section>}
-      <WorkspaceApp {...session} tableCreation={tableCreation}
+      <WorkspaceApp {...session} tableCreation={tableCreation} columnMigration={columnMigration}
         reconnectButton={reconnectButton} reconnect={() => setReconnecting(true)} disconnect={() => {
       attempt.current?.abort();
       setSession(null);
@@ -171,7 +196,7 @@ type Inspection = {
 };
 type WorkspaceRefresh = TraceCursor & { catalogCommit: string };
 
-function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation }: {
+function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation, columnMigration }: {
   client: LocalClient;
   status: Status;
   connection: number;
@@ -179,6 +204,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   reconnect: () => void;
   disconnect: () => void;
   tableCreation: TableCreationSession;
+  columnMigration: ColumnMigrationSession;
 }) {
   const [page, setPage] = useState<Page>("Overview");
   const [inspection, setInspection] = useState<Inspection>({ status, selected: "" });
@@ -280,6 +306,11 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     return currentRefresh.current();
   }, []);
   const tableCreated = (commit: string) => { void resnapshot(commit, true); };
+  const columnMigrated = async (expected: Cut) => {
+    const refreshed = await resnapshot(expected.published_commit, true);
+    return !!refreshed && refreshed.instance_id === expected.instance_id && refreshed.run_id === expected.run_id &&
+      BigInt(refreshed.catalogCommit) >= BigInt(expected.published_commit);
+  };
 
   useEffect(() => {
     void refresh();
@@ -416,6 +447,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                 : <GatewayWorkspace key={writerStatus.authority_epoch ?? status.instance_id}
                   client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
                   tableCreation={tableCreation} onTableCreated={tableCreated}
+                  columnMigration={columnMigration} onColumnMigrated={columnMigrated}
                   onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
               : hasGatewayHistory(status.instance_id)
                 ? <section className="panel" aria-label="Browser writer">
@@ -424,6 +456,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   </section>
                 : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
                   tableCreation={tableCreation} onTableCreated={tableCreated}
+                  columnMigration={columnMigration} onColumnMigrated={columnMigrated}
                   onChanged={(id) => { void refresh(id); }} />}
           </div>
 

@@ -114,6 +114,8 @@ Set `expected_commit` to a commit string to require that exact cut, or use `null
 
 ### Add a column to an existing table
 
+In the console, enable writes in **Workspace**, open **Add a column**, and select the table. Choose the type and a default for existing rows, or allow NULL. If the reply is lost, use **Retry exact column addition** in the same tab. Clear any row preview made against the previous schema before composing a new batch.
+
 Read the table's current schema version before adding a column. The command returns the column order and primary key at the reported commit. The example uses the inventory table from the manifest above.
 
 ```sh

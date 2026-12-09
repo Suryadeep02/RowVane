@@ -112,6 +112,39 @@ test("table creation sends the exact authenticated definition and verifies the r
   }
 });
 
+test("add column verifies the exact typed migration and accepts its retained receipt", async () => {
+  const operation = "2ab1e480-1ee4-48cc-9ae6-f63af846a47d";
+  const input = {
+    operation_id: operation, table_id: table, expected_schema_version: "9007199254740998",
+    column: { column_id: view, name: "Order active", type: "bool", nullable: false },
+    default: { type: "bool", value: false },
+  };
+  const migration = { operation_id: operation, table_id: table, schema_version: "9007199254740999", commit: cut.published_commit };
+  const good = {
+    ...current, operation_id: operation, table_id: table, outcome: "committed", commit_id: migration.commit,
+    replayed_receipt: true, receipt: migration,
+  };
+  for (const [reply, valid] of [
+    [good, true],
+    [{ ...good, run_id: producer }, false],
+    [{ ...good, operation_id: producer }, false],
+    [{ ...good, receipt: { ...migration, table_id: producer } }, false],
+    [{ ...good, receipt: { ...migration, schema_version: "9007199254740998" } }, false],
+    [{ ...good, receipt: { ...migration, commit: current.published_commit } }, false],
+    [{ ...good, replayed_receipt: false }, false],
+  ]) {
+    const client = new LocalClient(token, async (path, init) => {
+      assert.equal(path, "/api/v1/catalog/migrations");
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers.Authorization, "Bearer " + token);
+      assert.equal(init.body, JSON.stringify(input));
+      return Response.json(reply);
+    });
+    if (valid) assert.equal((await client.addColumn(input, current)).receipt.schema_version, migration.schema_version);
+    else await assert.rejects(client.addColumn(input, current), { code: "PROTOCOL_ERROR" });
+  }
+});
+
 test("SQL validation keeps server byte spans and registration identity", async () => {
   const failed = new LocalClient(token, async (path, init) => {
     assert.equal(path, "/api/v1/queries/validate");
