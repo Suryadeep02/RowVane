@@ -133,6 +133,25 @@ pub struct SourceStatus {
     pub schema_version: Option<DecimalU64>,
 }
 
+#[derive(Serialize)]
+pub struct SourceInventoryEntry<'a> {
+    pub source_id: &'a Id,
+    pub table_id: &'a Id,
+    pub epoch: DecimalU64,
+    pub schema_version: DecimalU64,
+    pub mode: SourceMode,
+    pub retention: SourceRetention,
+    pub partitions: Vec<SourcePartitionSummary>,
+}
+
+#[derive(Serialize)]
+pub struct SourcePartitionSummary {
+    pub partition: u32,
+    pub high_water: DecimalU64,
+    pub partition_ended: bool,
+    pub control_sequence: DecimalU64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRegistrationPayload {
@@ -305,6 +324,43 @@ pub(super) fn batch_payload_bytes(payload: &SourceBatchPayload) -> u64 {
 }
 
 impl DurableState {
+    pub fn source_inventory(&self) -> Result<Vec<SourceInventoryEntry<'_>>> {
+        self.sources
+            .values()
+            .map(|source| {
+                let registration = &source.registration;
+                let definition = &registration.definition;
+                let partitions = source
+                    .positions
+                    .iter()
+                    .enumerate()
+                    .map(|(partition, last)| {
+                        let partition = partition as u32;
+                        let control = source.controls.get(&partition);
+                        SourcePartitionSummary {
+                            partition,
+                            high_water: last
+                                .as_ref()
+                                .map_or(DecimalU64::new(0), |last| last.receipt.offset),
+                            partition_ended: control.is_some_and(|control| control.ended()),
+                            control_sequence: control
+                                .map_or(DecimalU64::new(0), |control| control.request.sequence),
+                        }
+                    })
+                    .collect();
+                Ok(SourceInventoryEntry {
+                    source_id: &registration.source_id,
+                    table_id: &definition.table_id,
+                    epoch: registration.epoch,
+                    schema_version: self.table_schema_version(&definition.table_id)?,
+                    mode: definition.mode,
+                    retention: definition.retention,
+                    partitions,
+                })
+            })
+            .collect()
+    }
+
     pub fn source_status(&self, id: &Id, partition: u32) -> Result<SourceStatus> {
         let source = self.get_source(id)?;
         let last = source.position(partition)?;

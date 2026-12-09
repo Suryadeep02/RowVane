@@ -1163,6 +1163,223 @@ async fn source_endpoints_authenticate_and_recover_lost_replies() {
 }
 
 #[tokio::test]
+async fn source_inventory_tracks_one_published_cut_and_survives_restart() {
+    use rowvane_core::{
+        DataType, Identifier, Value as Scalar,
+        durable::{SourceDefinition, SourceMode, SourceRetention, StoredColumn, TableDefinition},
+        storage::CommitOutcome,
+    };
+    use serde_json::json;
+
+    let options = StoreOptions {
+        limits: rowvane_core::limits::Limits {
+            max_tables: 32,
+            ..rowvane_core::limits::Limits::default()
+        },
+        ..StoreOptions::default()
+    };
+    let roots = Roots::with_options(options.clone());
+    let data = roots.0.join("data");
+    let runtime = roots.0.join("runtime");
+    let start = || async {
+        let server = Server::bind_options(
+            "127.0.0.1:0".parse().unwrap(),
+            &data,
+            &runtime,
+            None,
+            None,
+            options.clone(),
+        )
+        .await
+        .unwrap();
+        start_submit_server(server, &roots.0).await
+    };
+    let (address, auth, stop, task) = start().await;
+    let request = format!("GET /api/v1/sources HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let (code, empty) = exchange(address, &request).await;
+    assert_eq!(code, 200, "{empty}");
+    assert_eq!(empty["published_commit"], "0");
+    assert_eq!(empty["sources"], json!([]));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let id =
+        |group, index| Id::new(&format!("311c000{group}-0000-4000-8000-{index:012x}")).unwrap();
+    let mut store = EngineStore::open(&data, options.clone()).unwrap();
+    for index in (0..32).rev() {
+        let table_id = id(1, index);
+        let column_id = id(2, index);
+        assert!(matches!(
+            store.create_table(
+                table_id.clone(),
+                TableDefinition {
+                    name: Identifier::new(&format!("source_table_{index}"), false).unwrap(),
+                    primary_key_column_id: column_id.clone(),
+                    columns: vec![StoredColumn {
+                        column_id,
+                        name: Identifier::new("id", false).unwrap(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    }],
+                },
+            ),
+            CommitOutcome::Committed(_)
+        ));
+        let (mode, retention) = if index == 1 {
+            (SourceMode::Versioned, SourceRetention::WindowOnly)
+        } else {
+            (SourceMode::ArrivalOrder, SourceRetention::KeepRows)
+        };
+        assert!(matches!(
+            store.register_source(
+                id(3, index),
+                SourceDefinition {
+                    table_id,
+                    partitions: 32,
+                    mode,
+                    retention,
+                },
+            ),
+            CommitOutcome::Committed(_)
+        ));
+    }
+    drop(store);
+
+    let (address, auth, stop, task) = start().await;
+    let get = |path, authorization| {
+        format!("GET /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{authorization}\r\n")
+    };
+    let inventory = get("sources", auth.as_str());
+    assert_eq!(exchange(address, &get("sources", "")).await.0, 401);
+    assert_eq!(
+        exchange(address, &get("sources?partition=0", auth.as_str()))
+            .await
+            .0,
+        404
+    );
+    let body = format!(
+        "GET /api/v1/sources HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Length: 2\r\n\r\n{{}}"
+    );
+    assert_eq!(exchange(address, &body).await.0, 400);
+
+    let source = id(3, 0);
+    let post = |path, body: Value| {
+        let body = body.to_string();
+        format!(
+            "POST /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let migration = post(
+        "catalog/migrations",
+        json!({
+            "operation_id":id(4, 0), "table_id":id(1, 0), "expected_schema_version":"1",
+            "column":{"column_id":id(2, 32),"name":"paid","type":"bool","nullable":false},
+            "default":{"type":"bool","value":false}
+        }),
+    );
+    let (code, migrated) = exchange(address, &migration).await;
+    assert_eq!(code, 200, "{migrated}");
+    for (sequence, action) in [
+        (
+            "1",
+            json!({"op":"advance_watermark","watermark":Scalar::TimestampUtc(Some(10))}),
+        ),
+        ("2", json!({"op":"end_partition"})),
+    ] {
+        let control = post(
+            "source-controls",
+            json!({
+                "source_id":source,"epoch":"1","partition":31,"sequence":sequence,
+                "expected_offset":"0","action":action
+            }),
+        );
+        let (code, reply) = exchange(address, &control).await;
+        assert_eq!(code, 200, "{reply}");
+    }
+    let (code, initial) = exchange(address, &inventory).await;
+    assert_eq!(code, 200, "{initial}");
+    let cut = |reply: &Value| {
+        reply["published_commit"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    for offset in 1..=6 {
+        let batch = post(
+            "source-batches",
+            json!({
+                "source_id":source,"epoch":"1","partition":0,"offset":offset.to_string(),
+                "schema_version":"2","events":[{"revision":null,"change":{
+                    "op":"upsert","row":[Scalar::Int64(Some(offset)),Scalar::Bool(Some(false))]
+                }}]
+            }),
+        );
+        let ((code, observed), (write_status, applied)) =
+            tokio::join!(exchange(address, &inventory), exchange(address, &batch));
+        assert_eq!(code, 200, "{observed}");
+        assert_eq!(write_status, 200, "{applied}");
+        let observed_offset = cut(&observed) - cut(&initial);
+        assert!([offset as u64 - 1, offset as u64].contains(&observed_offset));
+        assert_eq!(
+            observed["sources"][0]["partitions"][0]["high_water"],
+            observed_offset.to_string()
+        );
+    }
+    let (code, payload) = exchange_text(address, &inventory).await;
+    assert_eq!(code, 200);
+    assert!(payload.len() < 128 * 1024);
+    let result: Value = serde_json::from_str(&payload).unwrap();
+    let sources = result["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 32);
+    for (index, entry) in sources.iter().enumerate() {
+        assert_eq!(entry["source_id"], json!(id(3, index)));
+        assert_eq!(entry["table_id"], json!(id(1, index)));
+        assert_eq!(entry["epoch"], "1");
+        assert_eq!(entry["partitions"].as_array().unwrap().len(), 32);
+    }
+    assert_eq!(sources[0]["mode"], "arrival_order");
+    assert_eq!(sources[0]["retention"], "keep_rows");
+    assert_eq!(sources[0]["schema_version"], "2");
+    assert_eq!(sources[1]["mode"], "versioned");
+    assert_eq!(sources[1]["retention"], "window_only");
+    assert_eq!(sources[1]["schema_version"], "1");
+    assert_eq!(
+        sources[0]["partitions"][0],
+        json!({
+            "partition":0,"high_water":"6","partition_ended":false,"control_sequence":"0"
+        })
+    );
+    assert_eq!(
+        sources[0]["partitions"][31],
+        json!({
+            "partition":31,"high_water":"0","partition_ended":true,"control_sequence":"2"
+        })
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (_, _, stop, task) = start().await;
+    let command = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+            .args(["list-sources", "--runtime-dir"])
+            .arg(runtime)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let listed = submit_receipt(command);
+    assert_eq!(listed["sources"], result["sources"]);
+    assert_eq!(listed["instance_id"], result["instance_id"]);
+    assert_eq!(listed["published_commit"], result["published_commit"]);
+    assert_ne!(listed["run_id"], result["run_id"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn authenticated_slot_lifecycle_reuses_engine_and_gateway_capacity() {
     use serde_json::json;
     let roots = Roots::new();

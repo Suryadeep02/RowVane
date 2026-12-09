@@ -87,6 +87,18 @@ rowvane-daemon compare-results --before before.ndjson --after after.ndjson --out
 
 The command verifies both pairs and creates a new owner-only NDJSON file. Its header records both commits. Each change contains the typed row and its exact before and after multiplicities. A zero count means the row was absent at that cut. The command reports added rows, removed rows and rows whose multiplicity changed.
 
+## Find registered sources
+
+While the daemon is running, use its private runtime directory to list the ordered sources in your workspace.
+
+```sh
+rowvane-daemon list-sources --runtime-dir ./runtime
+```
+
+The JSON response shows the published commit, source and table IDs, schema version, mode, retention, and each partition's last committed offset and end status. Sources are sorted by ID and partitions by number. An unused partition starts at offset zero. Local integrations can read the same inventory with authenticated `GET /api/v1/sources`.
+
+Use a source ID and partition number with `inspect-import` to check local file progress. For watermarks and the latest receipt, use authenticated `GET /api/v1/sources/{source_id}/partitions/{partition}`.
+
 ## Diagnose startup
 
 With the daemon stopped, run `doctor` with the same options you pass to `serve`.

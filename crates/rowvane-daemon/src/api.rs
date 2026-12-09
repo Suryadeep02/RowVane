@@ -12,8 +12,8 @@ use rowvane_core::{
     durable::{
         AddColumnRequest, CatalogDefinition, DecimalU64, DurableReceipt, DurableState, Id,
         MAX_PRODUCERS, ProducerSlotKey, ProducerSlotRequest, RegistrationDefinition, Request,
-        RollingClock, SourceBatch, SourceControl, SourceDefinition, TableDefinition, Transition,
-        ViewLifecycleReceipt, ViewLifecycleRequest,
+        RollingClock, SourceBatch, SourceControl, SourceDefinition, SourceInventoryEntry,
+        TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
     },
     journal::{MAX_GROUP_FRAMES, MAX_GROUP_PAYLOAD_BYTES},
     sql,
@@ -53,6 +53,7 @@ pub(crate) enum Route {
     AddColumn,
     RegisterProducer,
     RegisterSource,
+    Sources,
     SubmitSource,
     ApplySourceControl,
     ApplyRollingClock,
@@ -116,6 +117,7 @@ impl Route {
             (&Method::POST, "/api/v1/catalog/view-replacements") => Self::ReplaceView,
             (&Method::POST, "/api/v1/catalog/migrations") => Self::AddColumn,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
+            (&Method::GET, "/api/v1/sources") => Self::Sources,
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
             (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
@@ -230,6 +232,7 @@ impl Route {
         matches!(
             self,
             Self::Catalog
+                | Self::Sources
                 | Self::Validate
                 | Self::RelationshipCompleteness
                 | Self::Plan(_)
@@ -1326,6 +1329,7 @@ impl PublishedRead {
                     "snapshot_paging",
                     "snapshot_export",
                     "producer_slots",
+                    "source_inventory",
                     "left_join",
                     "counted_aggregates",
                     "fixed_decimal",
@@ -1560,6 +1564,19 @@ impl PublishedRead {
                 let info = self.state.producer_status_in_slot(key)?;
                 self.reply(run, id, json!({"key": key, "high_water_sequence": info.high_water_sequence.to_string(),
                     "latest_request_sha256": info.latest_request_sha256, "latest_receipt": info.latest_receipt}))
+            }
+            Route::Sources => {
+                #[derive(Serialize)]
+                struct Inventory<'a> {
+                    sources: Vec<SourceInventoryEntry<'a>>,
+                }
+                self.reply(
+                    run,
+                    id,
+                    Inventory {
+                        sources: self.state.source_inventory()?,
+                    },
+                )
             }
             Route::SourceStatus {
                 source_id,

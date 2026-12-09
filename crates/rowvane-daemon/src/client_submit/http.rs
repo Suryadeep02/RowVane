@@ -296,6 +296,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn checked_source_inventory_fits_at_maximum_counter_width() {
+        use rowvane_core::durable::{
+            DecimalU64, SourceInventoryEntry, SourceMode, SourcePartitionSummary, SourceRetention,
+        };
+
+        let id = Id::new("59a9b02d-b929-412b-98fc-000000000000").unwrap();
+        let max = DecimalU64::new(u64::MAX);
+        let sources = (0..32)
+            .map(|_| SourceInventoryEntry {
+                source_id: &id,
+                table_id: &id,
+                epoch: max,
+                schema_version: max,
+                // Use the longest serialized value from each enum.
+                mode: SourceMode::ArrivalOrder,
+                retention: SourceRetention::WindowOnly,
+                partitions: (0..32)
+                    .map(|partition| SourcePartitionSummary {
+                        partition,
+                        high_water: max,
+                        partition_ended: false,
+                        control_sequence: max,
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let encoded = serde_json::to_vec(&json!({
+            "instance_id": id,
+            "run_id": id,
+            "published_commit": max,
+            "request_id": u64::MAX.to_string(),
+            "sources": sources,
+        }))
+        .unwrap();
+        assert!(encoded.len() <= JSON_LIMIT);
+        let reply = parse_reply(&encoded, JSON_LIMIT, JsonReply::Checked).unwrap();
+        assert_eq!(reply["sources"].as_array().unwrap().len(), 32);
+    }
+
+    #[test]
     fn checked_catalog_accepts_metadata_larger_than_a_request_and_rejects_duplicates() {
         let columns = (0..2510)
             .map(|index| {

@@ -56,6 +56,7 @@ rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
+rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
@@ -93,6 +94,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "compare-results" => &["--before", "--after", "--output"],
         "apply-catalog" => &["--runtime-dir", "--manifest"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
+        "list-sources" => &["--runtime-dir"],
         "inspect-import" => &["--runtime-dir", "--source", "--partition"],
         "serve" | "doctor" => &[
             "--data-dir",
@@ -172,6 +174,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--after")?),
             Path::new(get("--output")?),
         )?)?;
+        return Ok(());
+    }
+    if command == "list-sources" {
+        let runtime = client_submit::open_private_directory(Path::new(get("--runtime-dir")?))?;
+        let client = client_submit::Client::new(client_submit::read_session(&runtime)?)?;
+        output(server_runtime()?.block_on(client.checked_get("/api/v1/sources"))?)?;
         return Ok(());
     }
     if command == "inspect-import" {
