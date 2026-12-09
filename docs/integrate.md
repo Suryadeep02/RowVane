@@ -113,7 +113,26 @@ DELETE FROM public.orders WHERE id = 101;
 
 The console view ends with order 102 at 4,500 cents. Run one adapter per database feed. It prints one progress record per confirmed transaction. The live adapter reconnects after temporary RowVane errors and resolves any pending receipt from its saved cursor. Use `--once` to process the available changes and exit, or to surface a temporary error to your caller. After stopping the adapter, rerun it with the same PostgreSQL database and RowVane workspace.
 
-The example serializes writes to `public.orders` to assign positions in commit order. Its trigger captures inserts, updates, and deletes with a stable primary key. It rejects `TRUNCATE`, primary-key changes, and transactions touching more than 1,000 distinct orders. Use RowVane's default batch limits and keep PostgreSQL's `fsync` and `synchronous_commit` settings enabled for the writers and the adapter. Keep the outbox and its cursor together. This example retains all captured transactions. [SQL setup](../examples/postgres_outbox.sql) · [Adapter source](../examples/postgres_outbox.py) · [PostgreSQL durability settings](https://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
+The example serializes writes to `public.orders` to assign positions in commit order. Its trigger captures inserts, updates, and deletes with a stable primary key. It rejects `TRUNCATE`, primary-key changes, and transactions touching more than 1,000 distinct orders. Use RowVane's default batch limits and keep PostgreSQL's `fsync` and `synchronous_commit` settings enabled for the writers and the adapter. Keep the outbox and its cursor together. [SQL setup](../examples/postgres_outbox.sql) · [Adapter source](../examples/postgres_outbox.py) · [PostgreSQL durability settings](https://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT)
+
+#### Attach to a populated orders table
+
+Use an ordinary, permanent PostgreSQL `public.orders` table. Its three columns must be `id BIGINT` with a nondeferrable primary key, `customer_id BIGINT NOT NULL`, and nullable `amount_minor BIGINT`. Keep the matching RowVane table empty before starting the adapter. Run the installer once as the PostgreSQL table owner.
+
+```sh
+psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
+  --file=examples/postgres_outbox.sql
+```
+
+The installer holds an exclusive table lock while it prepares the starting rows and installs capture. Transactions waiting on the lock enter the feed after those rows. RowVane publishes the starting rows in batches of up to 1,000. Use the same adapter command with `--once` to finish those batches before using the report, then run the live watcher.
+
+The installer accepts up to 100,000 existing keys. Leave room for future inserts because RowVane retains source keys after deletes. Tables using inheritance, partitioning, row-level security, generated columns, or user-defined triggers require a different capture setup. [PostgreSQL table locks](https://www.postgresql.org/docs/current/sql-lock.html)
+
+#### Clean up confirmed outbox history
+
+By default, the adapter keeps the full captured history. Add `--prune-confirmed` to remove up to 1,000 older records each time the adapter catches up and confirms the latest receipt. The latest confirmed position and any pending positions stay available for retries. Repeat `--once --prune-confirmed` to clean up another batch of older records.
+
+Treat the outbox and its saved cursor as delivery state. If a RowVane restore puts the engine behind that cursor, start a new feed with a fresh bootstrap for the restored setup.
 
 ### Replay PostgreSQL changes from a recording
 

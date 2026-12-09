@@ -1,11 +1,80 @@
-BEGIN;
+\set ON_ERROR_STOP on
+\if :{?attach_existing}
+\else
+    \set attach_existing off
+\endif
+
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL search_path = pg_catalog, pg_temp;
 
+\if :attach_existing
+-- PostgreSQL recursively locks a view's base relations even with ONLY.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_class WHERE oid = to_regclass('public.orders') AND relkind IN ('r', 'p')
+    ) THEN
+        RAISE EXCEPTION 'RowVane attachment requires an ordinary permanent public.orders table';
+    END IF;
+END;
+$$;
+LOCK TABLE ONLY public.orders IN ACCESS EXCLUSIVE MODE;
+SET LOCAL row_security = off;
+
+DO $$
+DECLARE
+    orders_table regclass := 'public.orders'::regclass;
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_class WHERE oid = orders_table
+        AND relkind = 'r' AND relpersistence = 'p' AND NOT relispartition
+    ) THEN
+        RAISE EXCEPTION 'RowVane attachment requires an ordinary permanent public.orders table';
+    END IF;
+    IF EXISTS (
+        SELECT FROM pg_inherits WHERE inhparent = orders_table OR inhrelid = orders_table
+    ) THEN
+        RAISE EXCEPTION 'RowVane attachment does not support table inheritance';
+    END IF;
+    IF EXISTS (
+        SELECT FROM pg_class WHERE oid = orders_table AND (relrowsecurity OR relforcerowsecurity)
+    ) THEN
+        RAISE EXCEPTION 'RowVane attachment does not support row-level security';
+    END IF;
+    IF EXISTS (
+        SELECT FROM pg_trigger WHERE tgrelid = orders_table AND NOT tgisinternal
+    ) THEN
+        RAISE EXCEPTION 'RowVane attachment does not support pre-existing user triggers';
+    END IF;
+    IF NOT (
+        SELECT count(*) = 3 AND count(*) FILTER (
+            WHERE atttypid = 'bigint'::regtype AND attgenerated = ''
+              AND ((attname IN ('id', 'customer_id') AND attnotnull)
+                   OR (attname = 'amount_minor' AND NOT attnotnull))
+        ) = 3
+        FROM pg_attribute WHERE attrelid = orders_table AND attnum > 0 AND NOT attisdropped
+    ) THEN
+        RAISE EXCEPTION 'RowVane attachment requires id and customer_id BIGINT NOT NULL and a nullable amount_minor BIGINT column';
+    END IF;
+    IF NOT EXISTS (
+        SELECT FROM pg_constraint WHERE conrelid = orders_table AND contype = 'p'
+        AND NOT condeferrable AND convalidated
+        AND conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid = orders_table AND attname = 'id')]
+    ) THEN
+        RAISE EXCEPTION 'RowVane attachment requires a nondeferrable primary key on id';
+    END IF;
+    IF (SELECT count(*) FROM (SELECT 1 FROM ONLY public.orders LIMIT 100001) AS candidates) > 100000 THEN
+        RAISE EXCEPTION 'RowVane attachment supports at most 100000 existing orders';
+    END IF;
+END;
+$$;
+\else
 CREATE TABLE public.orders (
     id bigint PRIMARY KEY,
     customer_id bigint NOT NULL,
     amount_minor bigint
 );
+\endif
 
 CREATE SCHEMA rowvane_orders;
 
@@ -34,6 +103,17 @@ CREATE TABLE rowvane_orders.consumer (
     confirmed_position bigint NOT NULL DEFAULT 0 CHECK (confirmed_position >= 0),
     rowvane_offset bigint NOT NULL DEFAULT 0 CHECK (rowvane_offset = confirmed_position)
 );
+
+\if :attach_existing
+WITH seeded AS (
+    INSERT INTO rowvane_orders.change_log (position, id, image)
+    SELECT (row_number() OVER (ORDER BY id) - 1) / 1000 + 1, id,
+           jsonb_build_object('id', id, 'customer_id', customer_id, 'amount_minor', amount_minor)
+    FROM ONLY public.orders ORDER BY id
+    RETURNING position
+)
+UPDATE rowvane_orders.feed SET position = COALESCE((SELECT max(position) FROM seeded), 0) WHERE singleton;
+\endif
 
 CREATE FUNCTION rowvane_orders.lock_orders_write() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$

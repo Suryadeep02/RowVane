@@ -36,7 +36,8 @@ class WatchRetryTest(unittest.TestCase):
         unavailable = (503, {"error": {"code": "NOT_READY", "retryable": True}})
         ready = (200, {"lifecycle": "ready"})
 
-        def probe(_pg, send, _table_id, progress):
+        def probe(_pg, send, _table_id, progress, *, prune_confirmed):
+            self.assertFalse(prune_confirmed)
             self.assertEqual(send("GET", "/status"), ready[1])
 
         with (patch.object(sys, "argv", options),
@@ -67,6 +68,17 @@ class WatchRetryTest(unittest.TestCase):
                     postgres_outbox.main()
                 self.assertEqual(http.call_count, 1)
                 clock.sleep.assert_not_called()
+
+    def test_once_can_opt_in_to_confirmed_history_cleanup(self):
+        options = ["postgres_outbox", "--runtime-dir", "/unused", "--table-id", TABLE,
+                   "--once", "--prune-confirmed"]
+        output = io.StringIO()
+        with (patch.object(sys, "argv", options), patch.object(Path, "read_text", return_value="{}"),
+              patch.object(postgres_outbox, "drain", return_value={"confirmed_position": "6"}) as drain,
+              redirect_stdout(output)):
+            postgres_outbox.main()
+        self.assertIs(drain.call_args.kwargs["prune_confirmed"], True)
+        self.assertEqual(json.loads(output.getvalue()), {"confirmed_position": "6"})
 
 
 @unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
@@ -181,6 +193,61 @@ class LivePostgresTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "position"):
             drain(pg, send, TABLE)
         self.assertEqual(send("GET", source_route)["high_water"], "6")
+        sql(PSQL, "UPDATE rowvane_orders.consumer SET confirmed_position = 6, rowvane_offset = 6")
+        self.check_confirmed_history_cleanup(pg, send, source_route)
+
+    def check_confirmed_history_cleanup(self, pg, send, source_route):
+        sql(PSQL, "INSERT INTO public.orders SELECT n, 1, 100 FROM generate_series(1000, 1999) n; "
+                  "UPDATE public.orders SET amount_minor = 9800 WHERE id = 104;")
+        count_query = "SELECT to_json(count(*)) FROM rowvane_orders.change_log"
+        cursor_query = "SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"
+        captured = pg(count_query)
+        self.assertEqual(drain(pg, send, TABLE)["confirmed_position"], "8")
+        self.assertEqual(pg(count_query), captured)
+
+        sql(PSQL, "UPDATE public.orders SET amount_minor = 9900 WHERE id = 104")
+        pending = pg(count_query)
+        hidden_receipt = None
+
+        def lose_reply(method, path, payload=None):
+            nonlocal hidden_receipt
+            reply = send(method, path, payload)
+            if path == "/source-batches" and payload["offset"] == "9":
+                hidden_receipt = reply["receipt"]
+                raise ConnectionError("lost after the durable write")
+            return reply
+
+        with self.assertRaisesRegex(ConnectionError, "lost after"):
+            drain(pg, lose_reply, TABLE, prune_confirmed=True)
+        self.assertIsNotNone(hidden_receipt)
+        self.assertEqual(pg(cursor_query), 8)
+        self.assertEqual(pg(count_query), pending)
+        self.assertEqual(send("GET", source_route)["high_water"], "9")
+
+        def check_receipt(method, path, payload=None):
+            reply = send(method, path, payload)
+            if path == "/source-batches" and payload["offset"] == "9":
+                self.assertTrue(reply["replayed_receipt"])
+                self.assertEqual(reply["receipt"], hidden_receipt)
+            return reply
+
+        self.assertEqual(drain(pg, check_receipt, TABLE, prune_confirmed=True)["confirmed_position"], "9")
+        self.assertEqual(pg(count_query), pending - 1000)
+        self.assertGreater(pg(count_query), 1)
+
+        def move_cursor_before_cleanup(statement):
+            if "DELETE FROM rowvane_orders.change_log" in statement:
+                sql(PSQL, "UPDATE rowvane_orders.consumer SET confirmed_position = 8, rowvane_offset = 8")
+            return pg(statement)
+
+        with self.assertRaisesRegex(RuntimeError, "cursor changed during history cleanup"):
+            drain(move_cursor_before_cleanup, check_receipt, TABLE, prune_confirmed=True)
+        self.assertEqual(pg(count_query), pending - 1000)
+        sql(PSQL, "UPDATE rowvane_orders.consumer SET confirmed_position = 9, rowvane_offset = 9")
+        self.assertEqual(drain(pg, check_receipt, TABLE, prune_confirmed=True)["confirmed_position"], "9")
+        self.assertEqual(pg("SELECT json_agg(position ORDER BY position) FROM rowvane_orders.change_log"), [9])
+        self.assertEqual(drain(pg, check_receipt, TABLE, prune_confirmed=True)["confirmed_position"], "9")
+        self.assertEqual(pg(count_query), 1)
 
     def check_unknown_outcome(self, runtime, pg, send, source_route):
         sql(PSQL, "UPDATE public.orders SET amount_minor = 9750 WHERE id = 104")

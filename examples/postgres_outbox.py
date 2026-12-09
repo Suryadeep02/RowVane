@@ -87,7 +87,7 @@ def cursor_position(outbox, source_id, instance_id, table_id):
     return position, offset
 
 
-def drain(pg, send, table_id, progress=lambda _: None):
+def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False):
     table_id = str(UUID(table_id))
     status = send("GET", "/status")
     instance_id = str(UUID(status["instance_id"]))
@@ -159,6 +159,27 @@ def drain(pg, send, table_id, progress=lambda _: None):
         if (position, offset) != (next_position, next_offset):
             raise RuntimeError("The PostgreSQL outbox cursor changed after delivery")
 
+    if prune_confirmed and position:
+        # The current position is still needed to verify RowVane's retained receipt.
+        cleaned = pg(f"""
+            WITH confirmed AS MATERIALIZED (
+                SELECT confirmed_position FROM rowvane_orders.consumer
+                WHERE singleton AND feed_id = '{source_id}' AND instance_id = '{instance_id}'
+                  AND table_id = '{table_id}' AND confirmed_position = {position} AND rowvane_offset = {offset}
+                FOR UPDATE
+            ), expired AS (
+                SELECT log.position, log.id FROM rowvane_orders.change_log log, confirmed
+                WHERE log.position < confirmed.confirmed_position
+                ORDER BY log.position, log.id LIMIT 1000
+            ), removed AS (
+                DELETE FROM rowvane_orders.change_log log USING expired
+                WHERE log.position = expired.position AND log.id = expired.id
+            )
+            SELECT to_json(EXISTS (SELECT 1 FROM confirmed));
+        """)
+        if cleaned is not True:
+            raise RuntimeError("The PostgreSQL outbox cursor changed during history cleanup")
+
     return {"source_id": source_id, "confirmed_position": str(position), "rowvane_offset": str(offset)}
 
 
@@ -168,6 +189,8 @@ def main():
     parser.add_argument("--table-id", required=True, help="Matching RowVane orders table UUID")
     parser.add_argument("--psql", default="psql", help="Path to psql. Connection settings come from libpq.")
     parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
+    parser.add_argument("--prune-confirmed", action="store_true",
+                        help="Remove up to 1000 older confirmed rows after verifying the latest receipt")
     options = parser.parse_args()
 
     def pg(statement):
@@ -194,7 +217,8 @@ def main():
                     raise RuntimeError(message)
                 return document
 
-            result = drain(pg, send, options.table_id, progress=emit if not options.once else lambda _: None)
+            result = drain(pg, send, options.table_id, progress=emit if not options.once else lambda _: None,
+                           prune_confirmed=options.prune_confirmed)
             if options.once:
                 emit(result)
                 return
