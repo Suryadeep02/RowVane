@@ -57,6 +57,7 @@ pub(crate) enum Route {
     SubmitSource,
     ApplySourceControl,
     ApplyRollingClock,
+    SourceClocks(Id),
     SourceStatus { source_id: Id, partition: u32 },
     ProducerSlots,
     ProducerSlotLifecycle,
@@ -169,6 +170,11 @@ impl Route {
                     .and_then(|s| s.strip_suffix("/status"))
                 {
                     Self::ProducerStatus(Id::new(id).ok()?)
+                } else if let Some(id) = path
+                    .strip_prefix("/api/v1/sources/")
+                    .and_then(|s| s.strip_suffix("/clocks"))
+                {
+                    Self::SourceClocks(Id::new(id).ok()?)
                 } else if let Some((id, raw_partition)) = path
                     .strip_prefix("/api/v1/sources/")
                     .and_then(|s| s.split_once("/partitions/"))
@@ -1330,6 +1336,7 @@ impl PublishedRead {
                     "snapshot_export",
                     "producer_slots",
                     "source_inventory",
+                    "source_clock_details",
                     "left_join",
                     "counted_aggregates",
                     "fixed_decimal",
@@ -1579,6 +1586,9 @@ impl PublishedRead {
                         sources: self.state.source_inventory()?,
                     },
                 )
+            }
+            Route::SourceClocks(source_id) => {
+                self.reply(run, id, self.state.source_clock_details(&source_id)?)
             }
             Route::SourceStatus {
                 source_id,

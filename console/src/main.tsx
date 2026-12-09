@@ -429,6 +429,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
 
           {page === "Sources" && (writerStatus.capabilities.includes("source_inventory")
             ? <SourcesPanel client={client} cut={cut} refresh={sourcesRefresh}
+                clockDetails={writerStatus.capabilities.includes("source_clock_details")}
                 tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []} />
             : <p className="panel">This daemon does not provide source inventory.</p>)}
 

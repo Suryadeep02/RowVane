@@ -73,3 +73,60 @@ test("source inventory cancels a response larger than the local inventory bound"
   await assert.rejects(client.sourceInventory(cut), { code: "PROTOCOL_ERROR" });
   assert.equal(cancelled, true);
 });
+
+const timestamp = (value) => ({ type: "timestamp_utc", value });
+const clockCut = {
+  ...cut,
+  source_id: source.source_id,
+  table_id: source.table_id,
+  epoch: source.epoch,
+  clock: { watermark: timestamp("-9223372036854775808"), complete: false },
+  rolling_clock: { time: timestamp("9223372036854775807"), sequence: "9007199254740999" },
+  partitions: [
+    { partition: 0, ended: false, watermark: timestamp("-9223372036854775808") },
+    { partition: 1, ended: true, watermark: null },
+  ],
+};
+
+test("source clocks authenticate one read and preserve exact timestamps", async () => {
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/sources/" + source.source_id + "/clocks");
+    assert.equal(init.method, "GET");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.equal(init.body, undefined);
+    return Response.json({ ...clockCut, request_id: "1" });
+  });
+  assert.deepEqual(await client.sourceClocks(cut, source), clockCut);
+});
+
+test("source clocks refuse a stale cut, wrong identity, or invalid clock state", async () => {
+  for (const reply of [
+    { ...clockCut, published_commit: "1" },
+    { ...clockCut, run_id: next.source_id },
+    { ...clockCut, source_id: next.source_id },
+    { ...clockCut, table_id: next.table_id },
+    { ...clockCut, epoch: "2" },
+    { ...clockCut, clock: { watermark: null, complete: false } },
+    { ...clockCut, clock: { ...clockCut.clock, complete: true } },
+    { ...clockCut, rolling_clock: { time: timestamp("9223372036854775808"), sequence: "1" } },
+    { ...clockCut, rolling_clock: { time: timestamp("0"), sequence: "0" } },
+    { ...clockCut, partitions: [clockCut.partitions[1]] },
+    { ...clockCut, partitions: [...clockCut.partitions].reverse() },
+    { ...clockCut, partitions: [{ ...clockCut.partitions[0], receipt: {} }, clockCut.partitions[1]] },
+    { ...clockCut, latest_receipt: {} },
+  ]) {
+    const client = new LocalClient(token, async () => Response.json(reply));
+    await assert.rejects(client.sourceClocks(cut, source), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+test("source clocks cancel a reply above their separate byte bound", async () => {
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(8 * 1024 + 1)); },
+    cancel() { cancelled = true; },
+  });
+  const client = new LocalClient(token, async () => new Response(body));
+  await assert.rejects(client.sourceClocks(cut, source), { code: "PROTOCOL_ERROR" });
+  assert.equal(cancelled, true);
+});

@@ -2387,6 +2387,117 @@ async fn native_live_export_reads_a_large_cut_while_writes_continue() {
 }
 
 #[tokio::test]
+async fn source_clock_details_follow_effective_partitions_and_rolling_time() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let table = "df35a614-bc9d-442c-90b7-000000000001";
+    let key = "df35a614-bc9d-442c-90b7-000000000002";
+    let source = "df35a614-bc9d-442c-90b7-000000000003";
+    let time = |value: &str| json!({"type":"timestamp_utc","value":value});
+    fs::write(roots.0.join("catalog.json"), json!({
+        "format_version":"2",
+        "tables":[{"table_id":table,"definition":{"name":"samples","primary_key_column_id":key,
+            "columns":[{"column_id":key,"name":"id","type":"int64","nullable":false}]}}],
+        "sources":[{"source_id":source,"definition":{"table_id":table,"partitions":2,"mode":"versioned"}}],
+        "views":[],
+    }).to_string()).unwrap();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    assert_eq!(
+        submit_receipt(run_catalog_apply(&roots.0).await)["published_commit"],
+        "2"
+    );
+    let request = |path: &str, auth: &str| {
+        format!("GET /api/v1/{path} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n")
+    };
+    let endpoint = format!("sources/{source}/clocks");
+    let read = async || {
+        let (status, value) = exchange(address, &request(&endpoint, &auth)).await;
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["source_id"], source);
+        assert_eq!(value["table_id"], table);
+        assert_eq!(value["epoch"], "1");
+        value
+    };
+    let advance = |partition, sequence: &str, watermark: Value| {
+        let action = if watermark.is_null() {
+            json!({"op":"end_partition"})
+        } else {
+            json!({"op":"advance_watermark","watermark":watermark})
+        };
+        catalog_fixture_post(
+            address,
+            &auth,
+            "source-controls",
+            json!({
+                "source_id":source,"epoch":"1","partition":partition,"sequence":sequence,
+                "expected_offset":"0","action":action,
+            }),
+        )
+    };
+    let pending = read().await;
+    assert_eq!(
+        pending["partitions"],
+        json!([
+            {"partition":0,"ended":false,"watermark":null},
+            {"partition":1,"ended":false,"watermark":null},
+        ])
+    );
+    assert_eq!(pending["rolling_clock"], Value::Null);
+    assert_eq!(pending["published_commit"], "2");
+    assert_eq!(exchange(address, &request(&endpoint, "")).await.0, 401);
+    let status = exchange(address, &request("status", &auth)).await.1;
+    assert!(
+        status["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("source_clock_details"))
+    );
+
+    advance(0, "1", time("30")).await;
+    let waiting = read().await;
+    assert_eq!(waiting["clock"], json!({"watermark":null,"complete":false}));
+    assert_eq!(waiting["partitions"][0]["watermark"], time("30"));
+    advance(1, "1", time("10")).await;
+    assert_eq!(
+        read().await["clock"],
+        json!({"watermark":time("10"),"complete":false})
+    );
+    advance(1, "2", Value::Null).await;
+    let progressed = read().await;
+    assert_eq!(
+        progressed["clock"],
+        json!({"watermark":time("30"),"complete":false})
+    );
+    assert_eq!(
+        progressed["partitions"][1],
+        json!({"partition":1,"ended":true,"watermark":time("10")})
+    );
+    advance(0, "2", Value::Null).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "source-clocks",
+        json!({
+            "source_id":source,"epoch":"1","sequence":"1","time":time("31"),
+        }),
+    )
+    .await;
+    let complete = read().await;
+    assert_eq!(complete["published_commit"], "7");
+    assert_eq!(
+        complete["clock"],
+        json!({"watermark":time("30"),"complete":true})
+    );
+    assert_eq!(
+        complete["rolling_clock"],
+        json!({"time":time("31"),"sequence":"1"})
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn catalog_preflight_checks_names_and_sql_without_writing() {
     use serde_json::json;
 
@@ -3087,6 +3198,20 @@ async fn source_control_cli_status_accepts_a_large_committed_data_receipt() {
     assert_eq!(status["high_water"], "1");
     assert_eq!(status["control_sequence"], "0");
     assert!(status.get("latest_receipt").is_none());
+    let clocks =
+        format!("GET /api/v1/sources/{source}/clocks HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let (code, reply) = exchange_text(address, &clocks).await;
+    assert_eq!(code, 200);
+    assert!(reply.len() < 8 * 1024);
+    let clocks: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(clocks["source_id"], source);
+    assert_eq!(clocks["published_commit"], "3");
+    assert!(clocks.get("latest_receipt").is_none());
+    assert!(clocks.get("latest_request_sha256").is_none());
+    assert_eq!(
+        clocks["partitions"],
+        json!([{"partition":0,"ended":false,"watermark":null}])
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

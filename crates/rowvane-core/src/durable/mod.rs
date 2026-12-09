@@ -40,7 +40,8 @@ pub use source::{
 };
 pub(crate) use source::{SourceRevisionRecord, SourceSnapshotRef};
 pub use source_control::{
-    RetirementSummary, SourceClock, SourceControl, SourceControlAction, SourceControlPayload,
+    RetirementSummary, SourceClock, SourceClockDetails, SourceControl, SourceControlAction,
+    SourceControlPayload,
 };
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use view_lifecycle::{

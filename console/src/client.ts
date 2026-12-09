@@ -56,6 +56,15 @@ export type SourceSummary = {
   partitions: SourcePartition[];
 };
 export type SourceInventory = Cut & { sources: SourceSummary[] };
+type ClockTimestamp = { type: "timestamp_utc"; value: string };
+export type SourceClocks = Cut & {
+  source_id: string;
+  table_id: string;
+  epoch: string;
+  clock: { watermark: ClockTimestamp | null; complete: boolean };
+  rolling_clock: { time: ClockTimestamp; sequence: string } | null;
+  partitions: { partition: number; ended: boolean; watermark: ClockTimestamp | null }[];
+};
 export type SchemaVersions = Record<string, string>;
 export type RelationshipColumn = { table_id: string; column_id: string };
 export type Relationship = { fact: RelationshipColumn; dimension: RelationshipColumn };
@@ -189,6 +198,7 @@ const MAX_U64 = (1n << 64n) - 1n;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
 const SOURCE_INVENTORY_BYTES = 128 * 1024;
+const SOURCE_CLOCKS_BYTES = 8 * 1024;
 
 function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
   if (typeof kind !== "string" || kind.length > 14) return;
@@ -345,6 +355,63 @@ function checkedSourceInventory(document: unknown, expected: Cut): SourceInvento
     }
   }
   return { instance_id, run_id, published_commit, sources: sources as SourceSummary[] };
+}
+
+function clockTimestamp(raw: unknown): ClockTimestamp {
+  const value = object(raw);
+  if (Object.keys(value).length !== 2 || value.type !== "timestamp_utc" || !validInt64(value.value)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { type: "timestamp_utc", value: value.value };
+}
+
+function checkedSourceClocks(document: unknown, expected: Cut, source: SourceSummary): SourceClocks {
+  const value = cut(document, expected);
+  const { instance_id, run_id, published_commit } = value as Cut;
+  const keys = ["instance_id", "run_id", "published_commit", "request_id", "source_id", "table_id",
+    "epoch", "clock", "rolling_clock", "partitions"];
+  if (Object.keys(value).some((key) => !keys.includes(key)) || published_commit === "0" ||
+      value.source_id !== source.source_id || value.table_id !== source.table_id || value.epoch !== source.epoch ||
+      !Array.isArray(value.partitions) || value.partitions.length !== source.partitions.length) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const partitions = value.partitions.map((raw, index) => {
+    const part = object(raw);
+    if (Object.keys(part).length !== 3 || part.partition !== index || typeof part.ended !== "boolean") {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { partition: index, ended: part.ended, watermark: part.watermark === null ? null : clockTimestamp(part.watermark) };
+  });
+  const active = partitions.filter((part) => !part.ended);
+  const complete = active.length === 0;
+  const clock = object(value.clock);
+  const watermark = clock.watermark === null ? null : clockTimestamp(clock.watermark);
+  const eligible = complete ? partitions : active;
+  let effective: bigint | null = null;
+  for (const part of eligible) {
+    if (!part.watermark) {
+      if (complete) continue;
+      effective = null;
+      break;
+    }
+    const time = BigInt(part.watermark.value);
+    if (effective === null || (complete ? time > effective : time < effective)) effective = time;
+  }
+  if (Object.keys(clock).length !== 2 || clock.complete !== complete ||
+      (watermark?.value ?? null) !== (effective?.toString() ?? null)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  let rolling_clock: SourceClocks["rolling_clock"] = null;
+  if (value.rolling_clock !== null) {
+    const rolling = object(value.rolling_clock);
+    if (Object.keys(rolling).length !== 2 || source.retention !== "keep_rows" ||
+        !integer(rolling.sequence, 1n, BigInt(published_commit))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    rolling_clock = { time: clockTimestamp(rolling.time), sequence: rolling.sequence };
+  }
+  return { instance_id, run_id, published_commit, source_id: source.source_id, table_id: source.table_id,
+    epoch: source.epoch, clock: { watermark, complete }, rolling_clock, partitions };
 }
 
 async function boundedJson(response: Response, limit: number): Promise<unknown> {
@@ -598,6 +665,12 @@ export class LocalClient {
   async sourceInventory(expected: Cut, signal?: AbortSignal): Promise<SourceInventory> {
     const response = await this.#fetch("/sources", signal);
     return checkedSourceInventory(await this.#readJson(response, signal, SOURCE_INVENTORY_BYTES), expected);
+  }
+
+  async sourceClocks(expected: Cut, source: SourceSummary, signal?: AbortSignal): Promise<SourceClocks> {
+    if (!id(source.source_id)) throw new ApiFailure("PROTOCOL_ERROR");
+    const response = await this.#fetch("/sources/" + source.source_id + "/clocks", signal);
+    return checkedSourceClocks(await this.#readJson(response, signal, SOURCE_CLOCKS_BYTES), expected, source);
   }
 
   async catalog(expected: Cut, signal?: AbortSignal): Promise<Catalog> {

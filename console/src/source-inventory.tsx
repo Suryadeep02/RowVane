@@ -1,10 +1,100 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { CatalogTable, Cut, LocalClient, SourceInventory, SourceSummary } from "./client.ts";
+import type { CatalogTable, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary } from "./client.ts";
 
-function SourceDetails({ source, name }: { source: SourceSummary; name?: string }) {
+function clocksMatch(details: SourceClocks | undefined, cut: Cut, source: SourceSummary): details is SourceClocks {
+  return details?.instance_id === cut.instance_id && details.run_id === cut.run_id &&
+    details.source_id === source.source_id && details.table_id === source.table_id && details.epoch === source.epoch;
+}
+
+function ClockDetails({ client, source, cut, refresh, label }: {
+  client: LocalClient;
+  source: SourceSummary;
+  cut: Cut;
+  refresh: number;
+  label: string;
+}) {
+  const [details, setDetails] = useState<SourceClocks>();
+  const [pending, setPending] = useState(true);
+  const [error, setError] = useState("");
+  const current = useRef({ cut, source });
+  const lastRead = useRef<SourceClocks | undefined>(undefined);
+  current.current = { cut, source };
+  const { instance_id, run_id } = cut;
+  const { source_id, table_id, epoch } = source;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setPending(true);
+    setError("");
+    const { cut: requested, source: selected } = current.current;
+    const previous = lastRead.current;
+    const expected = clocksMatch(previous, requested, selected) &&
+      BigInt(previous.published_commit) > BigInt(requested.published_commit) ? previous : requested;
+    void client.sourceClocks(expected, selected, controller.signal).then((reply) => {
+      if (controller.signal.aborted) return;
+      const latest = current.current;
+      // Inventory may observe a later commit while this independent read is in flight.
+      if (!clocksMatch(reply, latest.cut, latest.source)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      lastRead.current = reply;
+      setDetails(reply);
+    }).catch((problem: unknown) => {
+      if (!controller.signal.aborted) {
+        setError(problem instanceof ApiFailure && problem.code === "UNAUTHORIZED"
+          ? "Reconnect using the current session capability." : "Could not read the source clock details.");
+      }
+    }).finally(() => {
+      if (!controller.signal.aborted) setPending(false);
+    });
+    return () => controller.abort();
+  }, [client, instance_id, run_id, source_id, table_id, epoch, refresh]);
+
+  const visible = clocksMatch(details, cut, source) ? details : undefined;
+  return <section aria-label={label + " clock details"}>
+    {visible && <p role="status">Source clocks at commit <span className="numeric">{visible.published_commit}</span>.</p>}
+    {pending && <p role="status">{visible ? "Refreshing source clocks…" : "Loading source clocks…"}</p>}
+    {error && <p role="alert" className="error">{error}{visible && " Showing the last checked clocks."}</p>}
+    {visible && <>
+      <dl className="metrics">
+        <div><dt>Effective watermark (UTC µs)</dt><dd className="numeric">{visible.clock.watermark?.value ?? (
+          visible.clock.complete ? "No final watermark" : "Waiting for open partitions"
+        )}</dd></div>
+        {visible.clock.complete && <div><dt>Event-time status</dt><dd>All partitions ended</dd></div>}
+        {source.retention === "keep_rows" && <div>
+          <dt>Rolling evaluation time (UTC µs)</dt><dd className="numeric">{visible.rolling_clock?.time.value ?? "Not set"}</dd>
+        </div>}
+        {visible.rolling_clock && <div><dt>Rolling sequence</dt><dd className="numeric">{visible.rolling_clock.sequence}</dd></div>}
+      </dl>
+      <div className="table-scroll" tabIndex={0} role="region" aria-label={label + " partition watermarks"}>
+        <table>
+          <caption>Partition watermarks</caption>
+          <thead><tr><th scope="col">Partition</th><th scope="col">Watermark (UTC µs)</th><th scope="col">State</th></tr></thead>
+          <tbody>{visible.partitions.map((part) => <tr key={part.partition}>
+            <th scope="row" className="numeric">{part.partition}</th>
+            <td className="numeric">{part.watermark?.value ?? "—"}</td>
+            <td>{part.ended ? "Ended" : part.watermark ? "Open" : "Waiting for watermark"}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </>}
+  </section>;
+}
+
+function SourceDetails({ source, name, client, cut, refresh, clockDetails }: {
+  source: SourceSummary;
+  name?: string;
+  client: LocalClient;
+  cut: Cut;
+  refresh: number;
+  clockDetails: boolean;
+}) {
   const label = name ?? "Source " + source.source_id;
-  return <details className="panel source-details">
+  const [showClocks, setShowClocks] = useState(false);
+  return <details className="panel source-details" onToggle={(event) => {
+    if (!event.currentTarget.open) setShowClocks(false);
+  }}>
     <summary>{label}</summary>
     <dl className="metrics">
       <div><dt>Source ID</dt><dd className="numeric">{source.source_id}</dd></div>
@@ -28,14 +118,21 @@ function SourceDetails({ source, name }: { source: SourceSummary; name?: string 
         </tr>)}</tbody>
       </table>
     </div>
+    {clockDetails && <>
+      <button className="source-clock-toggle" type="button" aria-expanded={showClocks} onClick={() => setShowClocks(!showClocks)}>
+        {showClocks ? "Hide clock details" : "Clock details"}
+      </button>
+      {showClocks && <ClockDetails client={client} source={source} cut={cut} refresh={refresh} label={label} />}
+    </>}
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
   refresh: number;
+  clockDetails: boolean;
 }) {
   const [inventory, setInventory] = useState<SourceInventory>();
   const [pending, setPending] = useState(true);
@@ -69,6 +166,7 @@ export function SourcesPanel({ client, cut, tables, refresh }: {
   }, [client, cut.instance_id, cut.run_id, refresh]);
 
   const visible = inventory?.instance_id === cut.instance_id && inventory.run_id === cut.run_id ? inventory : undefined;
+  const detailsCut = visible && BigInt(visible.published_commit) > BigInt(cut.published_commit) ? visible : cut;
   const names = new Map(tables.map((table) => [table.catalog_id, table.definition.name]));
   return <>
     <section className="panel source-inventory" aria-label="Source inventory">
@@ -77,6 +175,7 @@ export function SourcesPanel({ client, cut, tables, refresh }: {
       {error && <p role="alert" className="error">{error}{visible && " Showing the last checked inventory."}</p>}
       {visible?.sources.length === 0 && <p>No sources registered.</p>}
     </section>
-    {visible?.sources.map((source) => <SourceDetails key={source.source_id} source={source} name={names.get(source.table_id)} />)}
+    {visible?.sources.map((source) => <SourceDetails key={source.source_id} source={source} name={names.get(source.table_id)}
+      client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} />)}
   </>;
 }

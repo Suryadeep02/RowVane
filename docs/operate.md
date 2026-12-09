@@ -97,9 +97,9 @@ rowvane-daemon list-sources --runtime-dir ./runtime
 
 The JSON response shows the published commit, source and table IDs, schema version, mode, retention, and each partition's last committed offset and end status. Sources are sorted by ID and partitions by number. An unused partition starts at offset zero. Local integrations can read the same inventory with authenticated `GET /api/v1/sources`.
 
-In the console, open **Sources** and expand a source to see its partition offsets, control sequences and end states. Select **Refresh** to read the current published cut.
+In the console, open **Sources** and expand a source to see its partition offsets, control sequences and end states. Select **Clock details** to see which partitions are still waiting for a watermark, the effective watermark and the rolling evaluation time. Time values are UTC microseconds since the Unix epoch. Select **Refresh** to read the current published cut.
 
-Use a source ID and partition number with `inspect-import` to check local file progress. For watermarks and the latest receipt, use authenticated `GET /api/v1/sources/{source_id}/partitions/{partition}`.
+Use a source ID and partition number with `inspect-import` to check local file progress. An authenticated `GET /api/v1/sources/{source_id}/clocks` returns the clock details for one source when the daemon advertises `source_clock_details`. The latest receipt is available from `GET /api/v1/sources/{source_id}/partitions/{partition}`.
 
 ## Diagnose startup
 

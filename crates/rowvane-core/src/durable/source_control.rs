@@ -47,6 +47,29 @@ pub struct SourceClock {
     pub complete: bool,
 }
 
+#[derive(Serialize)]
+pub struct SourceClockDetails<'a> {
+    source_id: &'a Id,
+    table_id: &'a Id,
+    epoch: DecimalU64,
+    clock: SourceClock,
+    rolling_clock: Option<RollingClockDetails<'a>>,
+    partitions: Vec<PartitionClockDetails<'a>>,
+}
+
+#[derive(Serialize)]
+struct RollingClockDetails<'a> {
+    time: &'a Value,
+    sequence: DecimalU64,
+}
+
+#[derive(Serialize)]
+struct PartitionClockDetails<'a> {
+    partition: u32,
+    ended: bool,
+    watermark: Option<&'a Value>,
+}
+
 fn serialize_watermark<S: Serializer>(
     watermark: &Option<i64>,
     serializer: S,
@@ -220,6 +243,36 @@ impl RegisteredSource {
 impl DurableState {
     pub fn source_clock(&self, id: &Id) -> Result<SourceClock> {
         Ok(self.get_source(id)?.clock())
+    }
+
+    pub fn source_clock_details(&self, id: &Id) -> Result<SourceClockDetails<'_>> {
+        let source = self.get_source(id)?;
+        let registration = &source.registration;
+        let definition = &registration.definition;
+        let partitions = (0..definition.partitions)
+            .map(|partition| {
+                let control = source.controls.get(&partition);
+                PartitionClockDetails {
+                    partition,
+                    ended: control.is_some_and(|control| control.ended()),
+                    watermark: control.and_then(|control| control.partition_watermark.as_ref()),
+                }
+            })
+            .collect();
+        Ok(SourceClockDetails {
+            source_id: &registration.source_id,
+            table_id: &definition.table_id,
+            epoch: registration.epoch,
+            clock: source.clock(),
+            rolling_clock: source
+                .rolling_clock
+                .as_ref()
+                .map(|payload| RollingClockDetails {
+                    time: &payload.request.time,
+                    sequence: payload.request.sequence,
+                }),
+            partitions,
+        })
     }
 
     pub(crate) fn prepare_source_control(
