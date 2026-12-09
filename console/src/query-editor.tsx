@@ -3,11 +3,13 @@ import { ApiFailure } from "./client.ts";
 import type { BuildPreview, CatalogTable, CatalogView, Cut, LocalClient, MaterializedResult, QueryPreview, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
 import { DraftRows } from "./query-preview.tsx";
 import { ReportBuilder } from "./report-builder.tsx";
+import { readSqlDraft, sqlDraftBlob } from "./sql-draft-file.ts";
 import { revenueSample } from "./sample.ts";
 import revenueTemplates from "../../fixtures/revenue-templates.json" with { type: "json" };
 import currencyTotals from "../../fixtures/currency-totals.json" with { type: "json" };
 
 type QueryProblem = { message: string; editSql?: boolean };
+type SavedDraft = Pick<CatalogView, "view_id" | "generation">;
 type ViewConfirmation = { commit_id: string; generation: string };
 export type PendingViewOperation = (
   { kind: "build"; body: ViewBuild } | { kind: "replace"; body: ViewReplacement }
@@ -56,7 +58,7 @@ function sqlProblem(error: unknown, sql: string): QueryProblem {
   return { message, editSql };
 }
 
-export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, windowSourceCut, selected, viewOperation, onViewChanged, previewRows }: {
+export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, windowSourceCut, selected, viewOperation, onViewChanged, previewRows, encrypted }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -77,10 +79,12 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   viewOperation: ViewOperationSession;
   onViewChanged: (cut: Cut, viewId: string, signal: AbortSignal) => Promise<boolean>;
   previewRows: boolean;
+  encrypted: boolean;
 }) {
   const { pending: operation, active, claim, remember } = viewOperation;
   const [sql, setSql] = useState("");
   const [name, setName] = useState("");
+  const [savedDraft, setSavedDraft] = useState<SavedDraft>();
   const [evaluated, setEvaluated] = useState<QueryPreview>();
   const [previewError, setPreviewError] = useState("");
   const [previewing, setPreviewing] = useState(false);
@@ -99,8 +103,12 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   const waiting = useRef<AbortController | null>(null);
   const validationRequest = useRef<AbortController | null>(null);
   const draftInput = useRef<HTMLTextAreaElement | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const draftRevision = useRef(0);
+  const fileRevision = useRef(0);
   const requestActive = useRef(false);
+  const draftLocked = pending !== null || operation !== null || registering || active;
+  const staleSavedDraft = savedDraft && selected?.view_id === savedDraft.view_id && selected.generation !== savedDraft.generation;
   const releasedMatch = released?.name === name.trim() && released.sql === sql ? released : null;
   const idle = !otherWrite && !registering && !validating && !pending && !active;
   const canOperate = canWrite && idle;
@@ -110,10 +118,9 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
 
   useEffect(() => () => waiting.current?.abort(), [client]);
   useLayoutEffect(() => () => validationRequest.current?.abort(), [client, cut.instance_id, cut.run_id]);
+  useLayoutEffect(() => () => { fileRevision.current++; }, [client, cut.instance_id, cut.run_id, draftLocked]);
   useLayoutEffect(() => {
-    setEvaluated(undefined);
-    setPreviewError("");
-    setPreviewing(false);
+    resetPreview();
     return () => {
       previewRequest.current?.abort();
       previewRequest.current = null;
@@ -137,21 +144,60 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   }, [client, cut.instance_id, operation, registering]);
 
   function loadSample() {
-    setSql(revenueSample.view.sql);
+    loadDraft(revenueSample.view.sql);
     setName(revenueSample.view.name);
     setSampleId(revenueSample.view.view_id);
+  }
+
+  function resetPreview() {
+    setEvaluated(undefined);
+    setPreviewError("");
+    setPreviewing(false);
+  }
+
+  function loadDraft(draft: string, origin?: SavedDraft) {
+    draftRevision.current++;
+    validationRequest.current?.abort();
+    previewRequest.current?.abort();
+    previewRequest.current = null;
+    resetPreview();
+    setSql(draft);
+    setSavedDraft(origin);
+    setSampleId("");
     setValidated(undefined);
     setProblem(undefined);
     setNotice("");
   }
 
-  function loadDraft(draft: string) {
-    draftRevision.current++;
-    setSql(draft);
-    setSampleId("");
-    setValidated(undefined);
-    setProblem(undefined);
-    setNotice("");
+  async function openDraftFile(file: File) {
+    if (draftLocked) return;
+    const pick = ++fileRevision.current;
+    const revision = draftRevision.current;
+    const latest = () => fileRevision.current === pick && draftRevision.current === revision;
+    try {
+      const draft = await readSqlDraft(file);
+      if (!latest()) return;
+      loadDraft(draft);
+      setNotice("Opened SQL draft.");
+      draftInput.current?.focus();
+    } catch {
+      if (latest()) setProblem({ message: "Choose a readable UTF-8 SQL file within 32 KiB." });
+    }
+  }
+
+  function downloadDraftFile() {
+    if (draftLocked || !sql) return;
+    if (encrypted && !window.confirm("Download this SQL draft as an unencrypted file?")) return;
+    try {
+      const href = URL.createObjectURL(sqlDraftBlob(sql));
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = "rowvane-draft.sql";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(href), 1_000);
+    } catch {
+      setProblem({ message: "The SQL draft must fit in a 32 KiB UTF-8 file." });
+    }
   }
 
   function loadTemplate(template: (typeof revenueTemplates)[number]) {
@@ -208,7 +254,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
 
   async function changeView(kind: "build" | "replace") {
     if (requestActive.current || (operation?.confirmation ? !idle : !lifecycle || !canOperate)) return;
-    if (!operation && (!freshDraft || (kind === "build" ? !name.trim() : !selected))) return;
+    if (!operation && (!freshDraft || (kind === "build" ? !name.trim() : !selected || staleSavedDraft))) return;
     let next = operation;
     if (!next) {
       const identity = { operation_id: crypto.randomUUID(), sql, expected_commit: checkedDraft?.cut.published_commit ?? null };
@@ -218,6 +264,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
     }
     const release = claim();
     if (!release) return;
+    fileRevision.current++;
     const controller = new AbortController();
     waiting.current = controller;
     requestActive.current = true;
@@ -250,6 +297,9 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
       }
       controller.signal.throwIfAborted();
       remember(next, false);
+      if (savedDraft?.view_id === next.body.view_id) {
+        setSavedDraft({ view_id: savedDraft.view_id, generation: confirmation.generation });
+      }
       setNotice("Generation " + confirmation.generation + " committed at " + confirmation.commit_id + ".");
     } catch (error) {
       const refused = error instanceof ApiFailure && error.serverStatus !== undefined && error.code !== "OUTCOME_UNKNOWN";
@@ -279,6 +329,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
     const retrying = pending !== null || releasedMatch !== null;
     if (!pending && (!name.trim() || !checkedDraft)) return;
     const input = pending ?? releasedMatch ?? { view_id: sampleId || crypto.randomUUID(), name: name.trim(), sql };
+    fileRevision.current++;
     setPending(input);
     requestActive.current = true;
     onRegistering(true);
@@ -367,6 +418,21 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
           setSampleId("");
           setProblem(undefined);
         }} />
+      <div className="editor-actions">
+        <input ref={fileInput} type="file" accept=".sql,.txt,text/plain,application/sql" hidden
+          onChange={(event) => {
+            const file = event.currentTarget.files?.[0];
+            event.currentTarget.value = "";
+            if (file) void openDraftFile(file);
+          }} />
+        <button type="button" disabled={draftLocked} onClick={() => fileInput.current?.click()}>Open SQL draft</button>
+        <button type="button" disabled={draftLocked || !sql} onClick={downloadDraftFile}>Download SQL draft</button>
+        {selected && <button type="button" disabled={draftLocked} onClick={() => {
+          loadDraft(selected.sql, { view_id: selected.view_id, generation: selected.generation });
+          setName(selected.name);
+          draftInput.current?.focus();
+        }}>Load selected view SQL</button>}
+      </div>
       <details>
         <summary>Supported SELECT syntax</summary>
         <p>Start with a projection, optional WHERE, {leftJoin ? "INNER or LEFT JOIN" : "INNER JOIN"} on matching columns and GROUP BY with {countedAggregates ? "SUM, COUNT, COUNT(DISTINCT column), MIN or MAX" : "SUM or COUNT"}. Give aggregates unique aliases. Register while the referenced tables are empty.</p>
@@ -389,11 +455,12 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
         </button>
         {lifecycle && !operation && <>
           <button type="button" disabled={!canOperate || !freshDraft || !name.trim()} onClick={() => void changeView("build")}>Build view from loaded data</button>
-          {selected && <button type="button" disabled={!canOperate || !freshDraft} onClick={() => void changeView("replace")}>
+          {selected && <button type="button" disabled={!canOperate || !freshDraft || staleSavedDraft} onClick={() => void changeView("replace")}>
             Replace {selected.name} generation {selected.generation}
           </button>}
         </>}
       </div>
+      {staleSavedDraft && !operation && <p role="status">The saved generation changed. Reload the selected view SQL before replacing it.</p>}
       {operation && <div className="pending">
         <p className="result-instance">View operation <span className="numeric">{operation.body.operation_id}</span>.</p>
         {registering ? <>
@@ -411,7 +478,9 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
             <p>The current view cannot prove whether this replacement committed. Releasing the request lets you edit again.</p>
             <button type="button" disabled={active} onClick={() => {
               remember(operation, false);
-              loadDraft(operation.body.sql);
+              loadDraft(operation.body.sql, operation.kind === "replace"
+                ? { view_id: operation.body.view_id, generation: operation.body.expected_generation }
+                : undefined);
               setNotice("Pending replacement released. Its earlier outcome is unconfirmed.");
             }}>Release pending replacement</button>
           </>}

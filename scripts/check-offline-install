@@ -185,19 +185,29 @@ serve_and_check() {
     /usr/bin/cmp "$runtime/schema-after.json" "$runtime/schema-by-name.json"
     printf '%s\n' 'Installed schema inspection and migration verified the appended column.'
 
-    local loaded_view=2f0157c5-c71f-41ba-bd0d-b16e9dd1440e
-    printf '{"operation_id":"11e037c2-498b-4d47-b5dd-7ec1dc368ca7","view_id":"%s","name":"Loaded orders","sql":"SELECT id FROM orders","expected_commit":"%s"}\n' \
-      "$loaded_view" "$(field published_commit "$runtime/schema-after.json")" > "$runtime/build-view.json"
+    printf '%s\n' 'SELECT id FROM orders' > "$runtime/report.sql"
+    "$daemon" prepare-view --runtime-dir "$runtime" --input "$runtime/report.sql" \
+      --new-name 'Loaded orders' --output "$runtime/build-view.json" > "$runtime/prepared-view.json"
+    [[ $(field expected_commit "$runtime/build-view.json") == "$(field published_commit "$runtime/schema-after.json")" ]]
+    [[ $(field operation_id "$runtime/prepared-view.json") == "$(field operation_id "$runtime/build-view.json")" ]]
     "$daemon" build-view --runtime-dir "$runtime" --request "$runtime/build-view.json" > "$runtime/built-view.json"
     [[ $(field generation "$runtime/built-view.json") == 1 ]]
-    printf '{"operation_id":"d26a8ad4-afa9-4656-b5ae-0e85a791ca5f","view_id":"%s","expected_generation":"1","sql":"SELECT COUNT(*) AS total FROM orders","expected_commit":"%s"}\n' \
-      "$loaded_view" "$(field commit_id "$runtime/built-view.json")" > "$runtime/replace-view.json"
+    printf '%s\r\n' 'SELECT COUNT(*) AS total FROM orders' > "$runtime/report.sql"
+    "$daemon" prepare-view --runtime-dir "$runtime" --input "$runtime/report.sql" \
+      --view-name 'Loaded orders' --output "$runtime/replace-view.json" > "$runtime/prepared-replacement.json"
+    [[ $(field view_id "$runtime/replace-view.json") == "$(field view_id "$runtime/built-view.json")" ]]
+    [[ $(field expected_generation "$runtime/replace-view.json") == 1 ]]
+    [[ $(field expected_commit "$runtime/replace-view.json") == "$(field commit_id "$runtime/built-view.json")" ]]
     "$daemon" replace-view --runtime-dir "$runtime" --request "$runtime/replace-view.json" > "$runtime/replaced-view.json"
     "$daemon" watch-view --runtime-dir "$runtime" --view-name 'Loaded orders' --preview 1 --count 1 > "$runtime/replaced-result.json"
     [[ $(field generation "$runtime/replaced-result.json") == 2 ]]
     [[ $(field rows.0.values.0.value "$runtime/replaced-result.json") == 1 ]]
     [[ $(field published_commit "$runtime/replaced-result.json") == "$(field commit_id "$runtime/replaced-view.json")" ]]
-    printf '%s\n' 'Installed view build and replacement verified the new generation over loaded rows.'
+    "$daemon" export-view-sql --runtime-dir "$runtime" --view-name 'Loaded orders' \
+      --output "$runtime/saved-report.sql" > "$runtime/exported-sql.json"
+    [[ $(field generation "$runtime/exported-sql.json") == 2 ]]
+    /usr/bin/cmp "$runtime/report.sql" "$runtime/saved-report.sql"
+    printf '%s\n' 'Installed view requests and SQL export preserved the exact query from the new generation.'
 
     local customers=22222222-2222-4222-8222-222222222222
     local import_source=3652b4cb-6284-4666-a242-5b675809d13d

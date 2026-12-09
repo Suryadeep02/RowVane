@@ -77,48 +77,30 @@ rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest catalog.json
 
 ### Build or replace a report on loaded tables
 
-Save your query in a UTF-8 SQL file and check it against the running workspace before submitting a build.
+Save a SELECT query in a UTF-8 SQL file of up to 32 KiB. Use `prepare-view` to check it against the running workspace and save a guarded build request.
 
 ```sh
-rowvane-daemon validate-query --runtime-dir ./runtime --input report.sql
-```
-
-The read-only binding preview prints the checked commit, typed output columns, input row counts, candidate-row upper bound, and build limits. Use its `published_commit` as `expected_commit` in the build request to require the same cut. The build applies stored view limits and checks source and resource requirements.
-
-Use `build-view` to create a saved report after rows have arrived. Save the request as `build-view.json` and use a new operation UUID and view UUID.
-
-```json
-{
-  "operation_id": "4857adf6-01cd-416f-b897-8394266a60be",
-  "view_id": "69b58bb0-267c-4370-bd45-83622b1ac019",
-  "name": "Inventory total",
-  "sql": "SELECT SUM(quantity) AS total_quantity FROM inventory",
-  "expected_commit": null
-}
-```
-
-```sh
+rowvane-daemon prepare-view --runtime-dir ./runtime --input report.sql \
+  --new-name "Inventory total" --output build-view.json
 rowvane-daemon build-view --runtime-dir ./runtime --request build-view.json
-rowvane-daemon list-views --runtime-dir ./runtime
 ```
 
-Use `replace-view` to change the query while keeping the view ID and name. Save a new request as `replace-view.json` with a new operation UUID and the view's current generation.
+Preparation reads the query and catalog at one published commit. It generates the view and operation IDs and records the checked commit as `expected_commit`. The output is a new owner-only file. Omitting `--output` prints the request to standard output. Run the write against the same runtime. The write checks the current commit, write authority and build limits before publishing.
 
-```json
-{
-  "operation_id": "f458f4c2-c16c-4f16-b8ad-f7999cd5985b",
-  "view_id": "69b58bb0-267c-4370-bd45-83622b1ac019",
-  "expected_generation": "1",
-  "sql": "SELECT COUNT(*) AS stocked_items FROM inventory WHERE quantity > 0",
-  "expected_commit": null
-}
-```
+To edit an existing report, export its current SQL to a new file and make your changes there. Use `--view-name` with the exact registered name or `--view` with the ID from `list-views`. Add `--confirm-plaintext yes` to the export for an encrypted workspace.
 
 ```sh
+rowvane-daemon export-view-sql --runtime-dir ./runtime --view-name "Inventory total" \
+  --output changed-report.sql
+# Edit changed-report.sql before preparing the replacement.
+rowvane-daemon prepare-view --runtime-dir ./runtime --input changed-report.sql \
+  --view-name "Inventory total" --output replace-view.json
 rowvane-daemon replace-view --runtime-dir ./runtime --request replace-view.json
 ```
 
-Set `expected_commit` to a commit string to require that exact cut, or use `null` to accept the current cut. A successful replacement advances the generation. A reader that already pinned the former result can finish reading it. If the reply is lost, rerun the same request file unchanged to recover the retained receipt.
+A replacement request records the current view generation. A successful replacement advances it. A reader that already pinned the former result can finish reading it. If the write reply is lost, retry the exact same request file to recover its retained receipt. If a write definitively refuses a stale cut, run preparation again to get a new request at the latest cut.
+
+Use `validate-query --runtime-dir ./runtime --input report.sql` when you want the checked output columns, input row counts, candidate-row upper bound and build limits. Existing hand-written request files also work. They can specify an exact commit or use `null` for the current cut.
 
 ### Find tables and inspect their schemas
 

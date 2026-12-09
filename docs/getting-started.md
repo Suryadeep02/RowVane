@@ -76,6 +76,10 @@ Choose **Use SQL draft** to put the query in the editor. Give the view a name an
 
 Choose **Preview rows** to check an unsaved filter, join or aggregate against loaded in-memory tables. The preview shows up to 20 distinct rows, their multiplicities and the checked commit. You can preview with writes disabled. After changing the SQL or refreshing to a new commit, run the preview again. Large queries can still be validated even when they exceed the preview limits. [Preview a draft from your integration](integrate.md#preview-an-unsaved-query)
 
+Use **Open SQL draft** to load a UTF-8 SQL file up to 32 KiB, or **Load selected view SQL** to edit an existing report. Validate the draft against your current workspace before saving a view. **Download SQL draft** saves the editor text as a SQL file for editing later or [preparing a native build request](integrate.md#build-or-replace-a-report-on-loaded-tables).
+
+If someone replaces the selected report while you edit its loaded SQL, reload the newer definition before replacing it. An encrypted workspace asks for consent before creating a plaintext draft download.
+
 ### Join two tables
 
 Choose **Join two tables** in the report calculation. Select two different tables and matching columns of the same type. For example, join an orders customer ID to the customers table ID.

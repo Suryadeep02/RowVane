@@ -69,6 +69,8 @@ rowvane-daemon table-schema --runtime-dir PATH (--table ID | --table-name NAME)
 rowvane-daemon inspect-table --runtime-dir PATH --table ID [--key-file FILE | --after-key-file FILE | --after FILE] [--confirm-plaintext yes]
 rowvane-daemon check-source-batch --runtime-dir PATH --request FILE
 rowvane-daemon validate-query --runtime-dir PATH --input FILE
+rowvane-daemon prepare-view --runtime-dir PATH --input FILE (--new-name NAME | --view ID | --view-name NAME) [--output NEW_PATH]
+rowvane-daemon export-view-sql --runtime-dir PATH (--view ID | --view-name NAME) --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon preview-query --runtime-dir PATH --input FILE [--confirm-plaintext yes]
 rowvane-daemon add-column --runtime-dir PATH --request FILE
 rowvane-daemon build-view --runtime-dir PATH --request FILE
@@ -162,6 +164,21 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--confirm-plaintext",
         ],
         "validate-query" => &["--runtime-dir", "--input"],
+        "prepare-view" => &[
+            "--runtime-dir",
+            "--input",
+            "--new-name",
+            "--view",
+            "--view-name",
+            "--output",
+        ],
+        "export-view-sql" => &[
+            "--runtime-dir",
+            "--view",
+            "--view-name",
+            "--output",
+            "--confirm-plaintext",
+        ],
         "preview-query" => &["--runtime-dir", "--input", "--confirm-plaintext"],
         "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
@@ -266,6 +283,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .filter(|v| !v.is_empty())
             .ok_or("missing option value")?;
         let exact_name = matches!(flag, "--view-name" | "--table-name")
+            || (command == "prepare-view" && flag == "--new-name")
             || (command == "compare-results" && flag == "--primary-key");
         if !exact_name && value.to_str().is_some_and(|s| s.starts_with("--")) {
             return Err("missing option value".into());
@@ -355,6 +373,41 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let report = server_runtime()?.block_on(view_cli::validate(
             Path::new(get("--runtime-dir")?),
             Path::new(get("--input")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "prepare-view" {
+        let mode = match flags.get("--new-name") {
+            Some(name) => {
+                if flags.contains_key("--view") || flags.contains_key("--view-name") {
+                    return Err("choose exactly one of --new-name, --view or --view-name".into());
+                }
+                view_cli::PrepareView::Build(rowvane_core::Identifier::new(
+                    name.to_str().ok_or("view name must be UTF-8")?,
+                    true,
+                )?)
+            }
+            None => view_cli::PrepareView::Replace(view_selector(&flags)?),
+        };
+        let request = server_runtime()?.block_on(view_cli::prepare(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--input")?),
+            mode,
+        ))?;
+        let report = match flags.get("--output") {
+            Some(path) => request.publish(Path::new(path))?,
+            None => serde_json::to_value(request)?,
+        };
+        output(report)?;
+        return Ok(());
+    }
+    if command == "export-view-sql" {
+        let report = server_runtime()?.block_on(view_cli::export_saved_sql(
+            Path::new(get("--runtime-dir")?),
+            view_selector(&flags)?,
+            Path::new(get("--output")?),
+            plaintext_consent(flags.get("--confirm-plaintext"))?,
         ))?;
         output(serde_json::to_value(report)?)?;
         return Ok(());

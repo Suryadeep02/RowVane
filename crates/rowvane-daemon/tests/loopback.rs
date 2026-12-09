@@ -5,6 +5,8 @@ mod oracle_support;
 
 #[path = "loopback/keyed_result_comparison.rs"]
 mod keyed_result_comparison;
+#[path = "loopback/prepare_view.rs"]
+mod prepare_view;
 #[path = "loopback/query_preview.rs"]
 mod query_preview;
 #[path = "loopback/result_snapshot_csv.rs"]
@@ -5896,10 +5898,11 @@ async fn validate_query_previews_loaded_tables_at_a_checked_cut() {
 #[tokio::test]
 async fn native_view_lifecycle_replays_a_replacement_and_keeps_its_old_generation() {
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
     let roots = Roots::new();
     let id = |number| format!("0e5c4ec9-b70e-43b4-aa4f-{number:012x}");
-    let (table, key, amount, view, producer) = (id(1), id(2), id(3), id(4), id(5));
+    let (table, key, amount, producer) = (id(1), id(2), id(3), id(5));
     let cell = |value| json!({"type":"int64","value":value});
     fs::write(
         roots.0.join("catalog.json"),
@@ -5914,22 +5917,24 @@ async fn native_view_lifecycle_replays_a_replacement_and_keeps_its_old_generatio
         .to_string(),
     )
     .unwrap();
-    fs::write(
-        roots.0.join("build.json"),
-        json!({
-            "operation_id":id(6),"view_id":view,"name":"Daily total",
-            "expected_commit":"3","sql":"SELECT id, amount FROM items",
-        })
-        .to_string(),
-    )
-    .unwrap();
     let replace_file = roots.0.join("replace.json");
-    let replacement = json!({
-        "operation_id":id(7),"view_id":view,"expected_generation":"1",
-        "expected_commit":"4","sql":"SELECT SUM(amount) AS total FROM items",
-    });
-    let replacement_text = replacement.to_string();
-    fs::write(&replace_file, &replacement_text).unwrap();
+    let view_name = "--Daily total é";
+    let root = &roots.0;
+    let prepare = |selector| async move {
+        run_cli(
+            root,
+            &[
+                "prepare-view",
+                "--runtime-dir",
+                "runtime",
+                "--input",
+                "view.sql",
+                selector,
+                view_name,
+            ],
+        )
+        .await
+    };
     let build = || {
         run_cli(
             &roots.0,
@@ -5975,9 +5980,44 @@ async fn native_view_lifecycle_replays_a_replacement_and_keeps_its_old_generatio
         }),
     )
     .await;
+    let build_sql = "SELECT id, amount FROM items\r\n";
+    fs::write(roots.0.join("view.sql"), build_sql).unwrap();
+    let build_file = roots.0.join("build.json");
+    let prepare_build = [
+        "prepare-view",
+        "--runtime-dir",
+        "runtime",
+        "--input",
+        "view.sql",
+        "--new-name",
+        view_name,
+        "--output",
+        "build.json",
+    ];
+    let saved = submit_receipt(run_cli(&roots.0, &prepare_build).await);
+    let prepared_bytes = fs::read(&build_file).unwrap();
+    let prepared: Value = serde_json::from_slice(&prepared_bytes).unwrap();
+    let view = prepared["view_id"].as_str().unwrap();
+    assert_eq!(prepared["name"], view_name);
+    assert_eq!(prepared["sql"], build_sql);
+    assert_eq!(prepared["expected_commit"], "3");
+    assert!(prepared.get("expected_generation").is_none());
+    assert_eq!(saved["operation_id"], prepared["operation_id"]);
+    assert_eq!(saved["view_id"], prepared["view_id"]);
+    assert_eq!(saved["expected_commit"], "3");
+    assert!(saved.get("sql").is_none());
+    assert_eq!(
+        fs::metadata(&build_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let occupied = run_cli(&roots.0, &prepare_build).await;
+    assert!(!occupied.status.success());
+    assert!(occupied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&occupied.stderr).contains("VIEW_FILE_DESTINATION"));
+    assert_eq!(fs::read(&build_file).unwrap(), prepared_bytes);
     let first_generation = submit_receipt(build().await);
     assert_eq!(first_generation["view_id"], view);
-    assert_eq!(first_generation["operation_id"], id(6));
+    assert_eq!(first_generation["operation_id"], prepared["operation_id"]);
     assert_eq!(first_generation["generation"], "1");
     assert_eq!(first_generation["commit_id"], "4");
     assert_eq!(first_generation["replayed_receipt"], false);
@@ -5989,6 +6029,17 @@ async fn native_view_lifecycle_replays_a_replacement_and_keeps_its_old_generatio
     )
     .await;
     assert_eq!(pin["rows"][0]["values"], json!([cell("1"), cell("5")]));
+    let replace_sql = "SELECT SUM(amount) AS total FROM items\r\n";
+    fs::write(roots.0.join("view.sql"), replace_sql).unwrap();
+    let replacement = submit_receipt(prepare("--view-name").await);
+    assert_eq!(replacement["view_id"], view);
+    assert_ne!(replacement["operation_id"], prepared["operation_id"]);
+    assert_eq!(replacement["expected_generation"], "1");
+    assert_eq!(replacement["expected_commit"], "4");
+    assert_eq!(replacement["sql"], replace_sql);
+    assert!(replacement.get("name").is_none());
+    let replacement_text = replacement.to_string();
+    fs::write(&replace_file, &replacement_text).unwrap();
     let session_path = roots.0.join("runtime/session.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut relayed: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
@@ -6066,6 +6117,74 @@ async fn native_view_lifecycle_replays_a_replacement_and_keeps_its_old_generatio
     assert_eq!(new["published_commit"], "6");
     assert_eq!(
         new["rows"][0]["values"],
+        json!([{"type":"int128","value":"15"}])
+    );
+
+    let export = [
+        "export-view-sql",
+        "--runtime-dir",
+        "runtime",
+        "--view-name",
+        view_name,
+        "--output",
+        "saved.sql",
+    ];
+    let exported = submit_receipt(run_cli(&roots.0, &export).await);
+    assert_eq!(exported["view_id"], view);
+    assert_eq!(exported["name"], view_name);
+    assert_eq!(exported["generation"], "2");
+    assert_eq!(exported["published_commit"], "6");
+    assert!(exported.get("sql").is_none());
+    let saved_sql = roots.0.join("saved.sql");
+    assert_eq!(fs::read(&saved_sql).unwrap(), replace_sql.as_bytes());
+    assert_eq!(
+        fs::metadata(&saved_sql).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let no_overwrite = run_cli(&roots.0, &export).await;
+    assert!(!no_overwrite.status.success());
+    assert!(no_overwrite.stdout.is_empty());
+    assert_eq!(fs::read(&saved_sql).unwrap(), replace_sql.as_bytes());
+
+    let updated_sql = replace_sql.replace("AS total", "AS \"total é\"");
+    fs::write(&saved_sql, &updated_sql).unwrap();
+    let next = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-view",
+                "--runtime-dir",
+                "runtime",
+                "--input",
+                "saved.sql",
+                "--view",
+                view,
+                "--output",
+                "next.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(next["expected_generation"], "2");
+    assert_eq!(next["expected_commit"], "6");
+    let next_write = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "replace-view",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "next.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(next_write["generation"], "3");
+    let (_, newest) = exchange(address, &report).await;
+    assert_eq!(newest["columns"][0]["name"], "total é");
+    assert_eq!(
+        newest["rows"][0]["values"],
         json!([{"type":"int128","value":"15"}])
     );
     stop.send(()).unwrap();
