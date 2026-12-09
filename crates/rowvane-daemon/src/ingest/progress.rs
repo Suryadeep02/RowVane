@@ -1,4 +1,4 @@
-use super::{SourceStatus, reconcile, storage};
+use super::{SourceStatus, reconcile, series::SeriesProgress, storage};
 use crate::{
     api::decode,
     gateway::{GatewayDirectory, contains_directory},
@@ -8,7 +8,7 @@ use rowvane_core::{
     Error, Result,
     durable::{DecimalU64, Id, SourceReceipt},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     ffi::{CStr, CString},
     fs::{File, TryLockError},
@@ -21,9 +21,10 @@ use std::{
 };
 
 const PROGRESS: &CStr = c"progress.json";
+const SERIES_PROGRESS: &CStr = c"series-progress.json";
 const MAX_PROGRESS_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     pub(super) manifest_sha256: String,
@@ -211,8 +212,24 @@ impl ProgressFile {
     }
 
     pub(super) fn load(&self) -> Result<Option<Progress>> {
+        self.load_document(PROGRESS, SERIES_PROGRESS)
+    }
+
+    pub(super) fn load_series(&self) -> Result<Option<SeriesProgress>> {
+        self.load_document(SERIES_PROGRESS, PROGRESS)
+    }
+
+    fn ensure_other_mode_absent(&self, other: &CStr) -> Result<()> {
+        match open(&self.directory.folder, other, libc::O_RDONLY) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(reconcile()),
+        }
+    }
+
+    fn load_document<T: DeserializeOwned>(&self, name: &CStr, other: &CStr) -> Result<Option<T>> {
         self.verify()?;
-        let file = match open(&self.directory.folder, PROGRESS, libc::O_RDONLY) {
+        self.ensure_other_mode_absent(other)?;
+        let file = match open(&self.directory.folder, name, libc::O_RDONLY) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(storage()),
@@ -232,7 +249,21 @@ impl ProgressFile {
     }
 
     pub(super) fn save(&self, progress: &Progress) -> Result<()> {
+        self.save_document(PROGRESS, SERIES_PROGRESS, progress)
+    }
+
+    pub(super) fn save_series(&self, progress: &SeriesProgress) -> Result<()> {
+        self.save_document(SERIES_PROGRESS, PROGRESS, progress)
+    }
+
+    fn save_document(
+        &self,
+        filename: &CStr,
+        other: &CStr,
+        progress: &impl Serialize,
+    ) -> Result<()> {
         self.verify()?;
+        self.ensure_other_mode_absent(other)?;
         let directory = &self.directory.folder;
         let name = CString::new(format!(
             ".rowvane-import-{}.tmp",
@@ -250,7 +281,7 @@ impl ProgressFile {
             serde_json::to_writer(&mut temp, progress).map_err(|_| storage())?;
             temp.sync_all().map_err(|_| storage())?;
             // SAFETY: both names are NUL-terminated entry names and the directory descriptor is live.
-            if unsafe { libc::renameat(fd, name.as_ptr(), fd, PROGRESS.as_ptr()) } != 0 {
+            if unsafe { libc::renameat(fd, name.as_ptr(), fd, filename.as_ptr()) } != 0 {
                 return Err(storage());
             }
             Ok(())

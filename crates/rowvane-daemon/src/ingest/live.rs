@@ -1,12 +1,16 @@
 use super::{
-    Manifest, load_input, load_progress,
+    MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Manifest, invalid_manifest,
+    live_cursor::{Cursor, Opening},
     progress::{Progress, ProgressFile, SourcePosition},
-    reconcile,
+    read_file, reconcile,
     records::Records,
+    series::{Segment, SegmentState},
     source_definition, summary,
-    transactions::{Batch, Transactions, at_record, confirm, stage},
+    transactions::{Batch, Transactions, at_record, confirm_position, stage_pending},
+    validate_input,
 };
 use crate::{
+    api::decode,
     catalog_apply::Catalog,
     client_submit::{Client, open_private_directory, read_session},
     transport::BODY_LIMIT,
@@ -17,6 +21,7 @@ use rowvane_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
     path::Path,
@@ -91,7 +96,10 @@ impl Reply {
 }
 
 pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path) -> Result<Value> {
-    let (manifest, bytes) = load_input(manifest_path, input)?;
+    let (manifest, bytes, segment) = load_live_input(manifest_path, input)?;
+    let base = segment
+        .as_ref()
+        .map_or(0, |segment| segment.previous_offset.get());
     let runtime = open_private_directory(runtime_path)?;
     let mut client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
@@ -127,8 +135,9 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
     client.write_epoch = status.authority_epoch.clone();
     let progress_file =
         ProgressFile::in_runtime(&runtime, &manifest.source_id, manifest.partition)?;
-    let (mut progress, first_run) = load_progress(
+    let (mut cursor, opening) = Cursor::open(
         &manifest,
+        segment.as_ref(),
         &progress_file,
         status.instance_id.clone(),
         status.authority_epoch,
@@ -146,15 +155,47 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
         catalog.published_commit,
     )
     .await?;
-    progress.verify_position(existing.as_ref().map(Source::position), manifest.epoch)?;
+    if matches!(opening, Opening::Series { fresh: true, .. }) && existing.is_some()
+        || cursor.has_completed_segment() && existing.is_none()
+    {
+        return Err(reconcile());
+    }
+    cursor
+        .progress()
+        .verify_position(existing.as_ref().map(Source::position), manifest.epoch)?;
+    if matches!(
+        opening,
+        Opening::Series {
+            state: SegmentState::Complete,
+            ..
+        }
+    ) {
+        let published = existing.ok_or_else(reconcile)?.published_commit;
+        return Ok(report(
+            &manifest,
+            segment.as_ref(),
+            cursor.into_progress(),
+            published,
+        ));
+    }
     let recovered = existing
         .as_ref()
-        .filter(|source| source.high_water.get() > progress.high_water());
-    let preflight = Transactions::new(
+        .filter(|source| source.high_water.get() > cursor.progress().high_water());
+    let preflight = Transactions::after(
         &manifest,
         Records::new(&bytes, manifest.format, schema.clone())?,
+        base,
     );
-    preflight_requests(preflight, &status.limits, &progress, recovered)?;
+    preflight_requests(preflight, &status.limits, cursor.progress(), recovered)?;
+    if matches!(
+        opening,
+        Opening::Series {
+            state: SegmentState::New,
+            ..
+        }
+    ) {
+        cursor.save(&progress_file)?;
+    }
     let before = existing
         .as_ref()
         .map_or(catalog.published_commit, |source| source.published_commit);
@@ -168,19 +209,25 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
         .await
         .map_err(delivery_error)?;
     registration.check(&manifest, &status.instance_id, before)?;
-    if first_run {
-        progress_file.save(&progress)?;
+    if matches!(opening, Opening::File { new: true }) {
+        cursor.save(&progress_file)?;
     }
     let mut published = registration.published_commit;
-    let mut transactions =
-        Transactions::new(&manifest, Records::new(&bytes, manifest.format, schema)?);
-    while let Some(batch) = transactions.next(progress.confirmed.as_ref())? {
-        stage(&progress_file, &mut progress, &batch.position)?;
+    let mut transactions = Transactions::after(
+        &manifest,
+        Records::new(&bytes, manifest.format, schema)?,
+        base,
+    );
+    while let Some(batch) = transactions.next(cursor.progress().confirmed.as_ref())? {
+        if stage_pending(cursor.progress_mut(), &batch.position)? {
+            cursor.save(&progress_file)?;
+        }
         if let Some(source) = recovered.filter(|source| source.high_water == batch.request.offset) {
             // The retained source status already matches the staged request digest.
             // Confirm the receipt directly, including writes too large to resend over HTTP.
             let receipt = source.latest_receipt.clone().ok_or_else(reconcile)?;
-            confirm(&progress_file, &mut progress, batch.position, receipt)?;
+            confirm_position(cursor.progress_mut(), batch.position, receipt)?;
+            cursor.save(&progress_file)?;
             continue;
         }
         let reply: Reply = client
@@ -194,11 +241,12 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
         if reply.partition != Some(manifest.partition) || receipt.commit != reply.commit_id {
             return Err(reconcile());
         }
-        verify_receipt(&receipt, &batch, &progress, reply.published_commit)?;
-        confirm(&progress_file, &mut progress, batch.position, receipt)?;
+        verify_receipt(&receipt, &batch, cursor.progress(), reply.published_commit)?;
+        confirm_position(cursor.progress_mut(), batch.position, receipt)?;
+        cursor.save(&progress_file)?;
         published = reply.published_commit;
     }
-    if progress.pending.is_some() {
+    if cursor.progress().pending.is_some() {
         return Err(reconcile());
     }
     let final_source = source(
@@ -210,8 +258,75 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
     )
     .await?
     .ok_or_else(reconcile)?;
-    progress.verify_position(Some(final_source.position()), manifest.epoch)?;
-    Ok(summary(&manifest, progress, final_source.published_commit))
+    cursor
+        .progress()
+        .verify_position(Some(final_source.position()), manifest.epoch)?;
+    let progress = cursor.finish(&progress_file)?;
+    Ok(report(
+        &manifest,
+        segment.as_ref(),
+        progress,
+        final_source.published_commit,
+    ))
+}
+
+fn load_live_input(
+    manifest_path: &Path,
+    input: &Path,
+) -> Result<(Manifest, Vec<u8>, Option<Segment>)> {
+    let mut document: Value =
+        decode(&read_file(manifest_path, MAX_MANIFEST_BYTES)?).map_err(|_| invalid_manifest())?;
+    let bounds = if document["format_version"] == "2" {
+        let fields = document.as_object_mut().ok_or_else(invalid_manifest)?;
+        let number: DecimalU64 =
+            serde_json::from_value(fields.remove("segment").ok_or_else(invalid_manifest)?)
+                .map_err(|_| invalid_manifest())?;
+        let previous_offset = serde_json::from_value(
+            fields
+                .remove("previous_offset")
+                .ok_or_else(invalid_manifest)?,
+        )
+        .map_err(|_| invalid_manifest())?;
+        if number.get() == 0 {
+            return Err(invalid_manifest());
+        }
+        Some((number, previous_offset))
+    } else {
+        None
+    };
+    let manifest: Manifest = serde_json::from_value(document).map_err(|_| invalid_manifest())?;
+    if bounds.is_some() && (manifest.partitions != 1 || manifest.partition != 0) {
+        return Err(Error::new(
+            "IMPORT_MANIFEST",
+            "file series use one source partition at index zero",
+        ));
+    }
+    let bytes = read_file(input, MAX_FILE_BYTES)?;
+    validate_input(&manifest, &bytes, if bounds.is_some() { "2" } else { "1" })?;
+    let segment = bounds
+        .map(|(number, previous_offset)| -> Result<Segment> {
+            let spec = serde_json::to_vec(&manifest).map_err(|_| invalid_manifest())?;
+            Ok(Segment {
+                number,
+                previous_offset,
+                manifest_sha256: format!("{:x}", Sha256::digest(spec)),
+            })
+        })
+        .transpose()?;
+    Ok((manifest, bytes, segment))
+}
+
+fn report(
+    manifest: &Manifest,
+    segment: Option<&Segment>,
+    progress: Progress,
+    published: DecimalU64,
+) -> Value {
+    let mut result = summary(manifest, progress, published);
+    if let Some(segment) = segment {
+        result["segment"] = json!(segment.number);
+    }
+    result
 }
 
 async fn source(

@@ -14,6 +14,7 @@ pub(super) struct Transactions<'a> {
     manifest: &'a Manifest,
     records: Records<'a>,
     sizes: Option<Copied<Iter<'a, usize>>>,
+    base: u64,
     offset: u64,
 }
 
@@ -26,6 +27,10 @@ pub(super) struct Batch {
 
 impl<'a> Transactions<'a> {
     pub(super) fn new(manifest: &'a Manifest, records: Records<'a>) -> Self {
+        Self::after(manifest, records, 0)
+    }
+
+    pub(super) fn after(manifest: &'a Manifest, records: Records<'a>, base: u64) -> Self {
         Self {
             manifest,
             records,
@@ -33,18 +38,22 @@ impl<'a> Transactions<'a> {
                 .transaction_rows
                 .as_ref()
                 .map(|sizes| sizes.iter().copied()),
-            offset: 0,
+            base,
+            offset: base,
         }
     }
 
     pub(super) fn next(&mut self, confirmed: Option<&Confirmed>) -> Result<Option<Batch>> {
-        let resume = confirmed.map_or(0, |confirmed| confirmed.position.offset.get());
+        let resume = confirmed.map_or(self.base, |confirmed| confirmed.position.offset.get());
+        if resume < self.base {
+            return Err(reconcile());
+        }
         while let Some(size) = self
             .sizes
             .as_mut()
             .map_or_else(|| (!self.records.done()).then_some(1), Iterator::next)
         {
-            self.offset += 1;
+            self.offset = self.offset.checked_add(1).ok_or_else(reconcile)?;
             let start_byte = self.records.byte;
             let start_line = self.records.line;
             let mut events = Vec::new();
@@ -119,19 +128,34 @@ pub(super) fn stage(
     progress: &mut Progress,
     position: &Position,
 ) -> Result<()> {
-    if let Some(existing) = &progress.pending {
-        if existing != position {
-            return Err(reconcile());
-        }
-    } else {
-        progress.pending = Some(position.clone());
+    if stage_pending(progress, position)? {
         file.save(progress)?;
     }
     Ok(())
 }
 
+pub(super) fn stage_pending(progress: &mut Progress, position: &Position) -> Result<bool> {
+    if let Some(existing) = &progress.pending {
+        if existing != position {
+            return Err(reconcile());
+        }
+        return Ok(false);
+    }
+    progress.pending = Some(position.clone());
+    Ok(true)
+}
+
 pub(super) fn confirm(
     file: &ProgressFile,
+    progress: &mut Progress,
+    position: Position,
+    receipt: SourceReceipt,
+) -> Result<()> {
+    confirm_position(progress, position, receipt)?;
+    file.save(progress)
+}
+
+pub(super) fn confirm_position(
     progress: &mut Progress,
     position: Position,
     receipt: SourceReceipt,
@@ -141,7 +165,7 @@ pub(super) fn confirm(
     }
     progress.pending = None;
     progress.confirmed = Some(Confirmed { position, receipt });
-    file.save(progress)
+    Ok(())
 }
 
 pub(super) fn at_record(error: Error, line: usize, byte: usize) -> Error {

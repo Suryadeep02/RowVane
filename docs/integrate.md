@@ -233,3 +233,11 @@ CSV starts with `op,revision` followed by the table columns in order. Use `upser
 ```
 
 The file limit is 16 MiB. Each transaction can contain up to 1,000 records and 1 MiB of input. Before registering the source, the live command checks each batch it still needs to send against the running daemon's request and batch limits. Keep the input, manifest and progress directory together when resuming.
+
+### Import successive files
+
+For a new source on an empty target, use a version 2 manifest with `ingest-live-file`. Start with the manifest above and set `format_version` to `"2"`. Use `"partitions": 1` and `"partition": 0`. Add `"segment": "1"` and `"previous_offset": "0"` for the first file.
+
+For the next file, increase `segment` by one, set `previous_offset` to the prior run's `high_water`, and update the file hash and transaction sizes. Keep the same source, partition, target and schema. A header-only CSV or empty NDJSON segment can finish at the previous offset. In versioned mode, keep each key's revisions ordered across the series. If file order should determine which change wins, choose arrival-order mode when starting the series.
+
+Keep the active file and its manifest unchanged until the import finishes. After an interruption, rerun that segment. An exact rerun of the latest completed segment adds no commits when no later file is active. The importer retains just the active and latest completed segments, and refuses gaps or older segments. Use the version 1 manifest for stopped imports.

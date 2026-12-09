@@ -1,6 +1,8 @@
 mod live;
+mod live_cursor;
 mod progress;
 mod records;
+mod series;
 #[cfg(test)]
 mod tests;
 mod transactions;
@@ -78,17 +80,25 @@ pub(crate) fn run(
 }
 
 fn load_input(manifest: &Path, input: &Path) -> Result<(Manifest, Vec<u8>)> {
-    let manifest: Manifest = decode(&read_file(manifest, MAX_MANIFEST_BYTES)?).map_err(|_| {
-        Error::new(
-            "IMPORT_MANIFEST",
-            "manifest does not match the import schema",
-        )
-    })?;
+    let manifest: Manifest =
+        decode(&read_file(manifest, MAX_MANIFEST_BYTES)?).map_err(|_| invalid_manifest())?;
     let bytes = read_file(input, MAX_FILE_BYTES)?;
-    if manifest.file_sha256 != format!("{:x}", Sha256::digest(&bytes)) {
+    validate_input(&manifest, &bytes, "1")?;
+    Ok((manifest, bytes))
+}
+
+fn invalid_manifest() -> Error {
+    Error::new(
+        "IMPORT_MANIFEST",
+        "manifest does not match the import schema",
+    )
+}
+
+fn validate_input(manifest: &Manifest, bytes: &[u8], version: &str) -> Result<()> {
+    if manifest.file_sha256 != format!("{:x}", Sha256::digest(bytes)) {
         return Err(reconcile());
     }
-    if manifest.format_version != "1"
+    if manifest.format_version != version
         || manifest.epoch.get() != 1
         || !(1..=32).contains(&manifest.partitions)
         || manifest.partition >= manifest.partitions
@@ -103,7 +113,7 @@ fn load_input(manifest: &Path, input: &Path) -> Result<(Manifest, Vec<u8>)> {
             "unsupported source or transaction bounds",
         ));
     }
-    Ok((manifest, bytes))
+    Ok(())
 }
 
 fn import(
