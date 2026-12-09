@@ -1,6 +1,7 @@
 import { ApiFailure } from "./client.ts";
 import type { Cell, Cut, LocalClient, SnapshotPage } from "./client.ts";
-import { collectSnapshotRows, compareTuple } from "./snapshot-export.ts";
+import { collectSnapshotRows } from "./snapshot-export.ts";
+import { compareTuple } from "./cell-order.ts";
 
 const MAX_COMPARE_ROWS = 1_000n;
 const MAX_COMPARE_BYTES = 4 * 1024 * 1024;

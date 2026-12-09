@@ -125,6 +125,23 @@ impl Client {
         .await
     }
 
+    pub(crate) async fn preview_query<T: DeserializeOwned>(
+        &self,
+        sql: &str,
+        expected: &crate::api::ReadCut,
+    ) -> Result<T> {
+        let bytes = serde_json::to_vec(&serde_json::json!({"sql":sql,"expected":expected}))
+            .map_err(|_| protocol())?;
+        self.exchange(
+            Method::POST,
+            "/api/v1/queries/preview",
+            bytes,
+            crate::api::query_preview::MAX_QUERY_PREVIEW_BYTES,
+            JsonReply::Large,
+        )
+        .await
+    }
+
     pub(crate) async fn checked_post<T: DeserializeOwned>(
         &self,
         route: &str,

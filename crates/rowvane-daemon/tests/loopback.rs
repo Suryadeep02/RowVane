@@ -3,6 +3,8 @@
 #[path = "../../rowvane-core/tests/oracle_support/mod.rs"]
 mod oracle_support;
 
+#[path = "loopback/query_preview.rs"]
+mod query_preview;
 #[path = "loopback/table_inspection.rs"]
 mod table_inspection;
 

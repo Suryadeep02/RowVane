@@ -22,3 +22,13 @@ export function compareCellKeys(left: CellSortKey, right: CellSortKey): number {
   }
   return left.length - bytes.length;
 }
+
+export function compareTuple(left: Cell[], right: Cell[], encoder: TextEncoder): number {
+  for (const [index, cell] of left.entries()) {
+    const other = right[index]!;
+    if (cell.value === other.value) continue;
+    const order = compareCellKeys(cellSortKey(cell, encoder), cellSortKey(other, encoder));
+    if (order) return order;
+  }
+  return 0;
+}

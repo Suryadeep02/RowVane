@@ -1,9 +1,10 @@
+use crate::bag_prefix::{self, PreviewRow};
 use crate::client_submit::{Client, open_private_directory, read_session};
 use crate::view_cli::Selector;
 use http_body_util::BodyExt;
 use rowvane_core::{
-    Column, Error, Result, Row, canonical,
-    durable::{DecimalU64, Id, ViewDefinition},
+    Column, Error, Result, canonical,
+    durable::{DecimalU64, Id},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -37,13 +38,6 @@ struct Frame {
     rows: Vec<PreviewRow>,
     #[serde(skip_serializing)]
     event_cursor: Cursor,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct PreviewRow {
-    values: Row,
-    multiplicity: String,
 }
 
 #[derive(Deserialize)]
@@ -208,7 +202,7 @@ async fn follow(
 impl Frame {
     fn check(&self, status: &Status, run: &Id, view: &Id, preview: usize) -> Result<()> {
         let rows = self.total_rows.get();
-        let total = count(&self.total_multiplicity)?;
+        let total = bag_prefix::count(&self.total_multiplicity).ok_or_else(protocol)?;
         if self.instance_id != status.instance_id
             || &self.run_id != run
             || &self.view_id != view
@@ -230,34 +224,7 @@ impl Frame {
                 Err(protocol())
             };
         }
-        ViewDefinition::validate_output_column_names(
-            self.columns.iter().map(|column| &column.name),
-        )
-        .map_err(|_| protocol())?;
-        let mut weight = 0_u128;
-        let mut previous = None;
-        for row in &self.rows {
-            let multiplicity = count(&row.multiplicity)?;
-            if multiplicity == 0
-                || multiplicity > i128::MAX as u128
-                || row.values.len() != self.columns.len()
-                || row.values.iter().zip(&self.columns).any(|(value, column)| {
-                    value.data_type() != column.data_type || (value.is_null() && !column.nullable)
-                })
-                || previous.is_some_and(|values| values >= &row.values)
-            {
-                return Err(protocol());
-            }
-            weight = weight.checked_add(multiplicity).ok_or_else(protocol)?;
-            previous = Some(&row.values);
-        }
-        let remaining = u128::from(rows - self.rows.len() as u64);
-        if (remaining == 0 && weight != total)
-            || weight.checked_add(remaining).is_none_or(|min| min > total)
-        {
-            return Err(protocol());
-        }
-        Ok(())
+        bag_prefix::check(&self.columns, &self.rows, rows, total).ok_or_else(protocol)
     }
 }
 
@@ -315,14 +282,6 @@ fn write_frame(frame: &Frame) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
         Err(error) => Err(Error::new("WATCH_OUTPUT", error.to_string())),
     }
-}
-
-fn count(value: &str) -> Result<u128> {
-    value
-        .parse::<u128>()
-        .ok()
-        .filter(|n| n.to_string() == value)
-        .ok_or_else(protocol)
 }
 
 fn retryable(error: &Error) -> bool {

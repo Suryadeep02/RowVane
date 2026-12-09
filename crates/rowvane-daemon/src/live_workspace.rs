@@ -1,6 +1,8 @@
 use crate::{
     api::CHECKPOINT_UNKNOWN,
-    client_submit::{Client, open_private_directory, read_session, read_session_if_present},
+    client_submit::{
+        Client, check_runtime_path, open_private_directory, read_session, read_session_if_present,
+    },
     gateway::GatewayDirectory,
 };
 use rowvane_core::{
@@ -105,7 +107,7 @@ pub(crate) async fn wait_ready(runtime_path: &Path, wait: Duration) -> Result<St
     timeout_at(deadline, async {
         let mut observed = None;
         loop {
-            check_wait_runtime(runtime_path, &runtime)?;
+            check_runtime_path(runtime_path, &runtime)?;
             if let Some(session) = read_session_if_present(&runtime)? {
                 let client = Client::new(session)?;
                 match checked_status(&client).await {
@@ -148,18 +150,8 @@ fn same_live_session(path: &Path, runtime: &GatewayDirectory, client: &Client) -
     let current = read_session_if_present(runtime)?
         .map(Client::new)
         .transpose()?;
-    check_wait_runtime(path, runtime)?;
+    check_runtime_path(path, runtime)?;
     Ok(current.is_some_and(|current| current.same_session(client)))
-}
-
-fn check_wait_runtime(path: &Path, runtime: &GatewayDirectory) -> Result<()> {
-    if path.canonicalize().is_ok_and(|named| named == runtime.path) {
-        return Ok(());
-    }
-    Err(Error::new(
-        "WORKSPACE_CHANGED",
-        "the runtime path changed while waiting for readiness",
-    ))
 }
 
 fn ready_timeout() -> Error {

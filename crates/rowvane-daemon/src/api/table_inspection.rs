@@ -1,4 +1,4 @@
-use super::{PublishedRead, Reply, decode, encode_reply, published_reply};
+use super::{PublishedRead, ReadCut, Reply, decode, encode_reply, published_reply};
 use crate::json_size::wire_size;
 use rowvane_core::{
     Error, Result, Row, Value,
@@ -12,16 +12,8 @@ const MAX_REPLY_BYTES: usize = 1_048_576;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    expected: ExpectedCut,
+    expected: ReadCut,
     query: Query,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExpectedCut {
-    instance_id: Id,
-    run_id: Id,
-    published_commit: DecimalU64,
 }
 
 #[derive(Deserialize)]
@@ -66,10 +58,7 @@ impl PublishedRead {
     ) -> Result<Reply> {
         let request: Request = decode(body)?;
         let commit = self.state.commit();
-        if request.expected.instance_id != self.instance_id
-            || request.expected.run_id.as_str() != run
-            || request.expected.published_commit.get() != commit
-        {
+        if !request.expected.matches(self, run) {
             return Err(Error::new(
                 "TABLE_CUT_CHANGED",
                 "table read moved to a different cut",

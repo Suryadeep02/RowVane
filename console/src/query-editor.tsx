@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { BuildPreview, CatalogTable, CatalogView, Cut, LocalClient, MaterializedResult, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
+import type { BuildPreview, CatalogTable, CatalogView, Cut, LocalClient, MaterializedResult, QueryPreview, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
+import { DraftRows } from "./query-preview.tsx";
 import { ReportBuilder } from "./report-builder.tsx";
 import { revenueSample } from "./sample.ts";
 import revenueTemplates from "../../fixtures/revenue-templates.json" with { type: "json" };
@@ -33,6 +34,11 @@ function sqlProblem(error: unknown, sql: string): QueryProblem {
     VIEW_GENERATION_STALE: "The selected view changed. Refresh and validate your draft again.",
     CONFLICT: "The published commit changed. Refresh and validate your draft again.",
     VIEW_BUILD_TIMEOUT: "The view operation reached its deadline before it could commit.",
+    QUERY_CUT_CHANGED: "The published cut changed. Refresh and preview this draft again.",
+    QUERY_PREVIEW_UNSUPPORTED: "Preview supports ordinary SELECT queries over in-memory tables.",
+    QUERY_PREVIEW_LIMIT: "This query exceeds the preview limit. You can still validate its plan.",
+    QUERY_PREVIEW_BUSY: "Another preview is running. Try again when it finishes.",
+    RESPONSE_LIMIT: "The preview schema or a row exceeds the reply size limit.",
     UNAVAILABLE: "The local engine is unavailable.",
   };
   let message = error.code + ". " + (messages[error.code] ?? "The engine did not complete this SQL request.");
@@ -50,7 +56,7 @@ function sqlProblem(error: unknown, sql: string): QueryProblem {
   return { message, editSql };
 }
 
-export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, windowSourceCut, selected, viewOperation, onViewChanged }: {
+export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, windowSourceCut, selected, viewOperation, onViewChanged, previewRows }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -70,10 +76,15 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   selected?: CatalogView;
   viewOperation: ViewOperationSession;
   onViewChanged: (cut: Cut, viewId: string, signal: AbortSignal) => Promise<boolean>;
+  previewRows: boolean;
 }) {
   const { pending: operation, active, claim, remember } = viewOperation;
   const [sql, setSql] = useState("");
   const [name, setName] = useState("");
+  const [evaluated, setEvaluated] = useState<QueryPreview>();
+  const [previewError, setPreviewError] = useState("");
+  const [previewing, setPreviewing] = useState(false);
+  const previewRequest = useRef<AbortController | null>(null);
   const [validated, setValidated] = useState<{
     sql: string; plan: Record<string, unknown>; cut: Cut; buildPreview?: BuildPreview;
     outputColumns?: MaterializedResult["columns"];
@@ -99,6 +110,15 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
 
   useEffect(() => () => waiting.current?.abort(), [client]);
   useLayoutEffect(() => () => validationRequest.current?.abort(), [client, cut.instance_id, cut.run_id]);
+  useLayoutEffect(() => {
+    setEvaluated(undefined);
+    setPreviewError("");
+    setPreviewing(false);
+    return () => {
+      previewRequest.current?.abort();
+      previewRequest.current = null;
+    };
+  }, [client, cut.instance_id, cut.run_id, cut.published_commit, previewRows, sql]);
   useEffect(() => {
     if (!operation || operation.confirmation || !registering) return;
     const controller = new AbortController();
@@ -163,6 +183,26 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
       validationRequest.current = null;
       requestActive.current = false;
       setValidating(false);
+    }
+  }
+
+  async function evaluate() {
+    if (!previewRows || previewRequest.current || !sql.trim()) return;
+    const request = new AbortController();
+    previewRequest.current = request;
+    setEvaluated(undefined);
+    setPreviewError("");
+    setPreviewing(true);
+    try {
+      const checked = await client.previewQuery(sql, cut, request.signal);
+      if (previewRequest.current === request) setEvaluated(checked);
+    } catch (error) {
+      if (previewRequest.current === request) setPreviewError(sqlProblem(error, sql).message);
+    } finally {
+      if (previewRequest.current === request) {
+        previewRequest.current = null;
+        setPreviewing(false);
+      }
     }
   }
 
@@ -338,6 +378,10 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
         <button type="button" onClick={() => void validate()} disabled={pending !== null || operation !== null || validating || registering || !sql.trim()}>
           {validating ? "Validating…" : "Validate SQL"}
         </button>
+        {previewRows && <button type="button" onClick={() => void evaluate()}
+          disabled={pending !== null || operation !== null || registering || previewing || !sql.trim()}>
+          Preview rows
+        </button>}
         <button type="button" className="primary" onClick={() => void register()}
           disabled={!canWrite || otherWrite || registering || validating || active || !!operation || (!pending && (!name.trim() || !checkedDraft))}>
           {registering ? "Registering…" : pending ? "Retry exact registration" :
@@ -392,6 +436,9 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
           }}>Release pending registration</button>
         </div>
       </div>}
+      {previewRows && previewing && <p role="status">Reading draft rows…</p>}
+      {previewRows && previewError && <p role="alert">{previewError}</p>}
+      {previewRows && evaluated && <DraftRows result={evaluated} />}
       {checkedDraft?.outputColumns && <div className="table-scroll" tabIndex={0}
         role="region" aria-label="Validated output columns">
         <table>

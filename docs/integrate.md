@@ -317,6 +317,20 @@ For `storage: "disk"`, the row count and schema are available and the row array 
 
 Result rows include a `multiplicity` string. When a query can return duplicates, keep that count or expand the row the stated number of times. Check the instance, generation and cut before presenting data as one coherent result.
 
+### Preview an unsaved query
+
+Use a UTF-8 SQL file of up to 32 KiB to preview existing in-memory rows before building a view.
+
+```sh
+rowvane-daemon preview-query --runtime-dir ./runtime --input draft.sql
+```
+
+An encrypted workspace requires `--confirm-plaintext yes` because the command prints rows to stdout. Keep that output private. The preview doesn't reserve a view name, create a snapshot lease, or advance the published commit.
+
+Clients can check for `query_preview` in status and send an authenticated `POST /api/v1/queries/preview` with `sql` and an `expected` object containing the current `instance_id`, `run_id` and `published_commit`. The response includes the same cut, output columns, `total_rows`, `total_multiplicity`, and up to 20 typed result rows in engine order. Counts and multiplicities are decimal strings. Check `truncated` for a shorter prefix.
+
+Preview evaluates ordinary SELECT queries, including filters, joins and aggregates. It supports up to 2,000 input rows and 10,000 candidate rows before filtering. The evaluation also has a work and memory budget and a 1 MiB response limit. Disk-backed tables and windowed or rolling reports can still use validation. If the preview returns `QUERY_CUT_CHANGED`, read the current status and send the request again for that cut.
+
 ### Follow a view in a live dashboard
 
 The offline bundle includes a native watcher. It prints one JSON line per observed commit with the view ID, generation, distinct row count and total multiplicity. Add `--preview` for up to 100 typed rows, or `--count` to stop after a fixed number of lines.

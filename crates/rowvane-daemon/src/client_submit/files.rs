@@ -124,6 +124,16 @@ pub(crate) fn open_private_directory(path: &Path) -> Result<GatewayDirectory> {
     Ok(directory)
 }
 
+pub(crate) fn check_runtime_path(path: &Path, runtime: &GatewayDirectory) -> Result<()> {
+    if path.canonicalize().is_ok_and(|named| named == runtime.path) {
+        return Ok(());
+    }
+    Err(Error::new(
+        "WORKSPACE_CHANGED",
+        "the runtime path changed during the request",
+    ))
+}
+
 fn check_private_directory(directory: &GatewayDirectory) -> Result<()> {
     if !private(&directory.folder.metadata().map_err(|_| storage())?, 0o700) {
         return Err(storage());

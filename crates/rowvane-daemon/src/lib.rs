@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 mod api;
+mod bag_prefix;
 mod boundary;
 mod catalog_apply;
 mod catalog_compare;

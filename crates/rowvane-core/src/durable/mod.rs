@@ -5,6 +5,7 @@ mod migration;
 mod payload;
 mod producer;
 mod producer_slot;
+mod query_preview;
 mod replay;
 pub(crate) use replay::ReplayInput;
 mod rolling_clock;

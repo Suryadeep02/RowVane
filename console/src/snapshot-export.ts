@@ -1,6 +1,6 @@
 import { ApiFailure, checkResultRow } from "./client.ts";
 import type { Cell, SnapshotPage } from "./client.ts";
-import { cellSortKey, compareCellKeys } from "./cell-order.ts";
+import { compareTuple } from "./cell-order.ts";
 
 const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
 const MAX_CSV_BYTES = 64 * 1024 * 1024;
@@ -23,16 +23,6 @@ function record(bytes: Uint8Array): Record<string, unknown> {
 
 function matchesCut(record: Record<string, unknown>, page: SnapshotPage): boolean {
   return record.format === FORMAT && PINNED_FIELDS.every((field) => record[field] === page[field]);
-}
-
-export function compareTuple(left: Cell[], right: Cell[], encoder: TextEncoder): number {
-  for (const [index, cell] of left.entries()) {
-    const other = right[index]!;
-    if (cell.value === other.value) continue;
-    const order = compareCellKeys(cellSortKey(cell, encoder), cellSortKey(other, encoder));
-    if (order) return order;
-  }
-  return 0;
 }
 
 export async function collectSnapshotExport(stream: ReadableStream<Uint8Array>, page: SnapshotPage, maxBytes = MAX_EXPORT_BYTES) {

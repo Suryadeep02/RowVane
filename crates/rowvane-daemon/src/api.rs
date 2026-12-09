@@ -33,6 +33,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
+pub(crate) mod query_preview;
 mod table_inspection;
 
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
@@ -49,6 +50,7 @@ pub(crate) enum Route {
     Catalog,
     TableInspection(Id),
     Validate,
+    QueryPreview,
     RelationshipCompleteness,
     CreateTable,
     RegisterView,
@@ -116,6 +118,7 @@ impl Route {
             (&Method::GET, "/api/v1/ready") => Self::Ready,
             (&Method::GET, "/api/v1/catalog") => Self::Catalog,
             (&Method::POST, "/api/v1/queries/validate") => Self::Validate,
+            (&Method::POST, "/api/v1/queries/preview") => Self::QueryPreview,
             (&Method::POST, "/api/v1/relationships/check") => Self::RelationshipCompleteness,
             (&Method::POST, "/api/v1/catalog/tables") => Self::CreateTable,
             (&Method::POST, "/api/v1/catalog/views") => Self::RegisterView,
@@ -260,6 +263,7 @@ impl Route {
                 | Self::Sources
                 | Self::ViewSummary { .. }
                 | Self::Validate
+                | Self::QueryPreview
                 | Self::RelationshipCompleteness
                 | Self::Plan(_)
                 | Self::Snapshot(_)
@@ -316,6 +320,22 @@ struct PublishedReply<'a, T> {
     published: Published<'a>,
     #[serde(flatten)]
     body: T,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadCut {
+    pub(crate) instance_id: Id,
+    pub(crate) run_id: Id,
+    pub(crate) published_commit: DecimalU64,
+}
+
+impl ReadCut {
+    fn matches(&self, root: &PublishedRead, run: &str) -> bool {
+        self.instance_id == root.instance_id
+            && self.run_id.as_str() == run
+            && self.published_commit.get() == root.state.commit()
+    }
 }
 
 struct LimitedOutput(Vec<u8>);
@@ -448,6 +468,7 @@ pub(crate) struct EngineAccess {
     active: Mutex<Option<BuildProgress>>,
     published: RwLock<Option<(PublishedRead, Arc<Events>)>>,
     snapshots: Mutex<SnapshotLeases>,
+    query_preview: Mutex<()>,
 }
 
 impl Default for EngineAccess {
@@ -456,6 +477,7 @@ impl Default for EngineAccess {
             active: Mutex::new(None),
             published: RwLock::new(None),
             snapshots: Mutex::new(SnapshotLeases::new(SNAPSHOT_LEASE_BYTES, LARGE_REPLY_BYTES)),
+            query_preview: Mutex::new(()),
         }
     }
 }
@@ -483,7 +505,12 @@ impl EngineAccess {
         if sender.is_closed() {
             return Err(AdmissionError::Closed);
         }
-        if command.route.snapshot_lease() || matches!(command.route, Route::ViewSummary { .. }) {
+        if command.route.snapshot_lease()
+            || matches!(
+                command.route,
+                Route::ViewSummary { .. } | Route::QueryPreview
+            )
+        {
             return Ok(Some(command));
         }
         if active.is_some() {
@@ -597,6 +624,10 @@ impl EngineAccess {
             let reply = self
                 .view_summary(view, *preview, command.id)
                 .unwrap_or_else(engine_error);
+            return (reply, command.reply_budget);
+        }
+        if matches!(command.route, Route::QueryPreview) {
+            let reply = self.preview_query(&command).unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
         }
         // Hold a shared borrow until serialization ends. A reply owns its bytes,
@@ -1454,6 +1485,7 @@ impl PublishedRead {
                 } else {
                     capabilities.extend([
                         "ordered_sources",
+                        "query_preview",
                         "source_watermarks",
                         "tumbling_windows",
                         "window_source_retention",
@@ -1738,13 +1770,14 @@ struct SnapshotDocument<'a> {
 
 struct SnapshotRows<'a>(&'a Relation, usize);
 
+#[derive(Serialize)]
+struct BagRow<'a> {
+    values: &'a Row,
+    multiplicity: String,
+}
+
 impl Serialize for SnapshotRows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct BagRow<'a> {
-            values: &'a Row,
-            multiplicity: String,
-        }
         let length = self.1.min(self.0.rows().len());
         let mut seq = serializer.serialize_seq(Some(length))?;
         for (values, multiplicity) in self.0.rows().iter().take(length) {
@@ -1873,6 +1906,26 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "TABLE_CUT_CHANGED" => (
             StatusCode::CONFLICT,
             "refresh the workspace to inspect the current published cut",
+            false,
+        ),
+        "QUERY_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace to preview the current published cut",
+            false,
+        ),
+        "QUERY_PREVIEW_BUSY" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a query preview is already running",
+            true,
+        ),
+        "QUERY_PREVIEW_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "query exceeds the input or evaluation limit for preview",
+            false,
+        ),
+        "QUERY_PREVIEW_UNSUPPORTED" => (
+            StatusCode::BAD_REQUEST,
+            "preview supports ordinary SELECT queries over in-memory tables",
             false,
         ),
         "TABLE_KEY_TYPE" => (

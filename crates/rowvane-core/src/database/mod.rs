@@ -4,6 +4,8 @@ mod cold;
 pub(crate) use cold::BeforeImages;
 mod memory;
 mod migration;
+mod query_preview;
+pub use query_preview::QueryPreview;
 mod recorded_trace;
 pub use recorded_trace::{RecordedTrace, TraceRecord};
 mod restore;

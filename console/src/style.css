@@ -140,6 +140,7 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .source-key-form { display: grid; gap: .65rem; }
 .source-tables p { margin: 0; }
 .source-tables tbody td { min-width: 7rem; }
+.query-preview td { min-width: 6rem; }
 .source-clock-toggle { margin-top: .8rem; }
 .editable-grid { display: grid; gap: .85rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
 .editable-grid > label, .typed-field { display: grid; gap: .35rem; align-content: start; }

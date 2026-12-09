@@ -1,6 +1,6 @@
 import type { ProducerObservation, Receipt } from "./write-resolution.ts";
 import type { TraceCursor } from "./trace-stream.ts";
-import { cellSortKey, compareCellKeys } from "./cell-order.ts";
+import { cellSortKey, compareCellKeys, compareTuple } from "./cell-order.ts";
 
 export type Cut = {
   instance_id: string;
@@ -154,6 +154,12 @@ export type MaterializedResult = Cut & {
   rows: { values: Cell[]; multiplicity: string }[];
 };
 
+export type QueryPreview = Cut & Pick<MaterializedResult, "columns" | "rows"> & {
+  total_rows: string;
+  total_multiplicity: string;
+  truncated: boolean;
+};
+
 export type Snapshot = MaterializedResult & {
   event_cursor: { run_id: string; sequence: string };
 };
@@ -229,6 +235,8 @@ const SOURCE_INVENTORY_BYTES = 128 * 1024;
 const SOURCE_CLOCKS_BYTES = 8 * 1024;
 const TABLE_INSPECTION_BYTES = 1_048_576;
 const TABLE_PREVIEW_ROWS = 20;
+const QUERY_PREVIEW_BYTES = 1_048_576;
+const QUERY_PREVIEW_ROWS = 20;
 
 function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
   if (typeof kind !== "string" || kind.length > 14) return;
@@ -568,6 +576,41 @@ function checkedTableInspection(value: Record<string, unknown>, table: string, q
   return value as TableInspection;
 }
 
+function checkedQueryPreview(value: Record<string, unknown>, expected: Cut): QueryPreview {
+  const { columns: rawColumns, rows: rawRows, total_rows, total_multiplicity, truncated } = value;
+  if (value.published_commit !== expected.published_commit || !Array.isArray(rawColumns) ||
+      rawColumns.length === 0 || rawColumns.length > 2_000 || !Array.isArray(rawRows) || rawRows.length > QUERY_PREVIEW_ROWS ||
+      !integer(total_rows, 0n, MAX_U64) ||
+      !integer(total_multiplicity, BigInt(total_rows), (1n << 128n) - 1n) || typeof truncated !== "boolean") {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const columns = resultColumns(rawColumns);
+  if (new Set(columns.map((column) => column.name)).size !== columns.length ||
+      columns.some((column) => column.name === "" || column.name.includes("\0") || !validText(column.name))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const remaining = BigInt(total_rows) - BigInt(rawRows.length);
+  if (remaining < 0n || truncated !== (remaining > 0n) || (total_rows !== "0" && rawRows.length === 0)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const rows = rawRows.map((row) => checkResultRow(row, columns));
+  const encoder = new TextEncoder();
+  let weight = 0n;
+  for (const [index, row] of rows.entries()) {
+    const previous = rows[index - 1];
+    if (row.values.some((cell) => cell.type === "text" && typeof cell.value === "string" && !validText(cell.value)) ||
+        (previous && compareTuple(previous.values, row.values, encoder) >= 0)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    weight += BigInt(row.multiplicity);
+  }
+  const total = BigInt(total_multiplicity);
+  if (weight + remaining > total || (remaining === 0n && weight !== total)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { ...value, columns, rows } as QueryPreview;
+}
+
 function checkedReceipt(value: unknown, published: unknown): Receipt {
   const receipt = object(value);
   if (
@@ -829,6 +872,14 @@ export class LocalClient {
     const response = await this.#fetch(`/tables/${table}/inspect`, signal, body);
     const value = cut(await this.#readJson(response, signal, TABLE_INSPECTION_BYTES), expected);
     return checkedTableInspection(value, table, query, expected);
+  }
+
+  async previewQuery(sql: string, expected: Cut, signal?: AbortSignal): Promise<QueryPreview> {
+    const { instance_id, run_id, published_commit } = expected;
+    const body = JSON.stringify({ sql, expected: { instance_id, run_id, published_commit } });
+    const response = await this.#fetch("/queries/preview", signal, body);
+    const value = cut(await this.#readJson(response, signal, QUERY_PREVIEW_BYTES), expected);
+    return checkedQueryPreview(value, expected);
   }
 
   async gatewayClients(expected: Cut, signal?: AbortSignal): Promise<GatewayClientStatus[]> {

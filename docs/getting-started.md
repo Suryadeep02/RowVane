@@ -64,6 +64,8 @@ To count events by time, choose **Count rows per time window**. The table needs 
 
 Choose **Use SQL draft** to put the query in the editor. Give the view a name and select **Validate SQL** to see its output names, types and NULL rules at the checked commit. Register the view on empty tables or build it over loaded data.
 
+Choose **Preview rows** to check an unsaved filter, join or aggregate against loaded in-memory tables. The preview shows up to 20 distinct rows, their multiplicities and the checked commit. You can preview with writes disabled. After changing the SQL or refreshing to a new commit, run the preview again. Large queries can still be validated even when they exceed the preview limits. [Preview a draft from your integration](integrate.md#preview-an-unsaved-query)
+
 ### Join two tables
 
 Choose **Join two tables** in the report calculation. Select two different tables and matching columns of the same type. For example, join an orders customer ID to the customers table ID.

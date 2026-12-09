@@ -10,6 +10,9 @@ use rowvane_core::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
+mod preview;
+pub(crate) use preview::preview;
+
 #[derive(Deserialize)]
 struct Status {
     api_major: u16,
@@ -123,6 +126,17 @@ pub(crate) struct QueryValidation {
     build_preview: QueryBuildPreview,
 }
 
+fn read_query_sql(path: &Path) -> Result<String> {
+    let invalid = || {
+        Error::new(
+            "QUERY_INPUT",
+            "provide a regular UTF-8 SQL file within the 32 KiB SQL limit",
+        )
+    };
+    let bytes = input_bytes(path, MAX_SQL_BYTES).map_err(|_| invalid())?;
+    String::from_utf8(bytes).map_err(|_| invalid())
+}
+
 pub(crate) async fn validate(runtime_path: &Path, path: &Path) -> Result<QueryValidation> {
     #[derive(Deserialize)]
     struct BoundInput {
@@ -146,14 +160,7 @@ pub(crate) async fn validate(runtime_path: &Path, path: &Path) -> Result<QueryVa
         plan: Plan,
         build_preview: QueryBuildPreview,
     }
-    let invalid_input = || {
-        Error::new(
-            "QUERY_INPUT",
-            "provide a regular UTF-8 SQL file within the 32 KiB SQL limit",
-        )
-    };
-    let bytes = input_bytes(path, MAX_SQL_BYTES).map_err(|_| invalid_input())?;
-    let sql = std::str::from_utf8(&bytes).map_err(|_| invalid_input())?;
+    let sql = read_query_sql(path)?;
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
@@ -166,7 +173,7 @@ pub(crate) async fn validate(runtime_path: &Path, path: &Path) -> Result<QueryVa
     if status.api_major != 1 {
         return Err(incompatible());
     }
-    let reply: ValidationReply = client.validate_query(sql).await?;
+    let reply: ValidationReply = client.validate_query(&sql).await?;
     let plan = reply.plan;
     let input_count = if plan.join.is_some() { 2 } else { 1 };
     let left_join = plan
