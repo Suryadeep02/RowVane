@@ -1,7 +1,7 @@
 use crate::{
     Server,
     api::CHECKPOINT_UNKNOWN,
-    client_submit, demo, doctor,
+    catalog_apply, client_submit, demo, doctor,
     gateway::{
         ComparisonPackage, backup_workspace, gateway_retention, inspect_reconciliation,
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
@@ -51,6 +51,7 @@ rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--confirm-plaintext yes]
+rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
@@ -84,6 +85,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
         "register-client" => &["--runtime-dir", "--client-dir"],
         "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
+        "apply-catalog" => &["--runtime-dir", "--manifest"],
         "serve" | "doctor" => &[
             "--data-dir",
             "--runtime-dir",
@@ -156,6 +158,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if command == "apply-catalog" {
+        let report = server_runtime()?.block_on(catalog_apply::apply(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--manifest")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
     if command == "export-live-results" {
         let view = Id::new(get("--view")?.to_str().ok_or("view ID must be UTF-8")?)?;
         let consent = match flags.get("--confirm-plaintext") {

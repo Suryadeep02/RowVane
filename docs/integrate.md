@@ -34,6 +34,44 @@ Use the extracted `RowVane/rowvane-daemon` path with an offline install. The scr
 
 The order correction replaces the earlier amount for the same primary key. The second read reports the new total at commit 5. Checking the receipt leaves that commit unchanged. [Example source](../examples/revenue_integration.py)
 
+## Set up your catalog with a manifest
+
+Save your table and view definitions in a JSON file. Use UUIDv4 IDs you will keep for later writes and reads. This `catalog.json` creates a table and a report for inventory changes.
+
+```json
+{
+  "format_version": "1",
+  "tables": [
+    {
+      "table_id": "59a9b02d-b929-412b-98fc-94e6f07dab11",
+      "definition": {
+        "name": "inventory",
+        "primary_key_column_id": "59a9b02d-b929-412b-98fc-94e6f07dab12",
+        "columns": [
+          {"column_id": "59a9b02d-b929-412b-98fc-94e6f07dab12", "name": "sku", "type": "int64", "nullable": false},
+          {"column_id": "59a9b02d-b929-412b-98fc-94e6f07dab13", "name": "quantity", "type": "int64", "nullable": false}
+        ]
+      }
+    }
+  ],
+  "views": [
+    {
+      "view_id": "59a9b02d-b929-412b-98fc-94e6f07dab14",
+      "name": "stock_on_hand",
+      "sql": "SELECT sku, quantity FROM inventory"
+    }
+  ]
+}
+```
+
+Point the command at the private runtime directory of your running daemon.
+
+```sh
+rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest catalog.json
+```
+
+The command creates tables before their initial views and prints the number of applied and unchanged definitions. Use it before loading data. Each definition commits separately. If setup is interrupted, run the same file again to continue. Definitions already applied with the same IDs and effective schema stay at their existing commits. A migrated table or a view built or replaced through the view lifecycle is reported as a conflict. Use the [write commands](#write-explicit-row-changes) to load data once setup succeeds.
+
 ## Connect to a running daemon
 
 Use the numeric loopback address in `session.json` inside the daemon's private runtime directory. The Python examples accept IPv4 loopback and bracketed IPv6 loopback such as `[::1]:8080`. Issue an authenticated `GET /api/v1/status` and check `api_major`, `lifecycle` and `capabilities` before choosing an operation. A write client can proceed when the lifecycle is `ready`.

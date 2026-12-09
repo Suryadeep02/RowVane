@@ -915,18 +915,18 @@ fn drain_for_migration(
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct TableInput {
-    table_id: Id,
-    definition: TableDefinition,
+pub(crate) struct TableInput {
+    pub(crate) table_id: Id,
+    pub(crate) definition: TableDefinition,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct ViewInput {
-    view_id: Id,
-    name: Identifier,
-    sql: String,
+pub(crate) struct ViewInput {
+    pub(crate) view_id: Id,
+    pub(crate) name: Identifier,
+    pub(crate) sql: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

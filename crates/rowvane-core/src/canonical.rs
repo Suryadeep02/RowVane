@@ -98,7 +98,12 @@ pub fn parse_json(input: &str) -> Result<Json> {
 
 /// Parse a document with the standard structural bounds and a caller-supplied byte bound.
 pub fn parse_json_with_byte_limit(input: &str, byte_limit: usize) -> Result<Json> {
-    parse_bounded(input, byte_limit, MAX_NODES)
+    parse_json_with_limits(input, byte_limit, MAX_NODES)
+}
+
+/// Parse duplicate-free JSON with caller-supplied byte and node limits.
+pub fn parse_json_with_limits(input: &str, byte_limit: usize, node_limit: usize) -> Result<Json> {
+    parse_bounded(input, byte_limit, node_limit)
 }
 
 fn parse_bounded(input: &str, byte_limit: usize, node_limit: usize) -> Result<Json> {

@@ -7,13 +7,20 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use rowvane_core::{Error, Result, canonical, durable::Id};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
 use zeroize::Zeroizing;
 
 const JSON_LIMIT: usize = 128 * 1024;
+const CATALOG_REPLY_NODES: usize = 2_000_000;
+
+enum JsonReply {
+    Writer,
+    Checked,
+    Catalog,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,7 +35,7 @@ pub(crate) struct Client {
     address: SocketAddr,
     authorization: HeaderValue,
     pub(crate) run_id: Id,
-    pub(super) write_epoch: Option<Id>,
+    pub(crate) write_epoch: Option<Id>,
 }
 
 impl Client {
@@ -56,18 +63,51 @@ impl Client {
     }
 
     pub(super) async fn get<T: DeserializeOwned>(&self, route: &str) -> Result<T> {
-        self.exchange(Method::GET, route, Vec::new(), JSON_LIMIT, false)
-            .await
+        self.exchange(
+            Method::GET,
+            route,
+            Vec::new(),
+            JSON_LIMIT,
+            JsonReply::Writer,
+        )
+        .await
     }
 
     pub(super) async fn post<T: DeserializeOwned>(&self, route: &str, body: &Value) -> Result<T> {
         let bytes = serde_json::to_vec(body).map_err(|_| protocol())?;
-        self.exchange(Method::POST, route, bytes, JSON_LIMIT, false)
+        self.exchange(Method::POST, route, bytes, JSON_LIMIT, JsonReply::Writer)
             .await
     }
 
-    pub(crate) async fn snapshot_status<T: DeserializeOwned>(&self) -> Result<T> {
-        self.exchange(Method::GET, "/api/v1/status", Vec::new(), JSON_LIMIT, true)
+    pub(crate) async fn checked_status<T: DeserializeOwned>(&self) -> Result<T> {
+        self.exchange(
+            Method::GET,
+            "/api/v1/status",
+            Vec::new(),
+            JSON_LIMIT,
+            JsonReply::Checked,
+        )
+        .await
+    }
+
+    pub(crate) async fn checked_catalog<T: DeserializeOwned>(&self) -> Result<T> {
+        self.exchange(
+            Method::GET,
+            "/api/v1/catalog",
+            Vec::new(),
+            crate::api::LARGE_REPLY_BYTES,
+            JsonReply::Catalog,
+        )
+        .await
+    }
+
+    pub(crate) async fn write_catalog<T: DeserializeOwned>(
+        &self,
+        route: &str,
+        request: &impl Serialize,
+    ) -> Result<T> {
+        let bytes = serde_json::to_vec(request).map_err(|_| protocol())?;
+        self.exchange(Method::POST, route, bytes, JSON_LIMIT, JsonReply::Checked)
             .await
     }
 
@@ -77,15 +117,21 @@ impl Client {
             route,
             br#"{"page_size":"1"}"#.to_vec(),
             crate::api::LARGE_REPLY_BYTES,
-            true,
+            JsonReply::Checked,
         )
         .await
     }
 
     pub(crate) async fn delete(&self, route: &str) -> Result<()> {
-        self.exchange::<Value>(Method::DELETE, route, Vec::new(), JSON_LIMIT, true)
-            .await
-            .map(|_| ())
+        self.exchange::<Value>(
+            Method::DELETE,
+            route,
+            Vec::new(),
+            JSON_LIMIT,
+            JsonReply::Checked,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub(crate) async fn export(
@@ -153,7 +199,7 @@ impl Client {
         route: &str,
         bytes: Vec<u8>,
         limit: usize,
-        strict: bool,
+        encoding: JsonReply,
     ) -> Result<T> {
         let request = self.request(method, route, bytes, false)?;
         let (code, bytes) = timeout(Duration::from_secs(10), async {
@@ -165,17 +211,24 @@ impl Client {
         if code != StatusCode::OK {
             return Err(refusal(&bytes)?);
         }
-        let reply: Value = if strict {
-            let json = std::str::from_utf8(&bytes).map_err(|_| protocol())?;
-            canonical::parse_json_with_byte_limit(json, limit).map_err(|_| protocol())?
-        } else {
-            serde_json::from_slice(&bytes).map_err(|_| protocol())?
-        };
+        let reply = parse_reply(&bytes, limit, encoding)?;
         if reply["run_id"].as_str() != Some(self.run_id.as_str()) {
             return Err(protocol());
         }
         serde_json::from_value(reply).map_err(|_| protocol())
     }
+}
+
+fn parse_reply(bytes: &[u8], limit: usize, encoding: JsonReply) -> Result<Value> {
+    if matches!(encoding, JsonReply::Writer) {
+        return serde_json::from_slice(bytes).map_err(|_| protocol());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| protocol())?;
+    match encoding {
+        JsonReply::Catalog => canonical::parse_json_with_limits(text, limit, CATALOG_REPLY_NODES),
+        _ => canonical::parse_json_with_byte_limit(text, limit),
+    }
+    .map_err(|_| protocol())
 }
 
 pub(crate) struct ConnectionTask(tokio::task::AbortHandle);
@@ -235,4 +288,44 @@ fn network() -> Error {
         "CLIENT_NETWORK",
         "the daemon connection did not complete; check for a retained request",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn checked_catalog_accepts_metadata_larger_than_a_request_and_rejects_duplicates() {
+        let columns = (0..2510)
+            .map(|index| {
+                json!({
+                    "column_id": format!("59a9b02d-b929-412b-98fc-{index:012x}"),
+                    "name": format!("field_{index}"),
+                    "type": "int64",
+                    "nullable": false
+                })
+            })
+            .collect::<Vec<_>>();
+        let operations = vec![json!({"definition":{"columns":columns}}); 16];
+        let encoded = serde_json::to_vec(&json!({"operations":operations})).unwrap();
+        let limit = crate::api::LARGE_REPLY_BYTES;
+        assert!(encoded.len() < limit);
+        assert!(parse_reply(&encoded, limit, JsonReply::Checked).is_err());
+        assert_eq!(
+            parse_reply(&encoded, limit, JsonReply::Catalog).unwrap()["operations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(
+            parse_reply(
+                br#"{"operations":[],"operations":[]}"#,
+                limit,
+                JsonReply::Catalog
+            )
+            .is_err()
+        );
+    }
 }

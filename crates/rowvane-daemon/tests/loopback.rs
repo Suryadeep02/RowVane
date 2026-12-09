@@ -536,6 +536,19 @@ async fn native_submit_rejects_nonprivate_files_and_concurrent_use() {
 // Forward the actual authenticated requests to the daemon. Drop exactly the first submit
 // before admission or after reading its genuine committed response, depending on the test cut.
 async fn drop_first_submit(listener: tokio::net::TcpListener, target: SocketAddr, admitted: bool) {
+    if let Some(receipt) =
+        drop_first_reply(listener, target, "POST /api/v1/transactions ", admitted).await
+    {
+        assert_eq!(receipt["receipt"]["changed_key_count"], "1");
+    }
+}
+
+async fn drop_first_reply(
+    listener: tokio::net::TcpListener,
+    target: SocketAddr,
+    match_request: &str,
+    admitted: bool,
+) -> Option<Value> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -543,7 +556,7 @@ async fn drop_first_submit(listener: tokio::net::TcpListener, target: SocketAddr
             let mut request = BufReader::new(stream);
             let mut first = String::new();
             request.read_line(&mut first).await.unwrap();
-            let is_submit = first.starts_with("POST /api/v1/transactions ");
+            let should_drop = first.starts_with(match_request);
             let mut forwarded = first;
             let mut body_size = 0;
             loop {
@@ -565,22 +578,21 @@ async fn drop_first_submit(listener: tokio::net::TcpListener, target: SocketAddr
             }
             let mut body = vec![0; body_size];
             request.read_exact(&mut body).await.unwrap();
-            if is_submit && !admitted {
-                return;
+            if should_drop && !admitted {
+                return None;
             }
             forwarded.push_str(std::str::from_utf8(&body).unwrap());
             let (code, response) = exchange_text(target, &forwarded).await;
-            if is_submit {
+            if should_drop {
                 let receipt: Value = serde_json::from_str(&response).unwrap();
                 assert_eq!(code, 200);
                 assert_eq!(receipt["outcome"], "committed");
-                assert_eq!(receipt["receipt"]["changed_key_count"], "1");
-                return;
+                return Some(receipt);
             }
             let reply = format!("HTTP/1.1 {code} Relay\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}", response.len());
             request.get_mut().write_all(reply.as_bytes()).await.unwrap();
         }
-    }).await.unwrap();
+    }).await.unwrap()
 }
 
 #[tokio::test]
@@ -1950,6 +1962,165 @@ async fn native_live_export_reads_a_large_cut_while_writes_continue() {
         assert_eq!(row["values"][0]["value"], index.to_string());
         assert_eq!(row["multiplicity"], "1");
     }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let left = "5d190a21-5997-4a63-bec1-17d30ff96f01";
+    let left_key = "5d190a21-5997-4a63-bec1-17d30ff96f02";
+    let right = "5d190a21-5997-4a63-bec1-17d30ff96f03";
+    let right_key = "5d190a21-5997-4a63-bec1-17d30ff96f04";
+    let view = "5d190a21-5997-4a63-bec1-17d30ff96f05";
+    let definition = |table, key, name| {
+        json!({
+            "table_id":table,"definition":{"name":name,"primary_key_column_id":key,
+            "columns":[{"column_id":key,"name":"id","type":"int64","nullable":false}]}
+        })
+    };
+    let mut orders = definition(left, left_key, "orders");
+    orders["definition"]["columns"].as_array_mut().unwrap().push(json!({
+        "column_id":"5d190a21-5997-4a63-bec1-17d30ff96f06","name":"amount","type":"int64","nullable":false
+    }));
+    fs::write(
+        roots.0.join("catalog.json"),
+        json!({
+            "format_version":"1",
+            "tables":[orders, definition(right,right_key,"customers")],
+            "views":[{"view_id":view,"name":"order_customers",
+                "sql":"SELECT orders.amount FROM orders JOIN customers ON orders.id = customers.id"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (address, _, stop, task) = start_client_server(&roots).await;
+    let apply = || {
+        let root = roots.0.clone();
+        tokio::task::spawn_blocking(move || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+                .current_dir(root)
+                .args([
+                    "apply-catalog",
+                    "--runtime-dir",
+                    "runtime",
+                    "--manifest",
+                    "catalog.json",
+                ])
+                .output()
+                .unwrap()
+        })
+    };
+    let session_path = roots.0.join("runtime/session.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/catalog/tables ",
+        true,
+    ));
+    let lost = apply().await.unwrap();
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("CATALOG_OUTCOME_UNKNOWN"));
+    let first_receipt = relay.await.unwrap().unwrap();
+    assert_eq!(first_receipt["table_id"], left);
+    assert_eq!(first_receipt["commit_id"], "1");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let initial = apply().await.unwrap();
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let initial: Value = serde_json::from_slice(&initial.stdout).unwrap();
+    assert_eq!(initial["applied"], 2);
+    assert_eq!(initial["unchanged"], 1);
+    assert_eq!(initial["published_commit"], "3");
+    let repeated = apply().await.unwrap();
+    assert!(
+        repeated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    let repeated: Value = serde_json::from_slice(&repeated.stdout).unwrap();
+    assert_eq!(repeated["applied"], 0);
+    assert_eq!(repeated["unchanged"], 3);
+    assert_eq!(repeated["published_commit"], "3");
+    let query =
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let (status, snapshot) = exchange(address, &query).await;
+    assert_eq!(status, 200, "{snapshot}");
+    assert_eq!(snapshot["rows"], json!([]));
+
+    let cell = |value| json!({"type":"int64","value":value});
+    for (amount, insert_customer) in [("30", true), ("45", false)] {
+        let mut mutations =
+            vec![json!({"op":"upsert","table_id":left,"row":[cell("10"),cell(amount)]})];
+        if insert_customer {
+            mutations.push(json!({"op":"insert","table_id":right,"row":[cell("10")]}));
+        }
+        fs::write(
+            roots.0.join("batch.json"),
+            json!({"mutations":mutations}).to_string(),
+        )
+        .unwrap();
+        submit_receipt(run_submit(&roots.0, true).await);
+    }
+    let export = run_live_export(&roots.0, view, "joined.ndjson", false).await;
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&export.stdout).unwrap();
+    assert_eq!(manifest["published_commit"], "6");
+    let rows = fs::read_to_string(roots.0.join("runtime/exports/joined.ndjson")).unwrap();
+    let row: Value = serde_json::from_str(rows.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(row["values"], json!([cell("45")]));
+
+    let replacement = json!({
+        "view_id":view,"operation_id":"5d190a21-5997-4a63-bec1-17d30ff96f07",
+        "expected_generation":"1","expected_commit":"6","sql":"SELECT COUNT(*) AS n FROM orders",
+    })
+    .to_string();
+    let request = format!(
+        "POST /api/v1/catalog/view-replacements HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{replacement}",
+        replacement.len(),
+    );
+    let (status, body) = exchange(address, &request).await;
+    assert_eq!(status, 200, "{body}");
+    let conflict = apply().await.unwrap();
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("CATALOG_CONFLICT"));
+    let (status, snapshot) = exchange(address, &query).await;
+    assert_eq!(status, 200, "{snapshot}");
+    assert_eq!(snapshot["generation"], "2");
+    assert_eq!(snapshot["published_commit"], "7");
+
+    let migration = json!({
+        "table_id":right,"operation_id":"5d190a21-5997-4a63-bec1-17d30ff96f08","expected_schema_version":"1",
+        "column":{"column_id":"5d190a21-5997-4a63-bec1-17d30ff96f09","name":"active","type":"bool","nullable":true},
+    }).to_string();
+    let request = format!(
+        "POST /api/v1/catalog/migrations HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{migration}",
+        migration.len(),
+    );
+    let (status, body) = exchange(address, &request).await;
+    assert_eq!(status, 200, "{body}");
+    let conflict = apply().await.unwrap();
+    assert!(!conflict.status.success());
+    let message = String::from_utf8_lossy(&conflict.stderr);
+    assert!(message.contains("CATALOG_CONFLICT") && message.contains(right));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

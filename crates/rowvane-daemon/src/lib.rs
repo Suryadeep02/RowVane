@@ -2,6 +2,7 @@
 
 mod api;
 mod boundary;
+mod catalog_apply;
 mod client_submit;
 mod console;
 mod demo;

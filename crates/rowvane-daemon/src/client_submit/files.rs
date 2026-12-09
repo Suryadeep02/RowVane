@@ -180,7 +180,7 @@ fn bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn input_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn input_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let problem = || {
         Error::new(
             "CLIENT_INPUT",
