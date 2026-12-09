@@ -72,6 +72,7 @@ rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes]
+rowvane-daemon check-import --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon prepare-source-control --runtime-dir PATH --source ID --partition N (--watermark TIME | --end-partition yes)
@@ -133,7 +134,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
-        "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
+        "ingest-live-file" | "check-import" => &["--runtime-dir", "--manifest", "--input"],
         "prepare-import" => &[
             "--runtime-dir",
             "--table",
@@ -453,12 +454,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ))?)?;
         return Ok(());
     }
-    if command == "ingest-live-file" {
-        output(server_runtime()?.block_on(ingest::run_live(
-            Path::new(get("--runtime-dir")?),
-            Path::new(get("--manifest")?),
-            Path::new(get("--input")?),
-        ))?)?;
+    if matches!(command, "ingest-live-file" | "check-import") {
+        let runtime = Path::new(get("--runtime-dir")?);
+        let manifest = Path::new(get("--manifest")?);
+        let input = Path::new(get("--input")?);
+        let executor = server_runtime()?;
+        let report = if command == "check-import" {
+            executor.block_on(ingest::check_import(runtime, manifest, input))?
+        } else {
+            executor.block_on(ingest::run_live(runtime, manifest, input))?
+        };
+        output(report)?;
         return Ok(());
     }
     if command == "compare-catalog" {

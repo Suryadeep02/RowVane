@@ -79,7 +79,7 @@ fn retention_report_and_compaction_use_the_stopped_owner() {
 }
 
 #[test]
-fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
+fn stopped_ingest_validates_the_file_and_replays_complete_transactions() {
     use rowvane_core::{
         DataType, Identifier, Value as Scalar,
         durable::{Id, StoredColumn, TableDefinition},
@@ -168,8 +168,9 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
         )
         .unwrap();
     };
-    let input = b"op,revision,id,note,amount,occurred\r\nupsert,1,1,\"first, note\",99999999999999999999999999.99,1969-12-31T18:59:59.999999-05:00\r\nupsert,1,2,null,null,null\r\nupsert,2,1,unsent,-0.01,-10\r\nupsert,2,3,should stay private,secret,1970-01-01T00:00:00Z\r\n";
-    set_input(input, &text, [2, 2]);
+    let valid = b"op,revision,id,note,amount,occurred\r\nupsert,1,1,\"first, note\",99999999999999999999999999.99,1969-12-31T18:59:59.999999-05:00\r\nupsert,1,2,null,null,null\r\n";
+    let input = [valid.as_slice(), b"upsert,2,1,unsent,-0.01,-10\r\nupsert,2,3,should stay private,secret,1970-01-01T00:00:00Z\r\n"].concat();
+    set_input(&input, &text, [2, 2]);
     let wrong_key = run(&root.0, &args);
     assert!(
         String::from_utf8(wrong_key.stderr)
@@ -177,7 +178,7 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
             .contains("IMPORT_NEEDS_RECONCILIATION")
     );
     assert!(!root.0.join("progress/progress.json").exists());
-    set_input(input, &key, [6_000, 2]);
+    set_input(&input, &key, [6_000, 2]);
     fs::write(root.0.join("config.json"), json!({
         "data_dir":"data", "runtime_dir":"unused", "bind":"127.0.0.1:0", "limits":{"max_batch_ops":7000},
     }).to_string()).unwrap();
@@ -189,7 +190,7 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
             .contains("IMPORT_MANIFEST")
     );
     assert!(!root.0.join("progress/progress.json").exists());
-    set_input(input, &key, [2, 2]);
+    set_input(&input, &key, [2, 2]);
     let output = run(&root.0, &args);
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
@@ -199,8 +200,35 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
     );
     assert!(!error.contains("secret") && !error.contains("should stay private"));
     assert_eq!(fs::read(&temp_sentinel).unwrap(), b"existing local file");
+    assert!(!root.0.join("progress/progress.json").exists());
     let store = EngineStore::open(&data, StoreOptions::default()).unwrap();
-    assert_eq!(store.source_status(&source, 0).unwrap().high_water.get(), 1);
+    assert_eq!(store.published_commit(), 1);
+    assert_eq!(
+        store.source_status(&source, 0).unwrap_err().code,
+        "UNKNOWN_SOURCE"
+    );
+    assert!(
+        store
+            .database()
+            .table_rows(table.as_str())
+            .unwrap()
+            .is_empty()
+    );
+    drop(store);
+    let retry = run(&root.0, &args);
+    assert_eq!(String::from_utf8(retry.stderr).unwrap(), error);
+
+    set_input(valid, &key, [1, 1]);
+    let loaded = run(&root.0, &args);
+    assert!(
+        loaded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&loaded.stderr)
+    );
+    assert_eq!(run(&root.0, &args).stdout, loaded.stdout);
+    assert_eq!(fs::read(&temp_sentinel).unwrap(), b"existing local file");
+    let store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+    assert_eq!(store.source_status(&source, 0).unwrap().high_water.get(), 2);
     let rows = store.database().table_rows(table.as_str()).unwrap();
     assert_eq!(
         rows[&Scalar::Int64(Some(1))][1],
@@ -223,8 +251,6 @@ fn stopped_ingest_validates_identity_and_commits_only_complete_transactions() {
     let cut = store.published_commit();
     drop(store);
 
-    let retry = run(&root.0, &args);
-    assert_eq!(String::from_utf8(retry.stderr).unwrap(), error);
     let changed =
         b"op,revision,id,note,amount,occurred\nupsert,1,1,changed,0.01,-1\nupsert,1,2,null,null,null\nupsert,2,1,new,0.00,0\ndelete,2,2,,,\n";
     set_input(changed, &key, [2, 2]);

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     api::decode,
-    catalog_apply::{Catalog, TableSelector},
+    catalog_apply::{Catalog, TableSelector, read_definitions},
     client_submit::{Client, open_private_directory, read_session},
     gateway::GatewayDirectory,
     transport::BODY_LIMIT,
@@ -126,6 +126,13 @@ pub(crate) async fn prepare(
         batch_rows,
         series,
     } = options;
+    if let Some(choice) = &series {
+        let boundary = match choice {
+            PrepareSeries::Explicit(bounds) => Some((bounds.segment, bounds.previous_offset)),
+            PrepareSeries::Next => None,
+        };
+        check_snapshot_start(format, boundary)?;
+    }
     if let Some(PrepareSeries::Explicit(bounds)) = &series
         && (bounds.segment.get() == 0
             || (bounds.segment.get() == 1 && bounds.previous_offset.get() != 0))
@@ -285,6 +292,23 @@ async fn next_series_boundary(
 }
 
 pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path) -> Result<Value> {
+    run_import(runtime_path, manifest_path, input, false).await
+}
+
+pub(crate) async fn check(
+    runtime_path: &Path,
+    manifest_path: &Path,
+    input: &Path,
+) -> Result<Value> {
+    run_import(runtime_path, manifest_path, input, true).await
+}
+
+async fn run_import(
+    runtime_path: &Path,
+    manifest_path: &Path,
+    input: &Path,
+    check_only: bool,
+) -> Result<Value> {
     let (manifest, bytes, segment) = load_live_input(manifest_path, input)?;
     let base = segment
         .as_ref()
@@ -304,8 +328,35 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
             "live import needs a ready daemon with source support",
         ));
     }
-    let catalog: Catalog = client.checked_catalog().await?;
-    catalog.check(&status.instance_id, status.published_commit)?;
+    if check_only
+        && !status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "source_inventory")
+    {
+        return Err(Error::new(
+            "IMPORT_UNAVAILABLE",
+            "checking an import needs source inventory support",
+        ));
+    }
+    let (catalog, inventory) = read_definitions(
+        &client,
+        &status.instance_id,
+        status.published_commit,
+        check_only,
+    )
+    .await?;
+    let inventoried = inventory
+        .as_ref()
+        .map(|inventory| {
+            inventory.source_position(
+                &manifest.source_id,
+                &source_definition(&manifest),
+                manifest.partition,
+            )
+        })
+        .transpose()?
+        .flatten();
     let (table, schema_version) = catalog
         .effective_table(&manifest.table_id)
         .ok_or_else(reconcile)?;
@@ -321,13 +372,20 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
         return Err(reconcile());
     }
     let schema = table.schema()?;
-    client.write_epoch = status.authority_epoch.clone();
-    let progress_file =
-        ProgressFile::in_runtime(&runtime, &manifest.source_id, manifest.partition)?;
+    let progress_file = if check_only {
+        ProgressFile::for_check(&runtime, &manifest.source_id, manifest.partition)?
+    } else {
+        client.write_epoch = status.authority_epoch.clone();
+        Some(ProgressFile::in_runtime(
+            &runtime,
+            &manifest.source_id,
+            manifest.partition,
+        )?)
+    };
     let (mut cursor, opening) = Cursor::open(
         &manifest,
         segment.as_ref(),
-        &progress_file,
+        progress_file.as_ref(),
         status.instance_id.clone(),
         status.authority_epoch,
     )?;
@@ -336,14 +394,39 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
         manifest.source_id.as_str(),
         manifest.partition
     );
-    let existing = source(
-        &client,
-        &source_route,
-        &manifest,
-        &status.instance_id,
-        catalog.published_commit,
-    )
-    .await?;
+    let existing = if check_only && inventoried.is_none() {
+        None
+    } else {
+        source(
+            &client,
+            &source_route,
+            &manifest,
+            &status.instance_id,
+            catalog.published_commit,
+        )
+        .await?
+    };
+    if let Some(inventoried) = inventoried {
+        let source = existing
+            .as_ref()
+            .filter(|source| source.published_commit == catalog.published_commit)
+            .ok_or_else(|| {
+                Error::new(
+                    "IMPORT_CUT_CHANGED",
+                    "the source moved during validation; rerun the check",
+                )
+            })?;
+        if source.epoch != inventoried.epoch
+            || source.schema_version.unwrap_or(DecimalU64::new(1)) != inventoried.schema_version
+            || source.high_water != inventoried.high_water
+            || source.partition_ended != inventoried.partition_ended
+        {
+            return Err(Error::new(
+                "IMPORT_SOURCE_INCONSISTENT",
+                "the source inventory and partition disagree",
+            ));
+        }
+    }
     if matches!(opening, Opening::Series { fresh: true, .. }) && existing.is_some()
         || cursor.has_completed_segment() && existing.is_none()
     {
@@ -352,13 +435,14 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
     cursor
         .progress()
         .verify_position(existing.as_ref().map(Source::position), manifest.epoch)?;
-    if matches!(
+    let completed = matches!(
         opening,
         Opening::Series {
             state: SegmentState::Complete,
             ..
         }
-    ) {
+    );
+    if !check_only && completed {
         let published = existing.ok_or_else(reconcile)?.published_commit;
         return Ok(report(
             &manifest,
@@ -370,13 +454,41 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
     let recovered = existing
         .as_ref()
         .filter(|source| source.high_water.get() > cursor.progress().high_water());
-    let preflight = Transactions::after(
-        &manifest,
-        Records::new(&bytes, manifest.format, schema.clone())?,
-        base,
-    )
-    .check_snapshot_keys();
-    preflight_requests(preflight, &status.limits, cursor.progress(), recovered)?;
+    let checked = if completed {
+        ImportCheck::new(cursor.progress().high_water())
+    } else {
+        let preflight = Transactions::after(
+            &manifest,
+            Records::new(&bytes, manifest.format, schema.clone())?,
+            base,
+        )
+        .check_snapshot_keys();
+        preflight_requests(preflight, &status.limits, cursor.progress(), recovered)?
+    };
+    if check_only {
+        if let Some(progress_file) = &progress_file {
+            progress_file.verify()?;
+        } else if ProgressFile::for_check(&runtime, &manifest.source_id, manifest.partition)?
+            .is_some()
+        {
+            return Err(Error::new(
+                "IMPORT_CUT_CHANGED",
+                "import progress appeared during validation; rerun the check",
+            ));
+        }
+        runtime.verify().map_err(|_| reconcile())?;
+        let mut report = checked.report(
+            &manifest,
+            segment.as_ref(),
+            cursor.progress(),
+            existing.as_ref(),
+            catalog.published_commit,
+        )?;
+        report["instance_id"] = json!(status.instance_id);
+        report["run_id"] = json!(client.run_id);
+        return Ok(report);
+    }
+    let progress_file = progress_file.ok_or_else(reconcile)?;
     if matches!(
         opening,
         Opening::Series {
@@ -491,6 +603,9 @@ fn load_live_input(
             "file series use one source partition at index zero",
         ));
     }
+    if bounds.is_some() {
+        check_snapshot_start(manifest.format, bounds)?;
+    }
     let bytes = read_file(input, MAX_FILE_BYTES)?;
     validate_input(&manifest, &bytes, if bounds.is_some() { "2" } else { "1" })?;
     let segment = bounds
@@ -504,6 +619,21 @@ fn load_live_input(
         })
         .transpose()?;
     Ok((manifest, bytes, segment))
+}
+
+fn check_snapshot_start(
+    format: Encoding,
+    boundary: Option<(DecimalU64, DecimalU64)>,
+) -> Result<()> {
+    if format == Encoding::CsvSnapshot
+        && !boundary.is_some_and(|(segment, previous)| segment.get() == 1 && previous.get() == 0)
+    {
+        return Err(Error::new(
+            "IMPORT_MANIFEST",
+            "CSV snapshots can only start a file series at segment 1 with previous offset 0",
+        ));
+    }
+    Ok(())
 }
 
 fn report(
@@ -543,17 +673,80 @@ async fn source(
     }
 }
 
+struct ImportCheck {
+    planned_offset: u64,
+    remaining_transactions: usize,
+    remaining_records: usize,
+}
+
+impl ImportCheck {
+    fn new(confirmed: u64) -> Self {
+        Self {
+            planned_offset: confirmed,
+            remaining_transactions: 0,
+            remaining_records: 0,
+        }
+    }
+
+    fn report(
+        self,
+        manifest: &Manifest,
+        segment: Option<&Segment>,
+        progress: &Progress,
+        existing: Option<&Source>,
+        published: DecimalU64,
+    ) -> Result<Value> {
+        let partition_ended = existing.is_some_and(|source| source.partition_ended);
+        if partition_ended && self.remaining_transactions != 0 {
+            return Err(Error::new(
+                "IMPORT_PARTITION_ENDED",
+                "the source partition has ended",
+            ));
+        }
+        let source_offset = existing.map(|source| source.high_water);
+        let pending = progress.pending.as_ref().map(|position| position.offset);
+        let state = match (source_offset, pending) {
+            (None, _) => "not_registered",
+            (Some(offset), Some(pending)) if offset == pending => "committed_pending",
+            (_, Some(_)) => "pending",
+            (_, None) if self.remaining_transactions == 0 => "complete",
+            _ => "synchronized",
+        };
+        let mut result = json!({
+            "published_commit": published,
+            "source_id": manifest.source_id,
+            "partition": manifest.partition,
+            "state": state,
+            "partition_ended": partition_ended,
+            "confirmed_offset": DecimalU64::new(progress.high_water()),
+            "pending_offset": pending,
+            "source_offset": source_offset,
+            "planned_offset": DecimalU64::new(self.planned_offset),
+            "remaining_transactions": self.remaining_transactions,
+            "remaining_records": self.remaining_records,
+        });
+        if let Some(segment) = segment {
+            result["segment"] = json!(segment.number);
+            result["previous_offset"] = json!(segment.previous_offset);
+        }
+        Ok(result)
+    }
+}
+
 fn preflight_requests(
     mut transactions: Transactions<'_>,
     limits: &Limits,
     progress: &Progress,
     recovered: Option<&Source>,
-) -> Result<()> {
+) -> Result<ImportCheck> {
+    let mut checked = ImportCheck::new(progress.high_water());
+    let mut pending = progress.pending.as_ref();
     while let Some(batch) = transactions.next(progress.confirmed.as_ref())? {
+        checked.planned_offset = batch.request.offset.get();
+        if pending.take().is_some_and(|saved| saved != &batch.position) {
+            return Err(reconcile());
+        }
         if let Some(source) = recovered.filter(|source| source.high_water == batch.request.offset) {
-            if progress.pending.as_ref() != Some(&batch.position) {
-                return Err(reconcile());
-            }
             verify_receipt(
                 source.latest_receipt.as_ref().ok_or_else(reconcile)?,
                 &batch,
@@ -563,8 +756,13 @@ fn preflight_requests(
             continue;
         }
         check_request_bounds(&batch, limits)?;
+        checked.remaining_transactions += 1;
+        checked.remaining_records += batch.request.events.len();
     }
-    Ok(())
+    if pending.is_some() {
+        return Err(reconcile());
+    }
+    Ok(checked)
 }
 
 struct GroupSize {

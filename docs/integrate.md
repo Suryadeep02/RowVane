@@ -451,6 +451,14 @@ rowvane-daemon ingest-live-file --runtime-dir ./runtime --manifest ./source.json
 
 Add `--batch-rows 200` to `prepare-import` to group up to 200 consecutive rows in each transaction. Preparation can choose smaller groups to fit the daemon's row and byte limits. Each batch publishes its own commit, so reports can show part of the file while it loads.
 
+To validate an exact file and manifest against a running workspace before submitting it, run the check below. It reads the current table, source and saved progress, verifies the file, and reports how many transactions and records remain to send. The check makes no new progress files and reports the commit it observed. Later writes can change the position.
+
+```sh
+rowvane-daemon check-import --runtime-dir ./runtime --manifest ./source.json --input ./changes.csv
+```
+
+If the check reports `committed_pending`, the daemon already holds a receipt for the pending batch. The remaining counts exclude that batch. A `complete` report shows that the supplied file has no remaining batches. Use the same manifest and input to apply or recover a checked import.
+
 Live progress is kept under `runtime/imports/SOURCE_ID-PARTITION/`. Keep that runtime directory between runs. After an interruption, rerun the same command with the same file and manifest. The command checks the pending batch and resumes from its durable receipt. A successful rerun keeps the existing source offset.
 
 For a stopped daemon, use the same manifest and input with an existing owner-only progress directory. To resume an import started online, pass its existing `runtime/imports/SOURCE_ID-PARTITION/` directory as `--progress-dir`.
@@ -461,6 +469,8 @@ rowvane-daemon ingest-file --data-dir ./data --manifest ./source.json \
   --input ./changes.csv --progress-dir ./import-progress
 ```
 
+The stopped importer checks the remaining records before publishing a new batch. If an earlier run committed a pending batch, the importer can record its exact retained receipt even when a later record is invalid.
+
 The manifest supplies `format_version: "1"`, a UUIDv4 `source_id`, `epoch: "1"`, `partitions: 1`, `partition: 0`, the target `table_id`, `primary_key_column_id`, and `columns` from the catalog. Set `format` to `csv` or `ndjson`, `mode` to `versioned` or `arrival_order`, and `file_sha256` to the input's hex SHA-256. An optional `transaction_rows` array groups record counts into batches.
 
 CSV starts with `op,revision` followed by the table columns in order. Use `upsert` for a whole row and `delete` with only the key filled in. Unquoted `null` means SQL NULL. For arrival order, leave the CSV revision empty or set the NDJSON `revision` to `null`. Each record stays on one line. This is an NDJSON delete in versioned mode.
@@ -470,6 +480,8 @@ CSV starts with `op,revision` followed by the table columns in order. Use `upser
 ```
 
 The file limit is 16 MiB. Each transaction can contain up to 1,000 records and 1 MiB of input. Before registering the source, the live command checks each batch it still needs to send against the running daemon's request and batch limits. Keep the input, manifest and progress directory together when resuming.
+
+CSV record errors give the starting line and byte offset. A typed field error names the column and its expected type or NULL rule. For a quoted multiline spreadsheet row, count physical lines in the original file.
 
 ### Load an initial snapshot CSV
 
@@ -489,17 +501,27 @@ Use `list-tables` to find the exact target name. The prepared manifest records t
 
 ### Import successive files
 
-For a new source on an empty target, pass `--segment` and `--previous-offset` to `prepare-import`. This creates a version 2 manifest for a CSV or NDJSON change file.
+For a new source on an empty target, pass `--segment` and `--previous-offset` to `prepare-import`. This creates a version 2 manifest. You can start with a CSV or NDJSON change file, or load a spreadsheet snapshot as segment 1.
 
 ```sh
 rowvane-daemon prepare-import --runtime-dir ./runtime \
-  --table-name inventory --source SOURCE_UUID --format csv --mode versioned \
-  --segment 1 --previous-offset 0 --input ./week-01.csv > ./week-01.json
+  --table-name inventory --source SOURCE_UUID --format csv_snapshot --mode versioned \
+  --segment 1 --previous-offset 0 --input ./inventory.csv > ./inventory.json
+rowvane-daemon check-import --runtime-dir ./runtime \
+  --manifest ./inventory.json --input ./inventory.csv
 rowvane-daemon ingest-live-file --runtime-dir ./runtime \
-  --manifest ./week-01.json --input ./week-01.csv
+  --manifest ./inventory.json --input ./inventory.csv
 ```
 
-Once the import finishes, use `--next-segment yes` for the next file. It reads the saved boundary and checks it against the running daemon before printing the manifest.
+Once the import finishes, use `--next-segment yes` for a CSV or NDJSON change file. It reads the saved boundary and checks it against the running daemon before printing the manifest. Snapshot keys start at revision `1`, so give a correction or delete for an original key a higher revision.
+
+For example, if the snapshot included inventory keys `12` and `19`, save the following as `week-02.csv` to update the first and delete the second.
+
+```csv
+op,revision,sku,quantity
+upsert,2,12,6
+delete,2,19,
+```
 
 ```sh
 rowvane-daemon prepare-import --runtime-dir ./runtime \

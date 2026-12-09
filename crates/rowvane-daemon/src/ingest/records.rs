@@ -1,7 +1,7 @@
 use super::{Encoding, MAX_TRANSACTION_BYTES};
 use crate::api::decode;
 use rowvane_core::{
-    DataType, Error, Result, Row, Schema, Value,
+    Column, DataType, Error, Result, Row, Schema, Value,
     durable::{DecimalU64, SourceChange, SourceEvent, SourceMode},
 };
 
@@ -42,6 +42,7 @@ impl<'a> Records<'a> {
                     prefix.len() + records.schema.columns().len(),
                     format == Encoding::CsvSnapshot,
                 )
+                .ok()
             });
             if fields.is_none_or(|fields| !fields.iter().map(|(v, _)| v.as_str()).eq(expected)) {
                 return Err(invalid(
@@ -97,12 +98,10 @@ impl<'a> Records<'a> {
     pub(super) fn event(&self, bytes: &[u8], mode: SourceMode) -> Result<SourceEvent> {
         let event: SourceEvent = match self.format {
             Encoding::Ndjson => decode(bytes).map_err(|_| invalid_event())?,
-            Encoding::Csv => self.csv_event(bytes, mode).ok_or_else(invalid_event)?,
+            Encoding::Csv => self.csv_event(bytes, mode)?,
             Encoding::CsvSnapshot => {
-                let text = std::str::from_utf8(bytes).map_err(|_| invalid_event())?;
-                let fields = csv_fields(text, self.schema.columns().len(), true)
-                    .ok_or_else(invalid_event)?;
-                let row = self.csv_row(&fields).ok_or_else(invalid_event)?;
+                let fields = read_csv_fields(bytes, self.schema.columns().len(), true)?;
+                let row = self.csv_row(&fields)?;
                 SourceEvent {
                     revision: Some(DecimalU64::new(1)),
                     change: SourceChange::Upsert { row },
@@ -111,6 +110,9 @@ impl<'a> Records<'a> {
         };
         if event.revision.is_some() != (mode == SourceMode::Versioned) {
             return Err(invalid_event());
+        }
+        if self.format != Encoding::Ndjson {
+            return Ok(event);
         }
         match &event.change {
             SourceChange::Upsert { row } => {
@@ -128,48 +130,51 @@ impl<'a> Records<'a> {
         Ok(event)
     }
 
-    fn csv_event(&self, bytes: &[u8], mode: SourceMode) -> Option<SourceEvent> {
-        let text = std::str::from_utf8(bytes).ok()?;
-        let fields = csv_fields(text, self.schema.columns().len() + 2, false)?;
-        let [operation, revision, values @ ..] = fields.as_slice() else {
-            return None;
-        };
+    fn csv_event(&self, bytes: &[u8], mode: SourceMode) -> Result<SourceEvent> {
+        let fields = read_csv_fields(bytes, self.schema.columns().len() + 2, false)?;
+        let (operation, revision, values) = (&fields[0], &fields[1], &fields[2..]);
         let revision = match mode {
             SourceMode::ArrivalOrder if revision.0.is_empty() && !revision.1 => None,
             SourceMode::Versioned => {
-                let value: u64 = revision.0.parse().ok()?;
-                if value.to_string() != revision.0 {
-                    return None;
-                }
+                let value = revision
+                    .0
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|value| value.to_string() == revision.0)
+                    .ok_or_else(|| csv_problem("revision must be a canonical unsigned integer"))?;
                 Some(DecimalU64::new(value))
             }
-            _ => return None,
+            _ => return Err(csv_problem("revision must be empty in arrival-order mode")),
         };
         let primary = self.schema.primary_key();
-        let change = match operation.0.as_str() {
-            "upsert" => SourceChange::Upsert {
-                row: self.csv_row(values)?,
-            },
-            "delete"
-                if values
-                    .iter()
-                    .enumerate()
-                    .all(|(idx, value)| idx == primary || (value.0.is_empty() && !value.1)) =>
-            {
-                SourceChange::Delete {
-                    key: scalar(&values[primary], self.schema.columns()[primary].data_type)?,
+        let change =
+            match operation.0.as_str() {
+                "upsert" => SourceChange::Upsert {
+                    row: self.csv_row(values)?,
+                },
+                "delete" => {
+                    if let Some((index, _)) = values.iter().enumerate().find(|(index, value)| {
+                        *index != primary && (!value.0.is_empty() || value.1)
+                    }) {
+                        return Err(csv_problem(format!(
+                            "delete requires empty non-key column {:?}",
+                            self.schema.columns()[index].name.as_str()
+                        )));
+                    }
+                    SourceChange::Delete {
+                        key: csv_value(&values[primary], &self.schema.columns()[primary])?,
+                    }
                 }
-            }
-            _ => return None,
-        };
-        Some(SourceEvent { revision, change })
+                _ => return Err(csv_problem("operation must be upsert or delete")),
+            };
+        Ok(SourceEvent { revision, change })
     }
 
-    fn csv_row(&self, values: &[(String, bool)]) -> Option<Row> {
+    fn csv_row(&self, values: &[(String, bool)]) -> Result<Row> {
         values
             .iter()
             .zip(self.schema.columns())
-            .map(|(value, column)| scalar(value, column.data_type))
+            .map(|(value, column)| csv_value(value, column))
             .collect()
     }
 }
@@ -223,19 +228,30 @@ fn snapshot_record_end(
     Ok((bounded.len(), lines + 1))
 }
 
-fn csv_fields(mut text: &str, columns: usize, multiline: bool) -> Option<Vec<(String, bool)>> {
+fn read_csv_fields(bytes: &[u8], columns: usize, multiline: bool) -> Result<Vec<(String, bool)>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| csv_problem("CSV row is not valid UTF-8"))?;
+    csv_fields(text, columns, multiline).map_err(csv_problem)
+}
+
+fn csv_fields(
+    mut text: &str,
+    columns: usize,
+    multiline: bool,
+) -> std::result::Result<Vec<(String, bool)>, &'static str> {
     if !multiline && text.contains('\r') {
-        return None;
+        return Err("CSV change records must fit on one physical line");
     }
     let mut fields = Vec::with_capacity(columns);
     loop {
         if fields.len() == columns {
-            return None;
+            return Err("CSV row has too many fields");
         }
         if let Some(mut quoted) = text.strip_prefix('"') {
             let mut value = String::new();
             loop {
-                let (before_quote, after_quote) = quoted.split_once('"')?;
+                let (before_quote, after_quote) = quoted
+                    .split_once('"')
+                    .ok_or("unterminated quoted CSV field")?;
                 value.push_str(before_quote);
                 if let Some(tail) = after_quote.strip_prefix('"') {
                     value.push('"');
@@ -250,16 +266,34 @@ fn csv_fields(mut text: &str, columns: usize, multiline: bool) -> Option<Vec<(St
             let end = text.find(',').unwrap_or(text.len());
             let (value, tail) = text.split_at(end);
             if value.contains(['"', '\r', '\n']) {
-                return None;
+                return Err("quote or line break in an unquoted CSV field");
             }
             fields.push((value.to_owned(), false));
             text = tail;
         }
         if text.is_empty() {
-            return (fields.len() == columns).then_some(fields);
+            return (fields.len() == columns)
+                .then_some(fields)
+                .ok_or("CSV row has too few fields");
         }
-        text = text.strip_prefix(',')?;
+        text = text
+            .strip_prefix(',')
+            .ok_or("expected a comma after a quoted CSV field")?;
     }
+}
+
+fn csv_value(field: &(String, bool), column: &Column) -> Result<Value> {
+    let name = column.name.as_str();
+    let kind = column.data_type;
+    let value = scalar(field, kind)
+        .ok_or_else(|| csv_problem(format!("column {name:?} expects {kind}")))?;
+    if value.is_null() && !column.nullable {
+        return Err(csv_problem(format!("column {name:?} does not allow NULL")));
+    }
+    value
+        .validate()
+        .map_err(|_| csv_problem(format!("column {name:?} exceeds the {kind} limit")))?;
+    Ok(value)
 }
 
 fn scalar(field: &(String, bool), data_type: DataType) -> Option<Value> {
@@ -290,5 +324,9 @@ pub(super) fn invalid(line: usize, byte: usize, reason: &str) -> Error {
 }
 
 fn invalid_event() -> Error {
-    Error::new("IMPORT_RECORD", "invalid typed source event")
+    Error::new("IMPORT_RECORD", "invalid operation, revision or typed row")
+}
+
+fn csv_problem(reason: impl Into<String>) -> Error {
+    Error::new("IMPORT_RECORD", reason)
 }

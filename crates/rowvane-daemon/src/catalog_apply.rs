@@ -156,7 +156,7 @@ struct CurrentView {
 }
 
 #[derive(Deserialize)]
-struct SourceInventory {
+pub(crate) struct SourceInventory {
     instance_id: Id,
     published_commit: DecimalU64,
     sources: Vec<PublishedSource>,
@@ -168,12 +168,23 @@ struct PublishedSource {
     table_id: Id,
     mode: SourceMode,
     retention: SourceRetention,
+    epoch: Option<DecimalU64>,
+    schema_version: Option<DecimalU64>,
     partitions: Vec<PublishedPartition>,
 }
 
 #[derive(Deserialize)]
 struct PublishedPartition {
     partition: usize,
+    high_water: Option<DecimalU64>,
+    partition_ended: Option<bool>,
+}
+
+pub(crate) struct InventoryPosition {
+    pub(crate) epoch: DecimalU64,
+    pub(crate) schema_version: DecimalU64,
+    pub(crate) high_water: DecimalU64,
+    pub(crate) partition_ended: bool,
 }
 
 impl PublishedSource {
@@ -213,19 +224,48 @@ impl SourceInventory {
         Ok(())
     }
 
-    fn contains_source(&self, input: &SourceInput) -> Result<bool> {
+    pub(crate) fn contains_source(&self, id: &Id, definition: &SourceDefinition) -> Result<bool> {
+        Ok(self.matching_source(id, definition)?.is_some())
+    }
+
+    pub(crate) fn source_position(
+        &self,
+        id: &Id,
+        definition: &SourceDefinition,
+        partition: u32,
+    ) -> Result<Option<InventoryPosition>> {
+        let Some(source) = self.matching_source(id, definition)? else {
+            return Ok(None);
+        };
+        let part = source
+            .partitions
+            .get(partition as usize)
+            .ok_or_else(incompatible)?;
+        Ok(Some(InventoryPosition {
+            epoch: source.epoch.ok_or_else(incompatible)?,
+            schema_version: source.schema_version.ok_or_else(incompatible)?,
+            high_water: part.high_water.ok_or_else(incompatible)?,
+            partition_ended: part.partition_ended.ok_or_else(incompatible)?,
+        }))
+    }
+
+    fn matching_source(
+        &self,
+        id: &Id,
+        definition: &SourceDefinition,
+    ) -> Result<Option<&PublishedSource>> {
         for registered in &self.sources {
-            if registered.source_id == input.source_id {
-                if registered.definition() == input.definition {
-                    return Ok(true);
+            if &registered.source_id == id {
+                if &registered.definition() == definition {
+                    return Ok(Some(registered));
                 }
-                return Err(conflict(&input.source_id));
+                return Err(conflict(id));
             }
-            if registered.table_id == input.definition.table_id {
-                return Err(conflict(&input.source_id));
+            if registered.table_id == definition.table_id {
+                return Err(conflict(id));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -414,7 +454,7 @@ impl Report {
     }
 }
 
-async fn read_definitions(
+pub(crate) async fn read_definitions(
     client: &Client,
     instance: &Id,
     mut minimum: DecimalU64,
@@ -504,7 +544,7 @@ async fn prepare(client: &Client, status: &Status, manifest: &Manifest) -> Resul
             let present = inventory
                 .as_ref()
                 .ok_or_else(incompatible)?
-                .contains_source(source)?;
+                .contains_source(&source.source_id, &source.definition)?;
             if !present {
                 source.definition.retention.validate_new_source(
                     catalog
@@ -879,7 +919,7 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
         if !sources
             .as_ref()
             .ok_or_else(incompatible)?
-            .contains_source(source)?
+            .contains_source(&source.source_id, &source.definition)?
         {
             return Err(incompatible());
         }

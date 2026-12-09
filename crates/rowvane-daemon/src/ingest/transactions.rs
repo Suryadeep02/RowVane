@@ -79,9 +79,10 @@ impl<'a> Transactions<'a> {
                     ));
                 }
                 if self.offset > resume {
-                    let event = self.records.event(text, self.manifest.mode).map_err(|_| {
-                        records::invalid(line, byte, "invalid operation, revision or typed row")
-                    })?;
+                    let event = self
+                        .records
+                        .event(text, self.manifest.mode)
+                        .map_err(|error| records::invalid(line, byte, &error.message))?;
                     if let Some(keys) = &mut self.snapshot_keys
                         && let SourceChange::Upsert { row } = &event.change
                     {

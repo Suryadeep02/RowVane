@@ -10,7 +10,10 @@ mod transactions;
 
 use crate::api::decode;
 pub(crate) use inspect::run as inspect_import;
-pub(crate) use live::{PrepareOptions, PrepareSeries, prepare as prepare_import, run as run_live};
+pub(crate) use live::{
+    PrepareOptions, PrepareSeries, check as check_import, prepare as prepare_import,
+    run as run_live,
+};
 use progress::{Binding, Progress, ProgressFile};
 use records::Records;
 use rowvane_core::{
@@ -128,14 +131,13 @@ fn validate_manifest(manifest: &Manifest, version: &str) -> Result<()> {
         ));
     }
     if manifest.format == Encoding::CsvSnapshot
-        && (version != "1"
-            || manifest.partitions != 1
+        && (manifest.partitions != 1
             || manifest.mode != SourceMode::Versioned
             || manifest.retention == Some(SourceRetention::WindowOnly))
     {
         return Err(Error::new(
             "IMPORT_MANIFEST",
-            "CSV snapshots require a version 1 live manifest with one versioned partition that keeps rows",
+            "CSV snapshots require one versioned partition that keeps rows",
         ));
     }
     Ok(())
@@ -164,10 +166,11 @@ fn import(
     {
         return Err(reconcile());
     }
-    let records = Records::new(bytes, manifest.format, table.schema()?)?;
+    let schema = table.schema()?;
+    let records = Records::new(bytes, manifest.format, schema.clone())?;
     let (mut progress, first_run) = load_progress(
         manifest,
-        progress_file,
+        Some(progress_file),
         store.instance_id().clone(),
         store
             .write_authority()
@@ -179,6 +182,32 @@ fn import(
         Err(error) => return Err(error),
     };
     progress.verify_engine(position.as_ref(), manifest.epoch)?;
+    let mut preflight = Transactions::new(manifest, records);
+    let first = preflight
+        .next(progress.confirmed.as_ref())?
+        .map(|batch| batch.position);
+    let pending = progress.pending.as_ref();
+    if pending.is_some_and(|saved| Some(saved) != first.as_ref()) {
+        return Err(reconcile());
+    }
+    let rest = (|| -> Result<()> {
+        while preflight.next(progress.confirmed.as_ref())?.is_some() {}
+        Ok(())
+    })();
+    if let Err(error) = rest {
+        if let Some(saved) = pending
+            && let Some(source) = position
+                .as_ref()
+                .filter(|source| source.high_water == saved.offset)
+        {
+            // Older imports may have committed this exact batch before encountering a malformed tail.
+            let saved = saved.clone();
+            let receipt = source.latest_receipt.clone().ok_or_else(reconcile)?;
+            confirm(progress_file, &mut progress, saved, receipt)?;
+        }
+        return Err(error);
+    }
+    let records = Records::new(bytes, manifest.format, schema)?;
     committed(store.register_source(manifest.source_id.clone(), source_definition(manifest)))?;
     if first_run {
         progress_file.save(&progress)?;
@@ -193,7 +222,7 @@ fn import(
 
 fn load_progress(
     manifest: &Manifest,
-    progress_file: &ProgressFile,
+    progress_file: Option<&ProgressFile>,
     instance_id: Id,
     write_epoch: Option<Id>,
 ) -> Result<(Progress, bool)> {
@@ -205,7 +234,7 @@ fn load_progress(
         instance_id,
         write_epoch,
     };
-    let saved = progress_file.load()?;
+    let saved = progress_file.map(ProgressFile::load).transpose()?.flatten();
     let first_run = saved.is_none();
     let progress = match saved {
         Some(progress) => {

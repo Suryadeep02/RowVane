@@ -175,7 +175,7 @@ impl ProgressFile {
         source: &Id,
         partition: u32,
     ) -> Result<Self> {
-        Self::open_runtime(runtime, source, partition, false)
+        Self::open_runtime(runtime, source, partition, false)?.ok_or_else(storage)
     }
 
     pub(super) fn for_inspection(
@@ -183,7 +183,21 @@ impl ProgressFile {
         source: &Id,
         partition: u32,
     ) -> Result<Self> {
-        Self::open_runtime(runtime, source, partition, true)
+        Self::open_runtime(runtime, source, partition, true)?.ok_or_else(missing)
+    }
+
+    pub(super) fn for_check(
+        runtime: &GatewayDirectory,
+        source: &Id,
+        partition: u32,
+    ) -> Result<Option<Self>> {
+        Self::open_runtime(runtime, source, partition, true).map_err(|error| {
+            if error.code == "IMPORT_PROGRESS_MISSING" {
+                reconcile()
+            } else {
+                error
+            }
+        })
     }
 
     fn open_runtime(
@@ -191,23 +205,25 @@ impl ProgressFile {
         source: &Id,
         partition: u32,
         read_only: bool,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let open_dir = if read_only {
             read_private_child
         } else {
             private_child
         };
-        let error = |error: io::Error| {
-            if read_only && error.kind() == io::ErrorKind::NotFound {
-                missing()
-            } else {
-                storage()
-            }
+        let child = |parent: &GatewayDirectory, name: &CStr| match open_dir(parent, name) {
+            Ok(directory) => Ok(Some(directory)),
+            Err(error) if read_only && error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(storage()),
         };
-        let imports = open_dir(runtime, c"imports").map_err(error)?;
+        let Some(imports) = child(runtime, c"imports")? else {
+            return Ok(None);
+        };
         let name = CString::new(format!("{}-{partition}", source.as_str()))
             .expect("canonical source ID and partition contain no NUL");
-        let directory = open_dir(&imports, &name).map_err(error)?;
+        let Some(directory) = child(&imports, &name)? else {
+            return Ok(None);
+        };
         let runtime = GatewayDirectory {
             path: runtime.path.clone(),
             folder: runtime.folder.try_clone().map_err(|_| storage())?,
@@ -215,7 +231,7 @@ impl ProgressFile {
         let mut progress = Self::lock(directory, read_only)?;
         progress.runtime_scope = Some((runtime, imports));
         progress.verify()?;
-        Ok(progress)
+        Ok(Some(progress))
     }
 
     fn lock(directory: GatewayDirectory, read_only: bool) -> Result<Self> {

@@ -19,13 +19,13 @@ impl Cursor {
     pub(super) fn open(
         manifest: &Manifest,
         segment: Option<&Segment>,
-        file: &ProgressFile,
+        file: Option<&ProgressFile>,
         instance: Id,
         authority: Option<Id>,
     ) -> Result<(Self, Opening)> {
         if let Some(segment) = segment {
             let binding = series::binding(manifest, instance, authority)?;
-            let existing = file.load_series()?;
+            let existing = file.map(ProgressFile::load_series).transpose()?.flatten();
             let fresh = existing.is_none();
             let mut progress = existing.unwrap_or_else(|| SeriesProgress::new(binding.clone()));
             let state = progress.select(&binding, segment)?;

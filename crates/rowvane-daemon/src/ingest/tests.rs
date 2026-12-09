@@ -22,6 +22,10 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> (Self, Manifest) {
+        Self::build(true)
+    }
+
+    fn build(register_source: bool) -> (Self, Manifest) {
         let parent = test_parent();
         fs::create_dir_all(&parent).unwrap();
         let path = parent.join(format!("import-{}", crate::session::random_id().unwrap()));
@@ -55,16 +59,18 @@ impl Fixture {
             },
         ))
         .unwrap();
-        committed(store.register_source(
-            source.clone(),
-            SourceDefinition {
-                table_id: table_id.clone(),
-                partitions: 1,
-                mode: SourceMode::Versioned,
-                retention: SourceRetention::KeepRows,
-            },
-        ))
-        .unwrap();
+        if register_source {
+            committed(store.register_source(
+                source.clone(),
+                SourceDefinition {
+                    table_id: table_id.clone(),
+                    partitions: 1,
+                    mode: SourceMode::Versioned,
+                    retention: SourceRetention::KeepRows,
+                },
+            ))
+            .unwrap();
+        }
         let mut bytes = Vec::new();
         for (revision, change) in [
             (
@@ -122,6 +128,159 @@ impl Fixture {
     }
 }
 
+#[test]
+fn stopped_import_refuses_a_malformed_later_batch_before_publishing() {
+    let first = "{\"revision\":\"1\",\"change\":{\"op\":\"upsert\",\"row\":[{\"type\":\"int64\",\"value\":\"1\"}]}}\n";
+    let last = "{\"revision\":\"2\",\"change\":{\"op\":\"delete\",\"key\":{\"type\":\"int64\",\"value\":\"1\"}}}\n";
+    let valid_ndjson = format!("{first}{first}{last}");
+    let invalid_ndjson = format!("{first}{{\"private-cell\":true}}\n{last}");
+    for (format, valid, invalid, reason) in [
+        (
+            Encoding::Ndjson,
+            valid_ndjson.as_str(),
+            invalid_ndjson.as_str(),
+            "invalid operation, revision or typed row",
+        ),
+        (
+            Encoding::Csv,
+            "op,revision,id\nupsert,1,1\nupsert,1,1\ndelete,2,1\n",
+            "op,revision,id\nupsert,1,1\nupsert,1,private-cell\ndelete,2,1\n",
+            r#"column "id" expects int64"#,
+        ),
+    ] {
+        let (fixture, mut manifest) = Fixture::build(false);
+        let data = fixture.0.join("data");
+        let input = fixture.0.join("file");
+        let manifest_path = fixture.0.join("manifest.json");
+        let progress = fixture.0.join("progress");
+        manifest.format = format;
+        manifest.transaction_rows = Some(vec![1, 2]);
+        let write = |manifest: &mut Manifest, contents: &str| {
+            manifest.file_sha256 = format!("{:x}", Sha256::digest(contents));
+            fs::write(&input, contents).unwrap();
+            fs::write(&manifest_path, serde_json::to_vec(manifest).unwrap()).unwrap();
+        };
+        let attempt = || {
+            run(
+                &data,
+                &manifest_path,
+                &input,
+                &progress,
+                StoreOptions::default(),
+            )
+        };
+        write(&mut manifest, invalid);
+        let error = attempt().unwrap_err();
+        assert_eq!(error.code, "IMPORT_RECORD");
+        let line = if format == Encoding::Csv { 3 } else { 2 };
+        assert!(
+            error.message.starts_with(&format!("line {line}, byte ")),
+            "{error}"
+        );
+        assert!(error.message.contains(reason) && !error.message.contains("private-cell"));
+        let store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+        assert_eq!(store.published_commit(), 1);
+        assert_eq!(
+            store
+                .source_status(&manifest.source_id, 0)
+                .unwrap_err()
+                .code,
+            "UNKNOWN_SOURCE"
+        );
+        drop(store);
+        assert!(!progress.join("progress.json").exists());
+        write(&mut manifest, valid);
+        let loaded = attempt().unwrap();
+        assert_eq!(loaded["published_commit"], "4");
+        assert_eq!(loaded["high_water"], "2");
+        assert_eq!(attempt().unwrap(), loaded);
+    }
+}
+
+#[test]
+fn stopped_preflight_recovers_only_the_already_committed_pending_batch() {
+    for confirm_first in [false, true] {
+        let (fixture, mut manifest) = Fixture::new();
+        let data = fixture.0.join("data");
+        let input = fixture.0.join("input.csv");
+        let manifest_path = fixture.0.join("manifest.json");
+        let progress_path = fixture.0.join("progress");
+        let bytes = b"op,revision,id\nupsert,1,1\nupsert,2,private-cell\n";
+        manifest.format = Encoding::Csv;
+        manifest.file_sha256 = format!("{:x}", Sha256::digest(bytes));
+        manifest.transaction_rows = None;
+        fs::write(&input, bytes).unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let file = ProgressFile::open(&progress_path, &data).unwrap();
+        let mut store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+        let schema = store
+            .current_table_definition(&manifest.table_id)
+            .unwrap()
+            .schema()
+            .unwrap();
+        let mut transactions = Transactions::new(
+            &manifest,
+            Records::new(bytes, manifest.format, schema).unwrap(),
+        );
+        let batch = transactions.next(None).unwrap().unwrap();
+        let (mut progress, _) =
+            load_progress(&manifest, Some(&file), store.instance_id().clone(), None).unwrap();
+        stage(&file, &mut progress, &batch.position).unwrap();
+        let DurableReceipt::Source(receipt) =
+            committed(store.submit_source(batch.request)).unwrap()
+        else {
+            panic!("expected a durable source receipt");
+        };
+        if confirm_first {
+            confirm(
+                &file,
+                &mut progress,
+                batch.position.clone(),
+                receipt.clone(),
+            )
+            .unwrap();
+        }
+        let cut = store.published_commit();
+        drop(store);
+        drop(file);
+
+        let saved = progress_path.join("progress.json");
+        let original_progress = fs::read(&saved).unwrap();
+        let error = run(
+            &data,
+            &manifest_path,
+            &input,
+            &progress_path,
+            StoreOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "IMPORT_RECORD");
+        assert!(error.message.contains(r#"column "id" expects int64"#));
+        assert!(!error.message.contains("private-cell"));
+        let actual = fs::read(saved).unwrap();
+        if confirm_first {
+            assert_eq!(actual, original_progress);
+        } else {
+            let saved: Progress = decode(&actual).unwrap();
+            assert!(saved.pending.is_none());
+            let confirmed = saved.confirmed.unwrap();
+            assert_eq!(confirmed.receipt, receipt);
+            assert_eq!(confirmed.position, batch.position);
+        }
+        let reopened = EngineStore::open(&data, StoreOptions::default()).unwrap();
+        assert_eq!(reopened.published_commit(), cut);
+        assert_eq!(
+            reopened
+                .source_status(&manifest.source_id, 0)
+                .unwrap()
+                .high_water
+                .get(),
+            1
+        );
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         if std::thread::panicking() {
@@ -151,8 +310,13 @@ async fn live_import_recovers_a_committed_cold_batch_above_the_current_operation
     let table = store.current_table_definition(&manifest.table_id).unwrap();
     let runtime_fd = open_private_directory(&runtime).unwrap();
     let progress_file = ProgressFile::in_runtime(&runtime_fd, &manifest.source_id, 0).unwrap();
-    let (mut progress, _) =
-        load_progress(&manifest, &progress_file, store.instance_id().clone(), None).unwrap();
+    let (mut progress, _) = load_progress(
+        &manifest,
+        Some(&progress_file),
+        store.instance_id().clone(),
+        None,
+    )
+    .unwrap();
     let mut transactions = Transactions::new(
         &manifest,
         Records::new(&input, Encoding::Ndjson, table.schema().unwrap()).unwrap(),
