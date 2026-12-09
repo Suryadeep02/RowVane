@@ -2,7 +2,7 @@ use super::{SourceStatus, reconcile, series::SeriesProgress, storage};
 use crate::{
     api::decode,
     gateway::{GatewayDirectory, contains_directory},
-    session::{private, private_child, random_id, require_no_extended_acl},
+    session::{private, private_child, random_id, read_private_child, require_no_extended_acl},
 };
 use rowvane_core::{
     Error, Result,
@@ -137,7 +137,13 @@ impl Progress {
 pub(super) struct ProgressFile {
     directory: GatewayDirectory,
     runtime_scope: Option<(GatewayDirectory, GatewayDirectory)>,
+    read_only: bool,
     _lock: File,
+}
+
+pub(super) enum SavedProgress {
+    File(Progress),
+    Series(SeriesProgress),
 }
 
 pub(super) struct SourcePosition<'a> {
@@ -161,7 +167,7 @@ impl ProgressFile {
             ));
         }
         require_no_extended_acl(&directory.folder).map_err(|_| storage())?;
-        Self::lock(directory)
+        Self::lock(directory, false)
     }
 
     pub(super) fn in_runtime(
@@ -169,28 +175,68 @@ impl ProgressFile {
         source: &Id,
         partition: u32,
     ) -> Result<Self> {
-        let imports = private_child(runtime, c"imports").map_err(|_| storage())?;
+        Self::open_runtime(runtime, source, partition, false)
+    }
+
+    pub(super) fn for_inspection(
+        runtime: &GatewayDirectory,
+        source: &Id,
+        partition: u32,
+    ) -> Result<Self> {
+        Self::open_runtime(runtime, source, partition, true)
+    }
+
+    fn open_runtime(
+        runtime: &GatewayDirectory,
+        source: &Id,
+        partition: u32,
+        read_only: bool,
+    ) -> Result<Self> {
+        let open_dir = if read_only {
+            read_private_child
+        } else {
+            private_child
+        };
+        let error = |error: io::Error| {
+            if read_only && error.kind() == io::ErrorKind::NotFound {
+                missing()
+            } else {
+                storage()
+            }
+        };
+        let imports = open_dir(runtime, c"imports").map_err(error)?;
         let name = CString::new(format!("{}-{partition}", source.as_str()))
             .expect("canonical source ID and partition contain no NUL");
-        let directory = private_child(&imports, &name).map_err(|_| storage())?;
+        let directory = open_dir(&imports, &name).map_err(error)?;
         let runtime = GatewayDirectory {
             path: runtime.path.clone(),
             folder: runtime.folder.try_clone().map_err(|_| storage())?,
         };
-        let mut progress = Self::lock(directory)?;
+        let mut progress = Self::lock(directory, read_only)?;
         progress.runtime_scope = Some((runtime, imports));
         progress.verify()?;
         Ok(progress)
     }
 
-    fn lock(directory: GatewayDirectory) -> Result<Self> {
-        let lock = open(
-            &directory.folder,
-            c"progress.lock",
-            libc::O_CREAT | libc::O_RDWR,
-        )
-        .map_err(|_| storage())?;
-        lock.try_lock().map_err(|error| match error {
+    fn lock(directory: GatewayDirectory, read_only: bool) -> Result<Self> {
+        let flags = if read_only {
+            libc::O_RDONLY
+        } else {
+            libc::O_CREAT | libc::O_RDWR
+        };
+        let lock = open(&directory.folder, c"progress.lock", flags).map_err(|error| {
+            if read_only && error.kind() == io::ErrorKind::NotFound {
+                missing()
+            } else {
+                storage()
+            }
+        })?;
+        let locked = if read_only {
+            lock.try_lock_shared()
+        } else {
+            lock.try_lock()
+        };
+        locked.map_err(|error| match error {
             TryLockError::WouldBlock => {
                 Error::new("IMPORT_IN_USE", "this progress directory is already in use")
             }
@@ -199,11 +245,12 @@ impl ProgressFile {
         Ok(Self {
             directory,
             runtime_scope: None,
+            read_only,
             _lock: lock,
         })
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(super) fn verify(&self) -> Result<()> {
         if let Some((runtime, imports)) = &self.runtime_scope {
             runtime.verify().map_err(|_| storage())?;
             imports.verify().map_err(|_| storage())?;
@@ -219,6 +266,19 @@ impl ProgressFile {
         self.load_document(SERIES_PROGRESS, PROGRESS)
     }
 
+    pub(super) fn read_saved(&self) -> Result<SavedProgress> {
+        self.verify()?;
+        match (
+            self.read_document(PROGRESS)?,
+            self.read_document(SERIES_PROGRESS)?,
+        ) {
+            (Some(progress), None) => Ok(SavedProgress::File(progress)),
+            (None, Some(series)) => Ok(SavedProgress::Series(series)),
+            (None, None) => Err(missing()),
+            (Some(_), Some(_)) => Err(reconcile()),
+        }
+    }
+
     fn ensure_other_mode_absent(&self, other: &CStr) -> Result<()> {
         match open(&self.directory.folder, other, libc::O_RDONLY) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -229,6 +289,10 @@ impl ProgressFile {
     fn load_document<T: DeserializeOwned>(&self, name: &CStr, other: &CStr) -> Result<Option<T>> {
         self.verify()?;
         self.ensure_other_mode_absent(other)?;
+        self.read_document(name)
+    }
+
+    fn read_document<T: DeserializeOwned>(&self, name: &CStr) -> Result<Option<T>> {
         let file = match open(&self.directory.folder, name, libc::O_RDONLY) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -243,7 +307,9 @@ impl ProgressFile {
         }
         let progress = decode(&bytes).map_err(|_| reconcile())?;
         // A prior run can have installed the file just before its directory sync.
-        self.directory.folder.sync_all().map_err(|_| storage())?;
+        if !self.read_only {
+            self.directory.folder.sync_all().map_err(|_| storage())?;
+        }
         self.verify()?;
         Ok(Some(progress))
     }
@@ -262,6 +328,9 @@ impl ProgressFile {
         other: &CStr,
         progress: &impl Serialize,
     ) -> Result<()> {
+        if self.read_only {
+            return Err(storage());
+        }
         self.verify()?;
         self.ensure_other_mode_absent(other)?;
         let directory = &self.directory.folder;
@@ -294,6 +363,13 @@ impl ProgressFile {
         directory.sync_all().map_err(|_| storage())?;
         self.verify()
     }
+}
+
+fn missing() -> Error {
+    Error::new(
+        "IMPORT_PROGRESS_MISSING",
+        "no saved import exists for this source and partition",
+    )
 }
 
 fn open(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {

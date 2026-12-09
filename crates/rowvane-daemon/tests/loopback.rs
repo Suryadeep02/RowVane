@@ -116,6 +116,75 @@ async fn run_live_export(
     .unwrap()
 }
 
+async fn run_import_inspection(root: &std::path::Path, source: &str) -> std::process::Output {
+    let root = root.to_owned();
+    let source = source.to_owned();
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+            .current_dir(root)
+            .args([
+                "inspect-import",
+                "--runtime-dir",
+                "runtime",
+                "--source",
+                &source,
+                "--partition",
+                "0",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn relay_inspection_gets(
+    listener: tokio::net::TcpListener,
+    address: SocketAddr,
+    auth: String,
+    source: &str,
+) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    for path in [
+        "/api/v1/status".into(),
+        format!("/api/v1/sources/{source}/partitions/0"),
+    ] {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+        let mut authorization = None;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_owned());
+            }
+        }
+        assert_eq!(
+            authorization.as_deref(),
+            auth.trim_end().strip_prefix("Authorization: ")
+        );
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+        let (code, body) = exchange_text(address, &request).await;
+        let response = format!(
+            "HTTP/1.1 {code} Relay\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+    }
+}
+
 async fn run_client(
     root: &std::path::Path,
     command_name: &'static str,
@@ -2166,20 +2235,19 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
         {"column_id":VALUE,"name":"quantity","type":"int64","nullable":true}
     ]);
 
-    for (format, input, resume_stopped) in [
+    let ndjson = concat!(
+        "{\"revision\":\"1\",\"change\":{\"op\":\"upsert\",\"row\":[{\"type\":\"int64\",\"value\":\"11\"},{\"type\":\"int64\",\"value\":null}]}}\n",
+        "{\"revision\":\"2\",\"change\":{\"op\":\"upsert\",\"row\":[{\"type\":\"int64\",\"value\":\"11\"},{\"type\":\"int64\",\"value\":\"25\"}]}}\n",
+    );
+    for (format, input, resume_stopped, admitted) in [
         (
             "csv",
             "op,revision,id,quantity\nupsert,1,11,null\nupsert,2,11,25\n",
             true,
+            true,
         ),
-        (
-            "ndjson",
-            concat!(
-                "{\"revision\":\"1\",\"change\":{\"op\":\"upsert\",\"row\":[{\"type\":\"int64\",\"value\":\"11\"},{\"type\":\"int64\",\"value\":null}]}}\n",
-                "{\"revision\":\"2\",\"change\":{\"op\":\"upsert\",\"row\":[{\"type\":\"int64\",\"value\":\"11\"},{\"type\":\"int64\",\"value\":\"25\"}]}}\n",
-            ),
-            false,
-        ),
+        ("ndjson", ndjson, false, true),
+        ("ndjson", ndjson, false, false),
     ] {
         let roots = Roots::new();
         fs::write(roots.0.join("input"), input).unwrap();
@@ -2212,6 +2280,10 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
             })
         };
         let (address, auth, stop, server) = start_client_server(&roots).await;
+        let absent = run_import_inspection(&roots.0, SOURCE).await;
+        assert!(!absent.status.success());
+        assert!(String::from_utf8_lossy(&absent.stderr).contains("IMPORT_PROGRESS_MISSING"));
+        assert!(!roots.0.join("runtime/imports").exists());
         for (route, body) in [
             (
                 "/catalog/tables",
@@ -2247,7 +2319,7 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
             listener,
             address,
             "POST /api/v1/source-batches ",
-            true,
+            admitted,
         ));
         let lost = ingest(false).await.unwrap();
         assert!(
@@ -2256,16 +2328,70 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
             String::from_utf8_lossy(&lost.stderr)
         );
         assert!(String::from_utf8_lossy(&lost.stderr).contains("OUTCOME_UNKNOWN"));
-        let receipt = relay.await.unwrap().unwrap();
-        assert_eq!(receipt["receipt"]["offset"], "1");
-        assert_eq!(receipt["commit_id"], "4");
-        let saved: Value = serde_json::from_slice(
-            &fs::read(roots.0.join(PROGRESS).join("progress.json")).unwrap(),
-        )
-        .unwrap();
+        let receipt = relay.await.unwrap();
+        assert_eq!(receipt.is_some(), admitted);
+        if let Some(receipt) = receipt {
+            assert_eq!(receipt["receipt"]["offset"], "1");
+            assert_eq!(receipt["commit_id"], "4");
+        }
+        let progress_path = roots.0.join(PROGRESS).join("progress.json");
+        let saved_bytes = fs::read(&progress_path).unwrap();
+        let saved: Value = serde_json::from_slice(&saved_bytes).unwrap();
         assert_eq!(saved["pending"]["offset"], "1");
         assert!(saved["confirmed"].is_null());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&path, relayed.to_string()).unwrap();
+        let get_only = tokio::spawn(relay_inspection_gets(
+            listener,
+            address,
+            auth.clone(),
+            SOURCE,
+        ));
+        let observed = run_import_inspection(&roots.0, SOURCE).await;
+        assert!(
+            observed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&observed.stderr)
+        );
+        get_only.await.unwrap();
+        let observed: Value = serde_json::from_slice(&observed.stdout).unwrap();
+        assert_eq!(
+            observed["state"],
+            if admitted {
+                "committed_pending"
+            } else {
+                "pending"
+            }
+        );
+        assert_eq!(observed["confirmed_offset"], "0");
+        assert_eq!(observed["pending_offset"], "1");
+        assert_eq!(observed["source_offset"], if admitted { "1" } else { "0" });
+        assert_eq!(fs::read(&progress_path).unwrap(), saved_bytes);
         fs::write(&path, original_session).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(roots.0.join(PROGRESS).join("progress.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let busy = run_import_inspection(&roots.0, SOURCE).await;
+        assert!(!busy.status.success());
+        assert!(String::from_utf8_lossy(&busy.stderr).contains("IMPORT_IN_USE"));
+        drop(lock);
+        for field in ["instance_id", "write_epoch"] {
+            let mut mismatched = saved.clone();
+            mismatched["binding"][field] = json!("3b66b75b-2a7e-47a8-8b28-60db829740ff");
+            let mismatched = mismatched.to_string();
+            fs::write(&progress_path, &mismatched).unwrap();
+            let refused = run_import_inspection(&roots.0, SOURCE).await;
+            assert!(!refused.status.success());
+            assert!(
+                String::from_utf8_lossy(&refused.stderr).contains("IMPORT_NEEDS_RECONCILIATION")
+            );
+            assert_eq!(fs::read_to_string(&progress_path).unwrap(), mismatched);
+        }
+        fs::write(&progress_path, saved_bytes).unwrap();
         let handle = lease["handle"].as_str().unwrap();
         let original_cut = format!(
             "GET /api/v1/snapshot-handles/{handle}/export HTTP/1.0\r\nHost: {address}\r\n{auth}\r\n"
@@ -2301,6 +2427,16 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
         let position: Value = serde_json::from_slice(&applied.stdout).unwrap();
         assert_eq!(position["high_water"], "2");
         assert_eq!(position["published_commit"], "5");
+        let synchronized = run_import_inspection(&roots.0, SOURCE).await;
+        assert!(
+            synchronized.status.success(),
+            "{}",
+            String::from_utf8_lossy(&synchronized.stderr)
+        );
+        let observed: Value = serde_json::from_slice(&synchronized.stdout).unwrap();
+        assert_eq!(observed["state"], "synchronized");
+        assert_eq!(observed["confirmed_offset"], "2");
+        assert!(observed["pending_offset"].is_null());
         let replay = ingest(false).await.unwrap();
         assert!(
             replay.status.success(),
@@ -2462,6 +2598,30 @@ async fn live_file_series_resumes_a_committed_second_segment_and_bounds_its_hist
     assert!(!lost.status.success());
     assert!(String::from_utf8_lossy(&lost.stderr).contains("OUTCOME_UNKNOWN"));
     assert_eq!(relay.await.unwrap().unwrap()["receipt"]["offset"], "2");
+    fs::write(&path, session).unwrap();
+    let progress_path = roots
+        .0
+        .join(format!("runtime/imports/{SOURCE}-0/series-progress.json"));
+    let at_loss = fs::read(&progress_path).unwrap();
+    let after_loss = run_import_inspection(&roots.0, SOURCE).await;
+    assert!(
+        after_loss.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after_loss.stderr)
+    );
+    let report: Value = serde_json::from_slice(&after_loss.stdout).unwrap();
+    assert_eq!(report["state"], "committed_pending");
+    assert_eq!(report["series"]["active_segment"], "2");
+    assert_eq!(report["series"]["previous_offset"], "1");
+    assert!(report["series"]["next_segment"].is_null());
+    assert_eq!(fs::read(&progress_path).unwrap(), at_loss);
+    let mut wrong_position: Value = serde_json::from_slice(&at_loss).unwrap();
+    wrong_position["cursor"]["pending"]["request_sha256"] = json!("0".repeat(64));
+    fs::write(&progress_path, wrong_position.to_string()).unwrap();
+    let mismatch = run_import_inspection(&roots.0, SOURCE).await;
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+    fs::write(&progress_path, at_loss).unwrap();
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 
@@ -2493,13 +2653,23 @@ async fn live_file_series_resumes_a_committed_second_segment_and_bounds_its_hist
     fs::write(&manifest_path, legacy.to_string()).unwrap();
     refused(ingest().await.unwrap());
 
-    let progress_path = roots
-        .0
-        .join(format!("runtime/imports/{SOURCE}-0/series-progress.json"));
-    let progress: Value = serde_json::from_slice(&fs::read(&progress_path).unwrap()).unwrap();
+    let idle_state = fs::read(&progress_path).unwrap();
+    let progress: Value = serde_json::from_slice(&idle_state).unwrap();
     assert_eq!(progress["completed"]["segment"]["number"], "4");
     assert!(progress["active"].is_null());
     assert!(!progress_path.with_file_name("progress.json").exists());
+    let idle = run_import_inspection(&roots.0, SOURCE).await;
+    assert!(
+        idle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&idle.stderr)
+    );
+    let report: Value = serde_json::from_slice(&idle.stdout).unwrap();
+    assert_eq!(report["state"], "synchronized");
+    assert_eq!(report["series"]["completed_segment"], "4");
+    assert_eq!(report["series"]["next_segment"], "5");
+    assert_eq!(report["series"]["previous_offset"], "4");
+    assert_eq!(fs::read(&progress_path).unwrap(), idle_state);
     let request =
         format!("GET /api/v1/views/{VIEW}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
     let (status, result) = exchange(address, &request).await;

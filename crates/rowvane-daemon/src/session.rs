@@ -45,10 +45,25 @@ pub(crate) fn private_child(
     parent: &GatewayDirectory,
     name: &CStr,
 ) -> io::Result<GatewayDirectory> {
+    open_private_child(parent, name, true)
+}
+
+pub(crate) fn read_private_child(
+    parent: &GatewayDirectory,
+    name: &CStr,
+) -> io::Result<GatewayDirectory> {
+    open_private_child(parent, name, false)
+}
+
+fn open_private_child(
+    parent: &GatewayDirectory,
+    name: &CStr,
+    create: bool,
+) -> io::Result<GatewayDirectory> {
     parent.verify()?;
     let parent_fd = parent.folder.as_raw_fd();
     // SAFETY: parent owns the open descriptor and name is a live single-component C string.
-    if unsafe { libc::mkdirat(parent_fd, name.as_ptr(), 0o700) } != 0 {
+    if create && unsafe { libc::mkdirat(parent_fd, name.as_ptr(), 0o700) } != 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::AlreadyExists {
             return Err(error);
@@ -83,7 +98,9 @@ pub(crate) fn private_child(
         folder,
     };
     child.verify()?;
-    parent.folder.sync_all()?;
+    if create {
+        parent.folder.sync_all()?;
+    }
     Ok(child)
 }
 

@@ -241,3 +241,13 @@ For a new source on an empty target, use a version 2 manifest with `ingest-live-
 For the next file, increase `segment` by one, set `previous_offset` to the prior run's `high_water`, and update the file hash and transaction sizes. Keep the same source, partition, target and schema. A header-only CSV or empty NDJSON segment can finish at the previous offset. In versioned mode, keep each key's revisions ordered across the series. If file order should determine which change wins, choose arrival-order mode when starting the series.
 
 Keep the active file and its manifest unchanged until the import finishes. After an interruption, rerun that segment. An exact rerun of the latest completed segment adds no commits when no later file is active. The importer retains just the active and latest completed segments, and refuses gaps or older segments. Use the version 1 manifest for stopped imports.
+
+### Check import progress
+
+```sh
+rowvane-daemon inspect-import --runtime-dir ./runtime --source SOURCE_ID --partition 0
+```
+
+The command compares progress under `runtime/imports/` with the running daemon without submitting anything. A `pending` batch is still unconfirmed. A `committed_pending` batch has a matching durable receipt that the next import can recover. A `synchronized` position agrees with the saved progress. For a file series, the report includes the active segment or the next segment and its previous offset. A locally staged first segment can report `not_registered` before the source is created.
+
+Use `write_ready` to check the daemon's write lifecycle, source support and whether the partition is open. The command reports mismatched progress without changing it. If the importer is using that progress directory, inspection reports it as busy.

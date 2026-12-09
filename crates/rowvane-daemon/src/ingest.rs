@@ -1,3 +1,4 @@
+mod inspect;
 mod live;
 mod live_cursor;
 mod progress;
@@ -8,6 +9,7 @@ mod tests;
 mod transactions;
 
 use crate::api::decode;
+pub(crate) use inspect::run as inspect_import;
 pub(crate) use live::run as run_live;
 use progress::{Binding, Progress, ProgressFile};
 use records::Records;

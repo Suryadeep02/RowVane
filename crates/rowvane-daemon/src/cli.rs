@@ -55,6 +55,7 @@ rowvane-daemon convert-results --input FILE --output NEW_PATH
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
+rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
@@ -90,6 +91,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "convert-results" => &["--input", "--output"],
         "apply-catalog" => &["--runtime-dir", "--manifest"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
+        "inspect-import" => &["--runtime-dir", "--source", "--partition"],
         "serve" | "doctor" => &[
             "--data-dir",
             "--runtime-dir",
@@ -162,6 +164,20 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if command == "inspect-import" {
+        let source = Id::new(get("--source")?.to_str().ok_or("source ID must be UTF-8")?)?;
+        let partition = get("--partition")?
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|&partition| partition < 32)
+            .ok_or("partition must be an integer from 0 through 31")?;
+        output(server_runtime()?.block_on(ingest::inspect_import(
+            Path::new(get("--runtime-dir")?),
+            &source,
+            partition,
+        ))?)?;
+        return Ok(());
+    }
     if command == "convert-results" {
         output(snapshot_export::convert(
             Path::new(get("--input")?),

@@ -8,7 +8,7 @@ use rowvane_core::{
     durable::{DecimalU64, Id},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,32 +57,17 @@ impl SeriesProgress {
     }
 
     pub(super) fn select(&mut self, binding: &Binding, segment: &Segment) -> Result<SegmentState> {
-        let (last_segment, previous_offset) = self.completed.as_ref().map_or((0, 0), |last| {
-            (last.segment.number.get(), last.end_offset.get())
-        });
+        let (last_segment, previous_offset) = self.boundary()?;
         let next_segment = last_segment.checked_add(1);
-        if self.version != 2
-            || &self.cursor.binding != binding
-            || self.completed.as_ref().is_some_and(|last| {
-                last.segment.number.get() == 0
-                    || (last.segment.number.get() == 1 && last.segment.previous_offset.get() != 0)
-                    || last.segment.previous_offset > last.end_offset
-            })
-            || self.cursor.high_water() < previous_offset
-        {
+        if &self.cursor.binding != binding {
             return Err(reconcile());
         }
         if let Some(active) = &self.active {
-            if active == segment
-                && Some(active.number.get()) == next_segment
-                && active.previous_offset.get() == previous_offset
-            {
-                return Ok(SegmentState::Active);
-            }
-            return Err(reconcile());
-        }
-        if self.cursor.high_water() != previous_offset || self.cursor.pending.is_some() {
-            return Err(reconcile());
+            return if active == segment {
+                Ok(SegmentState::Active)
+            } else {
+                Err(reconcile())
+            };
         }
         if self
             .completed
@@ -98,6 +83,47 @@ impl SeriesProgress {
         }
         self.active = Some(segment.clone());
         Ok(SegmentState::New)
+    }
+
+    fn boundary(&self) -> Result<(u64, u64)> {
+        let (last_segment, previous_offset) = self.completed.as_ref().map_or((0, 0), |last| {
+            (last.segment.number.get(), last.end_offset.get())
+        });
+        if self.version != 2
+            || self.completed.as_ref().is_some_and(|last| {
+                last.segment.number.get() == 0
+                    || (last.segment.number.get() == 1 && last.segment.previous_offset.get() != 0)
+                    || last.segment.previous_offset > last.end_offset
+            })
+            || self.cursor.high_water() < previous_offset
+        {
+            return Err(reconcile());
+        }
+        let valid = match &self.active {
+            Some(active) => {
+                Some(active.number.get()) == last_segment.checked_add(1)
+                    && active.previous_offset.get() == previous_offset
+            }
+            None => self.cursor.high_water() == previous_offset && self.cursor.pending.is_none(),
+        };
+        if !valid {
+            return Err(reconcile());
+        }
+        Ok((last_segment, previous_offset))
+    }
+
+    pub(super) fn inspection(&self) -> Result<Value> {
+        let (last_segment, previous_offset) = self.boundary()?;
+        Ok(json!({
+            "completed_segment": (last_segment > 0).then(|| DecimalU64::new(last_segment)),
+            "active_segment": self.active.as_ref().map(|segment| segment.number),
+            "next_segment": if self.active.is_none() {
+                last_segment.checked_add(1).map(DecimalU64::new)
+            } else {
+                None
+            },
+            "previous_offset": DecimalU64::new(previous_offset),
+        }))
     }
 
     pub(super) fn finish(&mut self) -> Result<()> {
