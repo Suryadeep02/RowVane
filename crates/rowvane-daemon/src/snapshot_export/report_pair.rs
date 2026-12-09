@@ -5,10 +5,7 @@ use super::{
 };
 use crate::{
     api::{ReadCut, decode},
-    client_submit::{
-        Client, check_runtime_path, input_bytes, open_private_directory, read_session,
-        same_live_session,
-    },
+    client_submit::{Client, input_bytes, open_private_directory, read_session, same_live_session},
 };
 use rowvane_core::{
     Error, Result,
@@ -93,11 +90,13 @@ pub(crate) async fn export_report_pair(
     name: &OsStr,
     consent: bool,
     guard: Option<ExportGuard<'_>>,
+    fence: &crate::live_workspace::StatusFence,
 ) -> Result<ReportCompletion> {
     let request = ReportRequest::read(request_path)?;
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
+    fence.check(&status.instance_id, status.published_commit)?;
     live::check_export_status(&status, consent)?;
     if !status
         .capabilities
@@ -208,9 +207,10 @@ pub(crate) async fn export_report_pair(
         )?;
     }
     write_json(publication.file("complete.json"), &report)?;
+    publication.sync_members().map_err(destination)?;
     runtime.verify().map_err(destination)?;
-    check_runtime_path(runtime_path, &runtime)?;
-    publication.publish().map_err(destination)?;
+    live::check_publication_session(runtime_path, &runtime, &client, fence)?;
+    publication.publish_synced().map_err(destination)?;
     Ok(report)
 }
 

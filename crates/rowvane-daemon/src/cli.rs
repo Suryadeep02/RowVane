@@ -47,7 +47,7 @@ rowvane-daemon serve --config PATH
 rowvane-daemon doctor --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon doctor --config PATH
 rowvane-daemon doctor --runtime-dir PATH
-rowvane-daemon status --runtime-dir PATH [--require-ready yes | --wait-ready SECONDS]
+rowvane-daemon status --runtime-dir PATH [--require-ready yes | --wait-ready SECONDS | --wait-readable SECONDS] [--expect-instance ID] [--min-commit N]
 rowvane-daemon checkpoint --runtime-dir PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
@@ -64,11 +64,11 @@ rowvane-daemon list-workspace-reapplications --runtime-dir PATH
 rowvane-daemon inspect-workspace-reapplication --runtime-dir PATH --review N
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
-rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
-rowvane-daemon export-live-report-pair --runtime-dir PATH --request FILE --name NEW_DIR [--after PROOF | --after-write PROOF] [--confirm-plaintext yes]
+rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
+rowvane-daemon export-live-report-pair --runtime-dir PATH --request FILE --name NEW_DIR [--expect-instance ID] [--min-commit N] [--after PROOF | --after-write PROOF] [--confirm-plaintext yes]
 rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS [--output NEW_PATH]
 rowvane-daemon check-source-progress --runtime-dir PATH --requirements FILE
-rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--expect-instance ID] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
+rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST] [--expect-instance ID] [--expect-view ID] [--expect-generation N] [--min-commit N] [--output NEW_PATH]
 rowvane-daemon verify-report-pair --input DIRECTORY [--expect-request FILE]
@@ -159,6 +159,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--view",
             "--view-name",
             "--name",
+            "--expect-instance",
+            "--min-commit",
             "--expect-generation",
             "--after",
             "--after-write",
@@ -170,6 +172,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--runtime-dir",
             "--request",
             "--name",
+            "--expect-instance",
+            "--min-commit",
             "--after",
             "--after-write",
             "--confirm-plaintext",
@@ -181,6 +185,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--view",
             "--view-name",
             "--expect-instance",
+            "--wait-readable",
+            "--min-commit",
             "--expect-generation",
             "--after-commit",
             "--preview",
@@ -355,6 +361,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--runtime-dir",
             "--require-ready",
             "--wait-ready",
+            "--wait-readable",
+            "--expect-instance",
+            "--min-commit",
         ],
         "checkpoint" => &["--data-dir", "--config", "--runtime-dir"],
         "init" | "compact-history" | "inspect-log" | "export-diagnostics" => {
@@ -434,20 +443,27 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Some(value) if value == "yes" => true,
             Some(_) => return Err("use --require-ready yes".into()),
         };
-        let wait = flags
-            .get("--wait-ready")
-            .map(|value| {
-                value
-                    .to_str()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .filter(|&seconds| seconds != 0)
-                    .map(Duration::from_secs)
-                    .ok_or("--wait-ready needs a positive number of whole seconds")
-            })
+        let wait_option = match (
+            flags.contains_key("--wait-ready"),
+            flags.contains_key("--wait-readable"),
+        ) {
+            (true, false) => Some(("--wait-ready", live_workspace::WaitFor::Write)),
+            (false, true) => Some(("--wait-readable", live_workspace::WaitFor::Read)),
+            (false, false) => None,
+            (true, true) => {
+                return Err("choose --wait-ready SECONDS or --wait-readable SECONDS".into());
+            }
+        };
+        let wait = wait_option
+            .map(|(flag, target)| positive_wait(&flags[flag], flag).map(|wait| (target, wait)))
             .transpose()?;
         if require_ready && wait.is_some() {
-            return Err("choose --require-ready yes or --wait-ready SECONDS".into());
+            return Err(
+                "choose --require-ready yes, --wait-ready SECONDS or --wait-readable SECONDS"
+                    .into(),
+            );
         }
+        let fence = status_fence(&flags)?;
         if let Some(runtime) = flags.get("--runtime-dir") {
             if flags.contains_key("--data-dir") || flags.contains_key("--config") {
                 return Err("use --runtime-dir separately from --data-dir or --config".into());
@@ -456,12 +472,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             let executor = server_runtime()?;
             let report = if command == "checkpoint" {
                 serde_json::to_value(executor.block_on(live_workspace::checkpoint(runtime))?)?
-            } else if let Some(wait) = wait {
-                serde_json::to_value(executor.block_on(live_workspace::wait_ready(runtime, wait))?)?
-            } else {
+            } else if let Some((target, wait)) = wait {
                 serde_json::to_value(
-                    executor.block_on(live_workspace::read(runtime, require_ready))?,
+                    executor
+                        .block_on(live_workspace::wait_status(runtime, wait, target, &fence))?,
                 )?
+            } else {
+                serde_json::to_value(executor.block_on(live_workspace::read(
+                    runtime,
+                    require_ready,
+                    &fence,
+                ))?)?
             };
             output(report)?;
             return Ok(());
@@ -469,8 +490,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         if require_ready {
             return Err("--require-ready needs --runtime-dir".into());
         }
-        if wait.is_some() {
-            return Err("--wait-ready needs --runtime-dir".into());
+        if let Some((flag, _)) = wait_option {
+            return Err(format!("{flag} needs --runtime-dir").into());
+        }
+        if fence.is_fenced() {
+            return Err("--expect-instance and --min-commit need --runtime-dir".into());
         }
     }
     if command == "compare-results" {
@@ -950,6 +974,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if command == "watch-view" {
         let view = view_selector(&flags)?;
+        let fence = status_fence(&flags)?;
         let preview = flags
             .get("--preview")
             .map(|raw| {
@@ -976,8 +1001,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 preview,
                 limit: count,
                 consent: plaintext_consent(flags.get("--confirm-plaintext"))?,
-                expected_instance: expected_id(&flags, "--expect-instance")?,
+                expected_instance: fence.instance,
                 expected_generation: expected_generation(&flags)?,
+                minimum_commit: fence.minimum_commit,
+                wait_readable: flags
+                    .get("--wait-readable")
+                    .map(|value| positive_wait(value, "--wait-readable"))
+                    .transpose()?,
                 after_commit: flags
                     .get("--after-commit")
                     .map(|value| unsigned_decimal(value, "--after-commit"))
@@ -988,6 +1018,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if command == "export-live-results" {
         let mut view = view_selector(&flags)?;
+        let fence = status_fence(&flags)?;
         let runtime = Path::new(get("--runtime-dir")?);
         let name = get("--name")?;
         let consent = plaintext_consent(flags.get("--confirm-plaintext"))?;
@@ -1023,13 +1054,22 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 .as_ref()
                 .map(snapshot_export::ExportGuard::Source)
                 .or_else(|| write.as_ref().map(snapshot_export::ExportGuard::Write));
-            snapshot_export::export_live(runtime, &view, name, consent, guard, expected_generation)
-                .await
+            snapshot_export::export_live(
+                runtime,
+                &view,
+                name,
+                consent,
+                guard,
+                expected_generation,
+                &fence,
+            )
+            .await
         })?;
         output(serde_json::to_value(manifest)?)?;
         return Ok(());
     }
     if command == "export-live-report-pair" {
+        let fence = status_fence(&flags)?;
         let after = flags.get("--after").map(Path::new);
         let after_write = flags.get("--after-write").map(Path::new);
         if after.is_some() && after_write.is_some() {
@@ -1047,6 +1087,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             get("--name")?,
             plaintext_consent(flags.get("--confirm-plaintext"))?,
             guard,
+            &fence,
         ))?;
         output(serde_json::to_value(report)?)?;
         return Ok(());
@@ -1529,12 +1570,26 @@ fn plaintext_consent(value: Option<&OsString>) -> Result<bool> {
 }
 
 fn source_timeout(value: &OsString) -> Result<Duration> {
+    positive_wait(value, "--timeout")
+}
+
+fn positive_wait(value: &OsString, flag: &str) -> Result<Duration> {
     let seconds = value
         .to_str()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|&seconds| seconds > 0)
-        .ok_or("--timeout needs a positive number of whole seconds")?;
+        .ok_or_else(|| format!("{flag} needs a positive number of whole seconds"))?;
     Ok(Duration::from_secs(seconds))
+}
+
+fn status_fence(flags: &BTreeMap<String, OsString>) -> Result<live_workspace::StatusFence> {
+    Ok(live_workspace::StatusFence {
+        instance: expected_id(flags, "--expect-instance")?,
+        minimum_commit: flags
+            .get("--min-commit")
+            .map(|value| unsigned_decimal(value, "--min-commit"))
+            .transpose()?,
+    })
 }
 
 fn unsigned_decimal(value: &OsString, flag: &str) -> Result<DecimalU64> {

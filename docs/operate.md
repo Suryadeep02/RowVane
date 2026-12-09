@@ -64,6 +64,8 @@ rowvane-daemon export-live-results --runtime-dir ./runtime \
 
 The command reads one published result while writes continue. It verifies the stream and writes the NDJSON data and a sibling `.manifest.json` file under `runtime/exports/`. Both files are owner-only. Existing files are kept, and the command prints the completion manifest on success.
 
+Pass `--expect-instance "$WORKSPACE_ID" --min-commit "$MINIMUM_COMMIT"` when a job must export from a particular workspace at or beyond a known commit. Take both values from the same status, backup, or completed write. The immediate export fails if the runtime points to another workspace or has yet to reach the requested commit. With either check enabled, RowVane also refuses publication if the daemon session changes while the export runs. Use the manifest's published commit to record the cut actually exported.
+
 An encrypted workspace requires `--confirm-plaintext yes`. Consume an export only when both files exist and the data matches the manifest. A killed process can leave a partial file with no manifest. Copy completed pairs to private storage before clearing the runtime directory. Workspace backups do not include this directory. For Linux, use the [qualified ext4 workspace](#build-on-arm64-linux).
 
 ### Export after sources reach a cut
@@ -217,9 +219,18 @@ Use a source ID and partition number with `inspect-import` to check local file p
 rowvane-daemon status --runtime-dir ./runtime
 ```
 
-The JSON reports the current run, published commit, checkpoint, any view operation in progress, and gateway health when configured. Add `--require-ready yes` in a script that needs a workspace accepting writes. A fault, pending reconciliation, or view operation that pauses writes makes that check fail.
+The JSON reports the current run, workspace instance ID, published commit, checkpoint, any view operation in progress, and gateway health when configured. A successful live response reports `readable: true` once the daemon has a published cut. Add `--require-ready yes` in a script that needs a workspace accepting writes. A fault, pending reconciliation, or view operation that pauses writes makes that check fail.
 
 Use `--wait-ready 30` to give a starting daemon up to 30 seconds to accept writes. Create the owner-only runtime directory before starting the daemon and the waiter. Waiting also covers view work that pauses writes. The command exits with `WORKSPACE_READY_TIMEOUT` if the deadline passes, or reports a fault or pending reconciliation as soon as it sees one.
+
+Use `--wait-readable` for reporting jobs. It also succeeds while a restored workspace is guarded for reconciliation or the writer is paused, provided a published cut is available. Take the expected instance and minimum commit from the backup report or the last accepted result.
+
+```sh
+rowvane-daemon status --runtime-dir ./restored/runtime \
+  --wait-readable 30 --expect-instance "$WORKSPACE_ID" --min-commit "$MINIMUM_COMMIT"
+```
+
+A different workspace returns `WORKSPACE_INSTANCE_MISMATCH`. If the minimum cut is still unavailable at the deadline, the read wait returns `WORKSPACE_READABLE_TIMEOUT`. For a single status check, passing the same minimum without a wait returns `WORKSPACE_COMMIT_BEFORE_MINIMUM` when the published cut is behind. Pass the same fences to the export command so it checks the runtime again when the report opens.
 
 Use `status --data-dir ./data` to inspect a stopped workspace.
 

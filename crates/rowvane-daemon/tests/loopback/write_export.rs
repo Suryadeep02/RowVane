@@ -553,14 +553,24 @@ async fn write_export_keeps_consent_and_accepts_a_later_cut_from_other_writers()
 
 #[tokio::test]
 async fn write_export_refuses_a_lease_if_the_session_changes_during_view_discovery() {
+    export_refuses_retired_session(true).await;
+}
+
+#[tokio::test]
+async fn fenced_export_refuses_a_lease_if_the_session_changes_during_view_discovery() {
+    export_refuses_retired_session(false).await;
+}
+
+async fn export_refuses_retired_session(after_write: bool) {
     let roots = Roots::new();
     let root = &roots.0;
     prepare_batch(&roots);
     let (address, auth, stop, task) = start_client_server(&roots).await;
     catalog(address, &auth).await;
     submit_receipt(run_client(root, "register-client", false).await);
-    submit_receipt(run_submit(root, true).await);
+    let commit = submit_receipt(run_submit(root, true).await);
     submit_receipt(prepare(root, "proof.json").await);
+    let proof = read_json(&root.join("proof.json"));
 
     let replacement = Roots::new();
     let (_, _, stop_replacement, replacement_task) = start_client_server(&replacement).await;
@@ -593,13 +603,33 @@ async fn write_export_refuses_a_lease_if_the_session_changes_during_view_discove
             relay_reply(stream, code, &response).await;
         }
     });
-    let output = export(
-        root,
-        "proof.json",
-        "switched.ndjson",
-        &["--expect-generation", "1"],
-    )
-    .await;
+    let output = if after_write {
+        export(
+            root,
+            "proof.json",
+            "switched.ndjson",
+            &["--expect-generation", "1"],
+        )
+        .await
+    } else {
+        run_cli(
+            root,
+            &[
+                "export-live-results",
+                "--runtime-dir",
+                "runtime",
+                "--view-name",
+                "Items",
+                "--name",
+                "switched.ndjson",
+                "--expect-instance",
+                proof["instance_id"].as_str().unwrap(),
+                "--min-commit",
+                commit["receipt"]["commit"].as_str().unwrap(),
+            ],
+        )
+        .await
+    };
     let _ = done.send(());
     let (discovered, opened) = relay.await.unwrap();
     fs::write(root.join("runtime/session.json"), session).unwrap();

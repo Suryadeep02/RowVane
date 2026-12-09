@@ -269,6 +269,95 @@ fn assert_no_spools(root: &Path) {
 }
 
 #[tokio::test]
+async fn fenced_exports_refuse_publication_after_their_session_retires() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    prepare_views(address, &auth).await;
+    write_request(root, "1");
+    let status = submit_receipt(run_cli(root, &["status", "--runtime-dir", "runtime"]).await);
+    let instance = status["instance_id"].as_str().unwrap();
+    let minimum = status["published_commit"].as_str().unwrap();
+    for handles in [1, 2] {
+        let runtime = root.join("runtime");
+        let (listener, original_session) = relay_session(&runtime).await;
+        let (done, mut finished) = oneshot::channel();
+        let relay = tokio::spawn(async move {
+            let mut downloaded = 0;
+            let mut released = 0;
+            loop {
+                let stream = tokio::select! {
+                    _ = &mut finished => return (downloaded, released),
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let (mut stream, first, request) = relay_request(stream, address).await;
+                if first.contains("/export HTTP") {
+                    let mut upstream = TcpStream::connect(address).await.unwrap();
+                    upstream.write_all(request.as_bytes()).await.unwrap();
+                    tokio::io::copy(&mut upstream, &mut stream).await.unwrap();
+                    downloaded += 1;
+                    continue;
+                }
+                let (code, reply) = exchange_text(address, &request).await;
+                assert_eq!(code, 200, "{first} {reply}");
+                if first.starts_with("DELETE /api/v1/snapshot-handles/") {
+                    assert_eq!(downloaded, handles);
+                    released += 1;
+                    if released == handles {
+                        let next = runtime.join("next");
+                        let session = runtime.join("session.json");
+                        fs::copy(&session, &next).unwrap();
+                        fs::write(&next, &original_session).unwrap();
+                        fs::rename(next, session).unwrap();
+                    }
+                }
+                relay_reply(stream, code, &reply).await;
+            }
+        });
+        let output = timeout(std::time::Duration::from_secs(10), async {
+            if handles == 1 {
+                run_cli(
+                    root,
+                    &[
+                        "export-live-results",
+                        "--runtime-dir",
+                        "runtime",
+                        "--view",
+                        ROWS,
+                        "--name",
+                        "retired.ndjson",
+                        "--expect-instance",
+                        instance,
+                        "--min-commit",
+                        minimum,
+                    ],
+                )
+                .await
+            } else {
+                pair(
+                    root,
+                    "retired-pair",
+                    &["--expect-instance", instance, "--min-commit", minimum],
+                )
+                .await
+            }
+        })
+        .await
+        .unwrap();
+        let _ = done.send(());
+        assert_eq!(relay.await.unwrap(), (handles, handles));
+        refused(output, "WORKSPACE_CHANGED");
+        let exports = root.join("runtime/exports");
+        assert!(!exports.join("retired.ndjson").exists());
+        assert!(!exports.join("retired.ndjson.manifest.json").exists());
+        assert!(!exports.join("retired-pair").exists());
+        assert_no_spools(root);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn report_pair_cleans_up_after_an_incomplete_reply_or_a_destination_race() {
     let roots = Roots::new();
     let root = &roots.0;

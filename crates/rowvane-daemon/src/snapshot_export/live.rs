@@ -6,6 +6,8 @@ use super::{
 use crate::client_submit::{
     Client, check_runtime_path, open_private_directory, read_session, same_live_session,
 };
+use crate::gateway::GatewayDirectory;
+use crate::live_workspace::StatusFence;
 use crate::source_handoff::{self, SourceProof};
 use crate::view_cli::{Selector, check_expected_generation};
 use crate::write_proof::{self, WriteProof};
@@ -174,10 +176,12 @@ pub(crate) async fn export_live(
     consent: bool,
     guard: Option<ExportGuard<'_>>,
     expected_generation: Option<DecimalU64>,
+    fence: &StatusFence,
 ) -> Result<Completion> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
+    fence.check(&status.instance_id, status.published_commit)?;
     let encrypted = check_export_status(&status, consent)?;
     let max_bytes = status.max_bytes();
     let minimum = checked_minimum(&client, &status, guard).await?;
@@ -189,7 +193,8 @@ pub(crate) async fn export_live(
         Some(ExportGuard::Write(proof)) => Some(proof),
         _ => None,
     };
-    if guard.is_some() && !same_live_session(runtime_path, &runtime, &client)? {
+    let bound = guard.is_some() || fence.is_fenced();
+    if bound && !same_live_session(runtime_path, &runtime, &client)? {
         return Err(Error::new(
             "WORKSPACE_CHANGED",
             "the live session changed before opening the export",
@@ -230,7 +235,7 @@ pub(crate) async fn export_live(
         .await
         .map_err(|_| incomplete())
         .and_then(|received| received);
-    // A completed cut remains valid if the session ended before release.
+    // Releasing the lease is best effort. Fenced publication checks the current session below.
     let _ = client.delete(&route).await;
     let (completion, data, mut publication) = downloaded?;
     runtime.verify().map_err(destination)?;
@@ -241,11 +246,30 @@ pub(crate) async fn export_live(
         .map_err(destination)?;
     manifest.write_all(b"\n").map_err(destination)?;
     manifest.sync_all().map_err(destination)?;
-    if guard.is_some() {
-        check_runtime_path(runtime_path, &runtime)?;
+    if bound {
+        check_publication_session(runtime_path, &runtime, &client, fence)?;
     }
     publication.publish(&data, &manifest).map_err(destination)?;
     Ok(completion)
+}
+
+pub(super) fn check_publication_session(
+    runtime_path: &Path,
+    runtime: &GatewayDirectory,
+    client: &Client,
+    fence: &StatusFence,
+) -> Result<()> {
+    if fence.is_fenced() {
+        if !same_live_session(runtime_path, runtime, client)? {
+            return Err(Error::new(
+                "WORKSPACE_CHANGED",
+                "the live session changed before publishing the export",
+            ));
+        }
+        Ok(())
+    } else {
+        check_runtime_path(runtime_path, runtime)
+    }
 }
 
 pub(super) async fn verify(

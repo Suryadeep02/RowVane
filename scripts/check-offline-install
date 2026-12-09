@@ -159,7 +159,7 @@ check_initialized_workspace() {
 }
 
 serve_and_check() {
-  local config=$1 runtime=$2 expected=$3 address bearer
+  local config=$1 runtime=$2 expected=$3 instance=$4 minimum=$5 address bearer
   (cd first-cwd && "$daemon" doctor --config "$config") > "$runtime/doctor.json"
   [[ $(field ok "$runtime/doctor.json") == true ]]
   if [[ "$platform" == 'Linux aarch64' ]]; then
@@ -173,11 +173,9 @@ serve_and_check() {
   [[ ! -e "$runtime/session.json" && ! -e "$runtime/session.lock" ]]
   (cd first-cwd && exec "$daemon" serve --config "$config") > "$runtime/listen.json" &
   server=$!
-  for ((attempt = 0; attempt < 100; attempt++)); do
-    [[ -s "$runtime/session.json" ]] && break
-    kill -0 "$server" || fail "daemon exited before establishing a session"
-    /bin/sleep 0.1
-  done
+  "$daemon" status --runtime-dir "$runtime" --wait-readable 10 --expect-instance "$instance" \
+    --min-commit "$minimum" > "$runtime/operator-status.json"
+  [[ $(field readable "$runtime/operator-status.json") == true ]]
   address=$(field address "$runtime/session.json")
   bearer=$(field bearer_token "$runtime/session.json")
   [[ "$address" == 127.0.0.1:* && "$bearer" =~ ^[0-9a-f]{64}$ ]]
@@ -188,16 +186,9 @@ serve_and_check() {
     /usr/bin/cmp "$runtime/reply" "$assets/${asset:-index.html}"
   done
   [[ $(/usr/bin/curl -q -sS -o /dev/null -w '%{http_code}' --max-time 5 "$base/api/v1/catalog") == 401 ]]
-  for ((attempt = 0; attempt < 100; attempt++)); do
-    if printf 'header = "Authorization: Bearer %s"\n' "$bearer" |
-      /usr/bin/curl -q -fs --max-time 5 --config - "$base/api/v1/status" -o "$runtime/status.json"; then
-      break
-    fi
-    kill -0 "$server" || fail "daemon exited while recovering"
-    /bin/sleep 0.1
-  done
+  printf 'header = "Authorization: Bearer %s"\n' "$bearer" |
+    /usr/bin/curl -q -fsS --max-time 5 --config - "$base/api/v1/status" -o "$runtime/status.json"
   [[ $(field api_major "$runtime/status.json") == 1 ]]
-  "$daemon" status --runtime-dir "$runtime" > "$runtime/operator-status.json"
   [[ $(field run_id "$runtime/operator-status.json") == "$(field run_id "$runtime/session.json")" ]]
   [[ $(field published_commit "$runtime/operator-status.json") == "$(field published_commit "$runtime/status.json")" ]]
   "$daemon" doctor --runtime-dir "$runtime" > "$runtime/live-doctor.json"
@@ -226,6 +217,17 @@ serve_and_check() {
     fi
     [[ ! -s "$runtime/reviews.json" ]]
     /usr/bin/grep -Fq WORKSPACE_REAPPLICATION_UNAVAILABLE "$runtime/reviews.err"
+    "$daemon" watch-view --runtime-dir "$runtime" --view-name 'Watched orders' --count 1 \
+      --wait-readable 10 --expect-instance "$instance" --min-commit "$minimum" > "$runtime/guarded-watch.json"
+    "$daemon" export-live-results --runtime-dir "$runtime" --view-name 'Watched orders' \
+      --name guarded-startup.ndjson --expect-instance "$instance" --min-commit "$minimum" > "$runtime/guarded-export.json"
+    [[ $(field published_commit "$runtime/guarded-watch.json") == "$minimum" ]]
+    [[ $(field published_commit "$runtime/guarded-export.json") == "$minimum" ]]
+    printf '%s\n' '{"format_version":"1","views":[{"view_id":"554ecd7b-100a-4c05-b0f9-dcd485809eb9","generation":"1"},{"view_id":"f145b140-c968-4567-a533-4de4409051b4","generation":"1"}]}' > "$runtime/guarded-pair-request.json"
+    "$daemon" export-live-report-pair --runtime-dir "$runtime" --request "$runtime/guarded-pair-request.json" \
+      --name guarded-startup-pair --expect-instance "$instance" --min-commit "$minimum" > "$runtime/guarded-pair.json"
+    [[ $(field instance_id "$runtime/guarded-pair.json") == "$instance" ]]
+    [[ $(field published_commit "$runtime/guarded-pair.json") == "$minimum" ]]
   else
     [[ $(field write_ready "$runtime/live-doctor.json") == true ]]
     [[ $(field lifecycle "$runtime/live-doctor.json") == ready ]]
@@ -690,7 +692,8 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   "$daemon" init-workspace --workspace-dir sample-workspace --sample revenue --gateway yes \
     --console-dir "$assets" > sample.json
   [[ $(field sample sample.json) == revenue && $(field published_commit sample.json) == 2 ]]
-  serve_and_check "$PWD/sample-workspace/config.json" sample-workspace/runtime false
+  serve_and_check "$PWD/sample-workspace/config.json" sample-workspace/runtime false \
+    "$(field instance_id sample.json)" "$(field published_commit sample.json)"
   printf '%s\n' 'Native doctor, served assets, API authentication and configured sample passed.'
   "$daemon" backup-workspace --data-dir sample-workspace/engine --gateway-dir sample-workspace/gateway \
     --package backup > backup.json
@@ -702,9 +705,10 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   /bin/mv prepared-restore restored
   restored_config="$PWD/restored/config.json"
   /bin/cp "$restored_config" guarded-config.json
-  serve_and_check "$restored_config" restored/runtime true
+  serve_and_check "$restored_config" restored/runtime true \
+    "$(field backup.engine.instance_id restored.json)" "$(field backup.engine.commit restored.json)"
   [[ ! -e prepared-restore ]]
-  printf '%s\n' 'Verified paired backup and guarded startup from a moved restore configuration passed.'
+  printf '%s\n' 'Verified paired backup, guarded reader startup, and fenced reports from a moved restore passed.'
 
   "$daemon" inspect-workspace-recovery --workspace-dir restored > recovery-report.json
   "$daemon" prepare-workspace-decisions --workspace-dir restored --output decisions.json > recovery-draft.json

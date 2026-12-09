@@ -408,10 +408,11 @@ Use `export-live-report-pair` when two reports must describe the same published 
 
 ```sh
 rowvane-daemon export-live-report-pair --runtime-dir ./runtime \
-  --request reports.json --name order-reports
+  --request reports.json --name order-reports \
+  --expect-instance "$WORKSPACE_ID" --min-commit "$MINIMUM_COMMIT"
 ```
 
-The two views open together at one published commit. A write can arrive while the files download and both reports still show the pinned commit. To require a known app write or ordered-source position, add `--after-write write-proof.json` or `--after source-proof.json`. Use `--confirm-plaintext yes` when exporting unencrypted rows from an encrypted workspace.
+The two views open together at one published commit. A write can arrive while the files download and both reports still show the pinned commit. The optional instance and commit checks protect a scheduled job against a different workspace or an older cut. With either check enabled, a daemon session change before publication makes the job fail. If the job starts alongside the daemon, [wait for the cut](operate.md#check-a-running-workspace) before opening the pair. To require a known app write or ordered-source position, add `--after-write write-proof.json` or `--after source-proof.json`. Use `--confirm-plaintext yes` when exporting unencrypted rows from an encrypted workspace.
 
 Choose a new directory name under `runtime/exports`. RowVane publishes it after both files verify. The directory contains `<view_id>.ndjson` and its `.manifest.json` for each view, plus `complete.json` with the shared workspace and commit. If a view generation changed, inspect its saved query and update the request before retrying. The existing snapshot limits apply to both reports together. A process kill during export can leave an owner-only `.rowvane-export-*.partial` directory containing unfinished plaintext files.
 
@@ -518,6 +519,8 @@ rowvane-daemon watch-view --runtime-dir ./runtime --view-name 'Daily revenue' --
 
 `list-views` prints the published commit and each view's ID, name and generation. Use the exact stored name or pass `--view VIEW_ID` instead. Quote names that contain spaces. The watcher follows the selected ID after a restart of the same workspace and may skip intermediate commits when writes arrive close together. Previewing rows from an encrypted workspace requires `--confirm-plaintext yes`. Press Ctrl+C to stop.
 
+Use `--wait-readable 30` when the watcher starts alongside the daemon. Create the private runtime directory before starting both. Add `--expect-instance` to select the workspace and `--min-commit` to wait for a known published cut, such as the commit that created the view. The timeout covers finding that readable cut. The watcher then resolves the saved view and follows it, including while the workspace is guarded for reconciliation.
+
 If your reader expects a particular report schema, pass its generation from `list-views`. A replacement changes the generation. The watcher stops with `VIEW_GENERATION_CHANGED` before printing a preview from the replacement.
 
 ```sh
@@ -526,7 +529,7 @@ rowvane-daemon watch-view --runtime-dir ./runtime --view "$REPORT_VIEW_ID" \
   --after-commit "$LAST_ACCEPTED_COMMIT" --preview 5
 ```
 
-Use `--after-commit` when resuming in the same workspace and view after your app accepted a result. Keep the instance, view, generation and published commit from that result. The watcher skips that published commit and emits a newer live cut. If the workspace is behind the supplied commit, it stops with `WATCH_CHECKPOINT_AHEAD`. On a first run, omit the checkpoint to receive the current result. The watcher can skip intermediate commits as writes arrive.
+Use `--after-commit` when resuming in the same workspace and view after your app accepted a result. Keep the instance, view, generation and published commit from that result. The watcher skips that published commit and emits a newer live cut. If the workspace is behind the supplied commit, the watcher stops with `WATCH_CHECKPOINT_AHEAD`. With `--wait-readable` it waits up to the startup deadline to reach the checkpoint, then follows the view. On a first run, omit the checkpoint to receive the current result. The watcher can skip intermediate commits as writes arrive.
 
 The Python example below fetches a complete verified result for each refresh.
 

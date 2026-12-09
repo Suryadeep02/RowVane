@@ -9,6 +9,7 @@ use std::{
 const TABLE: &str = "a00d51a7-acc1-45e7-ae99-4ba7ac7935a1";
 const KEY: &str = "a00d51a7-acc1-45e7-ae99-4ba7ac7935a2";
 const VIEW: &str = "a00d51a7-acc1-45e7-ae99-4ba7ac7935a3";
+const COUNT_VIEW: &str = "a00d51a7-acc1-45e7-ae99-4ba7ac7935a4";
 
 struct ServerProcess(Child);
 
@@ -69,24 +70,6 @@ fn endpoint(runtime: &Path) -> (SocketAddr, String) {
         session["bearer_token"].as_str().unwrap()
     );
     (address, auth)
-}
-
-async fn readable(root: &Path, runtime: &Path) -> Value {
-    timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let result = run_cli(
-                root,
-                &["status", "--runtime-dir", runtime.to_str().unwrap()],
-            )
-            .await;
-            if result.status.success() {
-                return submit_receipt(result);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap()
 }
 
 async fn submit_item(root: &Path, runtime: &Path, client: &str, id: &str) -> std::process::Output {
@@ -399,6 +382,15 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
         }),
     )
     .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":COUNT_VIEW,"name":"Item count","sql":"SELECT COUNT(*) AS n FROM items",
+        }),
+    )
+    .await;
     let first = submit_receipt(submit_item(root, &runtime, "original-client", "41").await);
     daemon.stop();
 
@@ -552,11 +544,39 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
     let config = moved.join("config.json");
     let cwd = root.join("elsewhere");
     let guarded = ServerProcess::start(&cwd, &config);
-    let read_status = readable(&cwd, &runtime).await;
+    let instance = status["instance_id"].as_str().unwrap();
+    let minimum = first["receipt"]["commit"].as_str().unwrap();
+    let observe = [
+        "status",
+        "--runtime-dir",
+        runtime.to_str().unwrap(),
+        "--wait-readable",
+        "5",
+        "--expect-instance",
+        instance,
+        "--min-commit",
+        minimum,
+    ];
+    let read_status = submit_receipt(run_cli(&cwd, &observe).await);
     assert_eq!(read_status["lifecycle"], "reconciliation_required");
     assert_eq!(read_status["published_commit"], first["receipt"]["commit"]);
     assert_eq!(read_status["instance_id"], status["instance_id"]);
     assert_eq!(read_status["limits"]["max_batch_ops"], "7");
+    assert_eq!(read_status["readable"], true);
+    assert_eq!(read_status["ready"], false);
+    let write_wait = run_cli(
+        &cwd,
+        &[
+            "status",
+            "--runtime-dir",
+            runtime.to_str().unwrap(),
+            "--wait-ready",
+            "5",
+        ],
+    )
+    .await;
+    assert!(!write_wait.status.success() && write_wait.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&write_wait.stderr).contains("WORKSPACE_NOT_READY"));
     let (address, auth) = endpoint(&runtime);
     let (code, snapshot) = exchange(
         address,
@@ -565,10 +585,156 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
     .await;
     assert_eq!(code, 200);
     assert_eq!(snapshot["rows"][0]["values"][0]["value"], "41");
+    let runtime_path = runtime.to_str().unwrap();
+    let pair_request = root.join("pair-request.json");
+    fs::write(
+        &pair_request,
+        json!({"format_version":"1","views":[
+            {"view_id":VIEW,"generation":"1"},{"view_id":COUNT_VIEW,"generation":"1"},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let watch = run_cli(
+        &cwd,
+        &[
+            "watch-view",
+            "--runtime-dir",
+            runtime_path,
+            "--view",
+            VIEW,
+            "--count",
+            "1",
+            "--preview",
+            "1",
+            "--wait-readable",
+            "5",
+            "--expect-instance",
+            instance,
+            "--min-commit",
+            minimum,
+        ],
+    )
+    .await;
+    let export = run_cli(
+        &cwd,
+        &[
+            "export-live-results",
+            "--runtime-dir",
+            runtime_path,
+            "--view",
+            VIEW,
+            "--name",
+            "guarded.ndjson",
+            "--expect-instance",
+            instance,
+            "--min-commit",
+            minimum,
+        ],
+    )
+    .await;
+    let pair = run_cli(
+        &cwd,
+        &[
+            "export-live-report-pair",
+            "--runtime-dir",
+            runtime_path,
+            "--request",
+            pair_request.to_str().unwrap(),
+            "--name",
+            "guarded-pair",
+            "--expect-instance",
+            instance,
+            "--min-commit",
+            minimum,
+        ],
+    )
+    .await;
+    assert!(
+        watch.status.success() && export.status.success() && pair.status.success(),
+        "watch: {} export: {} pair: {}",
+        String::from_utf8_lossy(&watch.stderr),
+        String::from_utf8_lossy(&export.stderr),
+        String::from_utf8_lossy(&pair.stderr),
+    );
+    let watched = submit_receipt(watch);
+    assert_eq!(watched["published_commit"], minimum);
+    assert_eq!(watched["rows"][0]["values"][0]["value"], "41");
+    let exported = submit_receipt(export);
+    assert_eq!(exported["published_commit"], minimum);
+    assert_eq!(exported["instance_id"], instance);
+    let paired = submit_receipt(pair);
+    assert_eq!(paired["published_commit"], minimum);
+    assert_eq!(paired["instance_id"], instance);
+    assert!(runtime.join("exports/guarded.ndjson").is_file());
+    assert!(runtime.join("exports/guarded-pair/complete.json").is_file());
+    let exports = runtime.join("exports");
+    let exported_before = fs::read(exports.join("guarded.ndjson")).unwrap();
+    let pair_before = fs::read(exports.join("guarded-pair/complete.json")).unwrap();
+    let too_new = (minimum.parse::<u64>().unwrap() + 1).to_string();
+    for (flag, value, error) in [
+        (
+            "--min-commit",
+            too_new.as_str(),
+            "WORKSPACE_COMMIT_BEFORE_MINIMUM",
+        ),
+        (
+            "--expect-instance",
+            "3ea31a83-fd76-4a67-b1c2-1b3a871813a6",
+            "WORKSPACE_INSTANCE_MISMATCH",
+        ),
+    ] {
+        let single = run_cli(
+            &cwd,
+            &[
+                "export-live-results",
+                "--runtime-dir",
+                runtime_path,
+                "--view",
+                VIEW,
+                "--name",
+                "refused.ndjson",
+                flag,
+                value,
+            ],
+        )
+        .await;
+        let pair = run_cli(
+            &cwd,
+            &[
+                "export-live-report-pair",
+                "--runtime-dir",
+                runtime_path,
+                "--request",
+                pair_request.to_str().unwrap(),
+                "--name",
+                "refused-pair",
+                flag,
+                value,
+            ],
+        )
+        .await;
+        for output in [single, pair] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && output.stdout.is_empty() && stderr.contains(error),
+                "{stderr}"
+            );
+        }
+    }
+    assert_eq!(fs::read_dir(&exports).unwrap().count(), 3);
+    assert_eq!(
+        fs::read(exports.join("guarded.ndjson")).unwrap(),
+        exported_before
+    );
+    assert_eq!(
+        fs::read(exports.join("guarded-pair/complete.json")).unwrap(),
+        pair_before
+    );
     let blocked = submit_item(root, &runtime, "released-client", "42").await;
     assert!(!blocked.status.success() && blocked.stdout.is_empty());
     assert_eq!(
-        readable(&cwd, &runtime).await["published_commit"],
+        submit_receipt(run_cli(&cwd, &observe).await)["published_commit"],
         first["receipt"]["commit"]
     );
     guarded.stop();

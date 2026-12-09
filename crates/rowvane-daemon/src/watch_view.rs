@@ -1,5 +1,6 @@
 use crate::bag_prefix::{self, PreviewRow};
-use crate::client_submit::{Client, open_private_directory, read_session};
+use crate::client_submit::{Client, open_private_directory, read_session, same_live_session};
+use crate::live_workspace::{self, StatusFence, WaitFor};
 use crate::view_cli::{Selector, check_expected_generation};
 use http_body_util::BodyExt;
 use rowvane_core::{
@@ -61,6 +62,8 @@ pub(crate) struct WatchOptions {
     pub(crate) expected_instance: Option<Id>,
     pub(crate) expected_generation: Option<DecimalU64>,
     pub(crate) after_commit: Option<DecimalU64>,
+    pub(crate) wait_readable: Option<Duration>,
+    pub(crate) minimum_commit: Option<DecimalU64>,
 }
 
 pub(crate) async fn watch(
@@ -98,19 +101,49 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
         expected_instance,
         expected_generation,
         after_commit,
+        wait_readable,
+        minimum_commit,
     } = options;
     let runtime = open_private_directory(runtime_path)?;
+    let fence = StatusFence {
+        instance: expected_instance.clone(),
+        minimum_commit: if wait_readable.is_some() {
+            minimum_commit.max(after_commit)
+        } else {
+            minimum_commit
+        },
+    };
+    let mut startup = if let Some(wait) = wait_readable {
+        Some(
+            live_workspace::wait_for_session(runtime_path, &runtime, wait, WaitFor::Read, &fence)
+                .await?,
+        )
+    } else {
+        None
+    };
     let mut instance = None;
     let mut previous = None;
     let mut written = 0;
     let mut selection = None;
     loop {
-        let connected = async {
-            let client = Client::new(read_session(&runtime)?)?;
-            let status: Status = client.checked_get("/api/v1/status").await?;
-            Ok((client, status))
-        }
-        .await;
+        let connected = if let Some((client, status)) = startup.take() {
+            Ok((
+                client,
+                Status {
+                    api_major: status.api_major,
+                    instance_id: status.instance_id,
+                    published_commit: status.published_commit,
+                    capabilities: status.capabilities,
+                },
+            ))
+        } else {
+            async {
+                let client = Client::new(read_session(&runtime)?)?;
+                let status: Status = client.checked_get("/api/v1/status").await?;
+                Ok((client, status))
+            }
+            .await
+        };
         let (client, status) = match connected {
             Ok(pair) => pair,
             Err(error) if instance.is_some() && retryable(&error) => {
@@ -131,6 +164,7 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
                 "the session belongs to a different workspace",
             ));
         }
+        fence.check(&status.instance_id, status.published_commit)?;
         if status.api_major != 1
             || !status
                 .capabilities
@@ -185,6 +219,15 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
             Err(error) => return Err(error),
         };
         frame.check(&status, &client.run_id, &view.id, preview)?;
+        if wait_readable.is_some()
+            && previous.is_none()
+            && !same_live_session(runtime_path, &runtime, &client)?
+        {
+            return Err(Error::new(
+                "WORKSPACE_CHANGED",
+                "the live session changed before the first watched result",
+            ));
+        }
         check_expected_generation(expected_generation, frame.generation)?;
         let position = (frame.published_commit, frame.generation);
         if after_commit.is_some_and(|checkpoint| position.0 < checkpoint) {

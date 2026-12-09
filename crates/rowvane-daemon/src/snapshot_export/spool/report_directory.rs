@@ -61,6 +61,11 @@ impl ReportDirectory {
     }
 
     pub(in crate::snapshot_export) fn publish(&mut self) -> io::Result<()> {
+        self.sync_members()?;
+        self.publish_synced()
+    }
+
+    pub(in crate::snapshot_export) fn sync_members(&self) -> io::Result<()> {
         for (name, file) in &self.members {
             if entry_identity(&self.stage, name)? != identity(file)? {
                 return Err(io::Error::other(
@@ -69,7 +74,10 @@ impl ReportDirectory {
             }
             file.sync_all()?;
         }
-        self.stage.sync_all()?;
+        self.stage.sync_all()
+    }
+
+    pub(in crate::snapshot_export) fn publish_synced(&mut self) -> io::Result<()> {
         self.parent.verify()?;
         let parent = &self.parent.folder;
         if let Some(runtime) = &self.runtime {

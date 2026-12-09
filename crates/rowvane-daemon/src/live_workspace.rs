@@ -4,6 +4,7 @@ use crate::{
         Client, check_runtime_path, is_digest, open_private_directory, read_session,
         read_session_if_present, same_live_session,
     },
+    gateway::GatewayDirectory,
     gateway::{MAX_DECISIONS, Receipt},
 };
 use rowvane_core::{
@@ -16,19 +17,21 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Status {
-    api_major: u16,
-    instance_id: Id,
+    pub(crate) api_major: u16,
+    pub(crate) instance_id: Id,
     run_id: Id,
-    published_commit: DecimalU64,
+    pub(crate) published_commit: DecimalU64,
     lifecycle: Availability,
     #[serde(skip_deserializing)]
     ready: bool,
+    #[serde(skip_deserializing)]
+    readable: bool,
     checkpoint: Checkpoint,
     replayed_frames: DecimalU64,
     view_build: Option<ViewOperation>,
     usage: Usage,
     limits: Limits,
-    capabilities: Vec<String>,
+    pub(crate) capabilities: Vec<String>,
     #[serde(skip_serializing)]
     authority_epoch: Option<Id>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,8 +95,54 @@ pub(crate) struct CheckpointReceipt {
     already_current: bool,
 }
 
-pub(crate) async fn read(runtime_path: &Path, require_ready: bool) -> Result<Status> {
+#[derive(Default)]
+pub(crate) struct StatusFence {
+    pub(crate) instance: Option<Id>,
+    pub(crate) minimum_commit: Option<DecimalU64>,
+}
+
+impl StatusFence {
+    fn check_instance(&self, selected: &Id) -> Result<()> {
+        if self
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance != selected)
+        {
+            return Err(Error::new(
+                "WORKSPACE_INSTANCE_MISMATCH",
+                "the running workspace has a different instance ID",
+            ));
+        }
+        Ok(())
+    }
+
+    fn reached(&self, commit: DecimalU64) -> bool {
+        self.minimum_commit.is_none_or(|minimum| commit >= minimum)
+    }
+
+    pub(crate) fn check(&self, selected: &Id, commit: DecimalU64) -> Result<()> {
+        self.check_instance(selected)?;
+        if !self.reached(commit) {
+            return Err(Error::new(
+                "WORKSPACE_COMMIT_BEFORE_MINIMUM",
+                "the published workspace commit is below the requested minimum",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.instance.is_some() || self.minimum_commit.is_some()
+    }
+}
+
+pub(crate) async fn read(
+    runtime_path: &Path,
+    require_ready: bool,
+    fence: &StatusFence,
+) -> Result<Status> {
     let (_, status) = connect(runtime_path).await?;
+    fence.check(&status.instance_id, status.published_commit)?;
     if require_ready && !status.ready {
         return Err(not_ready());
     }
@@ -351,19 +400,67 @@ fn invalid_review_reply() -> Error {
     Error::new("CLIENT_PROTOCOL", "invalid reviewed reapplication response")
 }
 
-pub(crate) async fn wait_ready(runtime_path: &Path, wait: Duration) -> Result<Status> {
+#[derive(Clone, Copy)]
+pub(crate) enum WaitFor {
+    Read,
+    Write,
+}
+
+impl WaitFor {
+    fn reached(self, status: &Status) -> Result<bool> {
+        match self {
+            Self::Read => Ok(status.readable),
+            Self::Write if status.healthy() => Ok(status.ready),
+            Self::Write => Err(not_ready()),
+        }
+    }
+
+    fn timeout(self) -> Error {
+        match self {
+            Self::Read => Error::new(
+                "WORKSPACE_READABLE_TIMEOUT",
+                "the workspace did not reach a readable cut before the deadline",
+            ),
+            Self::Write => Error::new(
+                "WORKSPACE_READY_TIMEOUT",
+                "the workspace did not become ready before the deadline",
+            ),
+        }
+    }
+}
+
+pub(crate) async fn wait_status(
+    runtime_path: &Path,
+    wait: Duration,
+    target: WaitFor,
+    fence: &StatusFence,
+) -> Result<Status> {
+    let runtime = open_private_directory(runtime_path)?;
+    let (_, status) = wait_for_session(runtime_path, &runtime, wait, target, fence).await?;
+    Ok(status)
+}
+
+pub(crate) async fn wait_for_session(
+    runtime_path: &Path,
+    runtime: &GatewayDirectory,
+    wait: Duration,
+    target: WaitFor,
+    fence: &StatusFence,
+) -> Result<(Client, Status)> {
     let deadline = Instant::now()
         .checked_add(wait)
         .ok_or_else(|| Error::new("INVALID_WAIT", "the requested readiness wait is too long"))?;
-    let runtime = open_private_directory(runtime_path)?;
     timeout_at(deadline, async {
         let mut observed = None;
         loop {
-            check_runtime_path(runtime_path, &runtime)?;
-            if let Some(session) = read_session_if_present(&runtime)? {
+            check_runtime_path(runtime_path, runtime)?;
+            if let Some(session) = read_session_if_present(runtime)? {
                 let client = Client::new(session)?;
-                match checked_status(&client).await {
-                    Ok(status) => {
+                let received = checked_status(&client).await;
+                if same_live_session(runtime_path, runtime, &client)? {
+                    match received {
+                        Ok(status) => {
+                        fence.check_instance(&status.instance_id)?;
                         if observed.as_ref().is_some_and(|(instance, commit)| {
                             status.instance_id != *instance || status.published_commit < *commit
                         }) {
@@ -372,37 +469,25 @@ pub(crate) async fn wait_ready(runtime_path: &Path, wait: Duration) -> Result<St
                                 "the workspace changed instance or moved to an earlier commit while waiting",
                             ));
                         }
-                        if same_live_session(runtime_path, &runtime, &client)? {
-                            if !status.healthy() {
-                                return Err(not_ready());
+                        if target.reached(&status)? && fence.reached(status.published_commit) {
+                            if Instant::now() >= deadline {
+                                return Err(target.timeout());
                             }
-                            if status.ready {
-                                if Instant::now() >= deadline {
-                                    return Err(ready_timeout());
-                                }
-                                return Ok(status);
-                            }
+                            return Ok((client, status));
                         }
-                        observed = Some((status.instance_id, status.published_commit));
+                            observed = Some((status.instance_id, status.published_commit));
+                        }
+                        Err(error)
+                            if matches!(error.code.as_str(), "NOT_READY" | "CLIENT_NETWORK") => {}
+                        Err(error) => return Err(error),
                     }
-                    Err(error) if matches!(error.code.as_str(), "NOT_READY" | "CLIENT_NETWORK") => {}
-                    Err(error) if error.code == "UNAUTHORIZED"
-                        && !same_live_session(runtime_path, &runtime, &client)? => {}
-                    Err(error) => return Err(error),
                 }
             }
             sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .map_err(|_| ready_timeout())?
-}
-
-fn ready_timeout() -> Error {
-    Error::new(
-        "WORKSPACE_READY_TIMEOUT",
-        "the workspace did not become ready before the deadline",
-    )
+    .map_err(|_| target.timeout())?
 }
 
 fn not_ready() -> Error {
@@ -466,6 +551,12 @@ async fn connect(runtime_path: &Path) -> Result<(Client, Status)> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let status = checked_status(&client).await?;
+    if !same_live_session(runtime_path, &runtime, &client)? {
+        return Err(Error::new(
+            "WORKSPACE_CHANGED",
+            "the live session changed during the status check",
+        ));
+    }
     Ok((client, status))
 }
 
@@ -485,5 +576,7 @@ async fn checked_status(client: &Client) -> Result<Status> {
         ));
     }
     status.ready = status.healthy() && status.view_build.is_none();
+    // The status route answers from a published root once recovery has made it readable.
+    status.readable = true;
     Ok(status)
 }

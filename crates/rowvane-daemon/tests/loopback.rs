@@ -9,6 +9,8 @@ mod init_workspace;
 mod keyed_result_comparison;
 #[path = "loopback/live_doctor.rs"]
 mod live_doctor;
+#[path = "loopback/live_read_wait.rs"]
+mod live_read_wait;
 #[path = "loopback/managed_client.rs"]
 mod managed_client;
 #[path = "loopback/prepare_csv_snapshot.rs"]
