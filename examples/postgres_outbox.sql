@@ -162,7 +162,8 @@ BEGIN
 
     SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('source', a.attname, 'target', col.entry->>'target',
         'attribute', a.attnum, 'type_id', a.atttypid, 'nullable', NOT a.attnotnull,
-        'type_modifier', CASE WHEN a.atttypid IN ('timestamptz'::regtype, 'numeric'::regtype) THEN a.atttypmod END,
+        'type_modifier', CASE WHEN a.atttypid IN ('timestamptz'::regtype, 'numeric'::regtype, 'varchar'::regtype)
+            THEN a.atttypmod END,
         'decimal_type', CASE WHEN a.atttypid = 'numeric'::regtype THEN rowvane_orders.fixed_decimal_type(a.atttypmod) END))
         ORDER BY col.position)
     INTO attributes
@@ -170,9 +171,31 @@ BEGIN
     JOIN pg_attribute a ON a.attrelid = relation_id AND a.attname::text = col.entry->>'source'
       AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
       AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype,
-                        'boolean'::regtype, 'timestamptz'::regtype, 'numeric'::regtype);
+                        'boolean'::regtype, 'timestamptz'::regtype, 'numeric'::regtype, 'varchar'::regtype);
     IF jsonb_array_length(attributes) IS DISTINCT FROM jsonb_array_length(mapping->'columns') THEN
-        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN, TIMESTAMPTZ or fixed NUMERIC columns';
+        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN, TIMESTAMPTZ, fixed NUMERIC or bounded VARCHAR columns';
+    END IF;
+    -- Keep a 1000-row position within the request budget even when JSON escapes supplementary Unicode.
+    IF EXISTS (
+        SELECT FROM jsonb_array_elements(attributes) AS col(entry)
+        CROSS JOIN LATERAL (SELECT (regexp_match(
+            format_type('varchar'::regtype, (entry->>'type_modifier')::integer),
+            '^character varying[(]([1-9][0-9]*)[)]$'))[1]::integer AS width) AS declared
+        WHERE (entry->>'type_id')::oid = 'varchar'::regtype
+        HAVING bool_or(width IS NULL) OR sum(width) > 32
+    ) THEN
+        RAISE EXCEPTION 'RowVane mapped capture requires bounded VARCHAR(n) columns totaling at most 32 declared characters';
+    END IF;
+    IF current_setting('server_encoding') <> 'UTF8' AND EXISTS (
+        SELECT FROM jsonb_array_elements(attributes) AS col(entry)
+        WHERE (entry->>'type_id')::oid = 'varchar'::regtype
+    ) AND NOT EXISTS (
+        SELECT FROM pg_conversion
+        WHERE condefault AND connamespace = 'pg_catalog'::regnamespace
+          AND conforencoding = pg_char_to_encoding(current_setting('server_encoding'))
+          AND contoencoding = pg_char_to_encoding('UTF8')
+    ) THEN
+        RAISE EXCEPTION 'RowVane VARCHAR capture requires a database encoding that can convert to UTF-8';
     END IF;
     IF current_setting('server_version_num')::integer < 140000 AND EXISTS (
         SELECT FROM jsonb_array_elements(attributes) AS col(entry)
@@ -333,6 +356,7 @@ BEGIN
                         WHEN 'boolean'::regtype THEN 'bool'
                         WHEN 'timestamptz'::regtype THEN 'timestamp_utc'
                         WHEN 'numeric'::regtype THEN entry->>'decimal_type'
+                        WHEN 'varchar'::regtype THEN 'text'
                         ELSE 'int64' END,
                     'nullable', entry->'nullable') ORDER BY position)
         FROM jsonb_array_elements(mapped.identity->'attributes') WITH ORDINALITY AS col(entry, position)

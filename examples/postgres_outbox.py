@@ -16,20 +16,25 @@ from revenue_integration import request
 
 
 ORDERS_COLUMNS = (("id", "int64", False), ("customer_id", "int64", False), ("amount_minor", "int64", True))
+MAX_CAPTURE_TEXT_CHARS = 32
 PIN_MAPPED_PROJECTION = "DO $check$ BEGIN PERFORM rowvane_orders.checked_projection(); END $check$;"
 
 
 def postgres_query(psql, statement):
     environment = dict(os.environ)
-    environment["PGOPTIONS"] = f"{environment.get('PGOPTIONS', '')} -c search_path=pg_catalog,pg_temp".strip()
+    options = environment.get("PGOPTIONS", "")
+    environment["PGOPTIONS"] = f"{options} -c search_path=pg_catalog,pg_temp -c client_encoding=UTF8".strip()
+    environment["PGCLIENTENCODING"] = "UTF8"
     environment.setdefault("PGCONNECT_TIMEOUT", "5")
     try:
         result = subprocess.run([psql, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--command", statement],
-                                capture_output=True, text=True, timeout=30, env=environment)
+                                capture_output=True, encoding="utf-8", timeout=30, env=environment)
     except FileNotFoundError:
         raise RuntimeError("PostgreSQL client psql was not found") from None
     except subprocess.TimeoutExpired:
         raise RuntimeError("PostgreSQL outbox query did not finish within 30 seconds") from None
+    except UnicodeError:
+        raise RuntimeError("PostgreSQL returned invalid UTF-8 in the outbox result") from None
     if result.returncode:
         raise RuntimeError("PostgreSQL outbox query failed. Check the connection, privileges and installed schema.")
     try:
@@ -82,6 +87,10 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
             if shape is None or (value is not None and not decimal_text(value, *shape)):
                 raise RuntimeError("PostgreSQL outbox row contains an invalid fixed-scale NUMERIC")
             return {"type": kind, "value": value}
+        if kind == "text":
+            if value is not None and (type(value) is not str or "\0" in value):
+                raise RuntimeError("PostgreSQL outbox row contains an invalid VARCHAR")
+            return {"type": "text", "value": value}
         if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
             sql_type = "TIMESTAMPTZ" if kind == "timestamp_utc" else "BIGINT"
             raise RuntimeError(f"PostgreSQL outbox row contains an invalid {sql_type}")
@@ -100,7 +109,12 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
             if (set(row) != names or row[primary] != key
                     or any(row[name] is None and not nullable for name, _, nullable in columns)):
                 raise RuntimeError("PostgreSQL outbox row does not match the configured projection")
-            change = {"op": "upsert", "row": [scalar(row[name], kind) for name, kind, _ in columns]}
+            values = [scalar(row[name], kind) for name, kind, _ in columns]
+            text_width = sum(len(cell["value"]) for cell in values
+                             if cell["type"] == "text" and cell["value"] is not None)
+            if text_width > MAX_CAPTURE_TEXT_CHARS:
+                raise RuntimeError("PostgreSQL outbox row exceeds the mapped VARCHAR character limit")
+            change = {"op": "upsert", "row": values}
         events.append({"revision": str(position), "change": change})
 
     payload = {"source_id": source_id, "epoch": "1", "partition": 0, "offset": str(offset), "events": events}
@@ -150,7 +164,7 @@ def projection_columns(projection):
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
     if any(not isinstance(column, dict) or set(column) != {"name", "type", "nullable"}
            or not isinstance(column["name"], str) or not column["name"]
-           or (column["type"] not in ("int64", "bool", "timestamp_utc") and decimal_type(column["type"]) is None)
+           or (column["type"] not in ("int64", "bool", "timestamp_utc", "text") and decimal_type(column["type"]) is None)
            or type(column["nullable"]) is not bool for column in projection):
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
     if (projection[0]["type"] != "int64" or projection[0]["nullable"]
@@ -233,8 +247,8 @@ def inspect_outbox(pg, send, table_id, *, mapped=False):
         if high_water:
             changes = outbox["previous"] if high_water == confirmed else outbox["next"]
             payload = batch(source_id, high_water, high_water, changes, None, columns)
-            # Versioned capture batches use only ASCII JSON.
-            digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+            canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            digest = sha256(canonical.encode("utf-8")).hexdigest()
             receipt = remote.get("latest_receipt") or {}
             if (remote.get("latest_request_sha256") != digest or receipt.get("offset") != str(high_water)
                     or receipt.get("outcomes") != ["applied"] * len(payload["events"])

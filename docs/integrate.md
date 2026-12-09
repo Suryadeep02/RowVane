@@ -365,6 +365,10 @@ Timestamp capture requires PostgreSQL 14 or later. The adapter captures the inst
 
 A non-key PostgreSQL `NUMERIC(p,s)` maps to RowVane `DECIMAL(p,s)`. Use precision 1–28 and scale 0–9 with scale at most the precision. The adapter preserves trailing zeros and uses text to carry the exact value. It refuses unconstrained `NUMERIC` and non-finite values. Changing a mapped column's precision or scale invalidates its mapping. [PostgreSQL numeric types](https://www.postgresql.org/docs/18/datatype-numeric.html)
 
+For labels such as status or region, map a non-key `VARCHAR(n)` to RowVane `TEXT`. For example, a `VARCHAR(16)` status and a `VARCHAR(16)` region fit in one mapping. Their declared widths can total up to 32 characters so a 1,000-row position fits the default request budget. The watcher preserves Unicode, whitespace and NULL. Changing a mapped width invalidates the projection. [PostgreSQL character types](https://www.postgresql.org/docs/18/datatype-character.html)
+
+Mapped text requires a PostgreSQL database encoding that can convert to UTF-8. [PostgreSQL encoding conversions](https://www.postgresql.org/docs/18/multibyte.html#MULTIBYTE-AUTOMATIC-CONVERSION)
+
 ```sh
 psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
   --set=capture_mapping='{"schema":"warehouse","table":"stock","key":"sku_id","columns":[{"source":"sku_id","target":"sku"},{"source":"quantity","target":"on_hand"},{"source":"active","target":"active"}]}' \

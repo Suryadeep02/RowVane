@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from testkit.test_postgres_outbox import PSQL, ROOT, postgres_query, sql
@@ -397,12 +398,112 @@ class MappedPostgresCaptureTest(unittest.TestCase):
         self.assertEqual(self.pg("SELECT to_json(position) FROM rowvane_orders.feed"), 1)
         self.assertEqual(self.pg('SELECT to_json("On Hand") FROM "Warehouse Read"."Stock Items" WHERE "SKU" = 19'), 5)
 
+    def test_mapped_varchar_labels_recover_a_full_unicode_batch(self):
+        metrics = [f"Metric {index}" for index in range(6)]
+        add_metrics = ", ".join(f'ADD COLUMN "{name}" numeric(28,9) NOT NULL '
+                                'DEFAULT -9999999999999999999.999999999' for name in metrics)
+        sql(PSQL, f'ALTER TABLE "Warehouse Read"."Stock Items" ADD COLUMN "Status" varchar(32), {add_metrics}')
+        sql(PSQL, '''UPDATE "Warehouse Read"."Stock Items" SET "Status" =
+                     'North, "A"' || chr(13) || chr(10) || chr(128230) WHERE "SKU" = -3''')
+        self.install({**MAPPING, "columns": [MAPPING["columns"][0], {"source": "Status", "target": "status"},
+                     *({"source": name, "target": f"metric_{index}"} for index, name in enumerate(metrics))]})
+        status_text = 'North, "A"\r\n📦'
+        self.assertEqual(self.pg("SELECT json_agg(image->'status' ORDER BY id) FROM rowvane_orders.change_log"),
+                         [status_text, None])
+
+        with self.fresh_daemon() as restart:
+            session = restart(1000)
+            table, view = str(uuid4()), str(uuid4())
+            layout = [("sku", "int64", False), ("status", "text", True)]
+            layout += [(f"metric_{index}", "decimal(28,9)", False) for index in range(6)]
+            columns = [{"column_id": str(uuid4()), "name": name, "type": kind, "nullable": nullable}
+                       for name, kind, nullable in layout]
+
+            def send(method, path, payload=None):
+                code, result = request(session, method, path, payload)
+                self.assertEqual(code, 200, (method, path, result))
+                return result
+
+            def labels():
+                rows = send("GET", f"/views/{view}/snapshot")["rows"]
+                return {row["values"][0]["value"]: row["values"][1]["value"] for row in rows}
+
+            def pg_with_latin1_default(statement):
+                options = os.environ.get("PGOPTIONS", "")
+                with patch.dict(os.environ, {"PGCLIENTENCODING": "LATIN1",
+                                             "PGOPTIONS": f"{options} -c client_encoding=LATIN1"}):
+                    return self.pg(statement)
+
+            send("POST", "/catalog/tables", {"table_id": table, "definition": {
+                "name": "labeled_inventory", "primary_key_column_id": columns[0]["column_id"], "columns": columns,
+            }})
+            send("POST", "/catalog/views", {"view_id": view, "name": "Inventory by status",
+                                            "sql": "SELECT status, COUNT(*) AS n FROM labeled_inventory GROUP BY status"})
+            self.assertEqual(drain(pg_with_latin1_default, send, table, mapped=True)["confirmed_position"], "1")
+            self.assertEqual(labels(), {status_text: "1", None: "1"})
+            sql(PSQL, '''INSERT INTO "Warehouse Read"."Stock Items" ("SKU", "On Hand", "Status")
+                         SELECT '-9223372036854775808'::bigint + series.id, 0, repeat(chr(128230), 32)
+                         FROM generate_series(0, 999) AS series(id)''')
+
+            def lose_reply(method, path, payload=None):
+                result = send(method, path, payload)
+                if path == "/source-batches" and not result["replayed_receipt"]:
+                    self.assertEqual(len(payload["events"]), 1000)
+                    self.assertEqual(result["receipt"]["offset"], "2")
+                    worst = {**payload, "offset": str((1 << 63) - 1),
+                             "events": [{**event, "revision": str((1 << 63) - 1)} for event in payload["events"]]}
+                    size = len(json.dumps(worst))
+                    self.assertGreater(size, 900_000)
+                    self.assertLess(size, 1_048_576)
+                    raise ConnectionError("lost Unicode batch reply")
+                return result
+
+            with self.assertRaisesRegex(ConnectionError, "lost Unicode batch reply"):
+                drain(pg_with_latin1_default, lose_reply, table, mapped=True)
+            session = restart(1000)
+            inspection = postgres_outbox.inspect_outbox(pg_with_latin1_default, send, table, mapped=True)
+            self.assertTrue(inspection["receipt_verified"])
+            self.assertEqual((inspection["state"], inspection["confirmed_position"], inspection["rowvane_offset"]),
+                             ("one_ahead", "1", "2"))
+            cut = send("GET", "/status")["published_commit"]
+            self.assertEqual(drain(pg_with_latin1_default, send, table, mapped=True)["confirmed_position"], "2")
+            self.assertEqual(labels(), {status_text: "1", None: "1", "📦" * 32: "1000"})
+
+            sql(PSQL, '''ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Status" TYPE varchar(31)
+                         USING left("Status", 31)''')
+            with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+                drain(self.pg, send, table, mapped=True)
+            refused = sql(PSQL, '''UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 3 WHERE "SKU" = -3''',
+                          check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("source projection or triggers changed", refused.stderr)
+            self.assertEqual(self.pg("SELECT to_json(position) FROM rowvane_orders.feed"), 2)
+            self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"), 2)
+            self.assertEqual(send("GET", "/status")["published_commit"], cut)
+
+    def test_mapped_varchar_checks_the_sum_of_declared_widths(self):
+        mapping = {**MAPPING, "columns": [MAPPING["columns"][0],
+                   {"source": "Status", "target": "status"}, {"source": "Region", "target": "region"}]}
+        sql(PSQL, '''ALTER TABLE "Warehouse Read"."Stock Items"
+                     ADD COLUMN "Status" varchar, ADD COLUMN "Region" varchar(1)''')
+        expected = "requires bounded VARCHAR(n) columns totaling at most 32 declared characters"
+        self.install(mapping, error=expected)
+        self.assertTrue(self.pg("SELECT to_json(to_regnamespace('rowvane_orders') IS NULL)"))
+        sql(PSQL, '''ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Status" TYPE varchar(32)''')
+        self.install(mapping, error=expected)
+        self.assertTrue(self.pg("SELECT to_json(to_regnamespace('rowvane_orders') IS NULL)"))
+        sql(PSQL, '''ALTER TABLE "Warehouse Read"."Stock Items"
+                     ALTER COLUMN "Status" TYPE varchar(16), ALTER COLUMN "Region" TYPE varchar(16)''')
+        self.install(mapping)
+        self.assertEqual(postgres_outbox.mapped_columns(self.pg),
+                         (("sku", "int64", False), ("status", "text", True), ("region", "text", True)))
+
     def test_mapping_refuses_integer_domains_and_boolean_keys(self):
         sql(PSQL, """
             CREATE DOMAIN "Warehouse Read".cents AS bigint;
             ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Unit Cost" TYPE "Warehouse Read".cents;
         """)
-        self.install(error="requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN, TIMESTAMPTZ or fixed NUMERIC columns")
+        self.install(error="mapped capture requires nongenerated")
         sql(PSQL, """
             ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "SKU" TYPE boolean USING ("SKU" > 0);
         """)
