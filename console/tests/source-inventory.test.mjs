@@ -339,6 +339,43 @@ test("source readiness rechecks exact reported values and rejects conflicting st
   }
 });
 
+test("rolling readiness preserves exact time and sequence across checked cuts", async () => {
+  const lineage = { kind: "original" };
+  const observed = { time: timestamp("-9007199254740993"), sequence: "9007199254740993" };
+  const latest = { ...cut, published_commit: "18446744073709551615" };
+  const earlier = { ...cut, published_commit: "18446744073709551614" };
+  const inventory = { ...earlier, lineage, sources: [source],
+    clocks: [{ source_id: source.source_id, clock: { watermark: null, complete: false } }],
+    rolling_clocks: [{ source_id: source.source_id, rolling_clock: observed }] };
+  const required = { source_id: source.source_id, epoch: source.epoch, min_rolling_time: timestamp("-9007199254740992") };
+  const input = { format_version: "3", instance_id: cut.instance_id, lineage, positions: [], rolling_clocks: [required] };
+  const item = { ...required, table_id: source.table_id, state: "reached",
+    observed_clock: { time: required.min_rolling_time, sequence: "9007199254740994" } };
+  const report = { ...latest, kind: "rowvane-source-progress-v1", requirements_version: "3", lineage,
+    positions: [], rolling_clocks: [item], status: "ready" };
+  const client = new LocalClient(token, async (path) => {
+    if (path.endsWith("/check")) return Response.json({ ...latest, report });
+    assert.equal(path, "/api/v1/source-progress?rolling=yes");
+    return Response.json(inventory);
+  });
+  assert.deepEqual(await client.sourceProgress(earlier, undefined, true), inventory);
+  assert.deepEqual(await client.checkSourceRequirements(input, inventory), report);
+  for (const bad of [
+    { ...item, observed_clock: null },
+    { ...item, observed_clock: { ...item.observed_clock, sequence: observed.sequence } },
+    { ...item, observed_clock: { ...item.observed_clock, time: timestamp("-9007199254740994") } },
+    { ...item, state: "ended_below_threshold" },
+    { ...item, min_rolling_time: timestamp("0") },
+    { ...item, table_id: next.table_id },
+  ]) {
+    const relay = new LocalClient(token, async () => Response.json({ ...latest, report: { ...report, rolling_clocks: [bad] } }));
+    await assert.rejects(relay.checkSourceRequirements(input, inventory), { code: "PROTOCOL_ERROR" });
+  }
+  assert.equal(sourceReadinessContinues(report, { ...report, rolling_clocks: [
+    { ...item, observed_clock: { ...item.observed_clock, sequence: "9007199254740995" } },
+  ] }), false);
+});
+
 test("successive readiness reports preserve overlapping observations after the inventory cut advances", () => {
   const original = {
     ...cut, published_commit: "100", lineage: { kind: "original" }, kind: "rowvane-source-progress-v1",

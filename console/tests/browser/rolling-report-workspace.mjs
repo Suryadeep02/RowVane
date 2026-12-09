@@ -165,5 +165,52 @@ async (page) => {
   if (await members() !== "2,3" || await count() !== "2") throw new Error("The new cut must expire one row and admit one buffered row.");
   if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("The source clock panel overflowed the narrow layout.");
   page.off("request", observe);
-  return "Verified rolling count and impact, stale preview and clock refusal, expiry and activation, and exact reply recovery at 390px";
+
+  const timestamp = (value) => ({ type: "timestamp_utc", value });
+  const control = (sequence, action) => send("source-controls", {
+    source_id: fixture.source, epoch: "1", partition: 0, sequence, expected_offset: "1", action,
+  });
+  await control("1", { op: "advance_watermark", watermark: timestamp("30000000") });
+  const ended = await control("2", { op: "end_partition" });
+  await button("Build report requirements").click();
+  const requirements = page.getByRole("region", { name: "Report requirements", exact: true });
+  const sourceForRequirements = requirements.getByLabel("Source for requirements");
+  const includeTime = requirements.getByLabel("Include rolling time");
+  await sourceForRequirements.selectOption(fixture.window_only);
+  if (await includeTime.count()) throw new Error("The requirements offered a rolling clock for a window-only source.");
+  await sourceForRequirements.selectOption(fixture.source);
+  await requirements.getByLabel("Include watermark").check();
+  await includeTime.check();
+  const minimum = requirements.getByLabel("Minimum rolling time (UTC microseconds)");
+  if (await minimum.inputValue() !== "22000000") throw new Error("The rolling target ignored the checked source time.");
+  await minimum.fill("23000000");
+  const readiness = requirements.getByRole("region", { name: "Checked source readiness" });
+  await button("Check readiness").click();
+  await readiness.getByText(`Waiting at commit ${ended.published_commit}`, { exact: true }).waitFor();
+  await readiness.getByRole("row", { name: /rolling time.*23000000.*22000000.*Waiting/ }).waitFor();
+  await readiness.getByRole("row", { name: /watermark.*30000000.*30000000.*Reached/ }).waitFor();
+  const download = page.waitForEvent("download");
+  await button("Download source requirements").click();
+  const saved = await download;
+  const parts = [];
+  for await (const part of await saved.createReadStream()) parts.push(part);
+  const bytes = Buffer.concat(parts);
+  await saved.delete();
+  const savedRequirements = JSON.parse(bytes);
+  if (savedRequirements.format_version !== "3" || savedRequirements.positions.length || savedRequirements.watermarks.length !== 1 ||
+      savedRequirements.rolling_clocks.length !== 1 || savedRequirements.rolling_clocks[0].source_id !== fixture.source ||
+      savedRequirements.rolling_clocks[0].min_rolling_time.value !== "23000000") throw new Error("The downloaded file changed the targets.");
+  await requirements.locator('input[type="file"]').setInputFiles({
+    name: "rolling.json", mimeType: "application/json", buffer: bytes,
+  });
+  await requirements.getByText("Opened source requirements.", { exact: true }).waitFor();
+  if (await minimum.inputValue() !== "23000000") throw new Error("Reopening changed the exact rolling time.");
+  const finalClock = await send("source-clocks", {
+    source_id: fixture.source, epoch: "1", sequence: "4", time: timestamp("23000000"),
+  });
+  await button("Check readiness").click();
+  await readiness.getByText(`Ready at commit ${finalClock.published_commit}`, { exact: true }).waitFor();
+  await readiness.getByRole("row", { name: /rolling time.*23000000.*23000000.*Reached/ }).waitFor();
+  if (await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)) throw new Error("The rolling requirements overflowed the narrow layout.");
+  return "Verified rolling report impact and exact retry, version 3 requirements download and reopen, and readiness after ended input at 390px";
 }

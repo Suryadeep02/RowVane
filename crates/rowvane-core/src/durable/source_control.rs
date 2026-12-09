@@ -1,6 +1,7 @@
 use super::{
     CommitReceipt, DecimalU64, DurablePreparation, DurableReceipt, DurableState, Id,
-    SourceRetention, SourceRevision, Transition, WINDOW_RETENTION_VERSION,
+    RollingClockPayload, RollingClockPosition, SourceRetention, SourceRevision, Transition,
+    WINDOW_RETENTION_VERSION,
     codec::canonical_request_sha256,
     source::{
         RegisteredSource, RetiredInstant, RetiredRevision, retirement_bytes,
@@ -57,14 +58,8 @@ pub struct SourceClockDetails<'a> {
     table_id: &'a Id,
     epoch: DecimalU64,
     clock: SourceClock,
-    rolling_clock: Option<RollingClockDetails<'a>>,
+    rolling_clock: Option<RollingClockPosition>,
     partitions: Vec<PartitionClockDetails<'a>>,
-}
-
-#[derive(Serialize)]
-struct RollingClockDetails<'a> {
-    time: &'a Value,
-    sequence: DecimalU64,
 }
 
 #[derive(Serialize)]
@@ -261,6 +256,14 @@ impl DurableState {
         Ok(self.get_source(id)?.clock())
     }
 
+    pub fn source_rolling_clock(&self, id: &Id) -> Result<Option<RollingClockPosition>> {
+        Ok(self
+            .get_source(id)?
+            .rolling_clock
+            .as_deref()
+            .map(RollingClockPayload::position))
+    }
+
     pub fn source_clock_details(&self, id: &Id) -> Result<SourceClockDetails<'_>> {
         let source = self.get_source(id)?;
         let registration = &source.registration;
@@ -282,11 +285,8 @@ impl DurableState {
             clock: source.clock(),
             rolling_clock: source
                 .rolling_clock
-                .as_ref()
-                .map(|payload| RollingClockDetails {
-                    time: &payload.request.time,
-                    sequence: payload.request.sequence,
-                }),
+                .as_deref()
+                .map(RollingClockPayload::position),
             partitions,
         })
     }

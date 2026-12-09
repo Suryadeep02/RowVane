@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(try_from = "Value", into = "Value")]
-struct Watermark(i64);
+pub(super) struct Watermark(pub(super) i64);
 
 impl TryFrom<Value> for Watermark {
     type Error = &'static str;
@@ -56,7 +56,7 @@ pub(super) fn valid_proof(entries: &[Progress]) -> bool {
         && entries.iter().all(Progress::reached)
 }
 
-fn valid_sources<'a>(entries: impl Iterator<Item = (&'a Id, DecimalU64)>) -> bool {
+pub(super) fn valid_sources<'a>(entries: impl Iterator<Item = (&'a Id, DecimalU64)>) -> bool {
     let mut sources = BTreeSet::new();
     for (source, epoch) in entries {
         if epoch.get() == 0 || !sources.insert(source) {

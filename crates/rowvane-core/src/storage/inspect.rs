@@ -308,6 +308,9 @@ impl<F: StorageFs> ColdSource<F> {
     pub fn workspace_key(&self) -> Option<&Arc<crate::privacy::WorkspaceKey>> {
         self.key.as_ref()
     }
+    pub fn uses_disk_state(&self) -> bool {
+        self.segment_root.is_some()
+    }
     pub fn base_snapshot(&self) -> Result<Vec<crate::database::BaseSnapshot>> {
         self.state.database().base_snapshot()
     }
@@ -353,6 +356,13 @@ impl<F: StorageFs> ColdSource<F> {
     }
     pub fn source_clock(&self, id: &Id) -> Result<crate::durable::SourceClock> {
         self.state.source_clock(id)
+    }
+
+    pub fn source_rolling_clock(
+        &self,
+        id: &Id,
+    ) -> Result<Option<crate::durable::RollingClockPosition>> {
+        self.state.source_rolling_clock(id)
     }
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         self.state.producer_status(id)

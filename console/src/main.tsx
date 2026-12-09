@@ -485,6 +485,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       batchCheck={writerStatus.capabilities.includes("source_batch_check")}
       reportRequirements={writerStatus.capabilities.includes("source_progress")}
       readinessAvailable={writerStatus.capabilities.includes("source_progress_check")}
+      rollingReadiness={writerStatus.capabilities.includes("rolling_source_requirements")}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
       batchDelivery={writerStatus.capabilities.includes("checked_source_submission") ? {
         access, session: sourceBatchSession, onChanged: onSourceChanged,

@@ -56,6 +56,296 @@ fn assert_refused(output: std::process::Output, code: &str) {
     );
 }
 
+#[tokio::test]
+async fn rolling_report_export_waits_for_logical_time_after_the_source_ends() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let id = |n| format!("620226a6-674e-4cef-91b8-{n:012x}");
+    let (table, source, view, key, seen) = (id(1), id(2), id(3), id(4), id(5));
+    let timestamp = |value: &str| json!({"type":"timestamp_utc","value":value});
+    let registered = catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":table,"definition":{"name":"delivery_times","primary_key_column_id":key,"columns":[
+            {"column_id":key,"name":"id","type":"int64","nullable":false},
+            {"column_id":seen,"name":"observed_at","type":"timestamp_utc","nullable":false},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "sources",
+        json!({
+            "source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":1},
+        }),
+    )
+    .await;
+    let clock = |sequence: &str, value: &str| {
+        json!({
+            "source_id":source,"epoch":"1","sequence":sequence,"time":timestamp(value),
+        })
+    };
+    catalog_fixture_post(address, &auth, "source-clocks", clock("1", "100")).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"Active deliveries",
+            "sql":"SELECT id FROM delivery_times WHERE ROLLING_LAST(observed_at, 10, 5)",
+        }),
+    )
+    .await;
+    let events = [("1", "91"), ("2", "104")].map(|(id, time)| json!({
+        "revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":id},timestamp(time)]},
+    }));
+    catalog_fixture_post(
+        address,
+        &auth,
+        "source-batches",
+        json!({
+            "source_id":source,"epoch":"1","partition":0,"offset":"1","events":events,
+        }),
+    )
+    .await;
+    for (sequence, action) in [
+        (
+            "1",
+            json!({"op":"advance_watermark","watermark":timestamp("150")}),
+        ),
+        ("2", json!({"op":"end_partition"})),
+    ] {
+        catalog_fixture_post(address, &auth, "source-controls", json!({
+            "source_id":source,"epoch":"1","partition":0,"sequence":sequence,"expected_offset":"1","action":action,
+        })).await;
+    }
+    write_json(
+        &roots,
+        "rolling-wait.json",
+        &json!({
+            "format_version":"3","instance_id":registered["instance_id"],"lineage":{"kind":"original"},
+            "positions":[{"source_id":source,"epoch":"1","partition":0,"min_offset":"1"}],
+            "watermarks":[{"source_id":source,"epoch":"1","min_watermark":timestamp("104")}],
+            "rolling_clocks":[{"source_id":source,"epoch":"1","min_rolling_time":timestamp("104")}],
+        }),
+    );
+    let below = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "check-source-progress",
+                "--runtime-dir",
+                "runtime",
+                "--requirements",
+                "rolling-wait.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(below["status"], "waiting");
+    assert_eq!(below["positions"][0]["partition_ended"], true);
+    assert_eq!(below["watermarks"][0]["state"], "reached");
+    assert_eq!(below["watermarks"][0]["source_complete"], true);
+    assert_eq!(
+        below["rolling_clocks"][0]["observed_clock"],
+        json!({"time":timestamp("100"),"sequence":"1"})
+    );
+    assert_eq!(below["rolling_clocks"][0]["state"], "waiting");
+    let inventory = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "list-sources",
+                "--runtime-dir",
+                "runtime",
+                "--rolling-clocks",
+                "yes",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(inventory["published_commit"], below["published_commit"]);
+    assert_eq!(
+        inventory["rolling_clocks"],
+        json!([{
+            "source_id":source,"rolling_clock":{"time":timestamp("100"),"sequence":"1"},
+        }])
+    );
+    assert_eq!(
+        inventory["clocks"][0]["clock"]["watermark"],
+        timestamp("150")
+    );
+    let (relay, original_session) = relay_inventory(&roots).await;
+    let swapped = id(90);
+    let response_relay = tokio::spawn(async move {
+        for index in 0..3 {
+            let (stream, _) = relay.accept().await.unwrap();
+            let (stream, request, forwarded) = relay_request(stream, address).await;
+            let (status, raw) = exchange_text(address, &forwarded).await;
+            assert_eq!(status, 200, "{raw}");
+            let mut value: Value = serde_json::from_str(&raw).unwrap();
+            if index == 2 {
+                assert!(request.starts_with("GET /api/v1/sources/"));
+                value["source_id"] = json!(swapped);
+            }
+            relay_reply(stream, status, &value.to_string()).await;
+        }
+    });
+    let rejected = run_cli(
+        root,
+        &[
+            "prepare-source-clock",
+            "--runtime-dir",
+            "runtime",
+            "--source",
+            &source,
+            "--time",
+            "104",
+        ],
+    )
+    .await;
+    response_relay.await.unwrap();
+    fs::write(root.join("runtime/session.json"), original_session).unwrap();
+    assert_refused(rejected, "WORKSPACE_CHANGED");
+
+    assert_refused(
+        scheduled_export(
+            root,
+            "Active deliveries",
+            "timeout.ndjson",
+            "rolling-wait.json",
+            "1",
+        )
+        .await,
+        "SOURCE_WAIT_TIMEOUT",
+    );
+    assert!(!root.join("runtime/exports/timeout.ndjson").exists());
+
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    submit_receipt(
+        run_cli(
+            root,
+            &["backup", "--data-dir", "data", "--package", "old-clock"],
+        )
+        .await,
+    );
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let working = root.clone();
+    let mut export = tokio::spawn(async move {
+        scheduled_export(
+            &working,
+            "Active deliveries",
+            "rolling.ndjson",
+            "rolling-wait.json",
+            "5",
+        )
+        .await
+    });
+    assert!(
+        timeout(Duration::from_millis(250), &mut export)
+            .await
+            .is_err()
+    );
+    let committed = catalog_fixture_post(address, &auth, "source-clocks", clock("2", "104")).await;
+    let result = submit_receipt(
+        timeout(Duration::from_secs(6), export)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(result["published_commit"], committed["commit_id"]);
+    assert_eq!(result["generation"], "1");
+    assert_eq!(result["total_rows"], "1");
+    let file = fs::read_to_string(root.join("runtime/exports/rolling.ndjson")).unwrap();
+    let rows: Vec<Value> = file
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|item| item["kind"] == "row")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["values"], json!([{"type":"int64","value":"2"}]));
+    let proof = submit_receipt(wait_sources(root, "rolling-wait.json", "3").await);
+    assert_eq!(proof["format_version"], "3");
+    assert_eq!(
+        proof["rolling_clocks"][0]["observed_clock"],
+        json!({"time":timestamp("104"),"sequence":"2"})
+    );
+    let mut forged = proof.clone();
+    forged["rolling_clocks"][0]["observed_clock"]["time"] = timestamp("105");
+    write_json(&roots, "forged-clock-proof.json", &forged);
+    let view_id = view.as_str();
+    let checked_export = |name, file| async move {
+        run_cli(
+            root,
+            &[
+                "export-live-results",
+                "--runtime-dir",
+                "runtime",
+                "--view",
+                view_id,
+                "--name",
+                name,
+                "--after",
+                file,
+            ],
+        )
+        .await
+    };
+    assert_refused(
+        checked_export("forged.ndjson", "forged-clock-proof.json").await,
+        "SOURCE_HANDOFF_MISMATCH",
+    );
+    write_json(&roots, "rolling-proof.json", &proof);
+    submit_receipt(checked_export("confirmed.ndjson", "rolling-proof.json").await);
+    let advanced = catalog_fixture_post(address, &auth, "source-clocks", clock("3", "104")).await;
+    let later = submit_receipt(checked_export("later.ndjson", "rolling-proof.json").await);
+    assert_eq!(later["published_commit"], advanced["published_commit"]);
+    assert_eq!(later["total_rows"], "1");
+    let mut different_history = proof.clone();
+    different_history["lineage"] = json!({"kind":"released","authority_epoch":id(91)});
+    write_json(&roots, "different-history.json", &different_history);
+    assert_refused(
+        checked_export("different-history.ndjson", "different-history.json").await,
+        "SOURCE_HANDOFF_MISMATCH",
+    );
+    assert!(
+        !root
+            .join("runtime/exports/different-history.ndjson")
+            .exists()
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    submit_receipt(
+        run_cli(
+            root,
+            &["backup", "--data-dir", "data", "--package", "new-clock"],
+        )
+        .await,
+    );
+    for (package, expected) in [("old-clock", "waiting"), ("new-clock", "ready")] {
+        let verified = submit_receipt(
+            run_cli(
+                root,
+                &[
+                    "inspect-backup",
+                    "--package",
+                    package,
+                    "--requirements",
+                    "rolling-wait.json",
+                ],
+            )
+            .await,
+        );
+        assert_eq!(verified["source_progress"]["status"], expected);
+    }
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let restarted = submit_receipt(checked_export("restarted.ndjson", "rolling-proof.json").await);
+    assert_eq!(restarted["published_commit"], advanced["published_commit"]);
+    assert_ne!(restarted["run_id"], proof["run_id"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 async fn relay_inventory(root: &Roots) -> (tokio::net::TcpListener, String) {
     let path = root.0.join("runtime/session.json");
     let original = fs::read_to_string(&path).unwrap();

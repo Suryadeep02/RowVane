@@ -8,9 +8,9 @@ use rowvane_core::{
     Error, Identifier, Result,
     durable::{
         AddColumnRequest, CatalogDefinition, CatalogOperation, DecimalU64, DurableState, Id,
-        MAX_SOURCES, SchemaMigrationReceipt, SourceClock, SourceDefinition, SourceEnrollment,
-        SourceEnrollmentState, SourceInventoryEntry, SourceMode, SourceRetention, TableDefinition,
-        ViewDefinition, ViewLifecycleRequest,
+        MAX_SOURCES, RollingClockPosition, SchemaMigrationReceipt, SourceClock, SourceDefinition,
+        SourceEnrollment, SourceEnrollmentState, SourceInventoryEntry, SourceMode, SourceRetention,
+        TableDefinition, ViewDefinition, ViewLifecycleRequest,
     },
     sql,
     storage::{CommitOutcome, EngineStore, ReconciledWriteAuthority, RestoreStatus},
@@ -215,6 +215,7 @@ pub(crate) struct SourceInventory {
     pub(crate) lineage: Option<SourceLineage>,
     sources: Vec<PublishedSource>,
     clocks: Option<Vec<PublishedClock>>,
+    rolling_clocks: Option<Vec<PublishedRollingClock>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -271,6 +272,29 @@ struct PublishedClock {
     clock: SourceClock,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublishedRollingClock {
+    source_id: Id,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    rolling_clock: Option<RollingClockPosition>,
+}
+
+impl PublishedRollingClock {
+    pub(crate) fn capture<'a>(
+        ids: impl Iterator<Item = &'a Id>,
+        mut observe: impl FnMut(&Id) -> Result<Option<RollingClockPosition>>,
+    ) -> Result<Vec<Self>> {
+        ids.map(|source_id| {
+            Ok(Self {
+                source_id: source_id.clone(),
+                rolling_clock: observe(source_id)?,
+            })
+        })
+        .collect()
+    }
+}
+
 #[derive(Deserialize)]
 struct PublishedPartition {
     partition: usize,
@@ -323,17 +347,22 @@ impl SourceInventory {
         run: &Id,
         lineage: &SourceLineage,
         clocks: bool,
+        rolling: bool,
     ) -> Result<Self> {
         let sources = state.source_inventory()?;
         let inventory = Self {
             run_id: Some(run.clone()),
             ..Self::from_offsets(instance, DecimalU64::new(state.commit()), lineage, &sources)
         };
-        if clocks {
-            inventory.with_clocks(|source_id| state.source_clock(source_id))
+        let inventory = if clocks {
+            inventory.with_clocks(|source| state.source_clock(source))?
         } else {
-            Ok(inventory)
+            inventory
+        };
+        if rolling {
+            return inventory.with_rolling_clocks(|source| state.source_rolling_clock(source));
         }
+        Ok(inventory)
     }
 
     pub(crate) fn with_clocks(
@@ -386,6 +415,7 @@ impl SourceInventory {
                 })
                 .collect(),
             clocks: None,
+            rolling_clocks: None,
         }
     }
 
@@ -463,6 +493,72 @@ impl SourceInventory {
             })
             .ok_or_else(incompatible)?;
         Ok((&source.table_id, epoch, clock))
+    }
+
+    pub(crate) fn with_rolling_clocks(
+        mut self,
+        observe: impl FnMut(&Id) -> Result<Option<RollingClockPosition>>,
+    ) -> Result<Self> {
+        let ids = self
+            .sources
+            .iter()
+            .filter(|source| source.retention == SourceRetention::KeepRows)
+            .map(|source| &source.source_id);
+        self.rolling_clocks = Some(PublishedRollingClock::capture(ids, observe)?);
+        Ok(self)
+    }
+
+    pub(crate) fn source_rolling_clock(
+        &self,
+        id: &Id,
+    ) -> Result<(&Id, DecimalU64, Option<&RollingClockPosition>)> {
+        let source = self.registered_source(id)?;
+        if source.retention != SourceRetention::KeepRows {
+            return Err(Error::new(
+                "WINDOW_ONLY_SOURCE",
+                "rolling time requires a source that keeps rows",
+            ));
+        }
+        let clock = self
+            .rolling_clocks
+            .as_ref()
+            .and_then(|clocks| clocks.iter().find(|clock| &clock.source_id == id))
+            .ok_or_else(incompatible)?;
+        Ok((
+            &source.table_id,
+            source.epoch.ok_or_else(incompatible)?,
+            clock.rolling_clock.as_ref(),
+        ))
+    }
+
+    pub(crate) fn check_rolling_scope(&self, run: Option<&Id>) -> Result<()> {
+        self.check_clock_scope(run)?;
+        let clocks = self.rolling_clocks.as_ref().ok_or_else(|| {
+            Error::new(
+                "SOURCE_WAIT_ROLLING_UNAVAILABLE",
+                "the published inventory does not include rolling clock evidence",
+            )
+        })?;
+        let mut retained = self
+            .sources
+            .iter()
+            .filter(|source| source.retention == SourceRetention::KeepRows);
+        for clock in clocks {
+            if retained
+                .next()
+                .is_none_or(|source| source.source_id != clock.source_id)
+                || clock
+                    .rolling_clock
+                    .as_ref()
+                    .is_some_and(|position| !position.valid_at(self.published_commit))
+            {
+                return Err(incompatible());
+            }
+        }
+        if retained.next().is_some() {
+            return Err(incompatible());
+        }
+        Ok(())
     }
 
     pub(crate) fn check_clocks(&self, run: &Id) -> Result<()> {

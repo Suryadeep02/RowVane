@@ -14,6 +14,7 @@ use std::{collections::BTreeSet, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
 
 mod report;
+mod rolling;
 mod watermarks;
 pub(crate) use report::{
     BackupSourceProgress, MAX_REPORT_BYTES, check, check_backup_inventory, check_inventory,
@@ -21,12 +22,15 @@ pub(crate) use report::{
 
 const OFFSET_VERSION: &str = "1";
 const WATERMARK_VERSION: &str = "2";
+const ROLLING_VERSION: &str = "3";
+pub(crate) const ROLLING_CAPABILITY: &str = "rolling_source_requirements";
 const MAX_PARTITIONS: u32 = 32;
 const MAX_POSITIONS: usize = MAX_SOURCES * MAX_PARTITIONS as usize;
 pub(crate) const MAX_INPUT_BYTES: usize = 256 * 1024;
 const RETRY: Duration = Duration::from_millis(100);
 const INVENTORY: &str = "/api/v1/sources";
 pub(crate) const CLOCK_INVENTORY: &str = "/api/v1/source-progress";
+pub(crate) const ROLLING_INVENTORY: &str = "/api/v1/source-progress?rolling=yes";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,13 +39,19 @@ pub(crate) struct Requirements {
     instance_id: Id,
     lineage: SourceLineage,
     positions: Vec<Requirement>,
-    #[serde(default, deserialize_with = "present_watermarks")]
+    #[serde(default, deserialize_with = "present_items")]
     watermarks: Option<Vec<watermarks::Requirement>>,
+    #[serde(default, deserialize_with = "present_items")]
+    rolling_clocks: Option<Vec<rolling::Requirement>>,
 }
 
 impl Requirements {
     pub(crate) fn includes_clocks(&self) -> bool {
-        self.watermarks.is_some()
+        self.watermarks.is_some() || self.includes_rolling_clocks()
+    }
+
+    pub(crate) fn includes_rolling_clocks(&self) -> bool {
+        self.rolling_clocks.is_some()
     }
 }
 
@@ -65,10 +75,16 @@ pub(crate) struct SourceProof {
     positions: Vec<Progress>,
     #[serde(
         default,
-        deserialize_with = "present_watermarks",
+        deserialize_with = "present_items",
         skip_serializing_if = "Option::is_none"
     )]
     watermarks: Option<Vec<watermarks::Progress>>,
+    #[serde(
+        default,
+        deserialize_with = "present_items",
+        skip_serializing_if = "Option::is_none"
+    )]
+    rolling_clocks: Option<Vec<rolling::Progress>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -111,7 +127,14 @@ impl Progress {
 fn source_input() -> Error {
     Error::new(
         "SOURCE_WAIT_INPUT",
-        "provide version 1 source offsets or version 2 requirements with typed UTC watermarks",
+        "provide version 1 offsets, version 2 watermarks, or version 3 rolling clock requirements",
+    )
+}
+
+pub(crate) fn rolling_unavailable() -> Error {
+    Error::new(
+        "SOURCE_WAIT_ROLLING_UNAVAILABLE",
+        "rolling time needs memory-backed sources",
     )
 }
 
@@ -154,19 +177,24 @@ fn valid_keys<'a>(positions: impl Iterator<Item = (&'a Id, u32, DecimalU64)>) ->
     keys.len() <= MAX_POSITIONS
 }
 
-fn present_watermarks<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+fn present_items<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<T>>, D::Error> {
     Vec::deserialize(deserializer).map(Some)
 }
 
-fn valid_shape(version: &str, offsets: usize, has_watermarks: bool) -> bool {
-    matches!((version, has_watermarks), (OFFSET_VERSION, false) if offsets > 0)
-        || matches!((version, has_watermarks), (WATERMARK_VERSION, true))
+fn valid_shape(version: &str, offsets: usize, has_watermarks: bool, has_rolling: bool) -> bool {
+    match (version, has_watermarks, has_rolling) {
+        (OFFSET_VERSION, false, false) => offsets > 0,
+        (WATERMARK_VERSION, true, false) | (ROLLING_VERSION, _, true) => true,
+        _ => false,
+    }
 }
 
-fn inventory_path(has_watermarks: bool) -> &'static str {
-    if has_watermarks {
+fn inventory_path(includes_clocks: bool, includes_rolling: bool) -> &'static str {
+    if includes_rolling {
+        ROLLING_INVENTORY
+    } else if includes_clocks {
         CLOCK_INVENTORY
     } else {
         INVENTORY
@@ -184,6 +212,7 @@ pub(crate) fn parse_requirements(bytes: &[u8]) -> Result<Requirements> {
         &requirements.format_version,
         requirements.positions.len(),
         requirements.watermarks.is_some(),
+        requirements.includes_rolling_clocks(),
     ) || !requirements.lineage.valid()
         || !valid_keys(
             requirements
@@ -195,6 +224,10 @@ pub(crate) fn parse_requirements(bytes: &[u8]) -> Result<Requirements> {
             .watermarks
             .as_deref()
             .is_some_and(|items| !watermarks::valid_requirements(items))
+        || requirements
+            .rolling_clocks
+            .as_deref()
+            .is_some_and(|items| !rolling::valid_requirements(items))
     {
         return Err(source_input());
     }
@@ -226,7 +259,10 @@ pub(crate) async fn wait_with_check(
     let mut latest: Option<SourceProof> = None;
     let mut checked_run = None;
     let mut minimum_commit = DecimalU64::new(0);
-    let inventory = inventory_path(requirements.watermarks.is_some());
+    let inventory = inventory_path(
+        requirements.includes_clocks(),
+        requirements.includes_rolling_clocks(),
+    );
     timeout_at(deadline, async {
         loop {
             check_runtime_path(runtime_path, &runtime)?;
@@ -318,6 +354,18 @@ fn inspect(
             )
         })
         .transpose()?;
+    let rolling_clocks = requirements
+        .rolling_clocks
+        .as_deref()
+        .map(|entries| {
+            let prior = previous.and_then(|old| {
+                old.rolling_clocks
+                    .as_deref()
+                    .map(|clocks| (clocks, old.published_commit))
+            });
+            rolling::inspect(entries, &inventory, Some(run), prior)
+        })
+        .transpose()?;
     Ok(SourceProof {
         format_version: requirements.format_version.clone(),
         instance_id: instance.clone(),
@@ -326,6 +374,7 @@ fn inspect(
         published_commit: commit,
         positions,
         watermarks,
+        rolling_clocks,
     })
 }
 
@@ -428,13 +477,17 @@ impl SourceProof {
                 .watermarks
                 .as_ref()
                 .is_none_or(|items| items.iter().all(watermarks::Progress::reached))
+            && self
+                .rolling_clocks
+                .as_ref()
+                .is_none_or(|items| items.iter().all(rolling::Progress::reached))
     }
 
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let invalid = || {
             Error::new(
                 "SOURCE_HANDOFF_INPUT",
-                "provide the version 1 or 2 output from wait-source",
+                "provide a version 1, 2 or 3 source proof from wait-source",
             )
         };
         let proof: Self = read(path, invalid)?;
@@ -442,6 +495,7 @@ impl SourceProof {
             &proof.format_version,
             proof.positions.len(),
             proof.watermarks.is_some(),
+            proof.rolling_clocks.is_some(),
         ) || !proof.lineage.valid()
             || !valid_keys(
                 proof
@@ -456,6 +510,10 @@ impl SourceProof {
                 .watermarks
                 .as_deref()
                 .is_some_and(|items| !watermarks::valid_proof(items))
+            || proof
+                .rolling_clocks
+                .as_deref()
+                .is_some_and(|items| !rolling::valid_proof(items, proof.published_commit))
         {
             return Err(invalid());
         }
@@ -472,7 +530,10 @@ impl SourceProof {
             return Err(proof_mismatch());
         }
         let inventory: SourceInventory = client
-            .checked_get_large(inventory_path(self.watermarks.is_some()))
+            .checked_get_large(inventory_path(
+                self.watermarks.is_some(),
+                self.rolling_clocks.is_some(),
+            ))
             .await?;
         inventory
             .check(instance, commit)
@@ -501,6 +562,19 @@ impl SourceProof {
                 .check_clocks(&client.run_id)
                 .map_err(|_| proof_mismatch())?;
             for recorded in watermarks {
+                if !recorded
+                    .matches(&inventory, inventory_commit == self.published_commit)
+                    .map_err(|_| proof_mismatch())?
+                {
+                    return Err(proof_mismatch());
+                }
+            }
+        }
+        if let Some(clocks) = &self.rolling_clocks {
+            inventory
+                .check_rolling_scope(Some(&client.run_id))
+                .map_err(|_| proof_mismatch())?;
+            for recorded in clocks {
                 if !recorded
                     .matches(&inventory, inventory_commit == self.published_commit)
                     .map_err(|_| proof_mismatch())?
@@ -543,15 +617,24 @@ mod tests {
                 })
             })
             .collect();
-        let document = json!({
+        let mut document = json!({
             "format_version":"2","instance_id":id(1000),"run_id":id(1001),"published_commit":wide,
             "lineage":{"kind":"guarded","backup_index_sha256":"f".repeat(64)},
             "positions":positions,"watermarks":clocks,
         });
-        let proof: SourceProof = serde_json::from_value(document.clone()).unwrap();
-        assert!(proof.reached());
-        assert_eq!(serde_json::to_value(&proof).unwrap(), document);
-        assert!(serde_json::to_vec(&proof).unwrap().len() < MAX_INPUT_BYTES);
+        for version in [WATERMARK_VERSION, ROLLING_VERSION] {
+            document["format_version"] = json!(version);
+            if version == ROLLING_VERSION {
+                document["rolling_clocks"] = json!((1..=MAX_SOURCES).map(|source| {
+                    json!({"source_id":id(source),"table_id":id(source + MAX_SOURCES),"epoch":wide,
+                        "min_rolling_time":minimum,"observed_clock":{"time":observed,"sequence":wide}})
+                }).collect::<Vec<_>>());
+            }
+            let proof: SourceProof = serde_json::from_value(document.clone()).unwrap();
+            assert!(proof.reached());
+            assert_eq!(serde_json::to_value(&proof).unwrap(), document);
+            assert!(serde_json::to_vec(&proof).unwrap().len() < MAX_INPUT_BYTES);
+        }
     }
 
     #[test]
@@ -563,15 +646,59 @@ mod tests {
         });
         let old: Requirements = serde_json::from_value(document.clone()).unwrap();
         assert!(old.watermarks.is_none());
-        assert!(valid_shape(&old.format_version, old.positions.len(), false));
+        assert!(valid_shape(
+            &old.format_version,
+            old.positions.len(),
+            false,
+            false
+        ));
         document["watermarks"] = json!([]);
         let extended: Requirements = serde_json::from_value(document.clone()).unwrap();
         assert!(!valid_shape(
             &extended.format_version,
             extended.positions.len(),
-            true
+            true,
+            false,
         ));
         document["watermarks"] = json!(null);
         assert!(serde_json::from_value::<Requirements>(document).is_err());
+    }
+
+    #[test]
+    fn rolling_requirements_need_one_exact_signed_target_per_source() {
+        let source = "97328d7f-41ff-4f92-968c-000000000001";
+        let mut input = json!({"format_version":"3","instance_id":"97328d7f-41ff-4f92-968c-000000000002",
+        "lineage":{"kind":"original"},"positions":[],"rolling_clocks":[{
+            "source_id":source,"epoch":"1",
+            "min_rolling_time":{"type":"timestamp_utc","value":i64::MIN.to_string()},
+        }]});
+        let parse = |value: &serde_json::Value| parse_requirements(&value.to_string().into_bytes());
+        assert!(parse(&input).unwrap().includes_rolling_clocks());
+        input["rolling_clocks"][0]["min_rolling_time"]["value"] = json!(i64::MAX.to_string());
+        assert!(parse(&input).is_ok());
+        let target = input["rolling_clocks"][0].clone();
+        for clocks in [
+            json!(null),
+            json!([]),
+            json!([target, target]),
+            json!([{"source_id":source,"epoch":"0","min_rolling_time":{"type":"timestamp_utc","value":"0"}}]),
+        ] {
+            let mut invalid = input.clone();
+            invalid["rolling_clocks"] = clocks;
+            assert_eq!(parse(&invalid).err().unwrap().code, "SOURCE_WAIT_INPUT");
+        }
+        for value in [
+            json!(null),
+            json!("-0"),
+            json!("9223372036854775808"),
+            json!(1),
+        ] {
+            let mut invalid = input.clone();
+            invalid["rolling_clocks"][0]["min_rolling_time"]["value"] = value;
+            assert_eq!(parse(&invalid).err().unwrap().code, "SOURCE_WAIT_INPUT");
+        }
+        input["format_version"] = json!("2");
+        input["watermarks"] = json!([{"source_id":source,"epoch":"1","min_watermark":{"type":"timestamp_utc","value":"0"}}]);
+        assert_eq!(parse(&input).err().unwrap().code, "SOURCE_WAIT_INPUT");
     }
 }

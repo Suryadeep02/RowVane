@@ -84,6 +84,8 @@ Use the successful output from `wait-source` to make the export check the worksp
 
 If the requirements include a watermark, the export also checks the effective source clock against the proof. The report still uses its own window retention at the exported commit. Choose a threshold and export schedule that leave the window visible. [Wait for event-time progress](integrate.md#wait-for-event-time-progress)
 
+For a rolling report, use version 3 requirements so the job waits for its logical clock. If the source ends, you can still advance that clock to move the report. A job that reaches its timeout leaves no export. [Wait for a rolling report](integrate.md#wait-for-a-rolling-report)
+
 ```sh
 rowvane-daemon wait-source --runtime-dir ./runtime --requirements feeds.json \
   --timeout 60 --output source-proof.json
@@ -207,7 +209,7 @@ rowvane-daemon list-sources --runtime-dir ./runtime
 
 The JSON response shows the published commit, source and table IDs, schema version, mode, retention, and each partition's last committed offset and end status. Sources are sorted by ID and partitions by number. An unused partition starts at offset zero. Local integrations can read the same inventory with authenticated `GET /api/v1/sources`.
 
-Add `--watermarks yes` to include a `clocks` list with each source's effective UTC watermark and completion flag at that same cut. The authenticated route for this inventory is `GET /api/v1/source-progress`. [Check a report’s source requirements](integrate.md#wait-for-event-time-progress)
+Add `--watermarks yes` to include each source's effective UTC watermark and completion flag at that same cut. In workspaces that support rolling-time requirements, `--rolling-clocks yes` includes the watermarks and the logical time and sequence for each source that keeps rows. The authenticated routes are `GET /api/v1/source-progress` and `GET /api/v1/source-progress?rolling=yes`. [Check a report’s source requirements](integrate.md#wait-for-event-time-progress)
 
 In the console, open **Sources** and expand a source to see its partition offsets, control sequences and end states. Select **Clock details** to see which partitions are still waiting for a watermark, the effective watermark and the rolling evaluation time. Time values are UTC microseconds since the Unix epoch. Select **Refresh** to read the current published cut.
 
@@ -332,7 +334,7 @@ rowvane-daemon inspect-workspace-backup --package ./backup --requirements ./repo
 
 The output includes the engine index fingerprint and, for a paired backup, the workspace completion fingerprint. Compare these together with the instance and commit when choosing a recovery point. The inventory contains report names and generations and source positions. It supports up to 256 saved reports and 1 MiB of JSON. Use `verify-backup` or `verify-workspace-backup` to check a package whose inventory exceeds the output limit.
 
-Use a version 1 [source offset requirements file](integrate.md#wait-for-several-source-partitions) or a version 2 file that also checks [event-time progress](integrate.md#wait-for-event-time-progress). The result is `ready` when the backup covers every minimum, `waiting` when an active source is behind, or `blocked` when ended input falls below a minimum. The check compares the saved instance, write lineage and source epochs and reads watermarks from that same backup cut.
+Use a version 1 [source offset file](integrate.md#wait-for-several-source-partitions), version 2 [event-time requirements](integrate.md#wait-for-event-time-progress), or version 3 [rolling-time requirements](integrate.md#wait-for-a-rolling-report). The check reads offsets, watermarks and rolling clocks from the verified backup cut and checks its instance, write lineage and source epochs. A backup is `ready` when it covers every target. An unmet rolling time is `waiting` even if the source ended. An ended partition below its offset or an ended source below its watermark is `blocked`.
 
 ### Reconcile a restored workspace
 

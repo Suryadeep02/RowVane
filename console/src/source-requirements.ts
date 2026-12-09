@@ -3,12 +3,12 @@ import type { SourceLineage, SourceProgressInventory, SourceRequirementsDocument
 
 const MAX_OFFSET = (1n << 64n) - 1n;
 const MAX_POSITIONS = 32 * 32;
-const MAX_WATERMARKS = 32;
+const MAX_CLOCKS = 32;
 const MAX_REQUIREMENTS_BYTES = 256 * 1024;
 
 export type OffsetTarget = { sourceId: string; partition: number; minimum: string };
-export type WatermarkTarget = { sourceId: string; minimum: string };
-export type RequirementsDraft = { offsets: OffsetTarget[]; watermarks: WatermarkTarget[] };
+type ClockTarget = { sourceId: string; minimum: string };
+export type RequirementsDraft = { offsets: OffsetTarget[]; watermarks: ClockTarget[]; rolling?: ClockTarget[] };
 
 export function validSourceOffset(value: string): boolean {
   return /^(0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= MAX_OFFSET;
@@ -31,8 +31,10 @@ function sourceById(inventory: SourceProgressInventory, id: string): SourceSumma
 }
 
 export function makeSourceRequirements(inventory: SourceProgressInventory, draft: RequirementsDraft): SourceRequirementsDocument {
-  if ((!draft.offsets.length && !draft.watermarks.length) ||
-      draft.offsets.length > MAX_POSITIONS || draft.watermarks.length > MAX_WATERMARKS) return invalid();
+  const rolling = draft.rolling ?? [];
+  if ((!draft.offsets.length && !draft.watermarks.length && !rolling.length) ||
+      draft.offsets.length > MAX_POSITIONS || draft.watermarks.length > MAX_CLOCKS ||
+      rolling.length > MAX_CLOCKS) return invalid();
   const offsets = new Set<string>();
   const positions = draft.offsets.map((target) => {
     const source = sourceById(inventory, target.sourceId);
@@ -43,17 +45,28 @@ export function makeSourceRequirements(inventory: SourceProgressInventory, draft
     return { source_id: source.source_id, epoch: source.epoch, partition: target.partition, min_offset: target.minimum };
   });
   const common = { instance_id: inventory.instance_id, lineage: inventory.lineage, positions };
-  if (!draft.watermarks.length) return { format_version: "1", ...common };
-
-  const sources = new Set<string>();
-  const watermarks = draft.watermarks.map((target) => {
-    const source = sourceById(inventory, target.sourceId);
-    if (!source || !validInt64(target.minimum) || sources.has(target.sourceId)) return invalid();
-    sources.add(target.sourceId);
-    return { source_id: source.source_id, epoch: source.epoch,
-      min_watermark: { type: "timestamp_utc" as const, value: target.minimum } };
-  });
-  return { format_version: "2", ...common, watermarks };
+  function clocks(targets: ClockTarget[], rollingOnly = false) {
+    const sources = new Set<string>();
+    return targets.map((target) => {
+      const source = sourceById(inventory, target.sourceId);
+      if (!source || !validInt64(target.minimum) || sources.has(target.sourceId)) return invalid();
+      if (rollingOnly && (source.retention !== "keep_rows" ||
+          !inventory.rolling_clocks?.some((clock) => clock.source_id === source.source_id))) return invalid();
+      sources.add(target.sourceId);
+      return { source_id: source.source_id, epoch: source.epoch,
+        minimum: { type: "timestamp_utc" as const, value: target.minimum } };
+    });
+  }
+  const watermarks = clocks(draft.watermarks).map(({ minimum, ...source }) => ({
+    ...source, min_watermark: minimum,
+  }));
+  if (rolling.length) {
+    const rolling_clocks = clocks(rolling, true).map(({ minimum, ...source }) => ({
+      ...source, min_rolling_time: minimum,
+    }));
+    return { format_version: "3", ...common, rolling_clocks, ...(watermarks.length && { watermarks }) };
+  }
+  return watermarks.length ? { format_version: "2", ...common, watermarks } : { format_version: "1", ...common };
 }
 
 function hasFields(value: unknown, keys: string[]): value is Record<string, unknown> {
@@ -97,15 +110,21 @@ export async function readSourceRequirementsFile(file: Pick<File, "size" | "arra
 
 export function draftFromSourceRequirements(inventory: SourceProgressInventory, value: unknown): RequirementsDraft {
   const common = ["format_version", "instance_id", "lineage", "positions"];
-  const v2 = hasFields(value, [...common, "watermarks"]) && value.format_version === "2";
-  if (!hasFields(value, v2 ? [...common, "watermarks"] : common) ||
-      (!v2 && value.format_version !== "1") || !Array.isArray(value.positions) ||
-      value.positions.length > MAX_POSITIONS || (v2 && (!Array.isArray(value.watermarks) ||
-        !value.watermarks.length || value.watermarks.length > MAX_WATERMARKS))) return invalid();
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return invalid();
+  const document = value as Record<string, unknown>;
+  const version = document.format_version;
+  const hasRolling = version === "3";
+  const hasWatermarks = version === "2" || (hasRolling && Object.hasOwn(document, "watermarks"));
+  if (version !== "1" && version !== "2" && !hasRolling) return invalid();
+  const keys = [...common, ...(hasWatermarks ? ["watermarks"] : []), ...(hasRolling ? ["rolling_clocks"] : [])];
+  const validClocks = (list: unknown) => Array.isArray(list) && list.length > 0 && list.length <= MAX_CLOCKS;
+  if (!hasFields(document, keys) || !Array.isArray(document.positions) || document.positions.length > MAX_POSITIONS ||
+      (hasWatermarks && !validClocks(document.watermarks)) ||
+      (hasRolling && !validClocks(document.rolling_clocks))) return invalid();
 
   const moved = (): never => { throw new ApiFailure("SOURCE_REQUIREMENTS_BINDING_CHANGED"); };
-  const lineage = value.lineage;
-  if (!hasFields(lineage, Object.keys(inventory.lineage)) || value.instance_id !== inventory.instance_id ||
+  const lineage = document.lineage;
+  if (!hasFields(lineage, Object.keys(inventory.lineage)) || document.instance_id !== inventory.instance_id ||
       Object.entries(inventory.lineage).some(([key, expected]) => lineage[key] !== expected)) {
     return moved();
   }
@@ -114,7 +133,7 @@ export function draftFromSourceRequirements(inventory: SourceProgressInventory, 
     const source = sourceById(inventory, id);
     return source?.epoch === epoch ? source : moved();
   };
-  const offsets = value.positions.map((raw) => {
+  const offsets = document.positions.map((raw) => {
     if (!hasFields(raw, ["source_id", "epoch", "partition", "min_offset"]) ||
         typeof raw.partition !== "number" || !Number.isInteger(raw.partition) || raw.partition < 0 || raw.partition > 31 ||
         typeof raw.min_offset !== "string") return invalid();
@@ -122,15 +141,14 @@ export function draftFromSourceRequirements(inventory: SourceProgressInventory, 
     if (source.partitions[raw.partition]?.partition !== raw.partition) return moved();
     return { sourceId: source.source_id, partition: raw.partition, minimum: raw.min_offset };
   });
-  const rawWatermarks = Array.isArray(value.watermarks) ? value.watermarks : [];
-  const watermarks = rawWatermarks.map((raw) => {
-    if (!hasFields(raw, ["source_id", "epoch", "min_watermark"]) ||
-        !hasFields(raw.min_watermark, ["type", "value"]) || raw.min_watermark.type !== "timestamp_utc" ||
-        !validInt64(raw.min_watermark.value)) return invalid();
-    const source = bound(raw.source_id, raw.epoch);
-    return { sourceId: source.source_id, minimum: raw.min_watermark.value };
-  });
-  const draft = { offsets, watermarks };
+  const clocks = (list: unknown, minimum: "min_watermark" | "min_rolling_time") => Array.isArray(list) ? list.map((raw) => {
+    if (!hasFields(raw, ["source_id", "epoch", minimum])) return invalid();
+    const time = raw[minimum];
+    if (!hasFields(time, ["type", "value"]) || time.type !== "timestamp_utc" || !validInt64(time.value)) return invalid();
+    return { sourceId: bound(raw.source_id, raw.epoch).source_id, minimum: time.value };
+  }) : [];
+  const watermarks = clocks(document.watermarks, "min_watermark");
+  const draft = { offsets, watermarks, ...(hasRolling && { rolling: clocks(document.rolling_clocks, "min_rolling_time") }) };
   makeSourceRequirements(inventory, draft);
   return draft;
 }
@@ -149,5 +167,7 @@ export function requirementsBindingMatches(
         prior.partitions.length === latest.partitions.length) return latest;
   }
   return draft.offsets.every((target) => boundSource(target.sourceId)?.partitions[target.partition]?.partition === target.partition) &&
-    draft.watermarks.every((target) => boundSource(target.sourceId) !== undefined);
+    draft.watermarks.every((target) => boundSource(target.sourceId) !== undefined) &&
+    (draft.rolling ?? []).every((target) => boundSource(target.sourceId)?.retention === "keep_rows" &&
+      current.rolling_clocks?.some((clock) => clock.source_id === target.sourceId));
 }

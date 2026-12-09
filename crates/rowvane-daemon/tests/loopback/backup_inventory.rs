@@ -101,6 +101,67 @@ fn assert_inventory(report: &Value, generation: &str, offset: &str, ended: bool)
 }
 
 #[tokio::test]
+async fn disk_state_backup_refuses_logical_rolling_requirements_like_the_live_daemon() {
+    let options = StoreOptions {
+        disk_state: true,
+        ..StoreOptions::default()
+    };
+    let roots = Roots::with_options(options.clone());
+    let root = &roots.0;
+    let server = Server::bind_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &root.join("data"),
+        &root.join("runtime"),
+        None,
+        None,
+        options,
+    )
+    .await
+    .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, root).await;
+    let ready = catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":TABLE,"definition":{"name":"cold_items","primary_key_column_id":KEY,"columns":[
+            {"column_id":KEY,"name":"id","type":"int64","nullable":false},
+        ]},
+    })).await;
+    fs::write(
+        root.join("requirements.json"),
+        json!({
+            "format_version":"3","instance_id":ready["instance_id"],"lineage":{"kind":"original"},
+            "positions":[],"rolling_clocks":[{"source_id":SOURCE,"epoch":"1",
+                "min_rolling_time":{"type":"timestamp_utc","value":"100"}}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    refused(
+        run_cli(
+            root,
+            &[
+                "check-source-progress",
+                "--runtime-dir",
+                "runtime",
+                "--requirements",
+                "requirements.json",
+            ],
+        )
+        .await,
+        "SOURCE_WAIT_ROLLING_UNAVAILABLE",
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    package(root, "backup", "cold-package").await;
+    assert_eq!(
+        package(root, "inspect-backup", "cold-package").await["commit"],
+        ready["commit_id"]
+    );
+    refused(
+        inspect_required(root, "inspect-backup", "cold-package").await,
+        "SOURCE_WAIT_ROLLING_UNAVAILABLE",
+    );
+}
+
+#[tokio::test]
 async fn stopped_backup_inventory_reports_the_exact_verified_cuts_without_restoring() {
     let roots = Roots::new();
     let root = &roots.0;

@@ -1,6 +1,6 @@
 use super::{
     Progress, ProgressState, Requirements, inspect, inspect_offsets, inventory_path,
-    read_requirements, watermarks,
+    read_requirements, rolling, watermarks,
 };
 use crate::{
     catalog_apply::{SourceInventory, SourceLineage},
@@ -27,6 +27,8 @@ pub(crate) struct SourceProgressReport {
     positions: Vec<ReportedOffset>,
     #[serde(skip_serializing_if = "Option::is_none")]
     watermarks: Option<Vec<ReportedWatermark>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rolling_clocks: Option<Vec<ReportedRollingClock>>,
 }
 
 #[derive(Serialize)]
@@ -54,6 +56,8 @@ pub(crate) struct BackupSourceProgress {
     positions: Vec<ReportedOffset>,
     #[serde(skip_serializing_if = "Option::is_none")]
     watermarks: Option<Vec<ReportedWatermark>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rolling_clocks: Option<Vec<ReportedRollingClock>>,
 }
 
 pub(crate) fn check_backup_inventory(
@@ -76,10 +80,23 @@ pub(crate) fn check_backup_inventory(
             })
         })
         .transpose()?;
+    let rolling_clocks = requirements
+        .rolling_clocks
+        .as_deref()
+        .map(|desired| {
+            rolling::inspect(desired, inventory, None, None).map(|clocks| {
+                clocks
+                    .into_iter()
+                    .map(ReportedRollingClock::from)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .transpose()?;
     let mut states = positions
         .iter()
         .map(|position| position.state)
-        .chain(watermarks.iter().flatten().map(|clock| clock.state));
+        .chain(watermarks.iter().flatten().map(|clock| clock.state))
+        .chain(rolling_clocks.iter().flatten().map(|clock| clock.state));
     let status = if states.clone().all(|state| state == ProgressState::Reached) {
         "ready"
     } else if states.any(|state| state == ProgressState::EndedBelowThreshold) {
@@ -92,6 +109,7 @@ pub(crate) fn check_backup_inventory(
         status,
         positions,
         watermarks,
+        rolling_clocks,
     })
 }
 
@@ -111,12 +129,31 @@ impl From<watermarks::Progress> for ReportedWatermark {
     }
 }
 
+#[derive(Serialize)]
+struct ReportedRollingClock {
+    #[serde(flatten)]
+    progress: rolling::Progress,
+    state: ProgressState,
+}
+
+impl From<rolling::Progress> for ReportedRollingClock {
+    fn from(progress: rolling::Progress) -> Self {
+        Self {
+            state: progress.state(),
+            progress,
+        }
+    }
+}
+
 pub(crate) async fn check(runtime_path: &Path, input: &Path) -> Result<SourceProgressReport> {
     let requirements = read_requirements(input)?;
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let inventory: SourceInventory = client
-        .checked_get_large(inventory_path(requirements.watermarks.is_some()))
+        .checked_get_large(inventory_path(
+            requirements.includes_clocks(),
+            requirements.includes_rolling_clocks(),
+        ))
         .await?;
     if !same_live_session(runtime_path, &runtime, &client)? {
         return Err(Error::new(
@@ -156,6 +193,9 @@ pub(crate) fn check_inventory(
         watermarks: progress
             .watermarks
             .map(|items| items.into_iter().map(ReportedWatermark::from).collect()),
+        rolling_clocks: progress
+            .rolling_clocks
+            .map(|items| items.into_iter().map(ReportedRollingClock::from).collect()),
     };
     let limit = || {
         Error::new(

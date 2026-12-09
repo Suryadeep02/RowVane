@@ -133,23 +133,29 @@ export type SourceLineage =
 export type SourceProgressInventory = SourceInventory & {
   lineage: SourceLineage;
   clocks: { source_id: string; clock: SourceClocks["clock"] }[];
+  rolling_clocks?: { source_id: string; rolling_clock: RollingClockPosition | null }[];
 };
 type RequiredOffset = { source_id: string; epoch: string; partition: number; min_offset: string };
 type RequiredWatermark = { source_id: string; epoch: string; min_watermark: ClockTimestamp };
+type RequiredRollingClock = { source_id: string; epoch: string; min_rolling_time: ClockTimestamp };
 export type SourceRequirementsDocument = {
   instance_id: string;
   lineage: SourceLineage;
   positions: RequiredOffset[];
-} & ({ format_version: "1" } | { format_version: "2"; watermarks: RequiredWatermark[] });
+} & ({ format_version: "1" } | { format_version: "2"; watermarks: RequiredWatermark[] } |
+  { format_version: "3"; rolling_clocks: RequiredRollingClock[]; watermarks?: RequiredWatermark[] });
 type RequirementState = "reached" | "waiting" | "ended_below_threshold";
 export type SourceReadiness = Cut & {
   kind: "rowvane-source-progress-v1";
-  requirements_version: "1" | "2";
+  requirements_version: SourceRequirementsDocument["format_version"];
   lineage: SourceLineage;
   status: "ready" | "waiting" | "blocked";
   positions: (RequiredOffset & { table_id: string; high_water: string; partition_ended: boolean; state: RequirementState })[];
   watermarks?: (RequiredWatermark & {
     table_id: string; observed_watermark: ClockTimestamp | null; source_complete: boolean; state: RequirementState;
+  })[];
+  rolling_clocks?: (RequiredRollingClock & {
+    table_id: string; observed_clock: RollingClockPosition | null; state: "reached" | "waiting";
   })[];
 };
 export type SourceKeyInspection = Cut & {
@@ -164,6 +170,7 @@ export type SourceKeyInspection = Cut & {
   retirement: { commit: string; partition: number; control_sequence: string } | null;
 };
 type ClockTimestamp = { type: "timestamp_utc"; value: string };
+type RollingClockPosition = { time: ClockTimestamp; sequence: string };
 export type WatermarkAdvance = {
   source_id: string;
   epoch: string;
@@ -552,6 +559,15 @@ function clockTimestamp(raw: unknown): ClockTimestamp {
   return { type: "timestamp_utc", value: value.value };
 }
 
+function checkedRollingPosition(raw: unknown, commit: string): RollingClockPosition | null {
+  if (raw === null) return null;
+  const position = object(raw);
+  if (Object.keys(position).length !== 2 || !integer(position.sequence, 1n, BigInt(commit))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { time: clockTimestamp(position.time), sequence: position.sequence };
+}
+
 function rollingClockRequest(input: RollingClockAdvance): RollingClockAdvance {
   const { source_id, epoch, sequence } = input;
   if (!id(source_id) || !integer(epoch, 1n, MAX_U64) || !integer(sequence, 1n, MAX_U64)) {
@@ -616,9 +632,9 @@ function checkedSourceReceipt(raw: unknown, offset: string, published: string): 
 
 function checkedSourceProgress(document: unknown, expected: Cut): SourceProgressInventory {
   const inventory = checkedSourceInventory(document, expected);
-  const { clocks, lineage } = object(document);
+  const { clocks, lineage, rolling_clocks } = object(document);
   if (!Array.isArray(clocks) || clocks.length !== inventory.sources.length) throw new ApiFailure("PROTOCOL_ERROR");
-  return { ...inventory, lineage: checkedSourceLineage(lineage), clocks: clocks.map((raw, index) => {
+  const result: SourceProgressInventory = { ...inventory, lineage: checkedSourceLineage(lineage), clocks: clocks.map((raw, index) => {
     const entry = object(raw);
     const source = inventory.sources[index]!;
     const clock = object(entry.clock);
@@ -629,6 +645,17 @@ function checkedSourceProgress(document: unknown, expected: Cut): SourceProgress
       complete, watermark: clock.watermark === null ? null : clockTimestamp(clock.watermark),
     } };
   }) };
+  if (rolling_clocks !== undefined) {
+    const retained = inventory.sources.filter((source) => source.retention === "keep_rows");
+    if (!Array.isArray(rolling_clocks) || rolling_clocks.length !== retained.length) throw new ApiFailure("PROTOCOL_ERROR");
+    result.rolling_clocks = rolling_clocks.map((raw, index) => {
+      const clock = object(raw);
+      const source_id = retained[index]!.source_id;
+      if (Object.keys(clock).length !== 2 || clock.source_id !== source_id) throw new ApiFailure("PROTOCOL_ERROR");
+      return { source_id, rolling_clock: checkedRollingPosition(clock.rolling_clock, inventory.published_commit) };
+    });
+  }
+  return result;
 }
 
 function requirementState(reached: boolean, ended: boolean): RequirementState {
@@ -652,6 +679,12 @@ function watermarkContinues(prior: SourceClocks["clock"], current: SourceClocks[
     (current.watermark !== null && BigInt(current.watermark.value) >= BigInt(prior.watermark.value));
 }
 
+function rollingContinues(prior: RollingClockPosition | null, current: RollingClockPosition | null, sameCut: boolean): boolean {
+  if (prior?.sequence === current?.sequence) return prior?.time.value === current?.time.value;
+  return !sameCut && (prior === null || (current !== null &&
+    BigInt(current.sequence) > BigInt(prior.sequence) && BigInt(current.time.value) >= BigInt(prior.time.value)));
+}
+
 export function sourceReadinessContinues(prior: SourceReadiness, current: SourceReadiness): boolean {
   if (prior.instance_id !== current.instance_id || prior.run_id !== current.run_id ||
       JSON.stringify(prior.lineage) !== JSON.stringify(current.lineage) ||
@@ -661,6 +694,7 @@ export function sourceReadinessContinues(prior: SourceReadiness, current: Source
     `${item.source_id}:${item.epoch}:${item.table_id}`;
   const offsets = new Map(prior.positions.map((item) => [`${key(item)}:${item.partition}`, item]));
   const clocks = new Map(prior.watermarks?.map((item) => [key(item), item]));
+  const rolling = new Map(prior.rolling_clocks?.map((item) => [key(item), item.observed_clock]));
   return current.positions.every((item) => {
     const previous = offsets.get(`${key(item)}:${item.partition}`);
     return !previous || offsetContinues(previous, item, sameCut);
@@ -671,6 +705,9 @@ export function sourceReadinessContinues(prior: SourceReadiness, current: Source
       { watermark: item.observed_watermark, complete: item.source_complete },
       sameCut,
     );
+  }) && (current.rolling_clocks ?? []).every((item) => {
+    const previous = rolling.get(key(item));
+    return previous === undefined || rollingContinues(previous, item.observed_clock, sameCut);
   });
 }
 
@@ -704,8 +741,8 @@ function checkedSourceReadiness(document: unknown, input: SourceRequirementsDocu
     return { ...required, table_id: binding.table_id, high_water, partition_ended, state };
   });
   let watermarks: SourceReadiness["watermarks"];
-  if (input.format_version === "2") {
-    const requiredWatermarks = input.watermarks;
+  const requiredWatermarks = input.format_version !== "1" ? input.watermarks : undefined;
+  if (requiredWatermarks) {
     if (!Array.isArray(report.watermarks) || report.watermarks.length !== requiredWatermarks.length) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
@@ -732,13 +769,39 @@ function checkedSourceReadiness(document: unknown, input: SourceRequirementsDocu
   } else if (Object.hasOwn(report, "watermarks")) {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
-  const states = [...positions, ...(watermarks ?? [])].map((item) => item.state);
+  let rolling_clocks: SourceReadiness["rolling_clocks"];
+  if (input.format_version === "3") {
+    if (!inventory.rolling_clocks || !Array.isArray(report.rolling_clocks) ||
+        report.rolling_clocks.length !== input.rolling_clocks.length) throw new ApiFailure("PROTOCOL_ERROR");
+    const known = new Map(inventory.rolling_clocks.map((item) => [item.source_id, item.rolling_clock]));
+    rolling_clocks = report.rolling_clocks.map((raw, index) => {
+      const required = input.rolling_clocks[index]!;
+      const item = object(raw);
+      const source = sources.get(required.source_id);
+      const prior = known.get(required.source_id);
+      const minimum = clockTimestamp(item.min_rolling_time);
+      const observed_clock = checkedRollingPosition(item.observed_clock, expected.published_commit);
+      if (Object.keys(item).length !== 6 || !source || source.retention !== "keep_rows" || prior === undefined ||
+          item.table_id !== source.table_id || item.source_id !== required.source_id ||
+          source.epoch !== required.epoch || item.epoch !== required.epoch ||
+          minimum.value !== required.min_rolling_time.value || !rollingContinues(prior, observed_clock, sameCut)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      const state = observed_clock && BigInt(observed_clock.time.value) >= BigInt(minimum.value) ? "reached" : "waiting";
+      if (item.state !== state) throw new ApiFailure("PROTOCOL_ERROR");
+      return { ...required, table_id: source.table_id, observed_clock, state };
+    });
+  } else if (Object.hasOwn(report, "rolling_clocks")) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const states = [...positions, ...(watermarks ?? []), ...(rolling_clocks ?? [])].map((item) => item.state);
   const status = states.includes("ended_below_threshold") ? "blocked" : states.includes("waiting") ? "waiting" : "ready";
   if (report.status !== status) throw new ApiFailure("PROTOCOL_ERROR");
   return {
     instance_id: expected.instance_id, run_id: expected.run_id, published_commit: expected.published_commit,
     kind: "rowvane-source-progress-v1", requirements_version: input.format_version, lineage, status, positions,
     ...(watermarks ? { watermarks } : {}),
+    ...(rolling_clocks ? { rolling_clocks } : {}),
   };
 }
 
@@ -778,15 +841,8 @@ function checkedSourceClocks(document: unknown, expected: Cut, source: SourceSum
       (watermark?.value ?? null) !== (effective?.toString() ?? null)) {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
-  let rolling_clock: SourceClocks["rolling_clock"] = null;
-  if (value.rolling_clock !== null) {
-    const rolling = object(value.rolling_clock);
-    if (Object.keys(rolling).length !== 2 || source.retention !== "keep_rows" ||
-        !integer(rolling.sequence, 1n, BigInt(published_commit))) {
-      throw new ApiFailure("PROTOCOL_ERROR");
-    }
-    rolling_clock = { time: clockTimestamp(rolling.time), sequence: rolling.sequence };
-  }
+  const rolling_clock = checkedRollingPosition(value.rolling_clock, published_commit);
+  if (rolling_clock && source.retention !== "keep_rows") throw new ApiFailure("PROTOCOL_ERROR");
   return { instance_id, run_id, published_commit, source_id: source.source_id, table_id: source.table_id,
     epoch: source.epoch, clock: { watermark, complete }, rolling_clock, partitions };
 }
@@ -1229,9 +1285,11 @@ export class LocalClient {
     return checkedSourceInventory(await this.#readJson(response, signal, SOURCE_INVENTORY_BYTES), expected);
   }
 
-  async sourceProgress(expected: Cut, signal?: AbortSignal): Promise<SourceProgressInventory> {
-    const response = await this.#fetch("/source-progress", signal);
-    return checkedSourceProgress(await this.#readJson(response, signal, SOURCE_PROGRESS_BYTES), expected);
+  async sourceProgress(expected: Cut, signal?: AbortSignal, includeRolling = false): Promise<SourceProgressInventory> {
+    const response = await this.#fetch(includeRolling ? "/source-progress?rolling=yes" : "/source-progress", signal);
+    const inventory = checkedSourceProgress(await this.#readJson(response, signal, SOURCE_PROGRESS_BYTES), expected);
+    if (includeRolling && !inventory.rolling_clocks) throw new ApiFailure("PROTOCOL_ERROR");
+    return inventory;
   }
 
   async checkSourceRequirements(requirements: SourceRequirementsDocument, expected: SourceProgressInventory, signal?: AbortSignal): Promise<SourceReadiness> {

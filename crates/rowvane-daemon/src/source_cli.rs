@@ -12,8 +12,8 @@ use crate::{
 use rowvane_core::{
     Error, Result, Value,
     durable::{
-        CommitReceipt, DecimalU64, Id, RollingClock, RollingClockStatus, SourceControl,
-        SourceControlAction, SourceRetention,
+        CommitReceipt, DecimalU64, Id, RollingClock, RollingClockPosition, RollingClockStatus,
+        SourceControl, SourceControlAction, SourceRetention,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -162,7 +162,10 @@ pub(crate) async fn prepare_clock(
     time: Value,
 ) -> Result<RollingClock> {
     let (client, workspace) = open_workspace(runtime_path).await?;
-    if workspace.lifecycle != "ready" || !workspace.supports("rolling_windows") {
+    if workspace.lifecycle != "ready"
+        || !workspace.supports("rolling_windows")
+        || !workspace.supports("source_clock_details")
+    {
         return Err(Error::new(
             "SOURCE_CLOCK_UNAVAILABLE",
             "preparing a rolling clock needs a write-ready rolling workspace",
@@ -171,16 +174,20 @@ pub(crate) async fn prepare_clock(
     let runtime = open_private_directory(runtime_path)?;
     let inventory: SourceInventory = client.checked_get_large("/api/v1/sources").await?;
     inventory.check(&workspace.instance_id, workspace.published_commit)?;
-    let (_, registered) = inventory.progress(&source_id, 0)?;
+    let (table, registered) = inventory.progress(&source_id, 0)?;
     if inventory.retention_of(&source_id) != Some(SourceRetention::KeepRows) {
         return Err(Error::new(
             "WINDOW_ONLY_SOURCE",
             "rolling clocks require retained base rows",
         ));
     }
-    let position = checked_partition(&client, &workspace, &source_id, 0).await?;
-    if position.epoch != registered.epoch
-        || position.published_commit < inventory.cut().1
+    let route = format!("/api/v1/sources/{}/clocks", source_id.as_str());
+    let position: SourceClockPosition = client.checked_get(&route).await?;
+    if position.cut.instance_id != workspace.instance_id
+        || position.source_id != source_id
+        || &position.table_id != table
+        || position.epoch != registered.epoch
+        || position.cut.published_commit < inventory.cut().1
         || !same_live_session(runtime_path, &runtime, &client)?
     {
         return Err(Error::new(
@@ -188,12 +195,18 @@ pub(crate) async fn prepare_clock(
             "source or session changed while preparing the clock",
         ));
     }
-    let (last, current) = match position.rolling_clock {
-        Some(clock) => (clock.sequence.get(), Some(clock.time)),
-        None => (0, None),
+    let (last, current) = if let Some(clock) = position.rolling_clock {
+        if !clock.valid_at(position.cut.published_commit) {
+            return Err(Error::new(
+                "SOURCE_STATUS_PROTOCOL",
+                "the daemon returned an inconsistent rolling clock",
+            ));
+        }
+        (clock.sequence.get(), clock.micros())
+    } else {
+        (0, None)
     };
-    if let (Value::TimestampUtc(Some(next)), Some(Value::TimestampUtc(Some(current)))) =
-        (&time, current)
+    if let (Value::TimestampUtc(Some(next)), Some(current)) = (&time, current)
         && *next < current
     {
         return Err(Error::new(
@@ -213,6 +226,17 @@ pub(crate) async fn prepare_clock(
         sequence: DecimalU64::new(sequence),
         time,
     })
+}
+
+#[derive(Deserialize)]
+struct SourceClockPosition {
+    #[serde(flatten)]
+    cut: ReadCut,
+    source_id: Id,
+    table_id: Id,
+    epoch: DecimalU64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    rolling_clock: Option<RollingClockPosition>,
 }
 
 #[derive(Deserialize, Serialize)]

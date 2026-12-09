@@ -1,4 +1,4 @@
-use crate::catalog_apply::{SourceInventory, SourceLineage};
+use crate::catalog_apply::{PublishedRollingClock, SourceInventory, SourceLineage};
 use crate::doctor::live::{Lifecycle, Sample, Workspace};
 use crate::events::{Cursor, Events};
 use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
@@ -16,7 +16,7 @@ use rowvane_core::{
         AddColumnRequest, CatalogDefinition, DecimalU64, DurableReceipt, DurableState, Id,
         MAX_PRODUCERS, ProducerSlotKey, ProducerSlotRequest, RegistrationDefinition, Request,
         RollingClock, SourceBatch, SourceClock, SourceControl, SourceDefinition,
-        SourceInventoryEntry, TableDefinition, Transition, ViewLifecycleReceipt,
+        SourceInventoryEntry, SourceRetention, TableDefinition, Transition, ViewLifecycleReceipt,
         ViewLifecycleRequest,
     },
     journal::{MAX_GROUP_FRAMES, MAX_GROUP_PAYLOAD_BYTES},
@@ -73,7 +73,7 @@ pub(crate) enum Route {
     RegisterProducer,
     RegisterSource,
     CheckSourceEnrollment,
-    Sources { clocks: bool },
+    Sources { clocks: bool, rolling: bool },
     CheckSourceProgress,
     SubmitSource,
     CheckSourceBatch,
@@ -149,8 +149,18 @@ impl Route {
             (&Method::POST, "/api/v1/catalog/migrations") => Self::AddColumn,
             (&Method::POST, schema_migration_check::ROUTE) => Self::CheckAddColumn,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
-            (&Method::GET, "/api/v1/sources") => Self::Sources { clocks: false },
-            (&Method::GET, "/api/v1/source-progress") => Self::Sources { clocks: true },
+            (&Method::GET, "/api/v1/sources") => Self::Sources {
+                clocks: false,
+                rolling: false,
+            },
+            (&Method::GET, source_handoff::CLOCK_INVENTORY) => Self::Sources {
+                clocks: true,
+                rolling: false,
+            },
+            (&Method::GET, source_handoff::ROLLING_INVENTORY) => Self::Sources {
+                clocks: true,
+                rolling: true,
+            },
             (&Method::POST, "/api/v1/source-progress/check") => Self::CheckSourceProgress,
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, source_enrollment::ROUTE) => Self::CheckSourceEnrollment,
@@ -769,12 +779,16 @@ impl EngineAccess {
             let published = self.published.read().expect("published read root");
             let (root, events) = published.as_ref().expect("initialized published read root");
             let run = Id::new(events.run_id())?;
+            if requirements.includes_rolling_clocks() && root.options.disk_state {
+                return Err(source_handoff::rolling_unavailable());
+            }
             let inventory = SourceInventory::capture(
                 &root.state,
                 &root.instance_id,
                 &run,
                 &root.source_lineage,
                 requirements.includes_clocks(),
+                requirements.includes_rolling_clocks(),
             )?;
             (inventory, run)
         };
@@ -1755,6 +1769,7 @@ impl PublishedRead {
                         "window_source_retention",
                         "rolling_windows",
                         rolling_clock_check::CAPABILITY,
+                        source_handoff::ROLLING_CAPABILITY,
                         "additive_schema_migration",
                         schema_migration_check::CAPABILITY,
                         "relationship_completeness",
@@ -2003,13 +2018,19 @@ impl PublishedRead {
             }
             Route::Sources {
                 clocks: include_clocks,
+                rolling,
             } => {
+                if rolling && self.options.disk_state {
+                    return Err(source_handoff::rolling_unavailable());
+                }
                 #[derive(Serialize)]
                 struct Inventory<'a> {
                     lineage: &'a SourceLineage,
                     sources: Vec<SourceInventoryEntry<'a>>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     clocks: Option<Vec<InventoryClock<'a>>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    rolling_clocks: Option<Vec<PublishedRollingClock>>,
                 }
                 #[derive(Serialize)]
                 struct InventoryClock<'a> {
@@ -2030,6 +2051,17 @@ impl PublishedRead {
                             .collect::<rowvane_core::Result<_>>()
                     })
                     .transpose()?;
+                let rolling_clocks = rolling
+                    .then(|| {
+                        let ids = sources
+                            .iter()
+                            .filter(|source| source.retention == SourceRetention::KeepRows)
+                            .map(|source| source.source_id);
+                        PublishedRollingClock::capture(ids, |source| {
+                            self.state.source_rolling_clock(source)
+                        })
+                    })
+                    .transpose()?;
                 self.reply(
                     run,
                     id,
@@ -2037,6 +2069,7 @@ impl PublishedRead {
                         lineage: &self.source_lineage,
                         sources,
                         clocks,
+                        rolling_clocks,
                     },
                 )
             }

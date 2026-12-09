@@ -34,7 +34,9 @@ pub use producer_slot::{
     DELIVERY_PRODUCER_LABEL_PREFIX, ProducerInventoryEntry, ProducerSlotAction, ProducerSlotKey,
     ProducerSlotPayload, ProducerSlotReceipt, ProducerSlotRequest, delivery_producer_label_matches,
 };
-pub use rolling_clock::{RollingClock, RollingClockPayload, RollingClockStatus};
+pub use rolling_clock::{
+    RollingClock, RollingClockPayload, RollingClockPosition, RollingClockStatus,
+};
 pub use snapshot::{ProducerSnapshot, SnapshotTable, StateSnapshot};
 pub(crate) use source::WINDOW_RETENTION_VERSION;
 pub use source::{

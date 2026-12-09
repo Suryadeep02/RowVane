@@ -157,7 +157,7 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, batchDelivery, reportRequirements, readinessAvailable, watermark, rollingClock }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, batchDelivery, reportRequirements, readinessAvailable, rollingReadiness, watermark, rollingClock }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -168,6 +168,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
   batchDelivery?: SourceBatchDelivery;
   reportRequirements: boolean;
   readinessAvailable: boolean;
+  rollingReadiness: boolean;
   watermark?: {
     authority?: string;
     access?: SourceWriteAccess;
@@ -229,7 +230,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
     </section>
     {batchDelivery && <PendingSourceBatch client={client} cut={detailsCut} delivery={batchDelivery} />}
     {reportRequirements && <SourceRequirementsPanel client={client} cut={detailsCut} names={names}
-      readinessAvailable={readinessAvailable} />}
+      readinessAvailable={readinessAvailable} rollingAvailable={rollingReadiness} />}
     {watermark && <SourceWatermark client={client} cut={cut} sources={writableSources}
       names={names} {...watermark} />}
     {rollingClock && <SourceRollingClock client={client} cut={detailsCut} sources={writableSources}

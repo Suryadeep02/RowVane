@@ -107,7 +107,7 @@ rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME
 rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
 rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
-rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes]
+rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes] [--rolling-clocks yes]
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon inspect-source-key --runtime-dir PATH --source ID --key-file FILE
 rowvane-daemon prepare-source-control --runtime-dir PATH --source ID --partition N (--watermark TIME | --end-partition yes)
@@ -298,7 +298,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "draft-csv-schema" => &["--input", "--table-name", "--primary-key", "--output"],
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
-        "list-sources" => &["--runtime-dir", "--watermarks"],
+        "list-sources" => &["--runtime-dir", "--watermarks", "--rolling-clocks"],
         "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
         "prepare-source-clock" => &["--runtime-dir", "--source", "--time"],
@@ -682,6 +682,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             None => "/api/v1/sources",
             Some(value) if value == "yes" => crate::source_handoff::CLOCK_INVENTORY,
             Some(_) => return Err("use --watermarks yes to include effective source clocks".into()),
+        };
+        let route = match flags.get("--rolling-clocks") {
+            None => route,
+            Some(value) if value == "yes" => crate::source_handoff::ROLLING_INVENTORY,
+            Some(_) => {
+                return Err("use --rolling-clocks yes to include logical rolling clocks".into());
+            }
         };
         let runtime = client_submit::open_private_directory(Path::new(get("--runtime-dir")?))?;
         let client = client_submit::Client::new(client_submit::read_session(&runtime)?)?;

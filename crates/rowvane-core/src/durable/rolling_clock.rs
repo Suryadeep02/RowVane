@@ -46,6 +46,13 @@ pub struct RollingClockPayload {
 }
 
 impl RollingClockPayload {
+    pub(super) fn position(&self) -> RollingClockPosition {
+        RollingClockPosition {
+            time: self.request.time.clone(),
+            sequence: self.request.sequence,
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         super::validate::versions(&self.payload_version, &self.semantic_version, VERSION)?;
         self.request.instant()?;
@@ -78,6 +85,26 @@ pub struct RollingClockStatus {
     pub sequence: DecimalU64,
     pub latest_request_sha256: String,
     pub latest_receipt: CommitReceipt,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollingClockPosition {
+    pub time: Value,
+    pub sequence: DecimalU64,
+}
+
+impl RollingClockPosition {
+    pub fn micros(&self) -> Option<i64> {
+        match self.time {
+            Value::TimestampUtc(value) => value,
+            _ => None,
+        }
+    }
+
+    pub fn valid_at(&self, commit: DecimalU64) -> bool {
+        self.micros().is_some() && self.sequence.get() > 0 && self.sequence <= commit
+    }
 }
 
 impl DurableState {

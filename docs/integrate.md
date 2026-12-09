@@ -292,6 +292,38 @@ rowvane-daemon check-source-progress --runtime-dir ./runtime --requirements feed
 
 The report lists every requested offset and clock with its current value and state. `ready` means all requirements have reached their targets. `waiting` means at least one is still pending. `blocked` means a partition or source ended below its target. All three observations exit successfully. Use `wait-source` to save the proof that `export-live-results --after` accepts.
 
+### Wait for a rolling report
+
+Use version 3 to wait for the logical time used by `ROLLING_LAST`. A source can reach its effective watermark or finish every partition while its rolling clock remains behind. The job keeps waiting until a clock request advances it to the specified time. An unset clock also waits.
+
+In **Sources**, open **Build report requirements**, choose a source that keeps rows, and select **Include rolling time**. Enter the minimum UTC microseconds and choose **Check readiness** or **Download source requirements**. A file can combine rolling time with offsets and effective watermarks.
+
+```json
+{
+  "format_version": "3",
+  "instance_id": "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+  "lineage": {"kind":"original"},
+  "positions": [],
+  "rolling_clocks": [
+    {
+      "source_id": "59a9b02d-b929-412b-98fc-94e6f07dab15",
+      "epoch": "1",
+      "min_rolling_time": {"type":"timestamp_utc","value":"1775433600000000"}
+    }
+  ]
+}
+```
+
+Save the requirements as `rolling.json`. Use the saved view's generation when the export needs its current definition.
+
+```sh
+rowvane-daemon export-live-results --runtime-dir ./runtime \
+  --view-name 'Recent deliveries' --name recent-deliveries.ndjson \
+  --wait-for rolling.json --timeout 60 --expect-generation "$REPORT_GENERATION"
+```
+
+`check-source-progress` reports the observed time and sequence from one published cut. `wait-source` can save that observation as a proof for a separate export. Both commands use the same requirements file. API clients can check for `rolling_source_requirements` in status and read the clock positions from `GET /api/v1/source-progress?rolling=yes`.
+
 ### Inspect a source key
 
 For a versioned source, save an exact typed primary key in a local JSON file.

@@ -12,11 +12,12 @@ function sameSession(left: Cut, right: Cut): boolean {
   return left.instance_id === right.instance_id && left.run_id === right.run_id;
 }
 
-export function SourceRequirementsPanel({ client, cut, names, readinessAvailable }: {
+export function SourceRequirementsPanel({ client, cut, names, readinessAvailable, rollingAvailable }: {
   client: LocalClient;
   cut: Cut;
   names: ReadonlyMap<string, string>;
   readinessAvailable: boolean;
+  rollingAvailable: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [inventory, setInventory] = useState<SourceProgressInventory>();
@@ -29,6 +30,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
   const [bindingMoved, setBindingMoved] = useState(false);
   const selected = inventory?.sources.find((source) => source.source_id === sourceId);
   const clock = inventory?.clocks.find((entry) => entry.source_id === sourceId)?.clock;
+  const rolling = rollingAvailable ? inventory?.rolling_clocks?.find((entry) => entry.source_id === sourceId) : undefined;
   const request = useRef<AbortController | undefined>(undefined);
   const latestAccepted = useRef<Cut | undefined>(undefined);
   const lastReadiness = useRef<SourceReadiness | undefined>(undefined);
@@ -36,9 +38,11 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
   const current = useRef({ client, cut });
   current.current = { client, cut };
   const stale = bindingMoved || (inventory !== undefined && !sameSession(inventory, cut));
-  const count = draft.offsets.length + draft.watermarks.length;
+  const rollingTargets = draft.rolling ?? [];
+  const count = draft.offsets.length + draft.watermarks.length + rollingTargets.length;
   const valid = count > 0 && draft.offsets.every((target) => validSourceOffset(target.minimum)) &&
-    draft.watermarks.every((target) => validInt64(target.minimum));
+    draft.watermarks.every((target) => validInt64(target.minimum)) &&
+    (!rollingTargets.length || rollingAvailable && rollingTargets.every((target) => validInt64(target.minimum)));
   const shownReadiness = readiness && sameSession(readiness, cut) &&
     BigInt(readiness.published_commit) >= BigInt(cut.published_commit) ? readiness : undefined;
 
@@ -85,13 +89,15 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
       }
       const imported = file && await readSourceRequirementsFile(file);
       controller.signal.throwIfAborted();
-      const checked = await client.sourceProgress(expected, controller.signal);
+      const checked = await client.sourceProgress(expected, controller.signal, rollingAvailable);
       if (!accept(checked)) return;
       latestAccepted.current = checked;
       if (action !== "download") {
         const reopened = action === "open" ? draftFromSourceRequirements(checked, imported) : emptyDraft;
+        if (reopened.rolling?.length && !rollingAvailable) throw new ApiFailure("SOURCE_WAIT_ROLLING_UNAVAILABLE");
         setInventory(checked);
-        setSourceId(reopened.offsets[0]?.sourceId ?? reopened.watermarks[0]?.sourceId ?? checked.sources[0]?.source_id ?? "");
+        setSourceId(reopened.offsets[0]?.sourceId ?? reopened.watermarks[0]?.sourceId ??
+          reopened.rolling?.[0]?.sourceId ?? checked.sources[0]?.source_id ?? "");
         setDraft(reopened);
         setBindingMoved(false);
         lastReadiness.current = undefined;
@@ -123,6 +129,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
           SOURCE_REQUIREMENTS_INPUT: "Choose a valid RowVane source requirements JSON file within 256 KiB.",
           SOURCE_REQUIREMENTS_BINDING_CHANGED: "This file's workspace, lineage or source binding differs from the current inventory.",
           SOURCE_READINESS_MISMATCH: "The observed source values disagree with the last readiness check.",
+          SOURCE_WAIT_ROLLING_UNAVAILABLE: "This workspace does not provide rolling-time readiness.",
         };
         setError(errors[code] ?? "Could not check the current source requirements.");
       }
@@ -143,16 +150,17 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
     setReadiness(undefined);
   }
 
-  function setWatermark(source: SourceSummary, minimum: string | undefined) {
-    const received = draft.watermarks.filter((target) => target.sourceId !== source.source_id);
+  function setClockTarget(kind: "watermarks" | "rolling", source: SourceSummary, minimum: string | undefined) {
+    const received = (draft[kind] ?? []).filter((target) => target.sourceId !== source.source_id);
     if (minimum !== undefined) received.push({ sourceId: source.source_id, minimum });
-    setDraft({ ...draft, watermarks: received });
+    setDraft({ ...draft, [kind]: received });
     setMessage("");
     setError("");
     setReadiness(undefined);
   }
 
   const watermark = draft.watermarks.find((target) => target.sourceId === sourceId);
+  const rollingTarget = rollingTargets.find((target) => target.sourceId === sourceId);
   return <section className="panel source-requirements" aria-label="Report requirements">
     <button type="button" aria-expanded={open} onClick={() => {
       if (open) {
@@ -219,16 +227,28 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
           <fieldset>
             <legend>Effective watermark</legend>
             <label><input type="checkbox" checked={watermark !== undefined} onChange={(event) =>
-              setWatermark(selected, event.currentTarget.checked ? clock?.watermark?.value ?? "" : undefined)} />
+              setClockTarget("watermarks", selected, event.currentTarget.checked ? clock?.watermark?.value ?? "" : undefined)} />
               Include watermark</label>
             <p>Current UTC microseconds <span className="numeric">{clock?.watermark?.value ?? "Not reported"}</span>
               {clock?.complete && " · Ended"}</p>
             {watermark && <label>Minimum watermark (UTC microseconds)
               <input value={watermark.minimum} maxLength={40} aria-invalid={!validInt64(watermark.minimum)}
-                onChange={(event) => setWatermark(selected, event.currentTarget.value)} />
+                onChange={(event) => setClockTarget("watermarks", selected, event.currentTarget.value)} />
             </label>}
           </fieldset>
-          <p role="status">{draft.offsets.length} offset targets · {draft.watermarks.length} watermark targets</p>
+          {rolling && <fieldset>
+            <legend>Rolling time</legend>
+            <label><input type="checkbox" checked={rollingTarget !== undefined} onChange={(event) =>
+              setClockTarget("rolling", selected, event.currentTarget.checked ? rolling.rolling_clock?.time.value ?? "" : undefined)} />
+              Include rolling time</label>
+            <p>Current UTC microseconds <span className="numeric">{rolling.rolling_clock?.time.value ?? "Not set"}</span></p>
+            {rollingTarget && <label>Minimum rolling time (UTC microseconds)
+              <input inputMode="numeric" value={rollingTarget.minimum} maxLength={40} aria-invalid={!validInt64(rollingTarget.minimum)}
+                onChange={(event) => setClockTarget("rolling", selected, event.currentTarget.value)} />
+            </label>}
+          </fieldset>}
+          <p role="status">{draft.offsets.length} offset targets · {draft.watermarks.length} watermark targets
+            {rollingTargets.length > 0 && ` · ${rollingTargets.length} rolling-time targets`}</p>
           {count > 0 && !valid && <p>Enter a whole offset or UTC microsecond value for each selected target.</p>}
           <div className="editor-actions">
             {readinessAvailable && <button type="button" disabled={!valid} onClick={() => void read("check")}>Check readiness</button>}
@@ -253,9 +273,14 @@ function ReadinessTable({ report, names }: { report: SourceReadiness; names: Rea
           <th scope="row">{names.get(item.table_id) ?? item.source_id} partition {item.partition}</th>
           <td className="numeric">{item.min_offset}</td><td className="numeric">{item.high_water}</td><td>{stateLabels[item.state]}</td>
         </tr>)}
-        {report.watermarks?.map((item) => <tr key={item.source_id}>
+        {report.watermarks?.map((item) => <tr key={item.source_id + ":watermark"}>
           <th scope="row">{names.get(item.table_id) ?? item.source_id} watermark (UTC µs)</th>
           <td className="numeric">{item.min_watermark.value}</td><td className="numeric">{item.observed_watermark?.value ?? "Not reported"}</td>
+          <td>{stateLabels[item.state]}</td>
+        </tr>)}
+        {report.rolling_clocks?.map((item) => <tr key={item.source_id + ":rolling"}>
+          <th scope="row">{names.get(item.table_id) ?? item.source_id} rolling time (UTC µs)</th>
+          <td className="numeric">{item.min_rolling_time.value}</td><td className="numeric">{item.observed_clock?.time.value ?? "Not set"}</td>
           <td>{stateLabels[item.state]}</td>
         </tr>)}
       </tbody>

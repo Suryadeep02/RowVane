@@ -88,6 +88,9 @@ fn render(
     working_bytes: u64,
     requirements: Option<&Requirements>,
 ) -> Result<Value> {
+    if requirements.is_some_and(Requirements::includes_rolling_clocks) && source.uses_disk_state() {
+        return Err(crate::source_handoff::rolling_unavailable());
+    }
     let reports: Vec<_> = source
         .catalog_reports()
         .take(MAX_REPORTS + 1)
@@ -109,6 +112,11 @@ fn render(
             let inventory = SourceInventory::from_offsets(instance_id, commit, &lineage, &sources);
             let inventory = if requirements.includes_clocks() {
                 inventory.with_clocks(|source_id| source.source_clock(source_id))?
+            } else {
+                inventory
+            };
+            let inventory = if requirements.includes_rolling_clocks() {
+                inventory.with_rolling_clocks(|id| source.source_rolling_clock(id))?
             } else {
                 inventory
             };

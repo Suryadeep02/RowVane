@@ -30,6 +30,26 @@ test("a source requirements download preserves exact values and omits the v2 fie
   assert.deepEqual(makeSourceRequirements(inventory, { offsets: [], watermarks }).positions, []);
 });
 
+test("rolling requirements preserve a clock-only target and mix with offsets and watermarks", async () => {
+  const supporting = { ...inventory, rolling_clocks: inventory.sources.map((entry) => ({
+    source_id: entry.source_id, rolling_clock: null,
+  })) };
+  const rolling = [{ sourceId: id(2), minimum: "-9007199254740993" }];
+  const base = { offsets: [], watermarks: [], rolling };
+  const saved = makeSourceRequirements(supporting, base);
+  assert.deepEqual(saved, { format_version: "3", instance_id: inventory.instance_id, lineage: inventory.lineage,
+    positions: [], rolling_clocks: [{ source_id: id(2), epoch: "2",
+      min_rolling_time: { type: "timestamp_utc", value: rolling[0].minimum } }] });
+  const mixed = makeSourceRequirements(supporting, { ...draft, rolling });
+  const reopened = await readSourceRequirementsFile(new File([JSON.stringify(mixed)], "clock.json"));
+  assert.deepEqual(draftFromSourceRequirements(supporting, reopened), { ...draft, rolling });
+  assert.throws(() => makeSourceRequirements(inventory, base), { code: "SOURCE_REQUIREMENTS_INPUT" });
+  for (const malformed of [[], null, [...saved.rolling_clocks, ...saved.rolling_clocks]]) {
+    assert.throws(() => draftFromSourceRequirements(supporting, { ...saved, rolling_clocks: malformed }),
+      { code: "SOURCE_REQUIREMENTS_INPUT" });
+  }
+});
+
 test("requirements reject duplicate, absent, malformed, and out-of-range targets", () => {
   for (const invalid of [
     { offsets: [], watermarks: [] },
