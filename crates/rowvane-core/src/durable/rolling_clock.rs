@@ -3,7 +3,7 @@ use super::{
     SourceRetention, Transition, codec::canonical_request_sha256,
     source_control::fingerprint_workspace, state::EngineCandidate,
 };
-use crate::{Error, Result, Value};
+use crate::{Error, Result, Value, database::ReportImpactCheck};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -86,6 +86,15 @@ impl DurableState {
         request: RollingClock,
         recovery: bool,
     ) -> Result<DurablePreparation> {
+        self.prepare_rolling_clock_with_report(request, recovery, None)
+    }
+
+    pub(crate) fn prepare_rolling_clock_with_report(
+        &self,
+        request: RollingClock,
+        recovery: bool,
+        report: Option<ReportImpactCheck<'_>>,
+    ) -> Result<DurablePreparation> {
         let source = self.get_source(&request.source_id)?;
         if source.registration.epoch != request.epoch {
             return Err(Error::new(
@@ -129,7 +138,16 @@ impl DurableState {
             }
         }
 
-        let mut budget = self.budget(recovery)?;
+        let mut limits = if recovery {
+            self.limits.recovery()
+        } else {
+            self.limits.clone()
+        };
+        if report.is_some() {
+            limits.max_staged_bytes = limits.max_staged_bytes.min(32 * 1_048_576);
+            limits.max_work = limits.max_work.min(250_000);
+        }
+        let mut budget = self.budget_with_limits(&limits)?;
         let available = budget
             .limits
             .max_staged_bytes
@@ -144,8 +162,9 @@ impl DurableState {
         let candidate = self.database.prepare_source_clock(
             table,
             time,
-            &self.core_limits(&budget, recovery),
+            &Self::remaining_limits(&budget, limits),
             recovery,
+            report,
         )?;
         budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
         budget.charge(candidate.receipt().work_units)?;

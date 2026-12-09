@@ -4,7 +4,7 @@ use super::{
 };
 use rowvane_core::{
     Error, Result,
-    database::ReportImpactTarget,
+    database::{ReportImpact, ReportImpactTarget},
     durable::{DecimalU64, Id, ProducerSlotKey},
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,15 @@ struct CheckRequest {
 pub(crate) struct ReportSelector {
     pub(crate) view_id: Id,
     pub(crate) generation: DecimalU64,
+}
+
+impl ReportSelector {
+    pub(crate) fn target(&self) -> ReportImpactTarget<'_> {
+        ReportImpactTarget {
+            view_id: self.view_id.as_str(),
+            generation: self.generation.get(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -68,23 +77,37 @@ pub(crate) struct ReportObservation {
     pub(crate) removed_multiplicity: String,
 }
 
-impl Observation {
-    pub(crate) fn matches_report(&self, requested: Option<&ReportSelector>) -> bool {
-        let Some(requested) = requested else {
-            return self.report_impact.is_none();
-        };
-        let Some(report) = &self.report_impact else {
-            return false;
-        };
-        let counts = crate::bag_prefix::count(&report.added_multiplicity)
-            .zip(crate::bag_prefix::count(&report.removed_multiplicity));
-        report.view_id == requested.view_id
-            && report.generation == requested.generation
+impl ReportObservation {
+    pub(crate) fn capture(report: ReportSelector, impact: ReportImpact) -> Self {
+        Self {
+            view_id: report.view_id,
+            generation: report.generation,
+            changed_distinct_rows: DecimalU64::new(impact.changed_distinct_rows),
+            added_multiplicity: impact.added_multiplicity.to_string(),
+            removed_multiplicity: impact.removed_multiplicity.to_string(),
+        }
+    }
+
+    pub(crate) fn matches(&self, requested: &ReportSelector) -> bool {
+        let counts = crate::bag_prefix::count(&self.added_multiplicity)
+            .zip(crate::bag_prefix::count(&self.removed_multiplicity));
+        self.view_id == requested.view_id
+            && self.generation == requested.generation
             && counts.is_some_and(|(added, removed)| {
-                let changed = u128::from(report.changed_distinct_rows.get());
+                let changed = u128::from(self.changed_distinct_rows.get());
                 let total = added.saturating_add(removed);
                 changed <= total && (changed == 0) == (total == 0)
             })
+    }
+}
+
+impl Observation {
+    pub(crate) fn matches_report(&self, requested: Option<&ReportSelector>) -> bool {
+        match (self.report_impact.as_ref(), requested) {
+            (Some(report), Some(requested)) => report.matches(requested),
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -123,16 +146,18 @@ impl EngineAccess {
         let (state, options) = {
             let published = self.published.read().expect("published read root");
             let (root, events) = published.as_ref().expect("initialized published read root");
-            require_cut(&expected, root, events.run_id())?;
+            require_ready_cut(
+                &expected,
+                root,
+                events.run_id(),
+                "TRANSACTION_CHECK_CUT_CHANGED",
+            )?;
             if self.active.lock().expect("writer admission").is_some() {
                 return Ok(super::view_building());
             }
             (Arc::clone(&root.state), root.options.clone())
         };
-        let report = report_impact.as_ref().map(|report| ReportImpactTarget {
-            view_id: report.view_id.as_str(),
-            generation: report.generation.get(),
-        });
+        let report = report_impact.as_ref().map(ReportSelector::target);
         let observation = options
             .check_transaction_for(&state, &origin, sequence.get(), request, report)
             .and_then(|checked| {
@@ -155,7 +180,12 @@ impl EngineAccess {
 
         let published = self.published.read().expect("published read root");
         let (root, events) = published.as_ref().expect("initialized published read root");
-        require_cut(&expected, root, events.run_id())?;
+        require_ready_cut(
+            &expected,
+            root,
+            events.run_id(),
+            "TRANSACTION_CHECK_CUT_CHANGED",
+        )?;
         if self.active.lock().expect("writer admission").is_some() {
             return Ok(super::view_building());
         }
@@ -163,13 +193,7 @@ impl EngineAccess {
         let receipt = observation.receipt;
         let report_impact = report_impact
             .zip(observation.report_impact)
-            .map(|(report, impact)| ReportObservation {
-                view_id: report.view_id,
-                generation: report.generation,
-                changed_distinct_rows: DecimalU64::new(impact.changed_distinct_rows),
-                added_multiplicity: impact.added_multiplicity.to_string(),
-                removed_multiplicity: impact.removed_multiplicity.to_string(),
-            });
+            .map(|(report, impact)| ReportObservation::capture(report, impact));
         Ok(encode_reply(published_reply(
             &expected.instance_id,
             expected.published_commit.get(),
@@ -194,12 +218,14 @@ impl EngineAccess {
     }
 }
 
-fn require_cut(expected: &ReadCut, root: &PublishedRead, run: &str) -> Result<()> {
+pub(super) fn require_ready_cut(
+    expected: &ReadCut,
+    root: &PublishedRead,
+    run: &str,
+    moved: &'static str,
+) -> Result<()> {
     if !expected.matches(root, run) {
-        return Err(Error::new(
-            "TRANSACTION_CHECK_CUT_CHANGED",
-            "transaction check moved to a different cut",
-        ));
+        return Err(Error::new(moved, "the check moved to a different cut"));
     }
     match root.lifecycle {
         StoreLifecycle::Ready => Ok(()),

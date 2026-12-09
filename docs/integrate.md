@@ -311,6 +311,12 @@ Clients can check for `source_key_inspection` in status. Send an authenticated `
 
 ### Set the clock for a rolling report
 
+In the console, open **Sources** and choose **Set the rolling clock**. Select a source that keeps rows, enter UTC microseconds, and initialize its clock. In **Workspace**, open **Draft a report** and choose **Count rows in a rolling window**. Pick a required UTC timestamp column, set the horizon and future buffer in whole seconds, then use and validate the SQL draft before registering the view.
+
+Advance the clock from Sources when the report should move to a new logical time. If a reply is lost, **Retry exact clock request** sends the saved sequence and time again. The current tab can recover the same request after reconnecting to the same workspace authority. The source retains only its latest clock receipt, so retry before another advance.
+
+Before advancing an initialized clock, select a saved rolling report for that source and choose **Check report impact**. The result shows the net change in the report at the checked commit, counting duplicate rows. A count can stay the same when one row expires and another enters. The check is read-only. **Advance rolling clock** remains a separate action and uses the source's current epoch and next sequence.
+
 Apply a catalog with the table, a source that keeps rows, and an empty `views` array. Save the starting clock in `clock.json` and send it before you register a rolling view.
 
 ```json
@@ -327,6 +333,18 @@ rowvane-daemon source-clock --runtime-dir ./runtime --request clock.json
 ```
 
 Add the view to your manifest and rerun `apply-catalog`. For a ten-second rolling report with five seconds of future buffering, use `WHERE ROLLING_LAST(seen_at, 10000000, 5000000)` with a non-null UTC timestamp column. The clock comes from your request. As it advances, expired rows leave the result and eligible buffered rows enter it in the same commit. Use the `rolling_clock` field from `source-status` to read the current value and sequence. If a reply is lost, rerun the exact file before advancing again.
+
+To plan a later advance, prepare the request from the source's current position and check it against a saved report. `--time` accepts signed Unix microseconds or an RFC 3339 timestamp with an explicit offset. Use the report ID and generation from the current catalog.
+
+```sh
+rowvane-daemon prepare-source-clock --runtime-dir ./runtime \
+  --source 59a9b02d-b929-412b-98fc-94e6f07dab15 --time 2024-01-01T00:00:10Z > clock-next.json
+rowvane-daemon check-source-clock --runtime-dir ./runtime --request clock-next.json \
+  --report-view "$VIEW_ID" --report-generation "$VIEW_GENERATION"
+rowvane-daemon source-clock --runtime-dir ./runtime --request clock-next.json
+```
+
+API clients can use `rolling_clock_check` in status and call `POST /api/v1/source-clocks/check` with `expected` (instance ID, run ID and published commit), the exact clock `request`, and `report_impact` (view ID and generation). If the cut moves, read status and check again. An exact request that already committed returns its original receipt commit.
 
 ### Copy a catalog to a fresh workspace
 

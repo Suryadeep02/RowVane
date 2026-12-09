@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { CatalogTable, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary, TableKey } from "./client.ts";
+import type { CatalogTable, CatalogView, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary, TableKey } from "./client.ts";
 import { SourceBatchChecker } from "./source-batch-check.tsx";
 import { PendingSourceBatch } from "./source-batch-receipt.tsx";
 import type { SourceBatchDelivery } from "./source-batch-tracking.ts";
@@ -8,6 +8,8 @@ import { SourceKeyInspector } from "./source-key-inspector.tsx";
 import { SourceRequirementsPanel } from "./source-requirements-panel.tsx";
 import { SourceWatermark } from "./source-watermark.tsx";
 import type { SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
+import { SourceRollingClock } from "./source-rolling-clock.tsx";
+import type { RollingClockSession } from "./source-rolling-clock.tsx";
 
 function clocksMatch(details: SourceClocks | undefined, cut: Cut, source: SourceSummary): details is SourceClocks {
   return details?.instance_id === cut.instance_id && details.run_id === cut.run_id &&
@@ -155,7 +157,7 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, batchDelivery, reportRequirements, readinessAvailable, watermark }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, batchDelivery, reportRequirements, readinessAvailable, watermark, rollingClock }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -170,6 +172,13 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
     authority?: string;
     access?: SourceWriteAccess;
     session: WatermarkSession;
+    onChanged: (cut?: Cut) => void;
+  };
+  rollingClock?: {
+    authority?: string;
+    access?: SourceWriteAccess;
+    reports?: CatalogView[];
+    session: RollingClockSession;
     onChanged: (cut?: Cut) => void;
   };
 }) {
@@ -223,6 +232,8 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
       readinessAvailable={readinessAvailable} />}
     {watermark && <SourceWatermark client={client} cut={cut} sources={writableSources}
       names={names} {...watermark} />}
+    {rollingClock && <SourceRollingClock client={client} cut={detailsCut} sources={writableSources}
+      names={names} {...rollingClock} />}
     {visible?.sources.map((source) => {
       const definition = definitions.get(source.table_id);
       const kind = definition?.columns.find((column) => column.column_id === definition.primary_key_column_id)?.type;

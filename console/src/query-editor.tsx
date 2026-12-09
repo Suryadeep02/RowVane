@@ -58,7 +58,7 @@ function sqlProblem(error: unknown, sql: string): QueryProblem {
   return { message, editSql };
 }
 
-export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, windowSourceCut, selected, viewOperation, onViewChanged, previewRows, encrypted }: {
+export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, rollingWindows, windowSourceCut, selected, viewOperation, onViewChanged, previewRows, encrypted }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -74,6 +74,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   countedAggregates: boolean;
   fixedDecimal: boolean;
   tumblingWindows: boolean;
+  rollingWindows: boolean;
   windowSourceCut?: Cut;
   selected?: CatalogView;
   viewOperation: ViewOperationSession;
@@ -393,6 +394,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
       <ReportBuilder tables={tables} disabled={!!pending || !!operation || validating || registering || otherWrite}
         leftJoin={leftJoin} countedAggregates={countedAggregates} fixedDecimal={fixedDecimal}
         windows={tumblingWindows && windowSourceCut ? { client, cut: windowSourceCut } : undefined}
+        rolling={rollingWindows && windowSourceCut ? { client, cut: windowSourceCut } : undefined}
         onDraft={(draft) => { loadDraft(draft); draftInput.current?.focus(); }} />
       {(leftJoin || fixedDecimal) && <details>
         <summary>Revenue templates</summary>

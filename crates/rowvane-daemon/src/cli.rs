@@ -113,6 +113,8 @@ rowvane-daemon inspect-source-key --runtime-dir PATH --source ID --key-file FILE
 rowvane-daemon prepare-source-control --runtime-dir PATH --source ID --partition N (--watermark TIME | --end-partition yes)
 rowvane-daemon source-control --runtime-dir PATH --request FILE
 rowvane-daemon source-clock --runtime-dir PATH --request FILE
+rowvane-daemon prepare-source-clock --runtime-dir PATH --source ID --time TIME
+rowvane-daemon check-source-clock --runtime-dir PATH --request FILE --report-view ID --report-generation N
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon fingerprint-request --request FILE
 rowvane-daemon prepare-transaction --runtime-dir PATH --input FILE --output NEW_PATH
@@ -299,6 +301,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "list-sources" => &["--runtime-dir", "--watermarks"],
         "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
+        "prepare-source-clock" => &["--runtime-dir", "--source", "--time"],
+        "check-source-clock" => &[
+            "--runtime-dir",
+            "--request",
+            "--report-view",
+            "--report-generation",
+        ],
         "prepare-source-control" => &[
             "--runtime-dir",
             "--source",
@@ -746,6 +755,43 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             server_runtime()?.block_on(source_cli::control(runtime, request))?
         };
         output(serde_json::to_value(receipt)?)?;
+        return Ok(());
+    }
+    if command == "prepare-source-clock" {
+        let source = Id::new(get("--source")?.to_str().ok_or("source ID must be UTF-8")?)?;
+        let time = get("--time")?
+            .to_str()
+            .ok_or("rolling time must be UTF-8")?;
+        let time = Value::parse_timestamp_utc(time)
+            .or_else(|_| Value::parse_timestamp_text(time))
+            .map_err(|_| "use signed Unix microseconds or a timestamp with an explicit offset")?;
+        let request = server_runtime()?.block_on(source_cli::prepare_clock(
+            Path::new(get("--runtime-dir")?),
+            source,
+            time,
+        ))?;
+        output(serde_json::to_value(request)?)?;
+        return Ok(());
+    }
+    if command == "check-source-clock" {
+        let view_id = Id::new(
+            get("--report-view")?
+                .to_str()
+                .ok_or("--report-view requires a UUID")?,
+        )?;
+        let generation = unsigned_decimal(get("--report-generation")?, "--report-generation")?;
+        if generation.get() == 0 {
+            return Err("--report-generation requires a positive integer".into());
+        }
+        let check = server_runtime()?.block_on(source_cli::check_clock(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+            ReportSelector {
+                view_id,
+                generation,
+            },
+        ))?;
+        output(serde_json::to_value(check)?)?;
         return Ok(());
     }
     if command == "inspect-source-key" {

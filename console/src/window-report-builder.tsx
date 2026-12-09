@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ApiFailure } from "./client.ts";
 import type { CatalogTable, Cut, LocalClient, SourceInventory } from "./client.ts";
 import { isWindowTimestamp, reportSql, windowReportTables } from "./report-query.ts";
+import { useSourceClock } from "./use-source-clock.ts";
 
 type InventoryRead = {
   client: LocalClient;
@@ -9,12 +10,13 @@ type InventoryRead = {
   result: { inventory: SourceInventory } | { error: string };
 };
 
-export function WindowReportBuilder({ tables, client, cut, open, onDraft }: {
+export function WindowReportBuilder({ tables, client, cut, open, onDraft, rolling = false }: {
   tables: CatalogTable[];
   client: LocalClient;
   cut: Cut;
   open: boolean;
   onDraft: (sql: string) => void;
+  rolling?: boolean;
 }) {
   const [read, setRead] = useState<InventoryRead>();
   const [retry, setRetry] = useState(0);
@@ -23,6 +25,7 @@ export function WindowReportBuilder({ tables, client, cut, open, onDraft }: {
   const [width, setWidth] = useState("60");
   const [lateness, setLateness] = useState("0");
   const [retention, setRetention] = useState("3600");
+  const [future, setFuture] = useState("0");
   const { instance_id, run_id, published_commit } = cut;
 
   useEffect(() => {
@@ -43,9 +46,16 @@ export function WindowReportBuilder({ tables, client, cut, open, onDraft }: {
     return () => controller.abort();
   }, [client, instance_id, run_id, published_commit, open, retry]);
 
-  if (!open) return null;
   const current = read?.client === client && read.cut.instance_id === instance_id &&
     read.cut.run_id === run_id && read.cut.published_commit === published_commit ? read.result : undefined;
+  const inventory = current && "inventory" in current ? current.inventory : undefined;
+  const sources = inventory?.sources.filter((source) => !rolling || source.retention === "keep_rows") ?? [];
+  const eligible = windowReportTables(tables, sources);
+  const table = tableId ? eligible.find((item) => item.catalog_id === tableId) : eligible[0];
+  const rollingSource = rolling && open ? sources.find((source) => source.table_id === table?.catalog_id) : undefined;
+  const clock = useSourceClock(client, inventory ?? cut, rollingSource);
+
+  if (!open) return null;
   const refresh = () => {
     setRead(undefined);
     setRetry((previous) => previous + 1);
@@ -56,16 +66,17 @@ export function WindowReportBuilder({ tables, client, cut, open, onDraft }: {
     <button type="button" onClick={refresh}>Retry source check</button>
   </>;
 
-  const eligible = windowReportTables(tables, current.inventory.sources);
   if (!eligible.length) return <>
-    <p>A window report needs a registered source with a required UTC timestamp column.</p>
+    <p>{rolling ? "A rolling report needs a source that keeps rows and has a required UTC timestamp column."
+      : "A window report needs a registered source with a required UTC timestamp column."}</p>
     <button type="button" onClick={refresh}>Refresh sources</button>
   </>;
 
-  const table = tableId ? eligible.find((item) => item.catalog_id === tableId) : eligible[0];
   const timestamps = table?.definition.columns.filter(isWindowTimestamp) ?? [];
   const column = columnId || timestamps[0]?.column_id || "";
-  const sql = table && reportSql(table, { kind: "window_count", column, width, lateness, retention });
+  const sql = table && reportSql(table, rolling ? { kind: "rolling_count", column, horizon: width, future }
+    : { kind: "window_count", column, width, lateness, retention });
+  const clockConfirmed = !rolling || !!clock.clocks?.rolling_clock;
   const validColumn = timestamps.some((item) => item.column_id === column);
   return <>
     <div className="editable-grid">
@@ -87,22 +98,33 @@ export function WindowReportBuilder({ tables, client, cut, open, onDraft }: {
         </select>
       </div>
       <div className="typed-field">
-        <label htmlFor="report-window-width">Window width (seconds)</label>
+        <label htmlFor="report-window-width">{rolling ? "Rolling horizon (seconds)" : "Window width (seconds)"}</label>
         <input id="report-window-width" inputMode="numeric" value={width} onChange={(event) => setWidth(event.target.value)} />
       </div>
-      <div className="typed-field">
-        <label htmlFor="report-window-lateness">Allowed lateness (seconds)</label>
-        <input id="report-window-lateness" inputMode="numeric" value={lateness} onChange={(event) => setLateness(event.target.value)} />
-      </div>
-      <div className="typed-field">
-        <label htmlFor="report-window-retention">Retention (seconds)</label>
-        <input id="report-window-retention" inputMode="numeric" value={retention} onChange={(event) => setRetention(event.target.value)} />
-      </div>
+      {rolling ? <div className="typed-field">
+        <label htmlFor="report-rolling-future">Future buffer (seconds)</label>
+        <input id="report-rolling-future" inputMode="numeric" value={future} onChange={(event) => setFuture(event.target.value)} />
+      </div> : <>
+        <div className="typed-field">
+          <label htmlFor="report-window-lateness">Allowed lateness (seconds)</label>
+          <input id="report-window-lateness" inputMode="numeric" value={lateness} onChange={(event) => setLateness(event.target.value)} />
+        </div>
+        <div className="typed-field">
+          <label htmlFor="report-window-retention">Retention (seconds)</label>
+          <input id="report-window-retention" inputMode="numeric" value={retention} onChange={(event) => setRetention(event.target.value)} />
+        </div>
+      </>}
     </div>
-    <p>Windows align to the Unix epoch. Lateness and retention run from each window’s end as the source watermark advances.</p>
+    {rolling ? <>
+      {clock.error && <><p className="error" role="alert">{clock.error}</p><button type="button" onClick={clock.refresh}>Retry clock check</button></>}
+      {rollingSource && !clock.clocks && !clock.error && <p role="status">Checking the rolling clock…</p>}
+      {clock.clocks && !clockConfirmed && <p>Set the rolling clock for this source in Sources.</p>}
+      {clock.clocks?.rolling_clock && <p>Rolling time: {clock.clocks.rolling_clock.time.value} UTC microseconds.</p>}
+    </> : <p>Windows align to the Unix epoch. Lateness and retention run from each window’s end as the source watermark advances.</p>}
     {table && validColumn && !sql && <p className="error" role="status">
-      Enter whole seconds within the supported range. Width must be positive and retention must cover allowed lateness.
+      {rolling ? "Enter whole seconds within the supported range. The rolling horizon must be positive."
+        : "Enter whole seconds within the supported range. Width must be positive and retention must cover allowed lateness."}
     </p>}
-    <button type="button" disabled={!sql} onClick={() => { if (sql) onDraft(sql); }}>Use SQL draft</button>
+    <button type="button" disabled={!sql || !clockConfirmed} onClick={() => { if (sql && clockConfirmed) onDraft(sql); }}>Use SQL draft</button>
   </>;
 }

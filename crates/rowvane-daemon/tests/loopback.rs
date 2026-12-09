@@ -33,6 +33,8 @@ mod query_preview;
 mod report_pair;
 #[path = "loopback/result_snapshot_csv.rs"]
 mod result_snapshot_csv;
+#[path = "loopback/rolling_clock_check.rs"]
+mod rolling_clock_check;
 #[path = "loopback/source_batch_check.rs"]
 mod source_batch_check;
 #[path = "loopback/source_batch_submission.rs"]

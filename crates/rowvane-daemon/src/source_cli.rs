@@ -1,13 +1,19 @@
 use crate::{
-    api::decode,
-    client_submit::{Client, input_bytes, is_digest, open_private_directory, read_session},
+    api::{
+        ReadCut, decode, rolling_clock_check,
+        transaction_check::{CheckState, ReportSelector},
+    },
+    catalog_apply::SourceInventory,
+    client_submit::{
+        Client, input_bytes, is_digest, open_private_directory, read_session, same_live_session,
+    },
     transport::BODY_LIMIT,
 };
 use rowvane_core::{
     Error, Result, Value,
     durable::{
         CommitReceipt, DecimalU64, Id, RollingClock, RollingClockStatus, SourceControl,
-        SourceControlAction,
+        SourceControlAction, SourceRetention,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -148,6 +154,132 @@ pub(crate) async fn prepare_control(
         expected_offset: position.high_water,
         action,
     })
+}
+
+pub(crate) async fn prepare_clock(
+    runtime_path: &Path,
+    source_id: Id,
+    time: Value,
+) -> Result<RollingClock> {
+    let (client, workspace) = open_workspace(runtime_path).await?;
+    if workspace.lifecycle != "ready" || !workspace.supports("rolling_windows") {
+        return Err(Error::new(
+            "SOURCE_CLOCK_UNAVAILABLE",
+            "preparing a rolling clock needs a write-ready rolling workspace",
+        ));
+    }
+    let runtime = open_private_directory(runtime_path)?;
+    let inventory: SourceInventory = client.checked_get_large("/api/v1/sources").await?;
+    inventory.check(&workspace.instance_id, workspace.published_commit)?;
+    let (_, registered) = inventory.progress(&source_id, 0)?;
+    if inventory.retention_of(&source_id) != Some(SourceRetention::KeepRows) {
+        return Err(Error::new(
+            "WINDOW_ONLY_SOURCE",
+            "rolling clocks require retained base rows",
+        ));
+    }
+    let position = checked_partition(&client, &workspace, &source_id, 0).await?;
+    if position.epoch != registered.epoch
+        || position.published_commit < inventory.cut().1
+        || !same_live_session(runtime_path, &runtime, &client)?
+    {
+        return Err(Error::new(
+            "WORKSPACE_CHANGED",
+            "source or session changed while preparing the clock",
+        ));
+    }
+    let (last, current) = match position.rolling_clock {
+        Some(clock) => (clock.sequence.get(), Some(clock.time)),
+        None => (0, None),
+    };
+    if let (Value::TimestampUtc(Some(next)), Some(Value::TimestampUtc(Some(current)))) =
+        (&time, current)
+        && *next < current
+    {
+        return Err(Error::new(
+            "ROLLING_CLOCK_REGRESSION",
+            "rolling clock cannot move backwards",
+        ));
+    }
+    let sequence = last.checked_add(1).ok_or_else(|| {
+        Error::new(
+            "ROLLING_CLOCK_SEQUENCE",
+            "rolling clock sequence is exhausted",
+        )
+    })?;
+    Ok(RollingClock {
+        source_id,
+        epoch: position.epoch,
+        sequence: DecimalU64::new(sequence),
+        time,
+    })
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ClockCheckReport {
+    #[serde(flatten)]
+    cut: ReadCut,
+    #[serde(flatten)]
+    observation: rolling_clock_check::Observation,
+}
+
+pub(crate) async fn check_clock(
+    runtime_path: &Path,
+    request_path: &Path,
+    report: ReportSelector,
+) -> Result<ClockCheckReport> {
+    let request: RollingClock = decode(&input_bytes(request_path, BODY_LIMIT)?)?;
+    let (client, workspace) = open_workspace(runtime_path).await?;
+    if workspace.lifecycle != "ready" || !workspace.supports(rolling_clock_check::CAPABILITY) {
+        return Err(Error::new(
+            "ROLLING_CLOCK_CHECK_UNSUPPORTED",
+            "the daemon cannot check rolling clock impact",
+        ));
+    }
+    let runtime = open_private_directory(runtime_path)?;
+    let expected = ReadCut {
+        instance_id: workspace.instance_id,
+        run_id: client.run_id.clone(),
+        published_commit: workspace.published_commit,
+    };
+    let wire = rolling_clock_check::Request {
+        expected,
+        request,
+        report_impact: report,
+    };
+    let reply: ClockCheckReport = client
+        .checked_post("/api/v1/source-clocks/check", &wire)
+        .await?;
+    let observed = &reply.observation;
+    let disposition = match observed.state {
+        CheckState::WouldCommit => {
+            observed.receipt_commit.is_none()
+                && observed
+                    .report_impact
+                    .as_ref()
+                    .is_some_and(|impact| impact.matches(&wire.report_impact))
+        }
+        CheckState::AlreadyCommitted => {
+            observed.report_impact.is_none()
+                && observed.receipt_commit.is_some_and(|commit| {
+                    commit >= observed.sequence && commit <= reply.cut.published_commit
+                })
+        }
+    };
+    if reply.cut != wire.expected
+        || observed.source_id != wire.request.source_id
+        || observed.epoch != wire.request.epoch
+        || observed.sequence != wire.request.sequence
+        || observed.request_sha256 != wire.request.fingerprint()?
+        || !disposition
+        || !same_live_session(runtime_path, &runtime, &client)?
+    {
+        return Err(Error::new(
+            "SOURCE_STATUS_PROTOCOL",
+            "the daemon returned an inconsistent rolling clock check",
+        ));
+    }
+    Ok(reply)
 }
 
 async fn checked_partition(

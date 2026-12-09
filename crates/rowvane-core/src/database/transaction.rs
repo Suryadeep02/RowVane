@@ -94,12 +94,13 @@ impl Database {
         time: i64,
         limits: &Limits,
         recovery: bool,
+        report: Option<ReportImpactCheck<'_>>,
     ) -> Result<PreparedBatch> {
         self.prepare_internal(
             &Batch::default(),
             limits,
             recovery,
-            None,
+            report.map(PrepareObservation::Report),
             Some(SourceAdvance::Rolling { table, time }),
             None,
         )
@@ -378,7 +379,7 @@ impl Database {
                 }
             }
             Some(SourceAdvance::Rolling { table, time }) => {
-                next.advance_rolling_clock(table, time, &mut budget)?
+                next.advance_rolling_clock(table, time, &mut budget, report)?
             }
             None => {}
         }

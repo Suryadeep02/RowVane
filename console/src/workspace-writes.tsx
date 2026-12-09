@@ -67,20 +67,20 @@ export type WorkspaceWriteProps = {
   onViewChanged: (cut: Cut, viewId: string, signal: AbortSignal) => Promise<boolean>;
   viewOperation: ViewOperationSession;
   hidden?: boolean;
-  watermarkPending?: boolean;
+  sourceControlPending?: boolean;
   sourceActions?: (access: SourceWriteAccess) => ReactNode;
 };
 
 export function WorkspaceWrites({
   client, session, status, catalog, cut, observedCut, selected, onChanged, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
-  hidden, watermarkPending, sourceActions,
+  hidden, sourceControlPending, sourceActions,
 }: WorkspaceWriteProps) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
   });
   const [registering, setRegistering] = useState(false);
   const [fileBusy, setFileBusy] = useState(false);
-  const catalogPending = viewOperation.pending !== null || watermarkPending;
+  const catalogPending = viewOperation.pending !== null || sourceControlPending;
   const writerRef = useRef<BrowserWriter | null>(null);
   const attachedClient = useRef<LocalClient | null>(null);
   const active = useRef(false);
@@ -244,7 +244,7 @@ export function WorkspaceWrites({
           onChanged={onColumnMigrated} session={columnMigration} />}
       <QueryEditor client={client} cut={cut}
         tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
-        sample={sample} canWrite={ready && !pending && !columnBusy && !watermarkPending}
+        sample={sample} canWrite={ready && !pending && !columnBusy && !sourceControlPending}
         previewRows={!hidden && status.capabilities.includes("query_preview")}
         encrypted={status.capabilities.includes("encrypted_storage")}
         otherWrite={!!busy || fileBusy} registering={registering} onRegistering={setRegistering}
@@ -252,6 +252,7 @@ export function WorkspaceWrites({
         countedAggregates={status.capabilities.includes("counted_aggregates")}
         fixedDecimal={status.capabilities.includes("fixed_decimal")}
         tumblingWindows={status.capabilities.includes("tumbling_windows")}
+        rollingWindows={status.capabilities.includes("rolling_windows") && status.capabilities.includes("source_clock_details")}
         windowSourceCut={status.capabilities.includes("source_inventory") ? catalog : undefined}
         selected={selected} viewOperation={viewOperation} onViewChanged={onViewChanged}
         authorizeRegistration={authorizeRegistration}

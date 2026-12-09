@@ -9,11 +9,12 @@ import { WindowReportBuilder } from "./window-report-builder.tsx";
 
 type ReportKind = ReportQuery["kind"] | "join";
 
-export function ReportBuilder({ tables, disabled, onDraft, windows, leftJoin, countedAggregates, fixedDecimal }: {
+export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, leftJoin, countedAggregates, fixedDecimal }: {
   tables: CatalogTable[];
   disabled: boolean;
   onDraft: (sql: string) => void;
   windows?: { client: LocalClient; cut: Cut };
+  rolling?: { client: LocalClient; cut: Cut };
   leftJoin: boolean;
   countedAggregates: boolean;
   fixedDecimal: boolean;
@@ -27,7 +28,7 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, leftJoin, co
   const [groupId, setGroupId] = useState("");
   const [filters, setFilters] = useState<DraftReportFilter[]>([]);
   if (!tables.length) return null;
-  const windowReport = kind === "window_count" ? windows : undefined;
+  const windowReport = kind === "window_count" ? windows : kind === "rolling_count" ? rolling : undefined;
   const table = tableId ? tables.find((item) => item.catalog_id === tableId) : tables[0];
 
   const available = table?.definition.columns ?? [];
@@ -68,7 +69,7 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, leftJoin, co
         </div>}
         <div className="typed-field">
           <label htmlFor="report-kind">Report calculation</label>
-          <select id="report-kind" value={kind === "window_count" && !windows ? "rows" : kind} onChange={(event) => {
+          <select id="report-kind" value={(kind === "window_count" || kind === "rolling_count") && !windowReport ? "rows" : kind} onChange={(event) => {
             setKind(event.target.value as ReportKind);
             setMeasureId("");
           }}>
@@ -77,12 +78,14 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, leftJoin, co
             {offeredAggregates.map((choice) => <option value={choice} key={choice}>{REPORT_AGGREGATES[choice].label}</option>)}
             {unavailable && <option value={kind} disabled>{aggregate?.label} unavailable</option>}
             {windows && <option value="window_count">Count rows per time window</option>}
+            {rolling && <option value="rolling_count">Count rows in a rolling window</option>}
             {(tables.length >= 2 || kind === "join") && <option value="join">Join two tables</option>}
           </select>
         </div>
       </div>
       {kind === "join" ? <JoinReportBuilder tables={tables} leftJoin={leftJoin} onDraft={onDraft} />
-        : windowReport ? <WindowReportBuilder tables={tables} open={open} onDraft={onDraft} {...windowReport} />
+        : windowReport ? <WindowReportBuilder key={kind} tables={tables} open={open} onDraft={onDraft}
+          rolling={kind === "rolling_count"} {...windowReport} />
         : <>{query.kind === "rows" ? <fieldset className="report-columns">
         <legend>Columns to show</legend>
         {available.map((column) => <label className="checkbox" key={column.column_id}>

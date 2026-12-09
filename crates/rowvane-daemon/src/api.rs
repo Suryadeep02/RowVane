@@ -39,6 +39,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) mod catalog_dependencies;
 pub(crate) mod query_preview;
+pub(crate) mod rolling_clock_check;
 pub(crate) mod schema_migration_check;
 pub(crate) mod source_batch_check;
 pub(crate) mod source_enrollment;
@@ -80,6 +81,7 @@ pub(crate) enum Route {
     CheckWriteProof,
     ApplySourceControl,
     ApplyRollingClock,
+    CheckRollingClock,
     SourceClocks(Id),
     SourceStatus { source_id: Id, partition: u32 },
     SourceKey(Id),
@@ -158,6 +160,7 @@ impl Route {
             (&Method::POST, crate::write_proof::CHECK_ROUTE) => Self::CheckWriteProof,
             (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
             (&Method::POST, "/api/v1/source-clocks") => Self::ApplyRollingClock,
+            (&Method::POST, "/api/v1/source-clocks/check") => Self::CheckRollingClock,
             (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
             (&Method::POST, "/api/v1/producer-slots") => Self::ProducerSlotLifecycle,
             (&Method::POST, "/api/v1/producer-slots/transactions") => Self::ProducerSlotSubmit,
@@ -592,6 +595,7 @@ impl EngineAccess {
                     | Route::CheckAddColumn
                     | Route::CheckSourceBatch
                     | Route::CheckTransaction
+                    | Route::CheckRollingClock
                     | Route::CheckSourceProgress
                     | Route::CheckSourceEnrollment
                     | Route::CheckWriteProof
@@ -717,11 +721,13 @@ impl EngineAccess {
             Route::QueryPreview
                 | Route::CheckSourceBatch
                 | Route::CheckTransaction
+                | Route::CheckRollingClock
                 | Route::CheckAddColumn
         ) {
             let reply = match command.route {
                 Route::CheckSourceBatch => self.check_source_batch(&command),
                 Route::CheckTransaction => self.check_transaction(&command),
+                Route::CheckRollingClock => self.check_rolling_clock(&command),
                 Route::CheckAddColumn => self.check_schema_migration(&command),
                 _ => self.preview_query(&command),
             }
@@ -1748,6 +1754,7 @@ impl PublishedRead {
                         "tumbling_windows",
                         "window_source_retention",
                         "rolling_windows",
+                        rolling_clock_check::CAPABILITY,
                         "additive_schema_migration",
                         schema_migration_check::CAPABILITY,
                         "relationship_completeness",
@@ -2283,7 +2290,10 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "the checked source progress report exceeds the byte limit",
             false,
         ),
-        "SOURCE_BATCH_CHECK_BUSY" | "TRANSACTION_CHECK_BUSY" | "SCHEMA_MIGRATION_CHECK_BUSY" => (
+        "SOURCE_BATCH_CHECK_BUSY"
+        | "TRANSACTION_CHECK_BUSY"
+        | "SCHEMA_MIGRATION_CHECK_BUSY"
+        | "ROLLING_CLOCK_CHECK_BUSY" => (
             StatusCode::SERVICE_UNAVAILABLE,
             "another bounded evaluation is running",
             true,
@@ -2301,6 +2311,16 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "TRANSACTION_CHECK_LIMIT" => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "transaction exceeds the check budget",
+            false,
+        ),
+        "ROLLING_CLOCK_CHECK_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "rolling clock exceeds the check budget",
+            false,
+        ),
+        "ROLLING_CLOCK_CHECK_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace to check the current published cut",
             false,
         ),
         "TRANSACTION_CHECK_UNSUPPORTED" => (

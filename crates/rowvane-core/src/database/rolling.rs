@@ -190,7 +190,17 @@ impl Database {
         table: &str,
         time: i64,
         budget: &mut WorkBudget,
+        mut report: Option<super::ReportImpactCheck<'_>>,
     ) -> Result<()> {
+        if let Some(check) = &report {
+            let plan = self.view_plan(check.target.view_id)?;
+            if plan.rolling.is_none() || plan.inputs[0].id != table {
+                return Err(Error::new(
+                    "ROLLING_REPORT_MISMATCH",
+                    "the selected report does not use this source's rolling clock",
+                ));
+            }
+        }
         match self.rolling_clocks.get_mut(table) {
             Some(previous) if time < *previous => return Err(clock_regression()),
             Some(previous) if time == *previous => return Ok(()),
@@ -206,7 +216,12 @@ impl Database {
                         let index = view.rolling.as_mut().ok_or_else(inconsistent_index)?;
                         let active = index.advance(*previous, time, plan, rows, budget)?;
                         if !active.is_empty() {
-                            view.apply_view_input(id, &active, budget, None)?;
+                            let output = view.apply_view_input(id, &active, budget, None)?;
+                            if let Some(check) = &mut report
+                                && check.target.view_id == id
+                            {
+                                *check.summary = super::ReportImpact::from_delta(&output, budget)?;
+                            }
                         }
                     }
                 }
@@ -479,7 +494,7 @@ mod tests {
             .create_table(TABLE, ident("facts"), schema)
             .unwrap();
         let initial_clock = database
-            .prepare_source_clock(TABLE, 10, &limits, false)
+            .prepare_source_clock(TABLE, 10, &limits, false, None)
             .unwrap();
         database.publish(initial_clock).unwrap();
         database
@@ -510,7 +525,7 @@ mod tests {
             ..limits
         };
         let candidate = database
-            .prepare_source_clock(TABLE, 11, &restricted, false)
+            .prepare_source_clock(TABLE, 11, &restricted, false, None)
             .unwrap();
         assert_eq!(database.rolling_clock_for(TABLE), Some(10));
         assert_eq!(database.snapshot(VIEW).unwrap(), before);

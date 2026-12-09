@@ -32,6 +32,11 @@ pub struct TransactionCheck {
     pub report_impact: Option<ReportImpact>,
 }
 
+pub enum RollingClockCheck {
+    WouldCommit(ReportImpact),
+    AlreadyCommitted(CommitReceipt),
+}
+
 impl Default for StoreOptions {
     fn default() -> Self {
         Self {
@@ -48,6 +53,42 @@ impl Default for StoreOptions {
     }
 }
 impl StoreOptions {
+    pub fn check_rolling_clock(
+        &self,
+        state: &DurableState,
+        request: RollingClock,
+        report: ReportImpactTarget<'_>,
+    ) -> Result<RollingClockCheck> {
+        if self.disk_state || state.database().uses_cold_rows() {
+            return Err(Error::new(
+                "ROLLING_CLOCK_CHECK_UNSUPPORTED",
+                "rolling clock checks require memory-backed base rows",
+            ));
+        }
+        let mut summary = ReportImpact::default();
+        let report = ReportImpactCheck {
+            target: report,
+            summary: &mut summary,
+        };
+        match state.prepare_rolling_clock_with_report(request, false, Some(report))? {
+            DurablePreparation::Pending(candidate) => {
+                let staged_limit = self.limits.max_staged_bytes.min(32 * 1_048_576);
+                let payload = self.frame_payload(&candidate, staged_limit)?;
+                if self.workspace_key.is_some() {
+                    Self::check_encrypted_staging(&candidate, payload.capacity(), staged_limit)?;
+                }
+                Ok(RollingClockCheck::WouldCommit(summary))
+            }
+            DurablePreparation::Existing(DurableReceipt::RollingClock(receipt)) => {
+                Ok(RollingClockCheck::AlreadyCommitted(receipt))
+            }
+            _ => Err(Error::new(
+                "INVARIANT_VIOLATION",
+                "rolling clock receipt is unavailable",
+            )),
+        }
+    }
+
     pub fn check_transaction(
         &self,
         state: &DurableState,

@@ -5,6 +5,7 @@ export type ReportQuery =
   | { kind: "rows"; columns: string[]; distinct?: boolean }
   | { kind: "count"; group?: string }
   | { kind: ReportAggregateKind; column: string; group?: string }
+  | { kind: "rolling_count"; column: string; horizon: string; future: string }
   | { kind: "window_count"; column: string; width: string; lateness: string; retention: string };
 
 const FILTER_OPERATORS = {
@@ -171,7 +172,7 @@ export function windowReportTables(
 }
 
 function secondsToMicros(seconds: string) {
-  if (!/^(?:0|[1-9][0-9]{0,13})$/.test(seconds)) return;
+  if (/^(?:0|[1-9][0-9]{0,13})$/.exec(seconds)?.[0] !== seconds) return;
   const micros = BigInt(seconds) * 1_000_000n;
   if (micros <= 18_446_744_073_709_551_615n) return micros;
 }
@@ -193,9 +194,16 @@ export function reportSql(table: CatalogTable, query: ReportQuery, filters: read
       + projected.map((column) => quoteIdentifier(column.name)).join(", ") + from);
   }
 
-  if (query.kind === "window_count") {
+  if (query.kind === "window_count" || query.kind === "rolling_count") {
     const timestamp = columns.find((column) => column.column_id === query.column);
     if (!timestamp || !isWindowTimestamp(timestamp)) return;
+    if (query.kind === "rolling_count") {
+      const horizon = secondsToMicros(query.horizon);
+      const future = secondsToMicros(query.future);
+      if (horizon === undefined || horizon === 0n || future === undefined) return;
+      const predicate = "ROLLING_LAST(" + quoteIdentifier(timestamp.name) + ", " + horizon + ", " + future + ")";
+      return draftWithinLimit('SELECT COUNT(*) AS "row_count"' + from + (where ? " AND " : " WHERE ") + predicate);
+    }
     const width = secondsToMicros(query.width);
     const lateness = secondsToMicros(query.lateness);
     const retention = secondsToMicros(query.retention);

@@ -172,6 +172,12 @@ export type WatermarkAdvance = {
   expected_offset: string;
   action: { op: "advance_watermark"; watermark: ClockTimestamp };
 };
+export type RollingClockAdvance = {
+  source_id: string;
+  epoch: string;
+  sequence: string;
+  time: ClockTimestamp;
+};
 export type SourceClocks = Cut & {
   source_id: string;
   table_id: string;
@@ -194,7 +200,7 @@ export type ViewRegistration = { view_id: string; name: string; sql: string };
 type ViewOperation = { operation_id: string; view_id: string; sql: string; expected_commit: string | null };
 export type ViewBuild = ViewOperation & { name: string };
 export type ViewReplacement = ViewOperation & { expected_generation: string };
-export type CatalogView = ViewRegistration & { generation: string };
+export type CatalogView = ViewRegistration & { generation: string; bound_table_ids?: string[] };
 export type BuildPreview = { inputs: { table_id: string; rows: string }[]; candidate_rows_upper_bound: string; max_work: string; max_staged_bytes: string };
 export type Mutation =
   | { op: "insert" | "upsert"; table_id: string; row: Cell[] }
@@ -226,6 +232,16 @@ export type TransactionCheck = Cut & {
   state: "would_commit" | "already_committed";
   operation_count: string;
   changed_key_count: string;
+  receipt_commit: string | null;
+  report_impact?: ReportImpact;
+};
+
+export type RollingClockCheck = Cut & {
+  source_id: string;
+  epoch: string;
+  sequence: string;
+  request_sha256: string;
+  state: "would_commit" | "already_committed";
   receipt_commit: string | null;
   report_impact?: ReportImpact;
 };
@@ -534,6 +550,27 @@ function clockTimestamp(raw: unknown): ClockTimestamp {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
   return { type: "timestamp_utc", value: value.value };
+}
+
+function rollingClockRequest(input: RollingClockAdvance): RollingClockAdvance {
+  const { source_id, epoch, sequence } = input;
+  if (!id(source_id) || !integer(epoch, 1n, MAX_U64) || !integer(sequence, 1n, MAX_U64)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { source_id, epoch, sequence, time: clockTimestamp(input.time) };
+}
+
+function checkedReportImpact(raw: unknown, target: ReportImpactTarget): ReportImpact {
+  const impact = object(raw);
+  const { view_id, generation, changed_distinct_rows, added_multiplicity, removed_multiplicity } = impact;
+  if (Object.keys(impact).length !== 5 || view_id !== target.view_id || generation !== target.generation ||
+      !integer(changed_distinct_rows, 0n, MAX_U64) || !integer(added_multiplicity, 0n, MAX_U128) ||
+      !integer(removed_multiplicity, 0n, MAX_U128)) throw new ApiFailure("PROTOCOL_ERROR");
+  const total = BigInt(added_multiplicity) + BigInt(removed_multiplicity);
+  if (BigInt(changed_distinct_rows) > total || (changed_distinct_rows === "0") !== (total === 0n)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { view_id, generation, changed_distinct_rows, added_multiplicity, removed_multiplicity };
 }
 
 function checkedSourceLineage(raw: unknown): SourceLineage {
@@ -1222,6 +1259,51 @@ export class LocalClient {
       published_commit: committed.published_commit, commit_id: committed.commit_id };
   }
 
+  async advanceRollingClock(input: RollingClockAdvance, expected: Cut & Pick<Status, "authority_epoch">, signal?: AbortSignal) {
+    if (this.#writeEpoch !== expected.authority_epoch) throw new ApiFailure("WRITE_EPOCH_REQUIRED");
+    const request = rollingClockRequest(input);
+    const { source_id, sequence } = request;
+    const response = await this.#fetch("/source-clocks", signal, JSON.stringify(request));
+    const value = cut(await this.#readJson(response, signal, SOURCE_CLOCKS_BYTES), expected);
+    const committed = committedCut(value, "source_id", source_id);
+    const receipt = object(value.receipt);
+    if (value.partition !== undefined || value.sequence !== sequence || receipt.commit !== committed.commit_id ||
+        BigInt(committed.commit_id) < BigInt(sequence) || typeof value.replayed_receipt !== "boolean" ||
+        (!value.replayed_receipt && BigInt(committed.commit_id) <= BigInt(expected.published_commit))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { instance_id: committed.instance_id, run_id: committed.run_id, published_commit: committed.published_commit,
+      commit_id: committed.commit_id, replayed_receipt: value.replayed_receipt };
+  }
+
+  async checkRollingClock(input: RollingClockAdvance, expected: Cut, report: ReportImpactTarget, signal?: AbortSignal): Promise<RollingClockCheck> {
+    const request = rollingClockRequest(input);
+    if (!id(report.view_id) || !integer(report.generation, 1n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+    const { instance_id, run_id, published_commit } = expected;
+    const target = { view_id: report.view_id, generation: report.generation };
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request, report_impact: target });
+    const reply = await this.#fetch("/source-clocks/check", signal, body);
+    const value = cut(await this.#readJson(reply, signal, SOURCE_CLOCKS_BYTES), expected);
+    const { source_id, epoch, sequence, request_sha256, state, receipt_commit } = value;
+    if (value.published_commit !== published_commit || source_id !== request.source_id || epoch !== request.epoch ||
+        sequence !== request.sequence || !digest(request_sha256)) throw new ApiFailure("PROTOCOL_ERROR");
+    // The durable request fingerprint uses lexically ordered JSON keys. Every
+    // field of the normalized clock request contains only canonical ASCII.
+    const canonical = JSON.stringify({ epoch, sequence, source_id, time: request.time });
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical)));
+    const fingerprint = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    if (request_sha256 !== fingerprint) throw new ApiFailure("PROTOCOL_ERROR");
+    const observation = { instance_id, run_id, published_commit, source_id, epoch, sequence, request_sha256 };
+    if (state === "would_commit" && receipt_commit === null) {
+      return { ...observation, state, receipt_commit, report_impact: checkedReportImpact(value.report_impact, target) };
+    }
+    if (state === "already_committed" && value.report_impact === undefined &&
+        integer(receipt_commit, BigInt(sequence), BigInt(published_commit))) {
+      return { ...observation, state, receipt_commit };
+    }
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+
   async catalog(expected: Cut, signal?: AbortSignal): Promise<Catalog> {
     const value = cut(await this.#request("/catalog", signal), expected);
     if (!Array.isArray(value.operations)) throw new ApiFailure("PROTOCOL_ERROR");
@@ -1258,6 +1340,9 @@ export class LocalClient {
         const view = object(raw);
         if (!id(view.view_id) || seen.has(view.view_id) || typeof view.name !== "string" ||
             typeof view.sql !== "string" || !integer(view.generation, 1n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+        if (view.bound_table_ids !== undefined &&
+            (!Array.isArray(view.bound_table_ids) || view.bound_table_ids.length < 1 ||
+              view.bound_table_ids.length > 2 || !view.bound_table_ids.every(id))) throw new ApiFailure("PROTOCOL_ERROR");
         seen.add(view.view_id);
       }
     }
@@ -1778,16 +1863,7 @@ export class LocalClient {
     }
     let report_impact: ReportImpact | undefined;
     if (target && state === "would_commit") {
-      const impact = object(value.report_impact);
-      const { view_id, generation, changed_distinct_rows, added_multiplicity, removed_multiplicity } = impact;
-      if (Object.keys(impact).length !== 5 || view_id !== target.view_id || generation !== target.generation ||
-          !integer(changed_distinct_rows, 0n, MAX_U64) || !integer(added_multiplicity, 0n, MAX_U128) ||
-          !integer(removed_multiplicity, 0n, MAX_U128)) throw new ApiFailure("PROTOCOL_ERROR");
-      const total = BigInt(added_multiplicity) + BigInt(removed_multiplicity);
-      if (BigInt(changed_distinct_rows) > total || (changed_distinct_rows === "0") !== (total === 0n)) {
-        throw new ApiFailure("PROTOCOL_ERROR");
-      }
-      report_impact = { view_id, generation, changed_distinct_rows, added_multiplicity, removed_multiplicity };
+      report_impact = checkedReportImpact(value.report_impact, target);
     } else if (value.report_impact !== undefined) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }

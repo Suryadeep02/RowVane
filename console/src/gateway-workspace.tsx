@@ -59,7 +59,7 @@ export function GuardedGatewayWorkspace({ client, status }: { client: LocalClien
 }
 
 export function GatewayWorkspace({ client, session, status, catalog, cut, observedCut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
-  hidden, watermarkPending, sourceActions }:
+  hidden, sourceControlPending, sourceActions }:
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
   const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
@@ -70,7 +70,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
   const [selectedReview, setSelectedReview] = useState("");
   const [registering, setRegistering] = useState(false);
   const [checkingFile, setCheckingFile] = useState(false);
-  const catalogPending = viewOperation.pending !== null || watermarkPending;
+  const catalogPending = viewOperation.pending !== null || sourceControlPending;
   const [paused, setPaused] = useState(false);
   const active = useRef(false);
   const alive = useRef(false);
@@ -371,7 +371,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
         onChanged={onColumnMigrated} session={columnMigration} />}
     <QueryEditor client={client} cut={cut}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
-      sample={sample} canWrite={ready && !columnBusy && !watermarkPending}
+      sample={sample} canWrite={ready && !columnBusy && !sourceControlPending}
       previewRows={!hidden && status.capabilities.includes("query_preview")}
       encrypted={status.capabilities.includes("encrypted_storage")}
       otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
@@ -379,6 +379,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
       countedAggregates={status.capabilities.includes("counted_aggregates")}
       fixedDecimal={status.capabilities.includes("fixed_decimal")}
       tumblingWindows={status.capabilities.includes("tumbling_windows")}
+      rollingWindows={status.capabilities.includes("rolling_windows") && status.capabilities.includes("source_clock_details")}
       windowSourceCut={status.capabilities.includes("source_inventory") ? catalog : undefined}
       selected={selected} viewOperation={viewOperation} onViewChanged={onViewChanged}
       authorizeRegistration={authorizeRegistration} onRegistered={onChanged} />

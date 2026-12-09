@@ -244,3 +244,21 @@ test("window count drafts quote names and convert whole seconds to exact microse
     assert.equal(reportSql(eventTable, { ...query, ...change }), undefined);
   }
 });
+
+test("rolling count drafts keep required timestamps, exact durations and optional typed filters", () => {
+  const query = { kind: "rolling_count", column: "recorded", horizon: "10", future: "5" };
+  const base = 'SELECT COUNT(*) AS "row_count" FROM "Warehouse ""Stock""" WHERE ';
+  const predicate = 'ROLLING_LAST("Recorded ""UTC""", 10000000, 5000000)';
+  assert.equal(reportSql(eventTable, query), base + predicate);
+  assert.equal(reportSql(eventTable, query, [{ column: "available", operator: "eq", value: "true" }]),
+    base + '"row_count" = TRUE AND ' + predicate);
+  assert.match(reportSql(eventTable, { ...query, horizon: "18446744073709", future: "0" }), /18446744073709000000, 0\)$/);
+  assert.equal(reportSql(eventTable, query, [{ column: "missing", operator: "eq", value: "0" }]), undefined);
+  for (const invalid of [
+    { column: "optional" }, { column: "sku" }, { column: "missing" },
+    { horizon: "0" }, { horizon: "-1" }, { horizon: "1e3" }, { horizon: "1\n" }, { horizon: "18446744073710" },
+    { future: "01" }, { future: "0.5" }, { future: "" }, { future: "18446744073710" },
+  ]) {
+    assert.equal(reportSql(eventTable, { ...query, ...invalid }), undefined, JSON.stringify(invalid));
+  }
+});

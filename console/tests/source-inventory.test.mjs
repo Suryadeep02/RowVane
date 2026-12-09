@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { LocalClient, sourceReadinessContinues } from "../src/client.ts";
 
@@ -122,6 +123,84 @@ test("watermark changes reject a mismatched run, position, cut or receipt", asyn
   ]) {
     const client = new LocalClient(token, async () => Response.json(reply));
     await assert.rejects(client.advanceWatermark(advance, beforeAdvance), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+const rolling = { source_id: source.source_id, epoch: source.epoch, sequence: advance.sequence,
+  time: timestamp("9223372036854775807") };
+const { partition: _unusedPartition, ...rollingReceipt } = advanced;
+
+test("rolling clock writes use the exact native request and bind the receipt to the active authority", async () => {
+  const authority = next.source_id;
+  const client = new LocalClient(token, async (path, init) => {
+    if (path === "/api/v1/status") return Response.json({ ...beforeAdvance, api_major: 1,
+      lifecycle: "ready", capabilities: ["typed_json", "bounded_snapshot", "rolling_windows"], authority_epoch: authority });
+    assert.equal(path, "/api/v1/source-clocks");
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.equal(init.headers["X-RowVane-Write-Epoch"], authority);
+    assert.equal(init.body, JSON.stringify(rolling));
+    return Response.json(rollingReceipt);
+  });
+  await client.status();
+  await assert.rejects(client.advanceRollingClock(rolling, beforeAdvance), { code: "WRITE_EPOCH_REQUIRED" });
+  assert.deepEqual(await client.advanceRollingClock(rolling, { ...beforeAdvance, authority_epoch: authority }), {
+    ...afterAdvance, commit_id: advanced.commit_id, replayed_receipt: false,
+  });
+  const replay = new LocalClient(token, async () => Response.json({ ...rollingReceipt, ...cut, replayed_receipt: true }));
+  assert.deepEqual(await replay.advanceRollingClock(rolling, cut), { ...cut, commit_id: advanced.commit_id, replayed_receipt: true });
+});
+
+test("rolling clocks reject invalid requests and contradictory replay evidence", async () => {
+  let sent = 0;
+  const client = new LocalClient(token, async () => { sent++; return Response.json(rollingReceipt); });
+  for (const input of [
+    { ...rolling, source_id: "other" }, { ...rolling, epoch: "0" }, { ...rolling, sequence: "01" },
+    { ...rolling, time: timestamp("9223372036854775808") }, { ...rolling, time: timestamp(null) },
+    { ...rolling, time: { type: "int64", value: "9" } },
+  ]) {
+    await assert.rejects(client.advanceRollingClock(input, beforeAdvance), { code: "PROTOCOL_ERROR" });
+  }
+  assert.equal(sent, 0);
+  for (const invalid of [
+    { run_id: next.source_id }, { instance_id: next.source_id }, { source_id: next.source_id }, { partition: 0 },
+    { sequence: "9007199254741000" }, { outcome: "rejected" }, { receipt: { commit: beforeAdvance.published_commit } },
+    { replayed_receipt: null }, { replayed_receipt: true, commit_id: "1", receipt: { commit: "1" } },
+    { commit_id: beforeAdvance.published_commit, receipt: { commit: beforeAdvance.published_commit } },
+  ]) {
+    const source = new LocalClient(token, async () => Response.json({ ...rollingReceipt, ...invalid }));
+    await assert.rejects(source.advanceRollingClock(rolling, beforeAdvance), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+test("clock impact checks bind one saved report to a parsed source request and a current cut", async () => {
+  const selected = { view_id: next.source_id, generation: "1" };
+  const report_impact = { ...selected, changed_distinct_rows: "2", added_multiplicity: "1", removed_multiplicity: "1" };
+  const canonical = `{"epoch":"1","sequence":"${rolling.sequence}","source_id":"${rolling.source_id}","time":{"type":"timestamp_utc","value":"9223372036854775807"}}`;
+  const request_sha256 = createHash("sha256").update(canonical).digest("hex");
+  const preview = { ...beforeAdvance, source_id: rolling.source_id, epoch: rolling.epoch,
+    sequence: rolling.sequence, request_sha256, state: "would_commit", receipt_commit: null, report_impact };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/source-clocks/check");
+    assert.deepEqual(JSON.parse(init.body), { expected: beforeAdvance, request: rolling, report_impact: selected });
+    return Response.json(preview);
+  });
+  assert.deepEqual(await client.checkRollingClock(rolling, beforeAdvance, selected), preview);
+  const { report_impact: _impact, ...retained } = preview;
+  const replay = { ...retained, state: "already_committed", receipt_commit: beforeAdvance.published_commit };
+  const respond = (value) => new LocalClient(token, async () => Response.json(value));
+  assert.deepEqual(await respond(replay).checkRollingClock(rolling, beforeAdvance, selected), replay);
+  const edited = { ...rolling, time: timestamp("9223372036854775806") };
+  await assert.rejects(respond(preview).checkRollingClock(edited, beforeAdvance, selected), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(respond(replay).checkRollingClock(edited, beforeAdvance, selected), { code: "PROTOCOL_ERROR" });
+  for (const invalid of [
+    { ...preview, request_sha256: "invalid" }, { ...preview, epoch: "2" }, { ...preview, sequence: "1" },
+    { ...preview, published_commit: afterAdvance.published_commit }, { ...preview, report_impact: undefined },
+    { ...preview, report_impact: { ...report_impact, generation: "2" } },
+    { ...preview, report_impact: { ...report_impact, payload: "extra" } },
+    { ...replay, report_impact }, { ...replay, receipt_commit: "1" },
+  ]) {
+    await assert.rejects(respond(invalid).checkRollingClock(rolling, beforeAdvance, selected), { code: "PROTOCOL_ERROR" });
   }
 });
 

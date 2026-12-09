@@ -106,7 +106,7 @@ impl RestoreDatabase {
         let mut state = RebuildBudget::new(self.bytes, limits)?;
         state.reserve(super::window::frontier_bytes(table))?;
         self.database
-            .advance_rolling_clock(table, time, &mut state.work())?;
+            .advance_rolling_clock(table, time, &mut state.work(), None)?;
         self.bytes = state.bytes;
         Ok(())
     }
