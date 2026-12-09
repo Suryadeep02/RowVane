@@ -191,7 +191,9 @@ export function WorkspaceWrites({
       <TableEditor client={client} cut={cut} authority={status.authority_epoch}
         canWrite={ready && !pending && !viewPending} busy={!!busy || registering}
         authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
-      <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready && !pending}
+      <QueryEditor client={client} cut={cut}
+        tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
+        sample={sample} canWrite={ready && !pending}
         otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
         lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
         countedAggregates={status.capabilities.includes("counted_aggregates")}

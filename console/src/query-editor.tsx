@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { BuildPreview, CatalogView, Cut, LocalClient, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
+import type { BuildPreview, CatalogTable, CatalogView, Cut, LocalClient, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
+import { ReportBuilder } from "./report-builder.tsx";
 import { revenueSample } from "./sample.ts";
 import revenueTemplates from "../../fixtures/revenue-templates.json" with { type: "json" };
 import currencyTotals from "../../fixtures/currency-totals.json" with { type: "json" };
@@ -39,9 +40,10 @@ function sqlProblem(error: unknown, sql: string): QueryProblem {
   return { message, editSql };
 }
 
-export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, selected, onLifecyclePending }: {
+export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, selected, onLifecyclePending }: {
   client: LocalClient;
   cut: Cut;
+  tables: CatalogTable[];
   canWrite: boolean;
   otherWrite: boolean;
   sample: boolean;
@@ -104,13 +106,18 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
     setNotice("");
   }
 
-  function loadTemplate(template: (typeof revenueTemplates)[number]) {
-    setSql(template.sql);
-    setName(template.name);
+  function loadDraft(draft: string) {
+    draftRevision.current++;
+    setSql(draft);
     setSampleId("");
     setValidated(undefined);
     setProblem(undefined);
     setNotice("");
+  }
+
+  function loadTemplate(template: (typeof revenueTemplates)[number]) {
+    loadDraft(template.sql);
+    setName(template.name);
   }
 
   async function validate() {
@@ -247,6 +254,8 @@ export function QueryEditor({ client, cut, canWrite, otherWrite, sample, registe
       {sample && <button type="button" disabled={pending !== null || operation !== null || validating || registering} onClick={loadSample}>
         Use revenue query
       </button>}
+      <ReportBuilder tables={tables} disabled={!!pending || !!operation || validating || registering || otherWrite}
+        onDraft={(draft) => { loadDraft(draft); draftInput.current?.focus(); }} />
       {(leftJoin || fixedDecimal) && <details>
         <summary>Revenue templates</summary>
         {leftJoin && <p>The current report uses each customer’s latest segment. The purchase report uses the segment captured in <code>orders.segment_at_purchase</code>.</p>}

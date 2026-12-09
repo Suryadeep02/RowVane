@@ -44,6 +44,12 @@ In **Workspace**, enable writes and open **Create a table**. Give the table a na
 
 After creating the table, use the **Query editor** to validate and register a `SELECT`. Use the **Batch composer** to insert rows and correct them. If the table request loses its reply, keep the tab open and choose **Retry exact table creation** or **Check catalog**.
 
+## Draft a report from a table
+
+In the **Query editor**, open **Draft a report** and choose a table. Show selected columns, count rows, or sum one numeric column. For a count or sum per category, choose that column under **Group by**.
+
+Choose **Use SQL draft** to put the query in the editor. Give the view a name, validate the SQL, then register it on empty tables or build it over loaded data.
+
 ## See what changed
 
 Open **Trace** to follow the live commit list. Selecting a commit or pausing the display holds the visible timeline so you can inspect it. The engine can keep accepting writes. Resume the display to catch up.

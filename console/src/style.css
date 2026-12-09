@@ -123,6 +123,10 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 }
 .table-creation label { display: grid; gap: .25rem; min-inline-size: 0; }
 .table-creation label.table-nullable { display: flex; gap: .45rem; align-items: center; }
+.report-builder summary { font-weight: 650; }
+.report-fields { min-inline-size: 0; margin: .65rem 0 0; padding: 0; border: 0; }
+.report-columns { min-inline-size: 0; display: flex; gap: .55rem 1rem; flex-wrap: wrap; border: 1px solid var(--line); }
+.report-fields label, .report-fields option { overflow-wrap: anywhere; }
 .editable-grid { display: grid; gap: .85rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
 .editable-grid > label, .typed-field { display: grid; gap: .35rem; align-content: start; }
 .relationship-picker fieldset { min-inline-size: 0; margin: 0; display: grid; gap: .35rem; }
