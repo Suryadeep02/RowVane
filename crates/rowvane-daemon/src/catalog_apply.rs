@@ -35,14 +35,14 @@ enum ManifestFormat {
     },
 }
 
-struct Manifest {
-    tables: Vec<TableInput>,
-    sources: Vec<SourceInput>,
-    views: Vec<ViewInput>,
+pub(crate) struct Manifest {
+    pub(crate) tables: Vec<TableInput>,
+    pub(crate) sources: Vec<SourceInput>,
+    pub(crate) views: Vec<ViewInput>,
 }
 
 impl Manifest {
-    fn read(path: &Path) -> Result<Self> {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let bytes = input_bytes(path, BODY_LIMIT).map_err(|_| invalid_manifest())?;
         Self::from_bytes(&bytes)
     }

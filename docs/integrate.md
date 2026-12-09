@@ -159,6 +159,14 @@ The manifest keeps definition IDs, including column IDs after migrations. A fres
 
 For an encrypted workspace, use `--confirm-plaintext yes` after choosing a directory where you can keep the unencrypted catalog. Saved SQL can contain literal values. If the process is killed while publishing, the selected directory can contain an owner-only partial stage.
 
+### Compare two catalog manifests
+
+```sh
+rowvane-daemon compare-catalog --before catalog.json --after proposed.json
+```
+
+The command runs offline. It prints JSON with added, removed and changed table, source and view IDs. For changed definitions it lists the fields that differ. Table changes include column IDs and flag when shared columns move relative to each other, since writes use positional rows. The comparison ignores the order of tables, sources and views in the files. It reports a change to saved SQL without printing the SQL or its literal values. Both matching and differing catalogs return success. To check whether a proposed manifest can be applied to a running workspace, use `check-catalog`.
+
 ## Connect to a running daemon
 
 Use the numeric loopback address in `session.json` inside the daemon's private runtime directory. The Python examples accept IPv4 loopback and bracketed IPv6 loopback such as `[::1]:8080`. Issue an authenticated `GET /api/v1/status` and check `api_major`, `lifecycle` and `capabilities` before choosing an operation. A write client can proceed when the lifecycle is `ready`.

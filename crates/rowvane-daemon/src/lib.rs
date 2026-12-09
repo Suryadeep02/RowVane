@@ -3,6 +3,7 @@
 mod api;
 mod boundary;
 mod catalog_apply;
+mod catalog_compare;
 mod client_submit;
 mod console;
 mod demo;

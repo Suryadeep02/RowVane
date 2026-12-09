@@ -1,7 +1,7 @@
 use crate::{
     Server,
     api::CHECKPOINT_UNKNOWN,
-    catalog_apply, client_submit, demo, doctor,
+    catalog_apply, catalog_compare, client_submit, demo, doctor,
     gateway::{
         ComparisonPackage, backup_workspace, gateway_retention, inspect_reconciliation,
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
@@ -56,6 +56,7 @@ rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
 rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-plaintext yes]
+rowvane-daemon compare-catalog --before FILE --after FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
@@ -97,6 +98,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
         "convert-results" => &["--input", "--output"],
         "compare-results" => &["--before", "--after", "--output"],
+        "compare-catalog" => &["--before", "--after"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
@@ -231,6 +233,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--manifest")?),
             Path::new(get("--input")?),
         ))?)?;
+        return Ok(());
+    }
+    if command == "compare-catalog" {
+        output(catalog_compare::compare(
+            Path::new(get("--before")?),
+            Path::new(get("--after")?),
+        )?)?;
         return Ok(());
     }
     if command == "check-catalog" {

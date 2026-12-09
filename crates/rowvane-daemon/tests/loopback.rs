@@ -131,6 +131,18 @@ async fn run_catalog_export(
     .unwrap()
 }
 
+async fn compare_catalogs(
+    root: &std::path::Path,
+    before: &str,
+    after: &str,
+) -> std::process::Output {
+    run_cli(
+        root,
+        &["compare-catalog", "--before", before, "--after", after],
+    )
+    .await
+}
+
 async fn catalog_fixture_post(address: SocketAddr, auth: &str, route: &str, value: Value) -> Value {
     let body = value.to_string();
     let request = format!(
@@ -3080,6 +3092,107 @@ async fn source_control_cli_status_accepts_a_large_committed_data_receipt() {
 }
 
 #[tokio::test]
+async fn catalog_compare_uses_stable_ids_and_refuses_invalid_manifests() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("bb802a0e-c82e-4a4c-bf9e-{number:012x}");
+    let key = id(10);
+    let col = |number, name, data_type, nullable| json!({"column_id":id(number),"name":name,"type":data_type,"nullable":nullable});
+    let before = json!({
+        "format_version":"1",
+        "tables":[{"table_id":id(1),"definition":{"name":"orders","primary_key_column_id":key,
+            "columns":[col(10,"id","int64",false),col(11,"quality","bool",true),
+                col(12,"code","text",false),col(13,"legacy","text",true)]}}],
+        "views":[{"view_id":id(4),"name":"archive","sql":"SELECT code FROM orders WHERE code = 'fixture-private-key'"}],
+    });
+    let save = |name: &str, value: &Value| {
+        fs::write(roots.0.join(name), value.to_string()).unwrap();
+    };
+    let compare = || compare_catalogs(&roots.0, "before.json", "after.json");
+    save("before.json", &before);
+    let empty = json!({"added":[],"removed":[],"changed":[]});
+    let mut after = before;
+    after["format_version"] = json!("2");
+    after["sources"] = json!([]);
+    save("after.json", &after);
+    assert_eq!(
+        submit_receipt(compare().await),
+        json!({"tables":empty,"sources":empty,"views":empty})
+    );
+
+    let mut baseline = after.clone();
+    baseline["sources"] = json!([{"source_id":id(3),"definition":{
+        "table_id":id(1),"mode":"arrival_order","partitions":1,
+    }}]);
+    save("before.json", &baseline);
+    after["sources"] = json!([{"source_id":id(3),"definition":{
+        "table_id":id(2),"mode":"versioned","partitions":2,"retention":"window_only",
+    }},{"source_id":id(8),"definition":{
+        "table_id":id(9),"mode":"versioned","partitions":1,
+    }}]);
+    after["tables"][0]["definition"] = json!({"name":"orders_next","primary_key_column_id":id(12),
+        "columns":[col(12,"code","text",false),col(10,"id","int64",false),
+            col(11,"quality_count","int64",false),col(14,"current","text",true)]});
+    let new_table = |number, name| {
+        json!({"table_id":id(number),"definition":{
+            "name":name,"primary_key_column_id":key,"columns":[col(10,"id","int64",false)],
+        }})
+    };
+    after["tables"]
+        .as_array_mut()
+        .unwrap()
+        .extend([new_table(9, "staging"), new_table(2, "events")]);
+    after["views"] = json!([]);
+    save("after.json", &after);
+
+    let compared = compare().await;
+    assert!(!String::from_utf8_lossy(&compared.stdout).contains("fixture-private-key"));
+    assert_eq!(
+        submit_receipt(compared),
+        json!({
+            "tables":{"added":[id(2),id(9)],"removed":[],"changed":[{
+                "id":id(1),"fields":["name","primary_key_column_id","column_order","columns"],
+                "columns":{"added":[id(14)],"removed":[id(13)],"changed":[{
+                    "id":id(11),"fields":["name","type","nullable"],
+                }]},
+            }]},
+            "sources":{"added":[id(8)],"removed":[],"changed":[{
+                "id":id(3),"fields":["table_id","partitions","mode","retention"],
+            }]},
+            "views":{"added":[],"removed":[id(4)],"changed":[]},
+        })
+    );
+    let reverse = submit_receipt(compare_catalogs(&roots.0, "after.json", "before.json").await);
+    assert_eq!(reverse["tables"]["removed"], json!([id(2), id(9)]));
+    assert_eq!(reverse["sources"]["removed"], json!([id(8)]));
+    assert_eq!(reverse["views"]["added"], json!([id(4)]));
+    after["tables"].as_array_mut().unwrap().reverse();
+    after["sources"].as_array_mut().unwrap().reverse();
+    save("reordered.json", &after);
+    assert_eq!(
+        submit_receipt(compare_catalogs(&roots.0, "after.json", "reordered.json").await),
+        json!({"tables":empty,"sources":empty,"views":empty}),
+    );
+
+    let duplicate = after["tables"][0].clone();
+    after["tables"].as_array_mut().unwrap().push(duplicate);
+    save("duplicate.json", &after);
+    fs::write(
+        roots.0.join("malformed.json"),
+        br#"{"format_version":"1","tables":[],"tables":[],"views":[]}"#,
+    )
+    .unwrap();
+    fs::write(roots.0.join("oversize.json"), vec![b' '; 1_048_577]).unwrap();
+    for invalid in ["duplicate.json", "malformed.json", "oversize.json"] {
+        let refused = compare_catalogs(&roots.0, "before.json", invalid).await;
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("CATALOG_MANIFEST"));
+    }
+}
+
+#[tokio::test]
 async fn catalog_export_produces_an_owner_only_manifest() {
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
@@ -3215,6 +3328,7 @@ async fn catalog_export_round_trips_current_definitions_and_resets_progress() {
         submit_receipt(run_catalog_apply(&roots.0).await)["applied"],
         5
     );
+    submit_receipt(run_catalog_export(&roots.0, "before.json", false).await);
     catalog_fixture_post(
         address,
         &auth,
@@ -3242,6 +3356,18 @@ async fn catalog_export_round_trips_current_definitions_and_resets_progress() {
     assert_eq!(report["sources"], 1);
     assert_eq!(report["views"], 2);
     assert_eq!(report["published_commit"], "8");
+    let difference = compare_catalogs(&roots.0, "before.json", "portable.json").await;
+    assert!(!String::from_utf8_lossy(&difference.stdout).contains("SELECT"));
+    assert_eq!(
+        submit_receipt(difference),
+        json!({
+            "tables": {"added":[],"removed":[],"changed":[{
+                "id":plain,"fields":["columns"],"columns":{"added":[id(11)],"removed":[],"changed":[]},
+            }]},
+            "sources":{"added":[],"removed":[],"changed":[]},
+            "views":{"added":[],"removed":[],"changed":[{"id":plain_view,"fields":["sql"]}]},
+        })
+    );
     let exported = fs::read(roots.0.join("portable.json")).unwrap();
     let manifest: Value = serde_json::from_slice(&exported).unwrap();
     assert_eq!(manifest["format_version"], "2");
