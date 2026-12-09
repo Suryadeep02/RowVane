@@ -7,7 +7,7 @@ use crate::{
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
         restore_workspace, verify_workspace_backup,
     },
-    ingest, live_status, session, snapshot_export, source_cli, view_cli, watch_view,
+    ingest, live_workspace, session, snapshot_export, source_cli, view_cli, watch_view,
 };
 use rowvane_core::{
     canonical,
@@ -41,6 +41,7 @@ rowvane-daemon serve --config PATH
 rowvane-daemon doctor --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon doctor --config PATH
 rowvane-daemon status --runtime-dir PATH [--require-ready yes]
+rowvane-daemon checkpoint --runtime-dir PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
 rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PATH
@@ -192,7 +193,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--progress-dir",
         ],
         "status" => &["--data-dir", "--config", "--runtime-dir", "--require-ready"],
-        "init" | "checkpoint" | "compact-history" | "inspect-log" | "export-diagnostics" => {
+        "checkpoint" => &["--data-dir", "--config", "--runtime-dir"],
+        "init" | "compact-history" | "inspect-log" | "export-diagnostics" => {
             &["--data-dir", "--config"]
         }
         _ => return Err("unknown command. See --help".into()),
@@ -214,7 +216,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
-    if command == "status" {
+    if matches!(command, "status" | "checkpoint") {
         let require_ready = match flags.get("--require-ready") {
             None => false,
             Some(value) if value == "yes" => true,
@@ -224,9 +226,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             if flags.contains_key("--data-dir") || flags.contains_key("--config") {
                 return Err("use --runtime-dir separately from --data-dir or --config".into());
             }
-            let status =
-                server_runtime()?.block_on(live_status::read(Path::new(runtime), require_ready))?;
-            output(serde_json::to_value(status)?)?;
+            let runtime = Path::new(runtime);
+            let executor = server_runtime()?;
+            let report = if command == "checkpoint" {
+                serde_json::to_value(executor.block_on(live_workspace::checkpoint(runtime))?)?
+            } else {
+                serde_json::to_value(
+                    executor.block_on(live_workspace::read(runtime, require_ready))?,
+                )?
+            };
+            output(report)?;
             return Ok(());
         }
         if require_ready {

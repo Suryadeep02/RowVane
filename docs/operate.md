@@ -124,6 +124,14 @@ The JSON reports the current run, published commit, checkpoint, any view operati
 
 Use `status --data-dir ./data` to inspect a stopped workspace.
 
+## Checkpoint a running workspace
+
+```sh
+rowvane-daemon checkpoint --runtime-dir ./runtime
+```
+
+The response gives the checkpoint cut and WAL generation. If the reply is lost, check the cut and generation with `status --runtime-dir` before retrying. A later checkpoint can include writes that arrived after the first request. Use `checkpoint --data-dir ./data` for a stopped workspace.
+
 ## Diagnose startup
 
 With the daemon stopped, run `doctor` with the same options you pass to `serve`.

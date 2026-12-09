@@ -12,7 +12,7 @@ mod events;
 mod gateway;
 mod ingest;
 mod keyfile;
-mod live_status;
+mod live_workspace;
 mod relationships;
 mod session;
 mod snapshot_export;

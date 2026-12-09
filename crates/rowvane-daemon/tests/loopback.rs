@@ -294,6 +294,157 @@ async fn live_status_reads_one_authenticated_cut_across_restart() {
     task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn live_checkpoint_confirms_a_cut_and_recovers_after_losing_the_reply() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let data = roots.0.join("data");
+    let runtime = roots.0.join("runtime");
+    let session_path = runtime.join("session.json");
+    let checkpoint = ["checkpoint", "--runtime-dir", "runtime"];
+    let status = ["status", "--runtime-dir", "runtime"];
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), &data, &runtime)
+        .await
+        .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let register = |producer| {
+        catalog_fixture_post(
+            address,
+            &auth,
+            "producers",
+            json!({
+                "producer_id":producer,"definition":{"label":"checkpoint fixture"},
+            }),
+        )
+    };
+    register("2fcd3883-9998-4377-a3e3-0ea3b79b0baf").await;
+    let first = submit_receipt(run_cli(&roots.0, &checkpoint).await);
+    assert_eq!(first["outcome"], "completed");
+    assert_eq!(first["cut"], "1");
+    assert_eq!(first["already_current"], false);
+    let observed = submit_receipt(run_cli(&roots.0, &status).await);
+    assert_eq!(observed["published_commit"], first["cut"]);
+    assert_eq!(observed["checkpoint"]["generation"], first["generation"]);
+    let repeated = submit_receipt(run_cli(&roots.0, &checkpoint).await);
+    assert_eq!(repeated["already_current"], true);
+    assert_eq!(repeated["generation"], first["generation"]);
+
+    register("5a2ae506-8355-488d-940a-45bbf381702a").await;
+    let session = fs::read(&session_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (socket, request, forwarded) = relay_request(socket, address).await;
+        assert_eq!(request, "GET /api/v1/status HTTP/1.1\r\n");
+        let (code, response) = exchange_text(address, &forwarded).await;
+        relay_reply(socket, code, &response).await;
+        let (socket, _) = listener.accept().await.unwrap();
+        let (socket, request, forwarded) = relay_request(socket, address).await;
+        assert_eq!(request, "POST /api/v1/admin/checkpoints HTTP/1.1\r\n");
+        let (code, receipt) = exchange(address, &forwarded).await;
+        assert_eq!(code, 200);
+        drop(socket);
+        assert!(
+            timeout(std::time::Duration::from_millis(250), listener.accept())
+                .await
+                .is_err()
+        );
+        receipt
+    });
+    let lost = run_cli(&roots.0, &checkpoint).await;
+    assert!(!lost.status.success() && lost.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("CHECKPOINT_OUTCOME_UNKNOWN"));
+    let recovered = relay.await.unwrap();
+    assert_eq!(recovered["cut"], "2");
+    assert_eq!(recovered["already_current"], false);
+    fs::write(&session_path, &session).unwrap();
+    let observed = submit_receipt(run_cli(&roots.0, &status).await);
+    assert_eq!(observed["checkpoint"]["cut"], recovered["cut"]);
+    assert_eq!(
+        observed["checkpoint"]["generation"],
+        recovered["generation"]
+    );
+
+    let mut zero_bytes = recovered.clone();
+    zero_bytes["already_current"] = json!(true);
+    zero_bytes["bytes"] = json!("0");
+    let mut unexpected_generation = recovered.clone();
+    let generation = recovered["generation"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    unexpected_generation["generation"] = json!((generation + 1).to_string());
+    for (code, response, expected) in [
+        (
+            503,
+            json!({"error":{"code":"OUTCOME_UNKNOWN"}}),
+            "recover the engine before checking checkpoint publication",
+        ),
+        (
+            409,
+            json!({"error":{"code":"CHECKPOINT_RESOURCE_LIMIT"}}),
+            "CHECKPOINT_RESOURCE_LIMIT",
+        ),
+        (200, zero_bytes, "CHECKPOINT_OUTCOME_UNKNOWN"),
+        (200, unexpected_generation, "CHECKPOINT_OUTCOME_UNKNOWN"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&session_path, relayed.to_string()).unwrap();
+        let relay = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, request, forwarded) = relay_request(socket, address).await;
+            assert_eq!(request, "GET /api/v1/status HTTP/1.1\r\n");
+            let (status, body) = exchange_text(address, &forwarded).await;
+            relay_reply(socket, status, &body).await;
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, request, _) = relay_request(socket, address).await;
+            assert_eq!(request, "POST /api/v1/admin/checkpoints HTTP/1.1\r\n");
+            relay_reply(socket, code, &response.to_string()).await;
+        });
+        let refused = run_cli(&roots.0, &checkpoint).await;
+        assert!(!refused.status.success() && refused.stdout.is_empty());
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains(expected), "{error}");
+        relay.await.unwrap();
+    }
+    fs::write(&session_path, session).unwrap();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let cold = submit_receipt(run_cli(&roots.0, &["checkpoint", "--data-dir", "data"]).await);
+    assert_eq!(cold["already_current"], true);
+    assert_eq!(cold["generation"], recovered["generation"]);
+    assert!(cold.get("run_id").is_none());
+
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), &data, &runtime)
+        .await
+        .unwrap();
+    let (_, _, stop, task) = start_submit_server(server, &roots.0).await;
+    let restarted = submit_receipt(run_cli(&roots.0, &status).await);
+    assert_ne!(restarted["run_id"], observed["run_id"]);
+    assert_eq!(restarted["checkpoint"], observed["checkpoint"]);
+    assert_eq!(restarted["published_commit"], recovered["cut"]);
+    let mixed = run_cli(
+        &roots.0,
+        &[
+            "checkpoint",
+            "--runtime-dir",
+            "runtime",
+            "--data-dir",
+            "data",
+        ],
+    )
+    .await;
+    assert!(!mixed.status.success() && mixed.stdout.is_empty());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 async fn run_live_export(
     root: &std::path::Path,
     view: &str,
@@ -604,6 +755,10 @@ async fn native_submit_uses_the_released_workspace_authority() {
     assert_eq!(fresh["instance_id"], prior["instance_id"]);
     assert_ne!(fresh["producer_id"], prior["producer_id"]);
     assert_eq!(fresh["sequence"], "1");
+    let checkpoint =
+        submit_receipt(run_cli(&roots.0, &["checkpoint", "--runtime-dir", "runtime"]).await);
+    assert_eq!(checkpoint["instance_id"], fresh["instance_id"]);
+    assert_eq!(checkpoint["cut"], fresh["receipt"]["commit"]);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -3712,6 +3867,9 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     .await;
     assert!(!readiness.status.success() && readiness.stdout.is_empty());
     assert!(String::from_utf8_lossy(&readiness.stderr).contains("WORKSPACE_NOT_READY"));
+    let checkpoint = run_cli(&roots.0, &["checkpoint", "--runtime-dir", "runtime"]).await;
+    assert!(!checkpoint.status.success() && checkpoint.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&checkpoint.stderr).contains("CHECKPOINT_UNAVAILABLE"));
     let before = submit_receipt(clock_zero().await);
     assert_eq!(before["clock"]["complete"], true);
     let inspect_schema = || async {

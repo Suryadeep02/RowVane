@@ -20,7 +20,7 @@ enum JsonReply {
     Writer,
     Checked,
     Large,
-    CatalogChange,
+    LongPost,
 }
 
 #[derive(Deserialize)]
@@ -116,20 +116,14 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn checked_catalog_change<T: DeserializeOwned>(
+    pub(crate) async fn checked_long_post<T: DeserializeOwned>(
         &self,
         route: &str,
         request: &impl Serialize,
     ) -> Result<T> {
         let bytes = serde_json::to_vec(request).map_err(|_| protocol())?;
-        self.exchange(
-            Method::POST,
-            route,
-            bytes,
-            JSON_LIMIT,
-            JsonReply::CatalogChange,
-        )
-        .await
+        self.exchange(Method::POST, route, bytes, JSON_LIMIT, JsonReply::LongPost)
+            .await
     }
 
     pub(crate) async fn open_snapshot(&self, route: &str) -> Result<Value> {
@@ -223,7 +217,7 @@ impl Client {
         encoding: JsonReply,
     ) -> Result<T> {
         let request = self.request(method, route, bytes, false)?;
-        let wait = if matches!(encoding, JsonReply::CatalogChange) {
+        let wait = if matches!(encoding, JsonReply::LongPost) {
             // Leave time for the daemon to finish staging and return its bounded response.
             crate::transport::REQUEST_TIME + Duration::from_secs(5)
         } else {

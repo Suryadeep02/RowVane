@@ -74,6 +74,11 @@ serve_and_check() {
     fi
     [[ ! -s "$runtime/readiness.json" ]]
     /usr/bin/grep -Fq WORKSPACE_NOT_READY "$runtime/readiness.err"
+    if "$daemon" checkpoint --runtime-dir "$runtime" > "$runtime/checkpoint.json" 2> "$runtime/checkpoint.err"; then
+      fail 'A guarded workspace reported a completed checkpoint.'
+    fi
+    [[ ! -s "$runtime/checkpoint.json" ]]
+    /usr/bin/grep -Fq CHECKPOINT_UNAVAILABLE "$runtime/checkpoint.err"
   else
     [[ $(field lifecycle "$runtime/status.json") == ready ]]
     "$daemon" status --runtime-dir "$runtime" --require-ready yes > "$runtime/readiness.json"
@@ -134,6 +139,13 @@ serve_and_check() {
     [[ $(field total_rows "$runtime/watch-after.json") == 1 ]]
     /usr/bin/grep -Fq '"value":"117"' "$runtime/watch-after.json"
     printf '%s\n' 'Installed view discovery and named watching followed a batch across two checked cuts.'
+
+    "$daemon" checkpoint --runtime-dir "$runtime" > "$runtime/checkpoint.json"
+    "$daemon" status --runtime-dir "$runtime" > "$runtime/checkpoint-status.json"
+    [[ $(field cut "$runtime/checkpoint.json") == "$watched_commit" ]]
+    [[ $(field generation "$runtime/checkpoint.json") == "$(field checkpoint.generation "$runtime/checkpoint-status.json")" ]]
+    "$daemon" checkpoint --runtime-dir "$runtime" > "$runtime/checkpoint-again.json"
+    [[ $(field already_current "$runtime/checkpoint-again.json") == true ]]
 
     "$daemon" export-live-results --runtime-dir "$runtime" --view-name "$view_name" --name watched.ndjson > "$runtime/exported.json"
     "$daemon" verify-results --input "$runtime/exports/watched.ndjson" \

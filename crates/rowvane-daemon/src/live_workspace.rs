@@ -1,4 +1,7 @@
-use crate::client_submit::{Client, open_private_directory, read_session};
+use crate::{
+    api::CHECKPOINT_UNKNOWN,
+    client_submit::{Client, open_private_directory, read_session},
+};
 use rowvane_core::{
     Error, Result,
     durable::{DecimalU64, Id},
@@ -21,6 +24,8 @@ pub(crate) struct Status {
     usage: Usage,
     limits: Limits,
     capabilities: Vec<String>,
+    #[serde(skip_serializing)]
+    authority_epoch: Option<Id>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery_gateway: Option<Gateway>,
 }
@@ -70,7 +75,70 @@ enum Availability {
     ReconciliationRequired,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CheckpointReceipt {
+    instance_id: Id,
+    run_id: Id,
+    published_commit: DecimalU64,
+    outcome: String,
+    cut: DecimalU64,
+    generation: DecimalU64,
+    bytes: DecimalU64,
+    already_current: bool,
+}
+
 pub(crate) async fn read(runtime_path: &Path, require_ready: bool) -> Result<Status> {
+    let (_, status) = connect(runtime_path).await?;
+    if require_ready && !status.ready {
+        return Err(Error::new(
+            "WORKSPACE_NOT_READY",
+            "the workspace cannot currently admit writes",
+        ));
+    }
+    Ok(status)
+}
+
+pub(crate) async fn checkpoint(runtime_path: &Path) -> Result<CheckpointReceipt> {
+    let (mut client, status) = connect(runtime_path).await?;
+    if status.lifecycle != Availability::Ready || status.view_build.is_some() {
+        return Err(Error::new(
+            "CHECKPOINT_UNAVAILABLE",
+            "the workspace cannot currently checkpoint",
+        ));
+    }
+    client.write_epoch = status.authority_epoch;
+    let receipt: CheckpointReceipt = client
+        .checked_long_post("/api/v1/admin/checkpoints", &serde_json::json!({}))
+        .await
+        .map_err(|error| match error.code.as_str() {
+            "CLIENT_NETWORK" | "CLIENT_PROTOCOL" => checkpoint_unknown(),
+            "OUTCOME_UNKNOWN" => Error::new("OUTCOME_UNKNOWN", CHECKPOINT_UNKNOWN),
+            _ => error,
+        })?;
+    let unchanged_generation = receipt.generation == status.checkpoint.generation;
+    if receipt.instance_id != status.instance_id
+        || receipt.run_id != status.run_id
+        || receipt.outcome != "completed"
+        || receipt.cut != receipt.published_commit
+        || receipt.cut.get() < status.published_commit.get()
+        || receipt.generation.get() < status.checkpoint.generation.get()
+        || receipt.bytes.get() == 0
+        || unchanged_generation != (receipt.cut == status.checkpoint.cut)
+        || (unchanged_generation && !receipt.already_current)
+    {
+        return Err(checkpoint_unknown());
+    }
+    Ok(receipt)
+}
+
+fn checkpoint_unknown() -> Error {
+    Error::new(
+        "CHECKPOINT_OUTCOME_UNKNOWN",
+        "checkpoint outcome is unknown; check the live checkpoint cut and generation before retrying",
+    )
+}
+
+async fn connect(runtime_path: &Path) -> Result<(Client, Status)> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let mut status: Status = client.checked_get("/api/v1/status").await?;
@@ -93,11 +161,5 @@ pub(crate) async fn read(runtime_path: &Path, require_ready: bool) -> Result<Sta
             .delivery_gateway
             .as_ref()
             .is_none_or(|gateway| gateway.health == Availability::Ready);
-    if require_ready && !status.ready {
-        return Err(Error::new(
-            "WORKSPACE_NOT_READY",
-            "the workspace cannot currently admit writes",
-        ));
-    }
-    Ok(status)
+    Ok((client, status))
 }

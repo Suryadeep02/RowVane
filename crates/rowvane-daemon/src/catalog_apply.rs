@@ -561,7 +561,7 @@ pub(crate) async fn add_column(
         )
     };
     let reply: MigrationReport = client
-        .checked_catalog_change("/api/v1/catalog/migrations", &request)
+        .checked_long_post("/api/v1/catalog/migrations", &request)
         .await
         .map_err(|error| {
             if matches!(
@@ -640,7 +640,7 @@ pub(crate) async fn change_view(
     let (result, operation, view, expected_commit, generation) = match request {
         ViewLifecycleRequest::Build(body) => {
             let result = client
-                .checked_catalog_change("/api/v1/catalog/view-builds", &body)
+                .checked_long_post("/api/v1/catalog/view-builds", &body)
                 .await;
             (
                 result,
@@ -652,7 +652,7 @@ pub(crate) async fn change_view(
         }
         ViewLifecycleRequest::Replace(body) => {
             let result = client
-                .checked_catalog_change("/api/v1/catalog/view-replacements", &body)
+                .checked_long_post("/api/v1/catalog/view-replacements", &body)
                 .await;
             (
                 result,
