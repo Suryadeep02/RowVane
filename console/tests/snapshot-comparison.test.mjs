@@ -130,3 +130,72 @@ test("comparison CSV preserves typed changes, exact counts and unique column nam
   assert.throws(() => createComparisonCsv({ columns, rows }, bytes - 1), { code: "CSV_LIMIT" });
   assert.equal(await createComparisonCsv({ columns, rows: [] }).text(), header);
 });
+
+const keyColumns = [
+  { name: "SKU", data_type: "text", nullable: false },
+  { name: "note", data_type: "text", nullable: true },
+  { name: "quantity", data_type: "int64", nullable: false },
+];
+
+function keyedPage(page, rows) {
+  return { ...page, columns: keyColumns, rows, total_rows: String(rows.length),
+    total_multiplicity: String(rows.reduce((total, row) => total + BigInt(row.multiplicity), 0n)) };
+}
+
+function keyedRow(key, note, quantity, multiplicity = "1") {
+  return { multiplicity, values: [
+    { type: "text", value: key }, { type: "text", value: note }, { type: "int64", value: quantity },
+  ] };
+}
+
+test("key matching compares verified rows in UTF-8 order and produces exact paired CSV", async () => {
+  const removed = keyedRow("", "gone", "1");
+  const same = keyedRow("same", "", "0");
+  const before = keyedRow("\ue000", null, "9007199254740993");
+  const after = keyedRow("\ue000", '\\N,"case"\r\nbox', "9007199254740994");
+  const added = keyedRow("\u{10000}", "", "-9223372036854775808");
+  const pinnedPage = keyedPage(pinned, [removed, same, before]);
+  const currentPage = keyedPage(current, [same, after, added]);
+  const { client, released } = browser(currentPage);
+  const result = await comparePinnedSnapshot(client, pinnedPage, currentPage, () => false, undefined, "SKU");
+  assert.equal(result.primaryKey, "SKU");
+  assert.deepEqual(result.rows, [
+    { op: "removed", key: removed.values[0], before: removed.values, after: null },
+    { op: "updated", key: before.values[0], before: before.values, after: after.values },
+    { op: "added", key: added.values[0], before: null, after: added.values },
+  ]);
+  const expected = "change,key.SKU,before.note,before.quantity,after.note,after.quantity\r\n"
+    + "removed,,gone,1,,\r\n"
+    + 'updated,\ue000,\\N,9007199254740993,"\\\\N,""case""\r\nbox",9007199254740994\r\n'
+    + "added,\u{10000},,,,-9223372036854775808\r\n";
+  assert.equal(await createComparisonCsv(result).text(), expected);
+  await assert.rejects(async () => createComparisonCsv(result, Buffer.byteLength(expected) - 1), { code: "CSV_LIMIT" });
+  assert.deepEqual(released, [current.handle]);
+});
+
+test("failed key matches do not accept a partial result or release the pinned snapshot", async () => {
+  const before = keyedPage(pinned, [keyedRow("a", "before", "1")]);
+  const after = keyedPage(current, [keyedRow("a", "after", "1")]);
+  for (const [prior, next, name, code] of [
+    [before, after, "note", "COMPARE_KEY_SCHEMA"],
+    [keyedPage(before, [keyedRow("a", "before", "1", "2")]), after, "SKU", "COMPARE_KEY_ROWS"],
+    [before, keyedPage(after, [keyedRow("a", "after", "1"), keyedRow("a", "second", "2")]), "SKU", "COMPARE_KEY_ROWS"],
+    [before, { ...after, published_commit: before.published_commit }, "SKU", "COMPARE_CUT_MISMATCH"],
+  ]) {
+    const { client, released } = browser(next);
+    await assert.rejects(comparePinnedSnapshot(client, prior, next, () => false, undefined, name), { code });
+    assert.ok(!released.includes(pinned.handle));
+    if (code !== "COMPARE_KEY_SCHEMA") assert.deepEqual(released, [current.handle]);
+  }
+});
+
+test("verified keyed comparison rejects escaped unpaired surrogate text", async () => {
+  const prior = keyedPage(pinned, [keyedRow("\ufffd", null, "1")]);
+  for (const row of [keyedRow("\ud800", null, "1"), keyedRow("\ufffd", "\udc00", "1")]) {
+    const next = keyedPage(current, [row]);
+    const { client, released } = browser(next);
+    await assert.rejects(comparePinnedSnapshot(client, prior, next, () => false, undefined, "SKU"),
+      { code: "EXPORT_INCOMPLETE" });
+    assert.deepEqual(released, [current.handle]);
+  }
+});

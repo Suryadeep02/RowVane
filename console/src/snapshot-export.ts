@@ -1,6 +1,7 @@
 import { ApiFailure, checkResultRow } from "./client.ts";
 import type { Cell, SnapshotPage } from "./client.ts";
 import { compareTuple } from "./cell-order.ts";
+import type { ComparisonRows } from "./snapshot-comparison.ts";
 
 const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
 const MAX_CSV_BYTES = 64 * 1024 * 1024;
@@ -160,12 +161,19 @@ function csvWriter(maxBytes: number) {
   };
 }
 
-export function createComparisonCsv(comparison: {
+export function createComparisonCsv(comparison: ComparisonRows & {
   columns: SnapshotPage["columns"];
-  rows: { values: Cell[]; before: string; after: string }[];
 }, maxBytes = MAX_CSV_BYTES): Blob {
   const columns = comparison.columns.map((column) => column.name);
   const csv = csvWriter(maxBytes);
+  if (comparison.primaryKey !== undefined) {
+    const details = columns.slice(1);
+    csv.row(["change", `key.${comparison.primaryKey}`, ...details.map((name) => `before.${name}`),
+      ...details.map((name) => `after.${name}`)]);
+    const side = (values: Cell[] | null) => details.map((_, index) => values ? csvValue(values[index + 1]!) : "");
+    for (const row of comparison.rows) csv.row([row.op, csvValue(row.key), ...side(row.before), ...side(row.after)]);
+    return csv.finish();
+  }
   csv.row([...columns, csvColumnName(columns, "rowvane_before_multiplicity"), csvColumnName(columns, "rowvane_after_multiplicity")]);
   for (const row of comparison.rows) csv.row([...row.values.map(csvValue), row.before, row.after]);
   return csv.finish();

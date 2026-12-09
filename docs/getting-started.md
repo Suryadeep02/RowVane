@@ -40,6 +40,10 @@ To inspect a fixed result while newer writes arrive, choose **Open paged snapsho
 
 Use **Compare with current** while a result is pinned to see added rows, removed rows and changes in multiplicity. The two results must use the same view generation. The console compares up to 1,000 distinct rows and 4 MiB per snapshot, and keeps the original page open. Choose **Prepare comparison CSV**, then **Download comparison CSV** to save those changes with the exact before and after counts. The file name includes both commits and the view generation. An encrypted workspace asks for separate permission to create the plaintext file.
 
+For a report with one row per record, put its non-null INT64 or TEXT key first in the query. After pinning the result, select **Match rows by** the key and then **Compare with current**. A correction to an existing key appears once, with its before and current values. Both results must have exactly one row per key. Clear the checkbox to compare whole rows again, or use the [keyed CLI comparison](operate.md#compare-records-by-key) for saved result pairs.
+
+Use **Show changes** to focus on added, removed, or updated records. The totals still describe the full comparison. The CSV contains the selected changes and its name includes the filter.
+
 ## Create your own table
 
 In **Workspace**, enable writes and open **Create a table**. Give the table a name, add its columns, and select a non-null INT64 or TEXT column as the primary key. For a name that includes spaces or uppercase letters, use double quotes around that name in SQL.

@@ -151,6 +151,25 @@ rowvane-daemon compare-results --before before.ndjson --after after.ndjson --for
 
 The CSV appends before and after multiplicity columns to each changed row. The command reports their names with both commits and the change counts. The CSV follows the same NULL and text escaping as [`convert-results`](#convert-a-verified-export-to-csv). Import fields as text to preserve exact values in a spreadsheet.
 
+### Compare records by key
+
+Use a key when a change to one record should appear as one update with its previous and current values. For example, base a stock report on `SELECT sku, quantity, location FROM inventory` and compare both verified exports with the exact first column name.
+
+```sh
+rowvane-daemon compare-results --before before.ndjson --after after.ndjson \
+  --primary-key sku --output changes.ndjson
+rowvane-daemon compare-results --before before.ndjson --after after.ndjson \
+  --primary-key sku --format csv --output changes.csv
+```
+
+The first result column must be a non-null INT64 or TEXT. Each export must contain one row per key with multiplicity one. TEXT keys are exact, including case and whitespace. Use the default comparison for results containing repeated keys or counts greater than one.
+
+The `rowvane-keyed-result-diff-v1` NDJSON header names the key, schema and both cuts. Each change has an `op` of `added`, `removed` or `updated`, a typed `key`, and full typed `before` and `after` row arrays. An absent side is JSON null. The summary reports `added_rows`, `removed_rows` and `updated_rows` as decimal strings.
+
+The CSV starts with `change` and `key.<column>`. It puts the remaining columns in schema order under `before.` and repeats them under `after.`. Use the operation to identify an absent side. SQL NULL in a present row is `\N`. RowVane escapes literal text starting with a backslash. The Workspace can download the same comparison from its pinned result.
+
+Add `--change updated` to save only corrections, or use `--change added` or `--change removed`. The command still verifies both complete inputs. The summary keeps the counts for all three kinds of change and reports `change` and `selected_rows` for the filtered file. A filtered NDJSON header also records the selected operation.
+
 ## Find registered sources
 
 While the daemon is running, use its private runtime directory to list the ordered sources in your workspace.

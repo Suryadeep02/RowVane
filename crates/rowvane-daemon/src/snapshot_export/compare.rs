@@ -6,7 +6,7 @@ use super::{
     verification::Row,
 };
 use rowvane_core::{
-    Column, Error, Result, Value,
+    Column, DataType, Error, Result, Value,
     durable::{DecimalU64, Id},
 };
 use serde::Serialize;
@@ -19,11 +19,35 @@ use std::{
 };
 
 const FORMAT: &str = "rowvane-result-diff-v1";
+const KEYED_FORMAT: &str = "rowvane-keyed-result-diff-v1";
 
 #[derive(Clone, Copy)]
 pub(crate) enum ComparisonFormat {
     Ndjson,
     Csv,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ComparisonChange {
+    Added,
+    Removed,
+    Updated,
+}
+
+impl ComparisonChange {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Removed => "removed",
+            Self::Updated => "updated",
+        }
+    }
+}
+
+pub(crate) struct KeyedComparison<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) change: Option<ComparisonChange>,
 }
 
 #[derive(Serialize)]
@@ -36,6 +60,10 @@ struct Header<'a> {
     before_commit: DecimalU64,
     after_commit: DecimalU64,
     columns: &'a [Column],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change: Option<ComparisonChange>,
 }
 
 #[derive(Serialize)]
@@ -46,11 +74,21 @@ struct Change<'a> {
     after: &'a str,
 }
 
+#[derive(Serialize)]
+struct KeyedChange<'a> {
+    kind: &'static str,
+    op: ComparisonChange,
+    key: &'a Value,
+    before: Option<&'a [Value]>,
+    after: Option<&'a [Value]>,
+}
+
 pub(crate) fn compare(
     before: &Path,
     after: &Path,
     output: &Path,
     format: ComparisonFormat,
+    key: Option<KeyedComparison<'_>>,
 ) -> Result<Json> {
     let mut before = Pair::open(before)?;
     let mut after = Pair::open(after)?;
@@ -67,6 +105,21 @@ pub(crate) fn compare(
             "select two results for the same workspace, view, generation and schema in commit order",
         ));
     }
+    let primary_key = key.as_ref().map(|key| key.name);
+    let filter = key.and_then(|key| key.change);
+    if let Some(key) = primary_key
+        && !left.columns.first().is_some_and(|column| {
+            column.name.as_str() == key
+                && !column.nullable
+                && matches!(column.data_type, DataType::Int64 | DataType::Text)
+        })
+    {
+        return Err(Error::new(
+            "COMPARE_KEY_SCHEMA",
+            "the key must be the first result column with a non-null INT64 or TEXT type",
+        ));
+    }
+    let keyed = primary_key.is_some();
     let before_commit = left.cut.published_commit;
     let after_commit = right.cut.published_commit;
     let publication = ResultFile::new(output).map_err(destination)?;
@@ -78,67 +131,64 @@ pub(crate) fn compare(
     };
     let csv_columns = stream.header(Header {
         kind: "header",
-        format: FORMAT,
+        format: if keyed { KEYED_FORMAT } else { FORMAT },
         instance_id: &left.cut.instance_id,
         view_id: &left.cut.view_id,
         generation: left.cut.generation,
         before_commit,
         after_commit,
         columns: &left.columns,
+        primary_key,
+        change: filter,
     })?;
 
-    let mut left = before.next()?;
-    let mut right = after.next()?;
+    let mut prior_left_key = None;
+    let mut prior_right_key = None;
+    let mut left = next_row(&mut before, &mut prior_left_key, keyed)?;
+    let mut right = next_row(&mut after, &mut prior_right_key, keyed)?;
     let mut added = 0_u64;
     let mut removed = 0_u64;
     let mut updated = 0_u64;
+    let mut selected = 0_u64;
     while left.is_some() || right.is_some() {
         let order = match (left, right) {
+            (Some(left), Some(right)) if keyed => left.values[0].cmp(&right.values[0]),
             (Some(left), Some(right)) => left.values.cmp(&right.values),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => unreachable!("at least one row is present"),
         };
-        match order {
-            Ordering::Less => {
-                write_change(
-                    &mut stream,
-                    left.expect("earlier row exists"),
-                    None,
-                    before_commit == after_commit,
-                )?;
-                removed += 1;
-                left = before.next()?;
+        let (older, newer) = match order {
+            Ordering::Less => (left, None),
+            Ordering::Greater => (None, right),
+            Ordering::Equal => (left, right),
+        };
+        let changed = match (older, newer) {
+            (Some(older), Some(newer)) => {
+                older.multiplicity != newer.multiplicity || (keyed && older.values != newer.values)
             }
-            Ordering::Greater => {
-                let row = right.expect("later row exists");
-                if before_commit == after_commit {
-                    return Err(equal_cut_mismatch());
-                }
-                stream.change(Change {
-                    kind: "change",
-                    values: &row.values,
-                    before: "0",
-                    after: &row.multiplicity,
-                })?;
-                added += 1;
-                right = after.next()?;
+            _ => true,
+        };
+        if changed {
+            if before_commit == after_commit {
+                return Err(equal_cut_mismatch());
             }
-            Ordering::Equal => {
-                let older = left.expect("equal row exists");
-                let newer = right.expect("equal row exists");
-                if older.multiplicity != newer.multiplicity {
-                    write_change(
-                        &mut stream,
-                        older,
-                        Some(newer),
-                        before_commit == after_commit,
-                    )?;
-                    updated += 1;
-                }
-                left = before.next()?;
-                right = after.next()?;
+            let (op, count) = match order {
+                Ordering::Less => (ComparisonChange::Removed, &mut removed),
+                Ordering::Greater => (ComparisonChange::Added, &mut added),
+                Ordering::Equal => (ComparisonChange::Updated, &mut updated),
+            };
+            *count += 1;
+            if filter.is_none_or(|change| change == op) {
+                stream.change(older, newer, keyed.then_some(op))?;
+                selected += 1;
             }
+        }
+        if order != Ordering::Greater {
+            left = next_row(&mut before, &mut prior_left_key, keyed)?;
+        }
+        if order != Ordering::Less {
+            right = next_row(&mut after, &mut prior_right_key, keyed)?;
         }
     }
     before.finish()?;
@@ -154,8 +204,17 @@ pub(crate) fn compare(
         "after_commit":after_commit,
         "added_rows":DecimalU64::new(added),
         "removed_rows":DecimalU64::new(removed),
-        "changed_multiplicities":DecimalU64::new(updated),
     });
+    if let Some(key) = primary_key {
+        report["primary_key"] = json!(key);
+        report["updated_rows"] = json!(DecimalU64::new(updated));
+    } else {
+        report["changed_multiplicities"] = json!(DecimalU64::new(updated));
+    }
+    if let Some(filter) = filter {
+        report["change"] = json!(filter);
+        report["selected_rows"] = json!(DecimalU64::new(selected));
+    }
     if let Some([before_column, after_column]) = csv_columns {
         report["before_multiplicity_column"] = json!(before_column);
         report["after_multiplicity_column"] = json!(after_column);
@@ -163,21 +222,23 @@ pub(crate) fn compare(
     Ok(report)
 }
 
-fn write_change(
-    stream: &mut Output<impl Write>,
-    before: &Row,
-    after: Option<&Row>,
-    equal_cut: bool,
-) -> Result<()> {
-    if equal_cut {
-        return Err(equal_cut_mismatch());
+fn next_row<'a>(
+    pair: &'a mut Pair,
+    previous_key: &mut Option<Value>,
+    keyed: bool,
+) -> Result<Option<&'a Row>> {
+    let row = pair.next()?;
+    if keyed && let Some(row) = row {
+        let key = &row.values[0];
+        if row.multiplicity != "1" || previous_key.as_ref() == Some(key) {
+            return Err(Error::new(
+                "COMPARE_KEY_ROWS",
+                "key matching requires one row per key in each result",
+            ));
+        }
+        *previous_key = Some(key.clone());
     }
-    stream.change(Change {
-        kind: "change",
-        values: &before.values,
-        before: &before.multiplicity,
-        after: after.map_or("0", |row| row.multiplicity.as_str()),
-    })
+    Ok(row)
 }
 
 fn equal_cut_mismatch() -> Error {
@@ -200,12 +261,23 @@ struct Output<W> {
 
 impl<W: Write> Output<W> {
     fn header(&mut self, header: Header<'_>) -> Result<Option<[String; 2]>> {
-        match self.format {
-            ComparisonFormat::Ndjson => {
+        match (self.format, header.primary_key) {
+            (ComparisonFormat::Ndjson, _) => {
                 self.record(header)?;
                 Ok(None)
             }
-            ComparisonFormat::Csv => {
+            (ComparisonFormat::Csv, Some(key)) => {
+                let fields = [Cow::Borrowed("change"), Cow::Owned(format!("key.{key}"))]
+                    .into_iter()
+                    .chain(["before", "after"].into_iter().flat_map(|side| {
+                        header.columns[1..].iter().map(move |column| {
+                            Cow::Owned(format!("{side}.{}", column.name.as_str()))
+                        })
+                    }));
+                self.csv_row(fields.map(Ok))?;
+                Ok(None)
+            }
+            (ComparisonFormat::Csv, None) => {
                 let names = [
                     csv_column_name(header.columns, "rowvane_before_multiplicity"),
                     csv_column_name(header.columns, "rowvane_after_multiplicity"),
@@ -221,7 +293,40 @@ impl<W: Write> Output<W> {
         }
     }
 
-    fn change(&mut self, change: Change<'_>) -> Result<()> {
+    fn change(
+        &mut self,
+        before: Option<&Row>,
+        after: Option<&Row>,
+        op: Option<ComparisonChange>,
+    ) -> Result<()> {
+        let row = before.or(after).expect("at least one row changed");
+        if let Some(op) = op {
+            let change = KeyedChange {
+                kind: "change",
+                op,
+                key: &row.values[0],
+                before: before.map(|side| side.values.as_slice()),
+                after: after.map(|side| side.values.as_slice()),
+            };
+            return match self.format {
+                ComparisonFormat::Ndjson => self.record(change),
+                ComparisonFormat::Csv => self.csv_row(
+                    [Ok(Cow::Borrowed(change.op.as_str())), csv_value(change.key)]
+                        .into_iter()
+                        .chain(csv_side(change.before, row.values.len()))
+                        .chain(csv_side(change.after, row.values.len())),
+                ),
+            };
+        }
+        self.bag_change(Change {
+            kind: "change",
+            values: &row.values,
+            before: before.map_or("0", |row| row.multiplicity.as_str()),
+            after: after.map_or("0", |row| row.multiplicity.as_str()),
+        })
+    }
+
+    fn bag_change(&mut self, change: Change<'_>) -> Result<()> {
         match self.format {
             ComparisonFormat::Ndjson => self.record(change),
             ComparisonFormat::Csv => self.csv_row(
@@ -266,6 +371,11 @@ impl<W: Write> Output<W> {
     }
 }
 
+fn csv_side(values: Option<&[Value]>, width: usize) -> impl Iterator<Item = Result<Cow<'_, str>>> {
+    (1..width)
+        .map(move |index| values.map_or(Ok(Cow::Borrowed("")), |values| csv_value(&values[index])))
+}
+
 impl<W: Write> Write for Output<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.remaining {
@@ -305,6 +415,27 @@ mod tests {
     }
 
     fn write_pair(path: &Path, cut: ExportCut, columns: &[Column], rows: &[(Option<&str>, i128)]) {
+        let rows = rows
+            .iter()
+            .map(|&(note, count)| {
+                (
+                    [
+                        Value::Text(note.map(str::to_owned)),
+                        Value::Int128(Some(i128::MAX)),
+                    ],
+                    count,
+                )
+            })
+            .collect::<Vec<_>>();
+        write_rows(path, cut, columns, &rows);
+    }
+
+    fn write_rows<const N: usize>(
+        path: &Path,
+        cut: ExportCut,
+        columns: &[Column],
+        rows: &[([Value; N], i128)],
+    ) {
         let (mut encoder, mut bytes) = ExportEncoder::start(
             cut,
             columns,
@@ -313,12 +444,8 @@ mod tests {
             4096,
         )
         .unwrap();
-        for (note, count) in rows {
-            let values = [
-                Value::Text(note.map(str::to_owned)),
-                Value::Int128(Some(i128::MAX)),
-            ];
-            encoder.write_row(&mut bytes, &values, *count).unwrap();
+        for (values, count) in rows {
+            encoder.write_row(&mut bytes, values, *count).unwrap();
         }
         let mut manifest = path.as_os_str().to_os_string();
         manifest.push(".manifest.json");
@@ -364,7 +491,7 @@ mod tests {
         let right = [(None, 4), (Some("new"), huge), (Some("same"), 1)];
         write_pair(&before, cut.clone(), &columns, &left);
         write_pair(&after, later.clone(), &columns, &right);
-        let report = compare(&before, &after, &output, ComparisonFormat::Ndjson).unwrap();
+        let report = compare(&before, &after, &output, ComparisonFormat::Ndjson, None).unwrap();
         assert_eq!(report["added_rows"], "1");
         assert_eq!(report["removed_rows"], "1");
         assert_eq!(report["changed_multiplicities"], "1");
@@ -391,23 +518,23 @@ mod tests {
             fs::metadata(&output).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(compare(&before, &after, &output, ComparisonFormat::Ndjson).is_err());
+        assert!(compare(&before, &after, &output, ComparisonFormat::Ndjson, None).is_err());
         assert_eq!(fs::read_to_string(&output).unwrap(), diff);
 
         let equal = root.0.join("equal");
-        let report = compare(&before, &before, &equal, ComparisonFormat::Ndjson).unwrap();
+        let report = compare(&before, &before, &equal, ComparisonFormat::Ndjson, None).unwrap();
         assert_eq!(report["added_rows"], "0");
         assert_eq!(fs::read_to_string(equal).unwrap().lines().count(), 1);
         let denied = root.0.join("denied");
         assert_eq!(
-            compare(&after, &before, &denied, ComparisonFormat::Ndjson)
+            compare(&after, &before, &denied, ComparisonFormat::Ndjson, None)
                 .unwrap_err()
                 .code,
             "COMPARE_CUT_MISMATCH"
         );
         assert!(!denied.exists());
         assert_eq!(
-            compare(&after, &before, &denied, ComparisonFormat::Csv)
+            compare(&after, &before, &denied, ComparisonFormat::Csv, None)
                 .unwrap_err()
                 .code,
             "COMPARE_CUT_MISMATCH"
@@ -415,7 +542,7 @@ mod tests {
         assert!(!denied.exists());
         write_pair(&after, cut, &columns, &right);
         assert_eq!(
-            compare(&before, &after, &denied, ComparisonFormat::Ndjson)
+            compare(&before, &after, &denied, ComparisonFormat::Ndjson, None)
                 .unwrap_err()
                 .code,
             "COMPARE_CUT_MISMATCH"
@@ -425,7 +552,7 @@ mod tests {
         wrong_schema[1].name = Identifier::new("different", false).unwrap();
         write_pair(&after, later.clone(), &wrong_schema, &right);
         assert_eq!(
-            compare(&before, &after, &denied, ComparisonFormat::Ndjson)
+            compare(&before, &after, &denied, ComparisonFormat::Ndjson, None)
                 .unwrap_err()
                 .code,
             "COMPARE_CUT_MISMATCH"
@@ -436,7 +563,7 @@ mod tests {
         replaced_view.generation = DecimalU64::new(3);
         write_pair(&after, replaced_view, &columns, &right);
         assert_eq!(
-            compare(&before, &after, &denied, ComparisonFormat::Ndjson)
+            compare(&before, &after, &denied, ComparisonFormat::Ndjson, None)
                 .unwrap_err()
                 .code,
             "COMPARE_CUT_MISMATCH"
@@ -448,9 +575,191 @@ mod tests {
             .unwrap()
             .replace(r#""value":"new""#, r#""value":"oxx""#);
         fs::write(&after, corrupt).unwrap();
-        assert!(compare(&before, &after, &denied, ComparisonFormat::Ndjson).is_err());
-        assert!(compare(&before, &after, &denied, ComparisonFormat::Csv).is_err());
+        assert!(compare(&before, &after, &denied, ComparisonFormat::Ndjson, None).is_err());
+        assert!(compare(&before, &after, &denied, ComparisonFormat::Csv, None).is_err());
         assert!(!denied.exists());
+    }
+
+    #[test]
+    fn keyed_comparison_validates_both_inputs_even_when_the_change_set_is_empty() {
+        let root = Scratch(std::env::temp_dir().join(random_id().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        let before = root.0.join("before");
+        let after = root.0.join("after");
+        let output = root.0.join("changes");
+        let old_cut = ExportCut {
+            instance_id: Id::new(&random_id().unwrap()).unwrap(),
+            run_id: None,
+            view_id: Id::new(&random_id().unwrap()).unwrap(),
+            generation: DecimalU64::new(1),
+            published_commit: DecimalU64::new(4),
+        };
+        let new_cut = ExportCut {
+            published_commit: DecimalU64::new(5),
+            ..old_cut.clone()
+        };
+        let columns = [
+            Column {
+                name: Identifier::new("key", false).unwrap(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+            Column {
+                name: Identifier::new("amount", false).unwrap(),
+                data_type: DataType::Int128,
+                nullable: false,
+            },
+        ];
+        let rows = |key: &str, amounts: &[i128], multiplicity| {
+            amounts
+                .iter()
+                .map(|&amount| {
+                    (
+                        [
+                            Value::Text(Some(key.to_owned())),
+                            Value::Int128(Some(amount)),
+                        ],
+                        multiplicity,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let valid = [
+            rows("", &[1], 1),
+            rows("\u{e000}", &[2], 1),
+            rows("\u{10000}", &[3], 1),
+        ]
+        .concat();
+        let duplicate = [valid.clone(), rows("\u{10000}", &[4], 1)].concat();
+        let weighted = [valid.clone(), rows("\u{10001}", &[5], 2)].concat();
+        let compare_pair = |change| {
+            compare(
+                &before,
+                &after,
+                &output,
+                ComparisonFormat::Csv,
+                Some(KeyedComparison {
+                    name: "key",
+                    change,
+                }),
+            )
+        };
+
+        for (left, right, right_cut) in [
+            (&duplicate, &valid, &new_cut),
+            (&valid, &duplicate, &new_cut),
+            (&duplicate, &duplicate, &old_cut),
+            (&weighted, &valid, &new_cut),
+            (&valid, &weighted, &new_cut),
+            (&weighted, &weighted, &old_cut),
+        ] {
+            write_rows(&before, old_cut.clone(), &columns, left);
+            write_rows(&after, right_cut.clone(), &columns, right);
+            for filter in [None, Some(ComparisonChange::Updated)] {
+                assert_eq!(compare_pair(filter).unwrap_err().code, "COMPARE_KEY_ROWS");
+                assert!(!output.exists());
+            }
+        }
+
+        let changed = [
+            rows("", &[1], 1),
+            rows("\u{e000}", &[22], 1),
+            rows("\u{10000}", &[3], 1),
+        ]
+        .concat();
+        write_rows(&before, old_cut.clone(), &columns, &valid);
+        write_rows(&after, old_cut.clone(), &columns, &changed);
+        assert_eq!(
+            compare_pair(Some(ComparisonChange::Added))
+                .unwrap_err()
+                .code,
+            "COMPARE_CUT_MISMATCH"
+        );
+        assert!(!output.exists());
+
+        write_rows(&after, new_cut.clone(), &columns, &changed);
+        let corrupt = fs::read_to_string(&after)
+            .unwrap()
+            .replace(r#""22""#, r#""29""#);
+        fs::write(&after, corrupt).unwrap();
+        assert_eq!(
+            compare_pair(Some(ComparisonChange::Added))
+                .unwrap_err()
+                .code,
+            "EXPORT_INCOMPLETE"
+        );
+        assert!(!output.exists());
+
+        let nullable = [
+            Column {
+                nullable: true,
+                ..columns[0].clone()
+            },
+            columns[1].clone(),
+        ];
+        write_rows(&before, old_cut.clone(), &nullable, &valid);
+        write_rows(&after, old_cut.clone(), &nullable, &valid);
+        assert_eq!(compare_pair(None).unwrap_err().code, "COMPARE_KEY_SCHEMA");
+        assert!(!output.exists());
+
+        let amount_column = std::slice::from_ref(&columns[1]);
+        write_rows(
+            &before,
+            old_cut.clone(),
+            amount_column,
+            &[([Value::Int128(Some(1))], 1)],
+        );
+        write_rows(
+            &after,
+            old_cut.clone(),
+            amount_column,
+            &[([Value::Int128(Some(1))], 1)],
+        );
+        assert_eq!(
+            compare(
+                &before,
+                &after,
+                &output,
+                ComparisonFormat::Ndjson,
+                Some(KeyedComparison {
+                    name: "amount",
+                    change: None
+                })
+            )
+            .unwrap_err()
+            .code,
+            "COMPARE_KEY_SCHEMA"
+        );
+        assert!(!output.exists());
+
+        let key_column = std::slice::from_ref(&columns[0]);
+        let key_only = [([Value::Text(Some(String::new()))], 1)];
+        write_rows(&before, old_cut.clone(), key_column, &key_only);
+        write_rows(&after, old_cut.clone(), key_column, &key_only);
+        assert_eq!(compare_pair(None).unwrap()["updated_rows"], "0");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "change,key.key\r\n");
+        fs::remove_file(&output).unwrap();
+
+        write_rows(&before, old_cut, &columns, &valid);
+        write_rows(&after, new_cut, &columns, &changed);
+        let filtered = compare_pair(Some(ComparisonChange::Removed)).unwrap();
+        assert_eq!(filtered["selected_rows"], "0");
+        assert_eq!(filtered["updated_rows"], "1");
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "change,key.key,before.amount,after.amount\r\n"
+        );
+        fs::remove_file(&output).unwrap();
+        assert_eq!(compare_pair(None).unwrap()["updated_rows"], "1");
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            "change,key.key,before.amount,after.amount\r\nupdated,\u{e000},2,22\r\n"
+        );
+        assert_eq!(
+            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 5);
     }
 
     #[test]
@@ -487,6 +796,8 @@ mod tests {
                 before_commit: DecimalU64::new(2),
                 after_commit: DecimalU64::new(3),
                 columns: &columns,
+                primary_key: None,
+                change: None,
             })
             .unwrap()
             .unwrap();
@@ -507,7 +818,7 @@ mod tests {
                 Value::parse_decimal(decimal, price).unwrap(),
             ];
             output
-                .change(Change {
+                .bag_change(Change {
                     kind: "change",
                     values: &values,
                     before,
@@ -539,7 +850,7 @@ mod tests {
             format: ComparisonFormat::Csv,
         };
         assert_eq!(
-            csv.change(Change {
+            csv.bag_change(Change {
                 kind: "change",
                 values: &[],
                 before: "12",

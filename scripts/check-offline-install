@@ -203,7 +203,8 @@ serve_and_check() {
     local import_source=3652b4cb-6284-4666-a242-5b675809d13d
     printf 'id,segment\n17,Retail\n18,Business\n19,Retail\n' > "$runtime/customers.csv"
     "$daemon" prepare-import --runtime-dir "$runtime" --table-name customers --source "$import_source" \
-      --format csv_snapshot --mode versioned --input "$runtime/customers.csv" --batch-rows 2 > "$runtime/customer-import.json"
+      --format csv_snapshot --mode versioned --segment 1 --previous-offset 0 \
+      --input "$runtime/customers.csv" --batch-rows 2 > "$runtime/customer-import.json"
     [[ $(field table_id "$runtime/customer-import.json") == "$customers" ]]
     [[ $(field transaction_rows.0 "$runtime/customer-import.json") == 2 ]]
     [[ $(field transaction_rows.1 "$runtime/customer-import.json") == 1 ]]
@@ -326,6 +327,44 @@ serve_and_check() {
     [[ $(field rows.0.0.value "$runtime/copied-seek.json") == 23 ]]
     [[ $(field total_rows "$runtime/copied-seek.json") == 23 ]]
     printf '%s\n' 'Installed snapshot CSV conversion loaded the verified rows through its generated manifests.'
+
+    local customer_view=6425637e-2a37-4bcd-8ab9-9addffbc03ad
+    printf '{"operation_id":"94556a16-a97d-4ddd-8d50-a06288d69249","view_id":"%s","name":"Customer changes","sql":"SELECT id, segment FROM customers","expected_commit":"%s"}\n' \
+      "$customer_view" "$(field published_commit "$runtime/copied-seek.json")" > "$runtime/customer-view.json"
+    "$daemon" build-view --runtime-dir "$runtime" --request "$runtime/customer-view.json" > "$runtime/customer-view-built.json"
+    "$daemon" export-live-results --runtime-dir "$runtime" --view "$customer_view" \
+      --name customers-before.ndjson > "$runtime/customers-before.json"
+    printf 'op,revision,id,segment\nupsert,2,17,Wholesale\ndelete,2,18,\nupsert,1,20,Online\n' > "$runtime/customer-changes.csv"
+    "$daemon" prepare-import --runtime-dir "$runtime" --table "$customers" --source "$import_source" \
+      --format csv --mode versioned --next-segment yes \
+      --input "$runtime/customer-changes.csv" > "$runtime/customer-changes.json"
+    "$daemon" ingest-live-file --runtime-dir "$runtime" --manifest "$runtime/customer-changes.json" \
+      --input "$runtime/customer-changes.csv" > "$runtime/customer-changes-receipt.json"
+    "$daemon" export-live-results --runtime-dir "$runtime" --view "$customer_view" \
+      --name customers-after.ndjson > "$runtime/customers-after.json"
+    "$daemon" compare-results --before "$runtime/exports/customers-before.ndjson" \
+      --after "$runtime/exports/customers-after.ndjson" --primary-key id --format csv \
+      --output "$runtime/customer-diff.csv" > "$runtime/customer-diff.json"
+    [[ $(field primary_key "$runtime/customer-diff.json") == id ]]
+    [[ $(field added_rows "$runtime/customer-diff.json") == 1 ]]
+    [[ $(field removed_rows "$runtime/customer-diff.json") == 1 ]]
+    [[ $(field updated_rows "$runtime/customer-diff.json") == 1 ]]
+    [[ $(field before_commit "$runtime/customer-diff.json") == "$(field published_commit "$runtime/customers-before.json")" ]]
+    [[ $(field after_commit "$runtime/customer-diff.json") == "$(field published_commit "$runtime/customers-after.json")" ]]
+    printf '%s\r\n' 'change,key.id,before.segment,after.segment' 'updated,17,Retail,Wholesale' \
+      'removed,18,Business,' 'added,20,,Online' > "$runtime/expected-customer-diff.csv"
+    /usr/bin/cmp "$runtime/customer-diff.csv" "$runtime/expected-customer-diff.csv"
+    "$daemon" compare-results --before "$runtime/exports/customers-before.ndjson" \
+      --after "$runtime/exports/customers-after.ndjson" --primary-key id --change updated --format csv \
+      --output "$runtime/customer-updates.csv" > "$runtime/customer-updates.json"
+    [[ $(field change "$runtime/customer-updates.json") == updated ]]
+    [[ $(field selected_rows "$runtime/customer-updates.json") == 1 ]]
+    [[ $(field removed_rows "$runtime/customer-updates.json") == 1 ]]
+    [[ $(field added_rows "$runtime/customer-updates.json") == 1 ]]
+    printf '%s\r\n' 'change,key.id,before.segment,after.segment' 'updated,17,Retail,Wholesale' \
+      > "$runtime/expected-customer-updates.csv"
+    /usr/bin/cmp "$runtime/customer-updates.csv" "$runtime/expected-customer-updates.csv"
+    printf '%s\n' 'Installed keyed comparison reported one corrected, removed and added customer and filtered the CSV.'
   fi
   kill -TERM "$server"
   wait "$server"

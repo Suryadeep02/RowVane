@@ -59,7 +59,7 @@ rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECO
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST]
-rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH [--format ndjson|csv]
+rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH [--format ndjson|csv] [--primary-key NAME [--change added|removed|updated]]
 rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-plaintext yes]
@@ -143,7 +143,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--batch-rows",
         ],
         "verify-results" => &["--input", "--sha256"],
-        "compare-results" => &["--before", "--after", "--output", "--format"],
+        "compare-results" => &[
+            "--before",
+            "--after",
+            "--output",
+            "--format",
+            "--primary-key",
+            "--change",
+        ],
         "compare-catalog" => &["--before", "--after"],
         "table-schema" => &["--runtime-dir", "--table", "--table-name"],
         "inspect-table" => &[
@@ -258,9 +265,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .next()
             .filter(|v| !v.is_empty())
             .ok_or("missing option value")?;
-        if !matches!(flag, "--view-name" | "--table-name")
-            && value.to_str().is_some_and(|s| s.starts_with("--"))
-        {
+        let exact_name = matches!(flag, "--view-name" | "--table-name")
+            || (command == "compare-results" && flag == "--primary-key");
+        if !exact_name && value.to_str().is_some_and(|s| s.starts_with("--")) {
             return Err("missing option value".into());
         }
         if flags.insert(flag.to_owned(), value).is_some() {
@@ -319,11 +326,28 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Some(Some("csv")) => snapshot_export::ComparisonFormat::Csv,
             _ => return Err("use --format ndjson or csv".into()),
         };
+        let primary_key = flags
+            .get("--primary-key")
+            .map(|name| name.to_str().ok_or("primary key name must be UTF-8"))
+            .transpose()?;
+        let change = flags
+            .get("--change")
+            .map(|value| match value.to_str() {
+                Some("added") => Ok(snapshot_export::ComparisonChange::Added),
+                Some("removed") => Ok(snapshot_export::ComparisonChange::Removed),
+                Some("updated") => Ok(snapshot_export::ComparisonChange::Updated),
+                _ => Err("use --change added, removed or updated"),
+            })
+            .transpose()?;
+        if change.is_some() && primary_key.is_none() {
+            return Err("--change needs --primary-key".into());
+        }
         output(snapshot_export::compare(
             Path::new(get("--before")?),
             Path::new(get("--after")?),
             Path::new(get("--output")?),
             format,
+            primary_key.map(|name| snapshot_export::KeyedComparison { name, change }),
         )?)?;
         return Ok(());
     }

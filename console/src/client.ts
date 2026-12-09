@@ -552,7 +552,8 @@ function cellMatches(value: unknown, kind: DataType, nullable: boolean): boolean
     case "bool":
       return typeof cell.value === "boolean";
     case "text":
-      return typeof cell.value === "string";
+      // JSON escape sequences can introduce lone surrogates even after strict UTF-8 decoding.
+      return typeof cell.value === "string" && !/\p{Surrogate}/u.test(cell.value);
     case "int64":
     case "timestamp_utc":
       return validInt64(cell.value);

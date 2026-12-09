@@ -16,8 +16,8 @@ import { EvidencePanel } from "./evidence-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
 import { cellSortKey, compareCellKeys } from "./cell-order.ts";
-import { comparePinnedSnapshot } from "./snapshot-comparison.ts";
-import type { SnapshotComparison } from "./snapshot-comparison.ts";
+import { comparePinnedSnapshot, comparisonKey } from "./snapshot-comparison.ts";
+import type { ComparisonRows, KeyedChange, SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
 import { TableBrowser } from "./table-browser.tsx";
 import { FollowResult } from "./follow-result.tsx";
@@ -44,6 +44,9 @@ function errorText(error: unknown): string {
     case "PINNED_SNAPSHOT_EXPIRED": return "This snapshot expired. Open a fresh result to continue.";
     case "COMPARE_INCOMPATIBLE": return "The view generation or columns changed. Open a new snapshot to compare that result.";
     case "COMPARE_LIMIT": return "Comparison supports up to 1,000 distinct rows and 4 MiB per snapshot.";
+    case "COMPARE_KEY_SCHEMA": return "Match rows using the first column, which must be non-null INT64 or TEXT.";
+    case "COMPARE_KEY_ROWS": return "Key matching needs one row per key in both results. Clear key matching to compare whole rows.";
+    case "COMPARE_CUT_MISMATCH": return "These snapshots disagree at the same published commit. Open a fresh snapshot.";
     case "EXPORT_LIMIT": return "Export incomplete. The data exceeds the export byte limit.";
     case "EXPORT_INCOMPLETE": return "Export incomplete. The data and checksum could not be verified.";
     case "PROTOCOL_ERROR": return "The engine response did not match this console’s expected format.";
@@ -602,6 +605,8 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
   const [message, setMessage] = useState<string>();
   const [download, setDownload] = useState<VerifiedDownload>();
   const [comparison, setComparison] = useState<SnapshotComparison>();
+  const [matchKey, setMatchKey] = useState(false);
+  const keyName = display && comparisonKey(display.columns);
   const mounted = useRef(true);
   const busy = useRef(false);
   const held = useRef<SnapshotPage | undefined>(undefined);
@@ -624,12 +629,14 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
     setMessage(undefined);
     if (action !== "next" && action !== "compare") setDownload(undefined);
     if (action === "open" || action === "release" || action === "compare") setComparison(undefined);
+    if (action === "open" || action === "release") setMatchKey(false);
     try {
       if (action === "compare") {
         const controller = new AbortController();
         streamRequest.current = controller;
         const result = await comparePinnedSnapshot(client, held.current!, cut,
-          () => mounted.current && window.confirm("Compare these results as plaintext in this tab?"), controller.signal);
+          () => mounted.current && window.confirm("Compare these results as plaintext in this tab?"),
+          controller.signal, matchKey ? keyName : undefined);
         if (mounted.current) setComparison(result);
         return;
       }
@@ -711,6 +718,14 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
           <button type="button" aria-disabled={pending} onClick={() => { void interact("release"); }}>Close snapshot</button>
         </>}
       </div>}
+      {exporting && display && keyName !== undefined && <label>
+        <input type="checkbox" checked={matchKey} disabled={pending || expired} onChange={(event) => {
+          if (busy.current || expired) return;
+          setMatchKey(event.currentTarget.checked);
+          setComparison(undefined);
+          setMessage(undefined);
+        }} /> Match rows by {keyName}
+      </label>}
       {display && <p role="status">{expired ? "Last complete page" : "Pinned snapshot"} at commit {display.published_commit}, generation {display.generation}.</p>}
       {message && <p role="alert">{message}</p>}
       {download && <ExportDownloads key={download.name} download={download} />}
@@ -855,28 +870,76 @@ function ResultComparison({ comparison }: { comparison: SnapshotComparison }) {
     <p className="result-meta" role="status">
       Pinned commit {comparison.beforeCommit} · Current commit {comparison.afterCommit} · Generation {comparison.generation}
     </p>
-    <ComparisonDownload comparison={comparison} />
-    {comparison.rows.length ? <div className="table-scroll" tabIndex={0} role="region" aria-label="Changed result rows">
-      <table>
-        <caption>{comparison.rows.length} changed result {comparison.rows.length === 1 ? "row" : "rows"}</caption>
-        <thead><tr>
-          {comparison.columns.map((column, index) => <th key={index} scope="col">{column.name}<span>{column.data_type}</span></th>)}
-          <th scope="col">Change</th>
-          <th scope="col">Before multiplicity</th>
-          <th scope="col">Current multiplicity</th>
-        </tr></thead>
-        <tbody>{comparison.rows.map((row, index) => <tr key={index}>
-          {row.values.map((cell, column) => <td key={column}><CellValue cell={cell} /></td>)}
-          <td>{row.before === "0" ? "Added" : row.after === "0" ? "Removed" : "Multiplicity changed"}</td>
-          <td className="numeric">{row.before}</td>
-          <td className="numeric">{row.after}</td>
-        </tr>)}</tbody>
-      </table>
-    </div> : <p>No result changes at these commits.</p>}
+    {comparison.primaryKey !== undefined ? <KeyedComparisonResult comparison={comparison} /> : <>
+      <ComparisonDownload comparison={comparison} />
+      {comparison.rows.length ? <div className="table-scroll" tabIndex={0} role="region" aria-label="Changed result rows">
+        <table>
+          <caption>{comparison.rows.length} changed result {comparison.rows.length === 1 ? "row" : "rows"}</caption>
+          <thead><tr>
+            {comparison.columns.map((column, index) => <th key={index} scope="col">{column.name}<span>{column.data_type}</span></th>)}
+            <th scope="col">Change</th>
+            <th scope="col">Before multiplicity</th>
+            <th scope="col">Current multiplicity</th>
+          </tr></thead>
+          <tbody>{comparison.rows.map((row, index) => <tr key={index}>
+            {row.values.map((cell, column) => <td key={column}><CellValue cell={cell} /></td>)}
+            <td>{row.before === "0" ? "Added" : row.after === "0" ? "Removed" : "Multiplicity changed"}</td>
+            <td className="numeric">{row.before}</td>
+            <td className="numeric">{row.after}</td>
+          </tr>)}</tbody>
+        </table>
+      </div> : <p>No result changes at these commits.</p>}
+    </>}
   </section>;
 }
 
-function ComparisonDownload({ comparison }: { comparison: SnapshotComparison }) {
+const comparisonChangeOptions = [
+  ["all", "All changes"], ["added", "Added"], ["removed", "Removed"], ["updated", "Updated"],
+] as const;
+
+function KeyedComparisonResult({ comparison }: {
+  comparison: Extract<ComparisonRows, { primaryKey: string }> & SnapshotComparison;
+}) {
+  const [change, setChange] = useState<(typeof comparisonChangeOptions)[number][0]>("all");
+  const filter = change === "all" ? undefined : change;
+  const rows = filter ? comparison.rows.filter((row) => row.op === filter) : comparison.rows;
+  const columns = comparison.columns.slice(1);
+  const labels = { added: "Added", removed: "Removed", updated: "Updated" };
+  const totals = { added: 0, removed: 0, updated: 0 };
+  for (const row of comparison.rows) totals[row.op]++;
+  return <>
+    <p className="result-meta">{totals.added} added · {totals.removed} removed · {totals.updated} updated</p>
+    {comparison.rows.length > 0 && <div className="editor-actions">
+      <label htmlFor="result-change-filter">Show changes</label>
+      <select id="result-change-filter" value={change} onChange={(event) => {
+        const value = event.currentTarget.value;
+        setChange(comparisonChangeOptions.find(([option]) => option === value)?.[0] ?? "all");
+      }}>
+        {comparisonChangeOptions.map(([value, title]) => <option key={value} value={value}>{title}</option>)}
+      </select>
+    </div>}
+    <ComparisonDownload key={change} comparison={{ ...comparison, rows }} change={filter} />
+    {rows.length ? <div className="table-scroll" tabIndex={0} role="region" aria-label="Changed result rows">
+      <table>
+        <caption>Showing {rows.length} of {comparison.rows.length} changed result rows</caption>
+        <thead><tr>
+          <th scope="col">{comparison.primaryKey}<span>{comparison.columns[0]!.data_type}</span></th>
+          <th scope="col">Change</th>
+          {columns.map((column) => <th key={`before.${column.name}`} scope="col">Before {column.name}<span>{column.data_type}</span></th>)}
+          {columns.map((column) => <th key={`after.${column.name}`} scope="col">Current {column.name}<span>{column.data_type}</span></th>)}
+        </tr></thead>
+        <tbody>{rows.map((row, index) => <tr key={index}>
+          <th scope="row"><CellValue cell={row.key} /></th>
+          <td>{labels[row.op]}</td>
+          {[row.before, row.after].flatMap((side, sideIndex) => columns.map((column, columnIndex) =>
+            <td key={`${sideIndex}.${column.name}`}>{side ? <CellValue cell={side[columnIndex + 1]!} /> : "—"}</td>))}
+        </tr>)}</tbody>
+      </table>
+    </div> : <p role="status">{filter ? `No ${filter} rows at these commits.` : "No result changes at these commits."}</p>}
+  </>;
+}
+
+function ComparisonDownload({ comparison, change }: { comparison: SnapshotComparison; change?: KeyedChange["op"] }) {
   const [href, setHref] = useState<string>();
   const [error, setError] = useState<string>();
   const url = useRef<string | undefined>(undefined);
@@ -907,7 +970,7 @@ function ComparisonDownload({ comparison }: { comparison: SnapshotComparison }) 
   return <>
     <div className="editor-actions">
       {href ? <a ref={link} href={href}
-        download={`rowvane-comparison-${comparison.beforeCommit}-${comparison.afterCommit}-g${comparison.generation}.csv`}>
+        download={`rowvane-comparison-${comparison.beforeCommit}-${comparison.afterCommit}-g${comparison.generation}${change ? `-${change}` : ""}.csv`}>
         Download comparison CSV
       </a> : <button ref={prepare} type="button" onClick={prepareCsv}>Prepare comparison CSV</button>}
     </div>
