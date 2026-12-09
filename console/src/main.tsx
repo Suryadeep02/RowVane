@@ -412,6 +412,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     return <SourcesPanel client={client} cut={cut} refresh={sourcesRefresh}
       clockDetails={writerStatus.capabilities.includes("source_clock_details")}
       keyInspection={writerStatus.capabilities.includes("source_key_inspection")}
+      batchCheck={writerStatus.capabilities.includes("source_batch_check")}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
       watermark={writerStatus.capabilities.includes("source_watermarks") ? {
         authority: status.authority_epoch, access, session: watermarkSession,

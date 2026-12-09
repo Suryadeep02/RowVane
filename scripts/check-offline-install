@@ -269,6 +269,18 @@ serve_and_check() {
     [[ $(field rows.0.0.value "$runtime/series-sought.json") == 23 ]]
     [[ $(field truncated "$runtime/series-sought.json") == false ]]
     printf '%s\n' 'Installed table paging verified an exclusive continuation and direct key seek.'
+
+    printf '{"source_id":"%s","epoch":"1","partition":0,"offset":"4","events":[{"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":"25"}]}}]}\n' \
+      "$series_source" > "$runtime/proposed-batch.json"
+    "$daemon" check-source-batch --runtime-dir "$runtime" --request "$runtime/proposed-batch.json" \
+      > "$runtime/proposed-check.json"
+    [[ $(field state "$runtime/proposed-check.json") == would_apply ]]
+    [[ $(field outcomes.0 "$runtime/proposed-check.json") == applied ]]
+    [[ $(field changed_key_count "$runtime/proposed-check.json") == 1 ]]
+    [[ $(field published_commit "$runtime/proposed-check.json") == "$(field published_commit "$first_page")" ]]
+    "$daemon" source-status --runtime-dir "$runtime" --source "$series_source" --partition 0 > "$runtime/series-source.json"
+    [[ $(field high_water "$runtime/series-source.json") == 3 ]]
+    printf '%s\n' 'Installed batch check reported the proposed outcome at the unchanged source offset.'
   fi
   kill -TERM "$server"
   wait "$server"

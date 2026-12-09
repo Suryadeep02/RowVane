@@ -35,6 +35,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) mod query_preview;
+pub(crate) mod source_batch_check;
 mod source_key;
 pub(crate) mod table_inspection;
 
@@ -63,6 +64,7 @@ pub(crate) enum Route {
     RegisterSource,
     Sources,
     SubmitSource,
+    CheckSourceBatch,
     ApplySourceControl,
     ApplyRollingClock,
     SourceClocks(Id),
@@ -132,6 +134,7 @@ impl Route {
             (&Method::GET, "/api/v1/sources") => Self::Sources,
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
+            (&Method::POST, "/api/v1/source-batches/check") => Self::CheckSourceBatch,
             (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
             (&Method::POST, "/api/v1/source-clocks") => Self::ApplyRollingClock,
             (&Method::GET, "/api/v1/producer-slots") => Self::ProducerSlots,
@@ -477,7 +480,7 @@ pub(crate) struct EngineAccess {
     active: Mutex<Option<BuildProgress>>,
     published: RwLock<Option<(PublishedRead, Arc<Events>)>>,
     snapshots: Mutex<SnapshotLeases>,
-    query_preview: Mutex<()>,
+    read_evaluation: Mutex<()>,
 }
 
 impl Default for EngineAccess {
@@ -486,7 +489,7 @@ impl Default for EngineAccess {
             active: Mutex::new(None),
             published: RwLock::new(None),
             snapshots: Mutex::new(SnapshotLeases::new(SNAPSHOT_LEASE_BYTES, LARGE_REPLY_BYTES)),
-            query_preview: Mutex::new(()),
+            read_evaluation: Mutex::new(()),
         }
     }
 }
@@ -517,7 +520,7 @@ impl EngineAccess {
         if command.route.snapshot_lease()
             || matches!(
                 command.route,
-                Route::ViewSummary { .. } | Route::QueryPreview
+                Route::ViewSummary { .. } | Route::QueryPreview | Route::CheckSourceBatch
             )
         {
             return Ok(Some(command));
@@ -635,8 +638,12 @@ impl EngineAccess {
                 .unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
         }
-        if matches!(command.route, Route::QueryPreview) {
-            let reply = self.preview_query(&command).unwrap_or_else(engine_error);
+        if matches!(command.route, Route::QueryPreview | Route::CheckSourceBatch) {
+            let reply = match command.route {
+                Route::CheckSourceBatch => self.check_source_batch(&command),
+                _ => self.preview_query(&command),
+            }
+            .unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
         }
         // Hold a shared borrow until serialization ends. A reply owns its bytes,
@@ -1508,6 +1515,7 @@ impl PublishedRead {
                     capabilities.extend([
                         "ordered_sources",
                         "query_preview",
+                        "source_batch_check",
                         "source_watermarks",
                         "source_key_inspection",
                         "tumbling_windows",
@@ -1939,6 +1947,26 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "SOURCE_KEY_CUT_CHANGED" => (
             StatusCode::CONFLICT,
             "refresh the workspace before inspecting the source key again",
+            false,
+        ),
+        "SOURCE_BATCH_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace before checking the source batch again",
+            false,
+        ),
+        "SOURCE_BATCH_CHECK_BUSY" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "another bounded evaluation is running",
+            true,
+        ),
+        "SOURCE_BATCH_CHECK_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "source batch exceeds the check budget",
+            false,
+        ),
+        "SOURCE_BATCH_CHECK_UNSUPPORTED" => (
+            StatusCode::BAD_REQUEST,
+            "source batch checks require memory-backed base rows",
             false,
         ),
         "SOURCE_REVISIONS_UNAVAILABLE" => (
@@ -2747,6 +2775,69 @@ mod tests {
         assert_eq!(group.len(), 1);
         assert_eq!(rx.try_recv().unwrap().id, 2);
     }
+    #[test]
+    fn source_batch_check_respects_shared_read_admission_and_build_readiness() {
+        let root = Root::new();
+        let instance = Id::new("bdafa72d-020c-4d09-a1de-000000000001").unwrap();
+        let run = "bdafa72d-020c-4d09-a1de-000000000002";
+        let store = EngineStore::initialize(
+            root.0.join("data"),
+            instance.clone(),
+            StoreOptions::default(),
+        )
+        .unwrap();
+        let events = Arc::new(Events::new(
+            store.published_commit(),
+            run.into(),
+            instance.clone(),
+        ));
+        let access = EngineAccess::default();
+        access.refresh(&store, &events, false, None, || {});
+        let check = || {
+            let body = json!({"expected":{"instance_id":instance,"run_id":run,"published_commit":"0"},
+                "request":{"source_id":"bdafa72d-020c-4d09-a1de-000000000003","epoch":"1",
+                    "partition":0,"offset":"1","events":[]}});
+            let command = Envelope {
+                id: 3,
+                route: Route::CheckSourceBatch,
+                lifecycle: None,
+                body: Bytes::from(body.to_string()),
+                body_budget: None,
+                reply_budget: None,
+                reply: oneshot::channel().0,
+            };
+            let (reply, _) = access.read(command);
+            let (status, bytes) = reply.into_parts(3);
+            let problem: Value = serde_json::from_slice(&bytes).unwrap();
+            (
+                status,
+                problem["error"]["code"].as_str().unwrap().to_string(),
+            )
+        };
+        {
+            let _preview = access.read_evaluation.lock().unwrap();
+            assert_eq!(
+                check(),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "SOURCE_BATCH_CHECK_BUSY".into()
+                )
+            );
+        }
+        *access.active.lock().unwrap() = Some(BuildProgress {
+            view_id: None,
+            table_id: None,
+            operation_id: instance.clone(),
+            phase: "staging",
+            started: Instant::now(),
+        });
+        assert_eq!(
+            check(),
+            (StatusCode::SERVICE_UNAVAILABLE, "VIEW_BUILDING".into())
+        );
+        assert_eq!(store.published_commit(), 0);
+    }
+
     #[test]
     fn whole_snapshot_rejects_an_oversized_result_without_a_partial_bag() {
         use rowvane_core::Value as Cell;

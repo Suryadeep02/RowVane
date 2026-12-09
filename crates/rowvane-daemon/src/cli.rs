@@ -67,6 +67,7 @@ rowvane-daemon compare-catalog --before FILE --after FILE
 rowvane-daemon list-tables --runtime-dir PATH
 rowvane-daemon table-schema --runtime-dir PATH (--table ID | --table-name NAME)
 rowvane-daemon inspect-table --runtime-dir PATH --table ID [--key-file FILE | --after-key-file FILE | --after FILE] [--confirm-plaintext yes]
+rowvane-daemon check-source-batch --runtime-dir PATH --request FILE
 rowvane-daemon validate-query --runtime-dir PATH --input FILE
 rowvane-daemon preview-query --runtime-dir PATH --input FILE [--confirm-plaintext yes]
 rowvane-daemon add-column --runtime-dir PATH --request FILE
@@ -148,6 +149,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "preview-query" => &["--runtime-dir", "--input", "--confirm-plaintext"],
         "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
+        "check-source-batch" => &["--runtime-dir", "--request"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" | "check-import" => &["--runtime-dir", "--manifest", "--input"],
         "prepare-import" => &[
@@ -359,6 +361,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let runtime = client_submit::open_private_directory(Path::new(get("--runtime-dir")?))?;
         let client = client_submit::Client::new(client_submit::read_session(&runtime)?)?;
         output(server_runtime()?.block_on(client.checked_get_large("/api/v1/sources"))?)?;
+        return Ok(());
+    }
+    if command == "check-source-batch" {
+        let report = server_runtime()?.block_on(source_cli::check_source_batch(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if matches!(command, "source-control" | "source-clock") {

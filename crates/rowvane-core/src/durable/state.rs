@@ -235,11 +235,15 @@ impl DurableState {
         Ok((next, candidate.receipt))
     }
     pub(super) fn budget(&self, recovery: bool) -> Result<WorkBudget> {
-        let mut budget = WorkBudget::new(&if recovery {
+        let limits = if recovery {
             self.limits.recovery()
         } else {
             self.limits.clone()
-        });
+        };
+        self.budget_with_limits(&limits)
+    }
+    pub(super) fn budget_with_limits(&self, limits: &Limits) -> Result<WorkBudget> {
+        let mut budget = WorkBudget::new(limits);
         let metadata_entries = self.catalog.len() + self.replacements.len() + self.producers.len();
         budget.charge((1 + metadata_entries) as u64)?;
         let candidate = std::mem::size_of::<PreparedTransition>() + 64;
@@ -255,11 +259,14 @@ impl DurableState {
         Ok(budget)
     }
     pub(super) fn core_limits(&self, budget: &WorkBudget, recovery: bool) -> Limits {
-        let mut limits = if recovery {
+        let limits = if recovery {
             self.limits.recovery()
         } else {
             self.limits.clone()
         };
+        Self::remaining_limits(budget, limits)
+    }
+    pub(super) fn remaining_limits(budget: &WorkBudget, mut limits: Limits) -> Limits {
         limits.max_staged_bytes = limits
             .max_staged_bytes
             .saturating_sub(budget.staged_bytes());

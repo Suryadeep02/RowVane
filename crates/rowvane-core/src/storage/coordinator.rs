@@ -40,6 +40,92 @@ impl Default for StoreOptions {
     }
 }
 impl StoreOptions {
+    pub fn check_source_batch(
+        &self,
+        state: &DurableState,
+        request: SourceBatch,
+    ) -> Result<SourceBatchCheck> {
+        if self.disk_state || state.database().uses_cold_rows() {
+            return Err(Error::new(
+                "SOURCE_BATCH_CHECK_UNSUPPORTED",
+                "source batch checks require memory-backed base rows",
+            ));
+        }
+        let staged_limit = self.limits.max_staged_bytes.min(32 * 1_048_576);
+        match state.prepare_source_check(request, staged_limit)? {
+            DurablePreparation::Pending(candidate) => {
+                let payload = self.frame_payload(&candidate, staged_limit)?;
+                if self.workspace_key.is_some() {
+                    Self::check_encrypted_staging(&candidate, payload.capacity(), staged_limit)?;
+                }
+                if let DurableReceipt::Source(receipt) = candidate.receipt() {
+                    return Ok(SourceBatchCheck::WouldApply(receipt.clone()));
+                }
+            }
+            DurablePreparation::Existing(DurableReceipt::Source(receipt)) => {
+                return Ok(SourceBatchCheck::AlreadyCommitted(receipt));
+            }
+            _ => {}
+        }
+        Err(Error::new(
+            "INVARIANT_VIOLATION",
+            "source check receipt is unavailable",
+        ))
+    }
+
+    pub(super) fn journal_envelope_overhead(&self) -> usize {
+        if self.workspace_key.is_some() {
+            crate::privacy::JOURNAL_ENVELOPE_BYTES
+        } else {
+            0
+        }
+    }
+
+    fn frame_payload(&self, candidate: &PreparedTransition, staged_limit: u64) -> Result<Vec<u8>> {
+        let available = staged_limit.saturating_sub(candidate.staged_bytes_estimate());
+        let payload_limit = self
+            .max_payload_bytes
+            .saturating_sub(self.journal_envelope_overhead());
+        let payload = encode_transition_limited(candidate.transition(), payload_limit, available)?;
+        if payload.len() > payload_limit {
+            return Err(Error::new(
+                "FRAME_LIMIT",
+                "normalized payload exceeds new-write limit",
+            ));
+        }
+        let frame_bytes = (payload.len() as u64).saturating_add(96);
+        // The canonical payload and writer's complete encoded frame coexist.
+        if candidate
+            .staged_bytes_estimate()
+            .saturating_add(payload.len() as u64)
+            .saturating_add(frame_bytes)
+            > staged_limit
+        {
+            return Err(Error::new(
+                "MEMORY_LIMIT",
+                "journal serialization exceeds staged byte estimate",
+            ));
+        }
+        Ok(payload)
+    }
+
+    fn check_encrypted_staging(
+        candidate: &PreparedTransition,
+        capacity: usize,
+        staged_limit: u64,
+    ) -> Result<()> {
+        let staged = candidate
+            .staged_bytes_estimate()
+            .saturating_add((capacity as u64).saturating_mul(3).saturating_add(512));
+        if staged > staged_limit {
+            return Err(Error::new(
+                "MEMORY_LIMIT",
+                "encrypted journal staging exceeds the available estimate",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if self.max_payload_bytes > MAX_FRAME_BYTES - 96 {
             return Err(Error::new(
@@ -448,35 +534,9 @@ impl<F: StorageFs> EngineStore<F> {
         candidate: &PreparedTransition,
         previous_commit: u64,
     ) -> Result<Frame> {
-        let available = self
+        let payload = self
             .options
-            .limits
-            .max_staged_bytes
-            .saturating_sub(candidate.staged_bytes_estimate());
-        let payload_limit = self
-            .options
-            .max_payload_bytes
-            .saturating_sub(self.journal_envelope_overhead());
-        let payload = encode_transition_limited(candidate.transition(), payload_limit, available)?;
-        if payload.len() > payload_limit {
-            return Err(Error::new(
-                "FRAME_LIMIT",
-                "normalized payload exceeds new-write limit",
-            ));
-        }
-        let frame_bytes = (payload.len() as u64).saturating_add(96);
-        // The canonical payload and writer's complete encoded frame coexist.
-        if candidate
-            .staged_bytes_estimate()
-            .saturating_add(payload.len() as u64)
-            .saturating_add(frame_bytes)
-            > self.options.limits.max_staged_bytes
-        {
-            return Err(Error::new(
-                "MEMORY_LIMIT",
-                "journal serialization exceeds staged byte estimate",
-            ));
-        }
+            .frame_payload(candidate, self.options.limits.max_staged_bytes)?;
         let manifest = self.directory.metadata().current();
         Ok(Frame {
             kind: candidate.transition().kind(),
@@ -607,16 +667,12 @@ impl<F: StorageFs> EngineStore<F> {
                 Err(error) => return CommitOutcome::Rejected(error),
             };
         if let Some(key) = &self.options.workspace_key {
-            let staged = candidate.staged_bytes_estimate().saturating_add(
-                (frame.payload.capacity() as u64)
-                    .saturating_mul(3)
-                    .saturating_add(512),
-            );
-            if staged > self.options.limits.max_staged_bytes {
-                return CommitOutcome::Rejected(Error::new(
-                    "MEMORY_LIMIT",
-                    "encrypted journal staging exceeds the available estimate",
-                ));
+            if let Err(error) = StoreOptions::check_encrypted_staging(
+                &candidate,
+                frame.payload.capacity(),
+                self.options.limits.max_staged_bytes,
+            ) {
+                return CommitOutcome::Rejected(error);
             }
             frame = match key.seal_frame(frame, self.options.max_payload_bytes) {
                 Ok(frame) => frame,

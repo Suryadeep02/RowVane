@@ -138,6 +138,11 @@ pub struct SourceReceipt {
     pub changed_key_count: DecimalU64,
 }
 
+pub enum SourceBatchCheck {
+    WouldApply(SourceReceipt),
+    AlreadyCommitted(SourceReceipt),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SourceStatus {
     pub epoch: DecimalU64,
@@ -530,6 +535,38 @@ impl DurableState {
         request: SourceBatch,
         recovery: bool,
     ) -> Result<DurablePreparation> {
+        let limits = if recovery {
+            self.limits.recovery()
+        } else {
+            self.limits.clone()
+        };
+        self.prepare_source_batch_with_limits(request, recovery, limits)
+    }
+
+    pub(crate) fn prepare_source_check(
+        &self,
+        request: SourceBatch,
+        max_staged_bytes: u64,
+    ) -> Result<DurablePreparation> {
+        let mut limits = self.limits.clone();
+        const MAX_EVENTS: usize = 1_000;
+        if request.events.len() > MAX_EVENTS {
+            return Err(Error::new(
+                "SOURCE_BATCH_CHECK_LIMIT",
+                "source batch check exceeds the event limit",
+            ));
+        }
+        limits.max_work = limits.max_work.min(250_000);
+        limits.max_staged_bytes = limits.max_staged_bytes.min(max_staged_bytes);
+        self.prepare_source_batch_with_limits(request, false, limits)
+    }
+
+    fn prepare_source_batch_with_limits(
+        &self,
+        request: SourceBatch,
+        recovery: bool,
+        limits: crate::limits::Limits,
+    ) -> Result<DurablePreparation> {
         let source = self.get_source(&request.source_id)?;
         if request.epoch != source.registration.epoch {
             return Err(Error::new(
@@ -585,18 +622,13 @@ impl DurableState {
                 "table schema version changed",
             ));
         }
-        let limits = if recovery {
-            self.limits.recovery()
-        } else {
-            self.limits.clone()
-        };
         if request.events.is_empty() || request.events.len() > limits.max_batch_ops {
             return Err(Error::new(
                 "SOURCE_BATCH_LIMIT",
                 "source batch exceeds its event bound",
             ));
         }
-        let mut budget = self.budget(recovery)?;
+        let mut budget = self.budget_with_limits(&limits)?;
         let stats = crate::canonical::metrics::serialized(
             &request,
             crate::journal::MAX_FRAME_BYTES - 96,
@@ -637,7 +669,7 @@ impl DurableState {
                 expected_commit: None,
                 operations,
             },
-            &self.core_limits(&budget, recovery),
+            &Self::remaining_limits(&budget, limits),
             recovery,
         )?;
         budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;

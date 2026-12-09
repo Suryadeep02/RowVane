@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
 import type { CatalogTable, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary, TableKey } from "./client.ts";
+import { SourceBatchChecker } from "./source-batch-check.tsx";
 import { SourceKeyInspector } from "./source-key-inspector.tsx";
 import { SourceWatermark } from "./source-watermark.tsx";
 import type { SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
@@ -85,7 +86,7 @@ function ClockDetails({ client, source, cut, refresh, label }: {
   </section>;
 }
 
-function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType }: {
+function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType, batchCheck }: {
   source: SourceSummary;
   name?: string;
   client: LocalClient;
@@ -93,14 +94,17 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   refresh: number;
   clockDetails: boolean;
   keyType?: TableKey["type"];
+  batchCheck: boolean;
 }) {
   const label = name ?? "Source " + source.source_id;
   const [showClocks, setShowClocks] = useState(false);
   const [showKey, setShowKey] = useState(false);
+  const [showBatch, setShowBatch] = useState(false);
   return <details className="panel source-details" onToggle={(event) => {
     if (!event.currentTarget.open) {
       setShowClocks(false);
       setShowKey(false);
+      setShowBatch(false);
     }
   }}>
     <summary>{label}</summary>
@@ -138,16 +142,23 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
       </button>
       {showKey && <SourceKeyInspector client={client} cut={cut} source={source} keyType={keyType} />}
     </>}
+    {batchCheck && <>
+      <button className="source-key-toggle" type="button" aria-expanded={showBatch} onClick={() => setShowBatch(!showBatch)}>
+        {showBatch ? "Hide batch check" : "Check a source batch"}
+      </button>
+      {showBatch && <SourceBatchChecker key={cut.run_id} client={client} source={source} cut={cut} />}
+    </>}
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, watermark }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, watermark }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
   refresh: number;
   clockDetails: boolean;
   keyInspection: boolean;
+  batchCheck: boolean;
   watermark?: {
     authority?: string;
     access?: SourceWriteAccess;
@@ -207,7 +218,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
       const kind = definition?.columns.find((column) => column.column_id === definition.primary_key_column_id)?.type;
       const keyType = keyInspection && source.mode === "versioned" && (kind === "int64" || kind === "text") ? kind : undefined;
       return <SourceDetails key={source.source_id + ":" + source.epoch} source={source} name={names.get(source.table_id)}
-        client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} keyType={keyType} />;
+        client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} keyType={keyType} batchCheck={batchCheck} />;
     })}
   </>;
 }

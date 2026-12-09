@@ -65,6 +65,17 @@ export type SourcePartition = {
   partition_ended: boolean;
   control_sequence: string;
 };
+export type SourceBatchOutcome = "applied" | "duplicate" | "stale";
+export type SourceBatchCheck = Cut & {
+  source_id: string;
+  epoch: string;
+  partition: number;
+  offset: string;
+  state: "would_apply" | "already_committed";
+  outcomes: SourceBatchOutcome[];
+  changed_key_count: string;
+  receipt_commit: string | null;
+};
 export type SourceSummary = {
   source_id: string;
   table_id: string;
@@ -930,6 +941,40 @@ export class LocalClient {
     const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, key });
     const response = await this.#fetch(`/sources/${source.source_id}/keys/inspect`, signal, body);
     return checkedSourceKey(await this.#readJson(response, signal, SOURCE_KEY_BYTES), source, key, expected);
+  }
+
+  async checkSourceBatch(source: string, savedJson: string, expected: Cut, signal?: AbortSignal): Promise<SourceBatchCheck> {
+    if (savedJson.length > 1_048_576) throw new ApiFailure("SOURCE_BATCH_CHECK_LIMIT");
+    let input: Record<string, unknown>;
+    try {
+      input = object(JSON.parse(savedJson));
+    } catch {
+      throw new ApiFailure("SOURCE_BATCH_CHECK_INPUT");
+    }
+    const { source_id, epoch, partition, offset, events } = input;
+    if (!id(source_id) || !integer(epoch, 1n, MAX_U64) || !integer(offset, 1n, MAX_U64) ||
+        typeof partition !== "number" || !Number.isSafeInteger(partition) || partition < 0 || partition >= 32 ||
+        !Array.isArray(events) || !events.length) throw new ApiFailure("SOURCE_BATCH_CHECK_INPUT");
+    if (source_id !== source) throw new ApiFailure("SOURCE_BATCH_CHECK_SCOPE");
+    const { instance_id, run_id, published_commit } = expected;
+    // Keep the file's exact JSON so the daemon can reject duplicate fields and validate all typed values.
+    const body = `{"expected":${JSON.stringify({ instance_id, run_id, published_commit })},"request":${savedJson}}`;
+    if (events.length > 1_000 || new TextEncoder().encode(body).length > 1_048_576) {
+      throw new ApiFailure("SOURCE_BATCH_CHECK_LIMIT");
+    }
+    const response = await this.#fetch("/source-batches/check", signal, body);
+    const result = cut(await this.#readJson(response, signal, 32 * 1024), expected);
+    const { state, outcomes, changed_key_count, receipt_commit } = result;
+    if (result.published_commit !== published_commit || result.source_id !== source_id || result.epoch !== epoch ||
+        result.partition !== partition || result.offset !== offset || !Array.isArray(outcomes) ||
+        outcomes.length !== events.length || !outcomes.every((outcome) => ["applied", "duplicate", "stale"].includes(outcome)) ||
+        !integer(changed_key_count, 0n, BigInt(outcomes.filter((outcome) => outcome === "applied").length)) ||
+        (state === "would_apply" ? receipt_commit !== null
+          : state !== "already_committed" || !integer(receipt_commit, 1n, BigInt(published_commit)))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { instance_id, run_id, published_commit, source_id, epoch, partition, offset, state,
+      outcomes, changed_key_count, receipt_commit } as SourceBatchCheck;
   }
 
   async previewQuery(sql: string, expected: Cut, signal?: AbortSignal): Promise<QueryPreview> {

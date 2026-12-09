@@ -5,6 +5,8 @@ mod oracle_support;
 
 #[path = "loopback/query_preview.rs"]
 mod query_preview;
+#[path = "loopback/source_batch_check.rs"]
+mod source_batch_check;
 #[path = "loopback/source_handoff.rs"]
 mod source_handoff;
 #[path = "loopback/source_key.rs"]
@@ -4338,6 +4340,33 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     assert!(!guarded_prepare.status.success() && guarded_prepare.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&guarded_prepare.stderr).contains("SOURCE_CONTROL_UNAVAILABLE")
+    );
+    fs::write(
+        roots.0.join("guarded-batch.json"),
+        json!({
+            "source_id":source,"epoch":"1","partition":0,"offset":"1","events":[{
+                "revision":"1","change":{"op":"delete","key":{"type":"int64","value":"4"}},
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let guarded_batch = run_cli(
+        &roots.0,
+        &[
+            "check-source-batch",
+            "--runtime-dir",
+            "runtime",
+            "--request",
+            "guarded-batch.json",
+        ],
+    )
+    .await;
+    assert!(!guarded_batch.status.success() && guarded_batch.stdout.is_empty());
+    let guarded_error = String::from_utf8_lossy(&guarded_batch.stderr);
+    assert!(
+        guarded_error.contains("RESTORE_RECONCILIATION_REQUIRED"),
+        "{guarded_error}"
     );
     let before = submit_receipt(clock_zero().await);
     assert_eq!(before["clock"]["complete"], true);

@@ -35,7 +35,7 @@ fn response_limit() -> Error {
 impl EngineAccess {
     pub(super) fn preview_query(&self, command: &Envelope) -> Result<Reply> {
         let _evaluation = self
-            .query_preview
+            .read_evaluation
             .try_lock()
             .map_err(|_| Error::new("QUERY_PREVIEW_BUSY", "another preview is evaluating"))?;
         let Request { expected, sql } = decode(&command.body)?;

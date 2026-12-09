@@ -13,7 +13,9 @@ use rowvane_core::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod batch_check;
 mod key_inspection;
+pub(crate) use batch_check::check_source_batch;
 pub(crate) use key_inspection::inspect_source_key;
 
 #[derive(Deserialize)]

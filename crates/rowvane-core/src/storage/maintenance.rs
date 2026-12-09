@@ -7,11 +7,7 @@ use crate::{
 };
 impl<F: StorageFs> EngineStore<F> {
     pub(super) fn journal_envelope_overhead(&self) -> usize {
-        if self.options.workspace_key.is_some() {
-            crate::privacy::JOURNAL_ENVELOPE_BYTES
-        } else {
-            0
-        }
+        self.options.journal_envelope_overhead()
     }
     pub(super) fn stored_checkpoint_bytes(&self, plaintext: u64) -> u64 {
         if self.options.workspace_key.is_some() {
