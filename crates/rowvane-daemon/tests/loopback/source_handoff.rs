@@ -1057,6 +1057,33 @@ async fn source_handoff_waits_for_the_effective_watermark_and_checks_it_before_e
         timestamp(threshold)
     );
     assert_eq!(ready["watermarks"][0]["state"], "reached");
+    let requirements_body = requirements.to_string();
+    let request = |headers: &str, body: &str| {
+        format!(
+            "POST /api/v1/source-progress/check HTTP/1.1\r\nHost: {address}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+    };
+    let (code, _) = exchange(address, &request("", &requirements_body)).await;
+    assert_eq!(code, 401);
+    let (code, returned) = exchange(address, &request(&auth, &requirements_body)).await;
+    assert_eq!(code, 200, "{returned}");
+    assert_eq!(returned["report"], ready);
+    assert_eq!(returned["published_commit"], ready["published_commit"]);
+    let duplicate = requirements_body.replacen(
+        "\"format_version\":\"2\"",
+        "\"format_version\":\"1\",\"format_version\":\"2\"",
+        1,
+    );
+    let (code, invalid) = exchange(address, &request(&auth, &duplicate)).await;
+    assert_eq!(code, 400, "{invalid}");
+    assert_eq!(invalid["error"]["code"], "SOURCE_WAIT_INPUT");
+    let oversized = format!("{requirements_body}{}", " ".repeat(256 * 1024));
+    let huge_request = request(&auth, &oversized);
+    let (headers, _) = huge_request.split_once("\r\n\r\n").unwrap();
+    let (code, _) = exchange(address, &format!("{headers}\r\n\r\n")).await;
+    assert_eq!(code, 413);
+
     let correction = json!({
         "source_id":source,"epoch":"1","partition":0,"offset":"2","events":[
             {"revision":"2","change":{"op":"upsert","row":[

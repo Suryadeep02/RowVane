@@ -142,6 +142,16 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .source-tables tbody td { min-width: 7rem; }
 .query-preview td { min-width: 6rem; }
 .source-clock-toggle, .source-key-toggle { margin: .8rem .5rem 0 0; }
+.source-requirements form, .source-requirements fieldset, .source-requirements-row {
+  display: grid;
+  gap: .6rem;
+  min-width: 0;
+}
+.source-requirements > p, .source-requirements form { margin-top: .8rem; }
+.source-requirements fieldset { border: 1px solid var(--line); padding: .75rem; }
+.source-requirements label, .source-requirements select, .source-requirements input { max-width: 100%; }
+.source-requirements label > input:not([type="checkbox"]) { display: block; margin-top: .3rem; }
+.source-requirements button { justify-self: start; }
 .source-key-inspector { display: grid; gap: .65rem; min-inline-size: 0; margin-top: .8rem; }
 .source-key-inspector p { margin: 0; }
 .source-batch-outcomes { max-height: 22rem; overflow: auto; }

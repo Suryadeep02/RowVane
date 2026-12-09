@@ -1,4 +1,6 @@
-use super::{Progress, ProgressState, inspect, inventory_path, read_requirements, watermarks};
+use super::{
+    Progress, ProgressState, Requirements, inspect, inventory_path, read_requirements, watermarks,
+};
 use crate::{
     catalog_apply::{SourceInventory, SourceLineage},
     client_submit::{Client, open_private_directory, read_session, same_live_session},
@@ -10,7 +12,7 @@ use rowvane_core::{
 use serde::Serialize;
 use std::path::Path;
 
-const MAX_REPORT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_REPORT_BYTES: usize = 512 * 1024;
 
 #[derive(Serialize)]
 pub(crate) struct SourceProgressReport {
@@ -54,7 +56,15 @@ pub(crate) async fn check(runtime_path: &Path, input: &Path) -> Result<SourcePro
             "the workspace session changed while checking source progress",
         ));
     }
-    let progress = inspect(&requirements, inventory, &client.run_id, None)?;
+    check_inventory(&requirements, inventory, &client.run_id)
+}
+
+pub(crate) fn check_inventory(
+    requirements: &Requirements,
+    inventory: SourceInventory,
+    run: &Id,
+) -> Result<SourceProgressReport> {
+    let progress = inspect(requirements, inventory, run, None)?;
     let status = if progress.reached() {
         "ready"
     } else if progress.ended_below_threshold().is_some() {

@@ -86,6 +86,32 @@ export type SourceSummary = {
   partitions: SourcePartition[];
 };
 export type SourceInventory = Cut & { sources: SourceSummary[] };
+export type SourceLineage =
+  | { kind: "original" }
+  | { kind: "guarded"; backup_index_sha256: string }
+  | { kind: "released"; authority_epoch: string };
+export type SourceProgressInventory = SourceInventory & {
+  lineage: SourceLineage;
+  clocks: { source_id: string; clock: SourceClocks["clock"] }[];
+};
+type RequiredOffset = { source_id: string; epoch: string; partition: number; min_offset: string };
+type RequiredWatermark = { source_id: string; epoch: string; min_watermark: ClockTimestamp };
+export type SourceRequirementsDocument = {
+  instance_id: string;
+  lineage: SourceLineage;
+  positions: RequiredOffset[];
+} & ({ format_version: "1" } | { format_version: "2"; watermarks: RequiredWatermark[] });
+type RequirementState = "reached" | "waiting" | "ended_below_threshold";
+export type SourceReadiness = Cut & {
+  kind: "rowvane-source-progress-v1";
+  requirements_version: "1" | "2";
+  lineage: SourceLineage;
+  status: "ready" | "waiting" | "blocked";
+  positions: (RequiredOffset & { table_id: string; high_water: string; partition_ended: boolean; state: RequirementState })[];
+  watermarks?: (RequiredWatermark & {
+    table_id: string; observed_watermark: ClockTimestamp | null; source_complete: boolean; state: RequirementState;
+  })[];
+};
 export type SourceKeyInspection = Cut & {
   source_id: string;
   table_id: string;
@@ -254,6 +280,8 @@ const MAX_U64 = (1n << 64n) - 1n;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
 const SOURCE_INVENTORY_BYTES = 128 * 1024;
+const SOURCE_PROGRESS_BYTES = 192 * 1024;
+const SOURCE_READINESS_BYTES = 512 * 1024;
 const SOURCE_CLOCKS_BYTES = 8 * 1024;
 const SOURCE_KEY_BYTES = 8 * 1024;
 const TABLE_INSPECTION_BYTES = 1_048_576;
@@ -424,6 +452,148 @@ function clockTimestamp(raw: unknown): ClockTimestamp {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
   return { type: "timestamp_utc", value: value.value };
+}
+
+function checkedSourceLineage(raw: unknown): SourceLineage {
+  const value = object(raw);
+  if (value.kind === "original" && Object.keys(value).length === 1) return { kind: "original" };
+  if (Object.keys(value).length === 2) {
+    if (value.kind === "guarded" && digest(value.backup_index_sha256)) {
+      return { kind: "guarded", backup_index_sha256: value.backup_index_sha256 };
+    }
+    if (value.kind === "released" && id(value.authority_epoch)) {
+      return { kind: "released", authority_epoch: value.authority_epoch };
+    }
+  }
+  throw new ApiFailure("PROTOCOL_ERROR");
+}
+
+function checkedSourceProgress(document: unknown, expected: Cut): SourceProgressInventory {
+  const inventory = checkedSourceInventory(document, expected);
+  const { clocks, lineage } = object(document);
+  if (!Array.isArray(clocks) || clocks.length !== inventory.sources.length) throw new ApiFailure("PROTOCOL_ERROR");
+  return { ...inventory, lineage: checkedSourceLineage(lineage), clocks: clocks.map((raw, index) => {
+    const entry = object(raw);
+    const source = inventory.sources[index]!;
+    const clock = object(entry.clock);
+    const complete = source.partitions.every((partition) => partition.partition_ended);
+    if (Object.keys(entry).length !== 2 || entry.source_id !== source.source_id ||
+        Object.keys(clock).length !== 2 || clock.complete !== complete) throw new ApiFailure("PROTOCOL_ERROR");
+    return { source_id: source.source_id, clock: {
+      complete, watermark: clock.watermark === null ? null : clockTimestamp(clock.watermark),
+    } };
+  }) };
+}
+
+function requirementState(reached: boolean, ended: boolean): RequirementState {
+  return reached ? "reached" : ended ? "ended_below_threshold" : "waiting";
+}
+
+function offsetContinues(
+  prior: Pick<SourcePartition, "high_water" | "partition_ended">,
+  current: Pick<SourcePartition, "high_water" | "partition_ended">, sameCut: boolean,
+): boolean {
+  return sameCut || prior.partition_ended
+    ? current.high_water === prior.high_water && current.partition_ended === prior.partition_ended
+    : BigInt(current.high_water) >= BigInt(prior.high_water);
+}
+
+function watermarkContinues(prior: SourceClocks["clock"], current: SourceClocks["clock"], sameCut: boolean): boolean {
+  if (sameCut || prior.complete) {
+    return current.watermark?.value === prior.watermark?.value && current.complete === prior.complete;
+  }
+  return prior.watermark === null ||
+    (current.watermark !== null && BigInt(current.watermark.value) >= BigInt(prior.watermark.value));
+}
+
+export function sourceReadinessContinues(prior: SourceReadiness, current: SourceReadiness): boolean {
+  if (prior.instance_id !== current.instance_id || prior.run_id !== current.run_id ||
+      JSON.stringify(prior.lineage) !== JSON.stringify(current.lineage) ||
+      BigInt(prior.published_commit) > BigInt(current.published_commit)) return false;
+  const sameCut = prior.published_commit === current.published_commit;
+  const key = (item: { source_id: string; epoch: string; table_id: string }) =>
+    `${item.source_id}:${item.epoch}:${item.table_id}`;
+  const offsets = new Map(prior.positions.map((item) => [`${key(item)}:${item.partition}`, item]));
+  const clocks = new Map(prior.watermarks?.map((item) => [key(item), item]));
+  return current.positions.every((item) => {
+    const previous = offsets.get(`${key(item)}:${item.partition}`);
+    return !previous || offsetContinues(previous, item, sameCut);
+  }) && (current.watermarks ?? []).every((item) => {
+    const previous = clocks.get(key(item));
+    return !previous || watermarkContinues(
+      { watermark: previous.observed_watermark, complete: previous.source_complete },
+      { watermark: item.observed_watermark, complete: item.source_complete },
+      sameCut,
+    );
+  });
+}
+
+function checkedSourceReadiness(document: unknown, input: SourceRequirementsDocument, inventory: SourceProgressInventory): SourceReadiness {
+  const outer = cut(document, inventory);
+  const expected = outer as Cut;
+  const report = cut(outer.report, expected);
+  const lineage = checkedSourceLineage(report.lineage);
+  if (report.kind !== "rowvane-source-progress-v1" || report.requirements_version !== input.format_version ||
+      report.published_commit !== expected.published_commit || JSON.stringify(lineage) !== JSON.stringify(input.lineage) ||
+      !Array.isArray(report.positions) || report.positions.length !== input.positions.length) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const sources = new Map(inventory.sources.map((source) => [source.source_id, source]));
+  const sameCut = expected.published_commit === inventory.published_commit;
+  const positions = report.positions.map((raw, index) => {
+    const required = input.positions[index]!;
+    const item = object(raw);
+    const { high_water, partition_ended } = item;
+    const binding = sources.get(required.source_id);
+    const prior = binding?.partitions[required.partition];
+    if (Object.keys(item).length !== 8 || !binding || !prior || item.table_id !== binding.table_id ||
+        item.source_id !== required.source_id || item.epoch !== required.epoch || item.partition !== required.partition ||
+        item.min_offset !== required.min_offset || !integer(high_water, 0n, BigInt(expected.published_commit)) ||
+        typeof partition_ended !== "boolean") throw new ApiFailure("PROTOCOL_ERROR");
+    if (!offsetContinues(prior, { high_water, partition_ended }, sameCut)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const state = requirementState(BigInt(high_water) >= BigInt(required.min_offset), partition_ended);
+    if (item.state !== state) throw new ApiFailure("PROTOCOL_ERROR");
+    return { ...required, table_id: binding.table_id, high_water, partition_ended, state };
+  });
+  let watermarks: SourceReadiness["watermarks"];
+  if (input.format_version === "2") {
+    const requiredWatermarks = input.watermarks;
+    if (!Array.isArray(report.watermarks) || report.watermarks.length !== requiredWatermarks.length) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const clocks = new Map(inventory.clocks.map((entry) => [entry.source_id, entry.clock]));
+    watermarks = report.watermarks.map((raw, index) => {
+      const required = requiredWatermarks[index]!;
+      const item = object(raw);
+      const table = sources.get(required.source_id)?.table_id;
+      const minimum = clockTimestamp(item.min_watermark);
+      const observed = item.observed_watermark === null ? null : clockTimestamp(item.observed_watermark);
+      const prior = clocks.get(required.source_id);
+      if (Object.keys(item).length !== 7 || !table || !prior || item.table_id !== table ||
+          item.source_id !== required.source_id || item.epoch !== required.epoch ||
+          minimum.value !== required.min_watermark.value || typeof item.source_complete !== "boolean") {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      if (!watermarkContinues(prior, { watermark: observed, complete: item.source_complete }, sameCut)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      const state = requirementState(observed !== null && BigInt(observed.value) >= BigInt(minimum.value), item.source_complete);
+      if (item.state !== state) throw new ApiFailure("PROTOCOL_ERROR");
+      return { ...required, table_id: table, observed_watermark: observed, source_complete: item.source_complete, state };
+    });
+  } else if (Object.hasOwn(report, "watermarks")) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const states = [...positions, ...(watermarks ?? [])].map((item) => item.state);
+  const status = states.includes("ended_below_threshold") ? "blocked" : states.includes("waiting") ? "waiting" : "ready";
+  if (report.status !== status) throw new ApiFailure("PROTOCOL_ERROR");
+  return {
+    instance_id: expected.instance_id, run_id: expected.run_id, published_commit: expected.published_commit,
+    kind: "rowvane-source-progress-v1", requirements_version: input.format_version, lineage, status, positions,
+    ...(watermarks ? { watermarks } : {}),
+  };
 }
 
 function checkedSourceClocks(document: unknown, expected: Cut, source: SourceSummary): SourceClocks {
@@ -837,6 +1007,16 @@ export class LocalClient {
   async sourceInventory(expected: Cut, signal?: AbortSignal): Promise<SourceInventory> {
     const response = await this.#fetch("/sources", signal);
     return checkedSourceInventory(await this.#readJson(response, signal, SOURCE_INVENTORY_BYTES), expected);
+  }
+
+  async sourceProgress(expected: Cut, signal?: AbortSignal): Promise<SourceProgressInventory> {
+    const response = await this.#fetch("/source-progress", signal);
+    return checkedSourceProgress(await this.#readJson(response, signal, SOURCE_PROGRESS_BYTES), expected);
+  }
+
+  async checkSourceRequirements(requirements: SourceRequirementsDocument, expected: SourceProgressInventory, signal?: AbortSignal): Promise<SourceReadiness> {
+    const response = await this.#fetch("/source-progress/check", signal, JSON.stringify(requirements));
+    return checkedSourceReadiness(await this.#readJson(response, signal, SOURCE_READINESS_BYTES), requirements, expected);
   }
 
   async sourceClocks(expected: Cut, source: SourceSummary, signal?: AbortSignal): Promise<SourceClocks> {

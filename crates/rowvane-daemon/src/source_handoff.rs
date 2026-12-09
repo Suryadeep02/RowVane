@@ -15,26 +15,32 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 mod report;
 mod watermarks;
-pub(crate) use report::check;
+pub(crate) use report::{MAX_REPORT_BYTES, check, check_inventory};
 
 const OFFSET_VERSION: &str = "1";
 const WATERMARK_VERSION: &str = "2";
 const MAX_PARTITIONS: u32 = 32;
 const MAX_POSITIONS: usize = MAX_SOURCES * MAX_PARTITIONS as usize;
-const MAX_INPUT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_INPUT_BYTES: usize = 256 * 1024;
 const RETRY: Duration = Duration::from_millis(100);
 const INVENTORY: &str = "/api/v1/sources";
 pub(crate) const CLOCK_INVENTORY: &str = "/api/v1/source-progress";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Requirements {
+pub(crate) struct Requirements {
     format_version: String,
     instance_id: Id,
     lineage: SourceLineage,
     positions: Vec<Requirement>,
     #[serde(default, deserialize_with = "present_watermarks")]
     watermarks: Option<Vec<watermarks::Requirement>>,
+}
+
+impl Requirements {
+    pub(crate) fn includes_clocks(&self) -> bool {
+        self.watermarks.is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -123,11 +129,17 @@ fn timed_out() -> Error {
 
 fn read<T: DeserializeOwned>(path: &Path, invalid: fn() -> Error) -> Result<T> {
     let bytes = input_bytes(path, MAX_INPUT_BYTES).map_err(|_| invalid())?;
-    let json = std::str::from_utf8(&bytes)
+    parse_document(&bytes).ok_or_else(invalid)
+}
+
+fn parse_document<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return None;
+    }
+    let json = std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| canonical::parse_json(text).ok());
     json.and_then(|value| serde_json::from_value(value).ok())
-        .ok_or_else(invalid)
 }
 
 fn valid_keys<'a>(positions: impl Iterator<Item = (&'a Id, u32, DecimalU64)>) -> bool {
@@ -160,7 +172,12 @@ fn inventory_path(has_watermarks: bool) -> &'static str {
 }
 
 fn read_requirements(input: &Path) -> Result<Requirements> {
-    let requirements: Requirements = read(input, source_input)?;
+    let bytes = input_bytes(input, MAX_INPUT_BYTES).map_err(|_| source_input())?;
+    parse_requirements(&bytes)
+}
+
+pub(crate) fn parse_requirements(bytes: &[u8]) -> Result<Requirements> {
+    let requirements: Requirements = parse_document(bytes).ok_or_else(source_input)?;
     if !valid_shape(
         &requirements.format_version,
         requirements.positions.len(),

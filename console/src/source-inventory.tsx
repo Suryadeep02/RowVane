@@ -3,6 +3,7 @@ import { ApiFailure } from "./client.ts";
 import type { CatalogTable, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary, TableKey } from "./client.ts";
 import { SourceBatchChecker } from "./source-batch-check.tsx";
 import { SourceKeyInspector } from "./source-key-inspector.tsx";
+import { SourceRequirementsPanel } from "./source-requirements-panel.tsx";
 import { SourceWatermark } from "./source-watermark.tsx";
 import type { SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 
@@ -151,7 +152,7 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, watermark }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, reportRequirements, readinessAvailable, watermark }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -159,6 +160,8 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
   clockDetails: boolean;
   keyInspection: boolean;
   batchCheck: boolean;
+  reportRequirements: boolean;
+  readinessAvailable: boolean;
   watermark?: {
     authority?: string;
     access?: SourceWriteAccess;
@@ -211,6 +214,8 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
       {error && <p role="alert" className="error">{error}{visible && " Showing the last checked inventory."}</p>}
       {visible?.sources.length === 0 && <p>No sources registered.</p>}
     </section>
+    {reportRequirements && <SourceRequirementsPanel client={client} cut={detailsCut} names={names}
+      readinessAvailable={readinessAvailable} />}
     {watermark && <SourceWatermark client={client} cut={cut} sources={writableSources}
       names={names} {...watermark} />}
     {visible?.sources.map((source) => {

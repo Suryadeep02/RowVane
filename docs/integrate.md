@@ -208,6 +208,10 @@ Use `{"op": "end_partition"}` as the action when the partition has finished. Row
 
 For a scheduled report, record the source offsets the report needs. Read `list-sources` and copy its workspace instance ID, `lineage` object, and the target source IDs, epochs and partitions. Each source and partition pair can appear once in the requirements file.
 
+In the console, open **Sources** and choose **Build report requirements**. Select partitions and enter their minimum offsets. You can also include an effective watermark for any selected source. **Download source requirements** saves a file for the commands below. Use **Open source requirements** to continue editing a file that matches the current workspace, lineage and source epochs.
+
+Choose **Check readiness** to see the current status of every entered target at one published cut. For an integration, send the same requirements document as JSON to authenticated `POST /api/v1/source-progress/check`. Use the resulting observations to diagnose readiness. Export still uses a completed `wait-source` proof.
+
 ```json
 {
   "format_version": "1",

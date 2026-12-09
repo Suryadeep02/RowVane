@@ -7,9 +7,9 @@ use crate::{
 use rowvane_core::{
     Error, Identifier, Result,
     durable::{
-        AddColumnRequest, CatalogDefinition, CatalogOperation, DecimalU64, Id, MAX_SOURCES,
-        SchemaMigrationReceipt, SourceClock, SourceDefinition, SourceMode, SourceRetention,
-        TableDefinition, ViewDefinition, ViewLifecycleRequest,
+        AddColumnRequest, CatalogDefinition, CatalogOperation, DecimalU64, DurableState, Id,
+        MAX_SOURCES, SchemaMigrationReceipt, SourceClock, SourceDefinition, SourceMode,
+        SourceRetention, TableDefinition, ViewDefinition, ViewLifecycleRequest,
     },
     sql,
 };
@@ -237,6 +237,56 @@ impl PublishedSource {
 }
 
 impl SourceInventory {
+    pub(crate) fn capture(
+        state: &DurableState,
+        instance: &Id,
+        run: &Id,
+        lineage: &SourceLineage,
+        clocks: bool,
+    ) -> Result<Self> {
+        let sources = state.source_inventory()?;
+        let observed = clocks
+            .then(|| {
+                sources
+                    .iter()
+                    .map(|source| {
+                        Ok(PublishedClock {
+                            source_id: source.source_id.clone(),
+                            clock: state.source_clock(source.source_id)?,
+                        })
+                    })
+                    .collect::<Result<_>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            instance_id: instance.clone(),
+            run_id: Some(run.clone()),
+            published_commit: DecimalU64::new(state.commit()),
+            lineage: Some(lineage.clone()),
+            sources: sources
+                .into_iter()
+                .map(|source| PublishedSource {
+                    source_id: source.source_id.clone(),
+                    table_id: source.table_id.clone(),
+                    mode: source.mode,
+                    retention: source.retention,
+                    epoch: Some(source.epoch),
+                    schema_version: Some(source.schema_version),
+                    partitions: source
+                        .partitions
+                        .into_iter()
+                        .map(|partition| PublishedPartition {
+                            partition: partition.partition as usize,
+                            high_water: Some(partition.high_water),
+                            partition_ended: Some(partition.partition_ended),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            clocks: observed,
+        })
+    }
+
     pub(crate) fn cut(&self) -> (&Id, DecimalU64) {
         (&self.instance_id, self.published_commit)
     }

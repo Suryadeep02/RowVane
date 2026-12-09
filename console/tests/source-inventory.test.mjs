@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { LocalClient } from "../src/client.ts";
+import { LocalClient, sourceReadinessContinues } from "../src/client.ts";
 
 const token = "a".repeat(64);
 const cut = {
@@ -179,4 +179,106 @@ test("source clocks cancel a reply above their separate byte bound", async () =>
   const client = new LocalClient(token, async () => new Response(body));
   await assert.rejects(client.sourceClocks(cut, source), { code: "PROTOCOL_ERROR" });
   assert.equal(cancelled, true);
+});
+
+test("combined source progress authenticates only the metadata read and retains exact clocks and lineage", async () => {
+  const lineage = { kind: "guarded", backup_index_sha256: "f".repeat(64) };
+  const clocks = [
+    { source_id: source.source_id, clock: { watermark: timestamp("-9223372036854775808"), complete: false } },
+    { source_id: next.source_id, clock: { watermark: null, complete: false } },
+  ];
+  const reply = { ...cut, sources: [source, next], clocks, lineage };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/source-progress");
+    assert.equal(init.method, "GET");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.equal(init.body, undefined);
+    return Response.json(reply);
+  });
+  assert.deepEqual(await client.sourceProgress(cut), reply);
+});
+
+test("combined source progress rejects malformed, missing, reordered or contradictory clock and lineage fields", async () => {
+  const clock = { source_id: source.source_id, clock: { watermark: null, complete: false } };
+  const good = { ...cut, sources: [source], clocks: [clock], lineage: { kind: "original" } };
+  for (const data of [
+    { ...good, lineage: null },
+    { ...good, lineage: { kind: "original", authority_epoch: next.source_id } },
+    { ...good, lineage: { kind: "guarded", backup_index_sha256: "malformed" } },
+    { ...good, clocks: [] },
+    { ...good, clocks: [clock, clock] },
+    { ...good, clocks: [{ ...clock, source_id: next.source_id }] },
+    { ...good, clocks: [{ ...clock, clock: { watermark: null, complete: true } }] },
+    { ...good, clocks: [{ ...clock, clock: { watermark: timestamp("9223372036854775808"), complete: false } }] },
+    { ...good, clocks: [{ ...clock, clock: { watermark: { type: "int64", value: "1" }, complete: false } }] },
+  ]) {
+    const client = new LocalClient(token, async () => Response.json(data));
+    await assert.rejects(client.sourceProgress(cut), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+test("source readiness rechecks exact reported values and rejects conflicting states or bindings", async () => {
+  const lineage = { kind: "original" };
+  const inventory = { ...cut, lineage, sources: [source], clocks: [
+    { source_id: source.source_id, clock: { watermark: null, complete: false } },
+  ] };
+  const requirements = {
+    format_version: "2", instance_id: cut.instance_id, lineage,
+    positions: [{ source_id: source.source_id, epoch: source.epoch, partition: 0, min_offset: "9007199254741000" }],
+    watermarks: [{ source_id: source.source_id, epoch: source.epoch, min_watermark: timestamp("-9007199254740993") }],
+  };
+  const report = { ...cut, lineage, kind: "rowvane-source-progress-v1", requirements_version: "2", status: "waiting",
+    positions: [{ ...requirements.positions[0], table_id: source.table_id,
+      high_water: "9007199254740999", partition_ended: false, state: "waiting" }],
+    watermarks: [{ ...requirements.watermarks[0], table_id: source.table_id,
+      observed_watermark: null, source_complete: false, state: "waiting" }],
+  };
+  const good = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/source-progress/check");
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.deepEqual(JSON.parse(init.body), requirements);
+    return Response.json({ ...cut, report });
+  });
+  assert.deepEqual(await good.checkSourceRequirements(requirements, inventory), report);
+  for (const bad of [
+    { ...report, published_commit: "18446744073709551614" },
+    { ...report, status: "ready" },
+    { ...report, requirements_version: "1" },
+    { ...report, positions: [{ ...report.positions[0], table_id: next.table_id }] },
+    { ...report, positions: [{ ...report.positions[0], state: "reached" }] },
+    { ...report, status: "ready",
+      positions: [{ ...report.positions[0], high_water: requirements.positions[0].min_offset, state: "reached" }],
+      watermarks: [{ ...report.watermarks[0], observed_watermark: timestamp("0"), state: "reached" }] },
+    { ...report, watermarks: [{ ...report.watermarks[0], observed_watermark: timestamp("-9007199254740994") }] },
+    { ...report, watermarks: [{ ...report.watermarks[0], min_watermark: timestamp("0") }] },
+    { ...report, watermarks: [{ ...report.watermarks[0], observed_watermark: timestamp("0") }] },
+    { ...report, lineage: { kind: "guarded", backup_index_sha256: "0".repeat(64) } },
+  ]) {
+    const client = new LocalClient(token, async () => Response.json({ ...cut, report: bad }));
+    await assert.rejects(client.checkSourceRequirements(requirements, inventory), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+test("successive readiness reports preserve overlapping observations after the inventory cut advances", () => {
+  const original = {
+    ...cut, published_commit: "100", lineage: { kind: "original" }, kind: "rowvane-source-progress-v1",
+    requirements_version: "2", status: "ready",
+    positions: [{ source_id: source.source_id, table_id: source.table_id, epoch: "1",
+      partition: 0, min_offset: "9", high_water: "10", partition_ended: true, state: "reached" }],
+    watermarks: [{ source_id: next.source_id, table_id: next.table_id, epoch: "1",
+      min_watermark: timestamp("-2"), observed_watermark: timestamp("1"), source_complete: true, state: "reached" }],
+  };
+  assert.equal(sourceReadinessContinues(original, { ...original, published_commit: "101" }), true);
+  for (const changed of [
+    { ...original, published_commit: "99" },
+    { ...original, positions: [{ ...original.positions[0], high_water: "9" }] },
+    { ...original, published_commit: "101", positions: [{ ...original.positions[0], partition_ended: false }] },
+    { ...original, published_commit: "101", positions: [{ ...original.positions[0], high_water: "11" }] },
+    { ...original, published_commit: "101", watermarks: [{ ...original.watermarks[0], source_complete: false }] },
+    { ...original, published_commit: "101", watermarks: [{ ...original.watermarks[0], observed_watermark: timestamp("2") }] },
+  ]) assert.equal(sourceReadinessContinues(original, changed), false);
+  const active = { ...original, positions: [{ ...original.positions[0], partition_ended: false }] };
+  assert.equal(sourceReadinessContinues(active, { ...active, published_commit: "101",
+    positions: [{ ...active.positions[0], high_water: "11" }] }), true);
 });

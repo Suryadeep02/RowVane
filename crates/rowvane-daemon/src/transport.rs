@@ -512,7 +512,12 @@ impl App {
             None
         };
         let (body, body_budget) = if request.method() == Method::POST {
-            self.collect(request).await?
+            let limit = if matches!(route, Route::CheckSourceProgress) {
+                crate::source_handoff::MAX_INPUT_BYTES
+            } else {
+                BODY_LIMIT
+            };
+            self.collect(request, limit).await?
         } else {
             if !request.body().is_end_stream() {
                 return Err(Reply::error(
@@ -540,9 +545,10 @@ impl App {
     async fn collect(
         &self,
         request: Request<Incoming>,
+        limit: usize,
     ) -> Result<(Bytes, Option<OwnedSemaphorePermit>), Reply> {
         let hint = request.body().size_hint();
-        if hint.lower() > BODY_LIMIT as u64 {
+        if hint.lower() > limit as u64 {
             return Err(body_limit());
         }
         if request.body().is_end_stream() {
@@ -561,10 +567,7 @@ impl App {
                 false,
             ));
         }
-        let capacity = hint
-            .upper()
-            .unwrap_or(BODY_LIMIT as u64)
-            .min(BODY_LIMIT as u64) as u32;
+        let capacity = hint.upper().unwrap_or(limit as u64).min(limit as u64) as u32;
         let mut permit = Arc::clone(&self.bodies)
             .try_acquire_many_owned(capacity)
             .map_err(|_| overloaded())?;
@@ -1092,6 +1095,44 @@ mod tests {
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
     }
+    #[tokio::test]
+    async fn chunked_progress_requirements_respect_the_read_route_limit() {
+        use std::{
+            collections::VecDeque,
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        struct Chunks(VecDeque<Bytes>);
+        impl Body for Chunks {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+                Poll::Ready(
+                    self.0
+                        .pop_front()
+                        .map(|bytes| Ok(hyper::body::Frame::data(bytes))),
+                )
+            }
+        }
+        let half = crate::source_handoff::MAX_INPUT_BYTES / 2;
+        let chunks = Chunks(
+            [
+                Bytes::from(vec![b'x'; half]),
+                Bytes::from(vec![b'y'; half + 1]),
+            ]
+            .into(),
+        );
+        let limit = crate::source_handoff::MAX_INPUT_BYTES;
+        let refused = assemble(chunks, limit)
+            .await
+            .expect_err("body exceeded the byte limit");
+        assert_eq!(refused.into_parts(1).0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
     #[tokio::test]
     async fn fragmented_body_releases_each_frame_before_polling_next() {
         use std::pin::Pin;

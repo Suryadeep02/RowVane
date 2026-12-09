@@ -1,9 +1,10 @@
-use crate::catalog_apply::SourceLineage;
+use crate::catalog_apply::{SourceInventory, SourceLineage};
 use crate::events::{Cursor, Events};
 use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
 use crate::relationships::Relationship;
 use crate::snapshot_export::MAX_EXPORT_BYTES;
 use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
+use crate::source_handoff;
 use hyper::{Method, StatusCode, body::Bytes};
 use rowvane_core::{
     Column, Error, Identifier, Row,
@@ -64,6 +65,7 @@ pub(crate) enum Route {
     RegisterProducer,
     RegisterSource,
     Sources { clocks: bool },
+    CheckSourceProgress,
     SubmitSource,
     CheckSourceBatch,
     ApplySourceControl,
@@ -134,6 +136,7 @@ impl Route {
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
             (&Method::GET, "/api/v1/sources") => Self::Sources { clocks: false },
             (&Method::GET, "/api/v1/source-progress") => Self::Sources { clocks: true },
+            (&Method::POST, "/api/v1/source-progress/check") => Self::CheckSourceProgress,
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
             (&Method::POST, "/api/v1/source-batches/check") => Self::CheckSourceBatch,
@@ -275,6 +278,7 @@ impl Route {
             Self::Catalog
                 | Self::TableInspection(_)
                 | Self::Sources { .. }
+                | Self::CheckSourceProgress
                 | Self::ViewSummary { .. }
                 | Self::Validate
                 | Self::QueryPreview
@@ -522,7 +526,10 @@ impl EngineAccess {
         if command.route.snapshot_lease()
             || matches!(
                 command.route,
-                Route::ViewSummary { .. } | Route::QueryPreview | Route::CheckSourceBatch
+                Route::ViewSummary { .. }
+                    | Route::QueryPreview
+                    | Route::CheckSourceBatch
+                    | Route::CheckSourceProgress
             )
         {
             return Ok(Some(command));
@@ -648,6 +655,12 @@ impl EngineAccess {
             .unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
         }
+        if matches!(command.route, Route::CheckSourceProgress) {
+            let reply = self
+                .check_source_progress(&command)
+                .unwrap_or_else(engine_error);
+            return (reply, command.reply_budget);
+        }
         // Hold a shared borrow until serialization ends. A reply owns its bytes,
         // so slow connections cannot retain a succession of retired roots.
         let published = self.published.read().expect("published read root");
@@ -663,6 +676,41 @@ impl EngineAccess {
             )
             .unwrap_or_else(engine_error);
         (reply, command.reply_budget)
+    }
+
+    fn check_source_progress(&self, command: &Envelope) -> Result<Reply, Error> {
+        let requirements = source_handoff::parse_requirements(&command.body)?;
+        let (inventory, run) = {
+            let published = self.published.read().expect("published read root");
+            let (root, events) = published.as_ref().expect("initialized published read root");
+            let run = Id::new(events.run_id())?;
+            let inventory = SourceInventory::capture(
+                &root.state,
+                &root.instance_id,
+                &run,
+                &root.source_lineage,
+                requirements.includes_clocks(),
+            )?;
+            (inventory, run)
+        };
+        let (instance, commit) = inventory.cut();
+        let instance = instance.clone();
+        let report = source_handoff::check_inventory(&requirements, inventory, &run)?;
+        let reply = published_at(
+            &instance,
+            commit.get(),
+            run.as_str(),
+            command.id,
+            json!({"report":report}),
+        );
+        if matches!(&reply, Reply::Encoded(bytes) if bytes.len() > source_handoff::MAX_REPORT_BYTES)
+        {
+            return Err(Error::new(
+                "SOURCE_PROGRESS_LIMIT",
+                "the checked report exceeds the report byte limit",
+            ));
+        }
+        Ok(reply)
     }
 
     fn view_summary(&self, view: &Id, preview: usize, id: u64) -> Result<Reply, Error> {
@@ -1506,6 +1554,8 @@ impl PublishedRead {
                     "table_inspection",
                     "table_paging",
                     "source_clock_details",
+                    "source_progress",
+                    "source_progress_check",
                     "left_join",
                     "counted_aggregates",
                     "fixed_decimal",
@@ -1980,6 +2030,21 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "refresh the workspace before checking the source batch again",
             false,
         ),
+        "SOURCE_WAIT_INPUT" => (
+            StatusCode::BAD_REQUEST,
+            "provide a valid RowVane source requirements document",
+            false,
+        ),
+        "SOURCE_WAIT_LINEAGE_CHANGED" | "SOURCE_WAIT_EPOCH_CHANGED" | "WORKSPACE_CHANGED" => (
+            StatusCode::CONFLICT,
+            "the source requirements differ from the checked workspace or source epoch",
+            false,
+        ),
+        "SOURCE_PROGRESS_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the checked source progress report exceeds the byte limit",
+            false,
+        ),
         "SOURCE_BATCH_CHECK_BUSY" => (
             StatusCode::SERVICE_UNAVAILABLE,
             "another bounded evaluation is running",
@@ -2189,6 +2254,10 @@ mod tests {
         };
         let operation = br#"{"operation_id":"11111111-1111-4111-8111-111111111111","view_id":"22222222-2222-4222-8222-222222222222","name":"items","sql":"SELECT id FROM items","expected_commit":null}"#;
         assert!(matches!(
+            access.admit(&sender, command(0, Route::CheckSourceProgress, b"{}")),
+            Ok(Some(read)) if read.id == 0
+        ));
+        assert!(matches!(
             access.admit(&sender, command(1, Route::Submit, b"{}")),
             Ok(None)
         ));
@@ -2207,6 +2276,10 @@ mod tests {
         assert!(
             matches!(access.admit(&sender, command(5, Route::Status, b"")), Ok(Some(read)) if read.id == 5)
         );
+        assert!(matches!(
+            access.admit(&sender, command(6, Route::CheckSourceProgress, b"{}")),
+            Ok(Some(read)) if read.id == 6
+        ));
         assert_eq!(receiver.try_recv().unwrap().id, 1);
         assert_eq!(receiver.try_recv().unwrap().id, 2);
         assert!(receiver.try_recv().is_err());
