@@ -289,6 +289,25 @@ The batch has a `mutations` array and an optional `expected_commit`. For an `ups
 
 If the response disappears, run `submit` with the same client directory and omit `--request`. It checks the retained receipt or retries the original batch. Keep the client directory between invocations. Pending payloads in it are plaintext and require private local storage. A direct HTTP writer that bypasses the CLI must persist its producer, sequence and exact request until it resolves the outcome.
 
+### Inspect a source table
+
+When status lists `table_inspection`, send an authenticated `POST /api/v1/tables/{table_id}/inspect`. Get the table ID from the catalog and the instance, run and published commit from status. Use the regular session bearer. The operation reads a single published cut and requires no write epoch.
+
+```json
+{
+  "expected": {
+    "instance_id": "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+    "run_id": "30be0679-429d-4008-871f-a04271274c28",
+    "published_commit": "42"
+  },
+  "query": { "kind": "lookup", "key": { "type": "int64", "value": "9007199254740993" } }
+}
+```
+
+Use `{"kind":"preview"}` to read the first 20 rows in primary-key order. The complete JSON response fits within 1 MiB, so a wide table may return a shorter prefix. The response includes the cut, `table_id`, current `definition`, decimal-string `schema_version` and `total_rows`, `storage`, typed `rows` in schema column order, and `truncated`. Check `truncated` to distinguish a prefix from a complete preview. An exact lookup with `storage: "memory"` returns one row or an empty array when the key is absent. Lookup keys use the table's INT64 or TEXT primary-key type and cannot be NULL.
+
+For `storage: "disk"`, the row count and schema are available and the row array is empty. HTTP 409 `TABLE_CUT_CHANGED` means get the current status and try again at that cut. HTTP 413 `RESPONSE_LIMIT` means the schema or first requested row could not fit. Authenticated callers receive requested memory rows as plaintext over loopback, including for encrypted workspaces.
+
 ### Consume a result
 
 - Read `GET /api/v1/views/{view_id}/snapshot` for a small complete result. It includes the instance, generation, published commit and event cursor.

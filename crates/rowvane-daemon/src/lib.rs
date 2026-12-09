@@ -11,6 +11,7 @@ mod doctor;
 mod events;
 mod gateway;
 mod ingest;
+mod json_size;
 mod keyfile;
 mod live_workspace;
 mod relationships;

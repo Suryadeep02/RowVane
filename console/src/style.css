@@ -135,6 +135,11 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .source-details summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
 .source-details .metrics dd { overflow-wrap: anywhere; }
 .source-details .table-scroll { margin-top: .8rem; }
+.source-tables { grid-template-columns: minmax(0, 1fr); }
+.source-tables select, .source-key-form { width: min(100%, 36rem); }
+.source-key-form { display: grid; gap: .65rem; }
+.source-tables p { margin: 0; }
+.source-tables tbody td { min-width: 7rem; }
 .source-clock-toggle { margin-top: .8rem; }
 .editable-grid { display: grid; gap: .85rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
 .editable-grid > label, .typed-field { display: grid; gap: .35rem; align-content: start; }

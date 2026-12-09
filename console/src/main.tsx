@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, Ref } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
-import type { Catalog, Cell, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
+import type { Catalog, Cut, MaterializedResult, Snapshot, SnapshotPage, Status } from "./client.ts";
+import { CellValue } from "./cell-value.tsx";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import type { ColumnMigrationSession, PendingColumnMigration } from "./column-editor.tsx";
 import { GatewayWorkspace, GuardedGatewayWorkspace } from "./gateway-workspace.tsx";
@@ -13,10 +14,12 @@ import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
-import { cellSortKey, collectSnapshotExport, compareCellKeys, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
+import { collectSnapshotExport, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
+import { cellSortKey, compareCellKeys } from "./cell-order.ts";
 import { comparePinnedSnapshot } from "./snapshot-comparison.ts";
 import type { SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
+import { TableBrowser } from "./table-browser.tsx";
 import { FollowResult } from "./follow-result.tsx";
 import type { PendingWatermark, SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
@@ -502,6 +505,11 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
 
           {page === "Workspace" && (
             <>
+              {writerStatus.capabilities.includes("table_inspection") &&
+                catalog?.instance_id === cut.instance_id && catalog.run_id === cut.run_id &&
+                <TableBrowser key={connection + ":" + cut.run_id} client={client} cut={evidenceLatest} tables={tables}
+                  disk={writerStatus.capabilities.includes("disk_backed_base")}
+                  encrypted={writerStatus.capabilities.includes("encrypted_storage")} />}
               {catalog && views.length === 0 && <p className="panel">No materialized query yet.</p>}
               {views.length > 0 && (
                 <div className="view-picker">
@@ -902,12 +910,6 @@ function ComparisonDownload({ comparison }: { comparison: SnapshotComparison }) 
     </div>
     {error && <p role="alert">{error}</p>}
   </>;
-}
-
-function CellValue({ cell }: { cell: Cell }) {
-  if (cell.value === null) return <span className="null">NULL</span>;
-  if (cell.type === "text") return <span className="text-cell">{JSON.stringify(cell.value)}</span>;
-  return <span className={cell.type === "bool" ? undefined : "numeric"}>{String(cell.value)}</span>;
 }
 
 const root = document.getElementById("root");

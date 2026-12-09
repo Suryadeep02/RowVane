@@ -33,6 +33,8 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
+mod table_inspection;
+
 pub(crate) const LARGE_REPLY_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_LEASE_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_VIEW_PREVIEW: usize = 100;
@@ -45,6 +47,7 @@ pub(crate) enum Route {
     Status,
     Ready,
     Catalog,
+    TableInspection(Id),
     Validate,
     RelationshipCompleteness,
     CreateTable,
@@ -132,6 +135,12 @@ impl Route {
             (&Method::POST, "/api/v1/transactions/fingerprint") => Self::RequestFingerprint,
             (&Method::POST, "/api/v1/admin/checkpoints") => Self::Checkpoint,
             (&Method::POST, "/api/v1/diagnostics/export") => Self::Diagnostics,
+            (&Method::POST, path) if path.starts_with("/api/v1/tables/") => {
+                let id = path
+                    .strip_prefix("/api/v1/tables/")?
+                    .strip_suffix("/inspect")?;
+                Self::TableInspection(Id::new(id).ok()?)
+            }
             (&Method::POST, path) if path.starts_with("/api/v1/views/") => {
                 let id = path
                     .strip_prefix("/api/v1/views/")?
@@ -247,6 +256,7 @@ impl Route {
         matches!(
             self,
             Self::Catalog
+                | Self::TableInspection(_)
                 | Self::Sources
                 | Self::ViewSummary { .. }
                 | Self::Validate
@@ -337,8 +347,14 @@ fn published(store: &EngineStore, run: &str, id: u64, body: impl Serialize) -> R
     published_at(store.instance_id(), store.published_commit(), run, id, body)
 }
 
-fn published_at(instance_id: &Id, commit: u64, run: &str, id: u64, body: impl Serialize) -> Reply {
-    let document = PublishedReply {
+fn published_reply<'a, T>(
+    instance_id: &'a Id,
+    commit: u64,
+    run: &'a str,
+    id: u64,
+    body: T,
+) -> PublishedReply<'a, T> {
+    PublishedReply {
         published: Published {
             instance_id,
             published_commit: DecimalU64::new(commit),
@@ -346,8 +362,11 @@ fn published_at(instance_id: &Id, commit: u64, run: &str, id: u64, body: impl Se
             request_id: id.to_string(),
         },
         body,
-    };
-    encode_reply(document)
+    }
+}
+
+fn published_at(instance_id: &Id, commit: u64, run: &str, id: u64, body: impl Serialize) -> Reply {
+    encode_reply(published_reply(instance_id, commit, run, id, body))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1423,6 +1442,7 @@ impl PublishedRead {
                     "view_summary",
                     "producer_slots",
                     "source_inventory",
+                    "table_inspection",
                     "source_clock_details",
                     "left_join",
                     "counted_aggregates",
@@ -1564,6 +1584,9 @@ impl PublishedRead {
                 let request: Relationship = decode(body)?;
                 let result = request.check(&self.state, &self.options.limits)?;
                 self.reply(run, id, result)
+            }
+            Route::TableInspection(table_id) => {
+                return self.inspect_table(run, id, &table_id, body);
             }
             Route::Validate => {
                 let input: SqlInput = decode(body)?;
@@ -1845,6 +1868,16 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "COMPLETENESS_LIMIT" => (
             StatusCode::SERVICE_UNAVAILABLE,
             "relationship exceeds the bounded scan",
+            false,
+        ),
+        "TABLE_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace to inspect the current published cut",
+            false,
+        ),
+        "TABLE_KEY_TYPE" => (
+            StatusCode::BAD_REQUEST,
+            "use an exact, non-null key with the table's primary key type",
             false,
         ),
         "GATEWAY_BODY_LIMIT" => (

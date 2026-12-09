@@ -8,7 +8,6 @@ use rowvane_core::{
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use std::{
     collections::BTreeMap,
-    io,
     time::{Duration, Instant},
 };
 
@@ -131,26 +130,8 @@ pub(crate) struct SnapshotPage<'a> {
     pub(crate) next_cursor: Option<Id>,
 }
 
-#[derive(Default)]
-struct ByteCount(usize);
-
-impl io::Write for ByteCount {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .ok_or_else(|| io::Error::other("snapshot encoding overflow"))?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn wire_size(value: &(impl Serialize + ?Sized)) -> Result<usize> {
-    let mut count = ByteCount::default();
-    serde_json::to_writer(&mut count, value).map_err(|_| response_limit())?;
-    Ok(count.0)
+    crate::json_size::wire_size(value, usize::MAX).ok_or_else(response_limit)
 }
 
 fn response_limit() -> Error {

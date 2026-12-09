@@ -1,5 +1,6 @@
 import type { ProducerObservation, Receipt } from "./write-resolution.ts";
 import type { TraceCursor } from "./trace-stream.ts";
+import { cellSortKey, compareCellKeys } from "./cell-order.ts";
 
 export type Cut = {
   instance_id: string;
@@ -46,6 +47,17 @@ export type ColumnMigration = {
   default?: Cell;
 };
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition; schema_version?: string };
+export type TableKey = { type: "int64" | "text"; value: string };
+export type TableQuery = { kind: "preview" } | { kind: "lookup"; key: TableKey };
+export type TableInspection = Cut & {
+  table_id: string;
+  definition: TableDefinition;
+  schema_version: string;
+  total_rows: string;
+  storage: "memory" | "disk";
+  rows: Cell[][];
+  truncated: boolean;
+};
 type CurrentTable = { table_id: string; definition: TableDefinition; schema_version: string };
 export type SourcePartition = {
   partition: number;
@@ -170,7 +182,7 @@ export function catalogTables(catalog?: Catalog): CatalogTable[] {
     .map((entry) => ({ ...entry, ...current.get(entry.catalog_id) })) ?? [];
 }
 
-function checkTableDefinition(raw: unknown) {
+function checkTableDefinition(raw: unknown): TableDefinition {
   const definition = object(raw);
   if (typeof definition.name !== "string" || !id(definition.primary_key_column_id) ||
       !Array.isArray(definition.columns)) throw new ApiFailure("PROTOCOL_ERROR");
@@ -188,6 +200,7 @@ function checkTableDefinition(raw: unknown) {
     }
   }
   if (!foundKey) throw new ApiFailure("PROTOCOL_ERROR");
+  return definition as TableDefinition;
 }
 
 export function catalogViews(catalog?: Catalog): CatalogView[] {
@@ -214,6 +227,8 @@ const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
 const SOURCE_INVENTORY_BYTES = 128 * 1024;
 const SOURCE_CLOCKS_BYTES = 8 * 1024;
+const TABLE_INSPECTION_BYTES = 1_048_576;
+const TABLE_PREVIEW_ROWS = 20;
 
 function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
   if (typeof kind !== "string" || kind.length > 14) return;
@@ -521,6 +536,38 @@ export function validText(value: string): boolean {
   return value.length <= 16_384 && !/\p{Surrogate}/u.test(value) && new TextEncoder().encode(value).length <= 16_384;
 }
 
+function checkedTableInspection(value: Record<string, unknown>, table: string, query: TableQuery, expected: Cut): TableInspection {
+  const { definition, total_rows, storage, rows, truncated } = value;
+  if (value.table_id !== table || value.published_commit !== expected.published_commit ||
+      !integer(value.schema_version, 1n, MAX_U64) || !integer(total_rows, 0n, MAX_U64) ||
+      typeof truncated !== "boolean" || (storage !== "memory" && storage !== "disk") ||
+      !Array.isArray(rows) || rows.length > TABLE_PREVIEW_ROWS || BigInt(rows.length) > BigInt(total_rows)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const { columns, primary_key_column_id } = checkTableDefinition(definition);
+  const primary = columns.findIndex((column) => column.column_id === primary_key_column_id);
+  if (storage === "disk" ? truncated || rows.length !== 0
+    : query.kind === "lookup" ? truncated || rows.length > 1 || columns[primary]?.type !== query.key.type
+    : truncated !== (BigInt(rows.length) < BigInt(total_rows)) || (rows.length === 0 && total_rows !== "0")) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const encoder = new TextEncoder();
+  let previous: ReturnType<typeof cellSortKey> | undefined;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== columns.length || columns.some((column, index) =>
+      !cellMatches(row[index], column.type, column.nullable) ||
+      (column.type === "text" && row[index].value !== null && !validText(row[index].value)))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const cell = row[primary] as Cell;
+    if (query.kind === "lookup" && cell.value !== query.key.value) throw new ApiFailure("PROTOCOL_ERROR");
+    const key = cellSortKey(cell, encoder);
+    if (previous !== undefined && compareCellKeys(previous, key) >= 0) throw new ApiFailure("PROTOCOL_ERROR");
+    previous = key;
+  }
+  return value as TableInspection;
+}
+
 function checkedReceipt(value: unknown, published: unknown): Receipt {
   const receipt = object(value);
   if (
@@ -768,6 +815,20 @@ export class LocalClient {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
     return value as unknown as RelationshipCompleteness;
+  }
+
+  async inspectTable(table: string, query: TableQuery, expected: Cut, signal?: AbortSignal): Promise<TableInspection> {
+    if (!id(table)) throw new ApiFailure("PROTOCOL_ERROR");
+    if (query.kind === "lookup") {
+      const { type, value } = query.key;
+      const valid = type === "int64" ? validInt64(value) : type === "text" && typeof value === "string" && validText(value);
+      if (!valid) throw new ApiFailure("TABLE_KEY_TYPE");
+    }
+    const { instance_id, run_id, published_commit } = expected;
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, query });
+    const response = await this.#fetch(`/tables/${table}/inspect`, signal, body);
+    const value = cut(await this.#readJson(response, signal, TABLE_INSPECTION_BYTES), expected);
+    return checkedTableInspection(value, table, query, expected);
   }
 
   async gatewayClients(expected: Cut, signal?: AbortSignal): Promise<GatewayClientStatus[]> {
