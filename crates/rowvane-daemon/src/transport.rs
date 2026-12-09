@@ -41,7 +41,7 @@ use tokio::{
 
 pub(crate) const BODY_LIMIT: usize = 1_048_576;
 const BODY_TIME: Duration = Duration::from_secs(5);
-const REQUEST_TIME: Duration = Duration::from_secs(45);
+pub(crate) const REQUEST_TIME: Duration = Duration::from_secs(45);
 
 pub struct Server {
     listener: TcpListener,

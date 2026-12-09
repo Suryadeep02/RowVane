@@ -59,6 +59,8 @@ rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon compare-catalog --before FILE --after FILE
+rowvane-daemon table-schema --runtime-dir PATH --table ID
+rowvane-daemon add-column --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
@@ -115,6 +117,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "convert-results" => &["--input", "--output"],
         "compare-results" => &["--before", "--after", "--output"],
         "compare-catalog" => &["--before", "--after"],
+        "table-schema" => &["--runtime-dir", "--table"],
+        "add-column" => &["--runtime-dir", "--request"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
@@ -264,6 +268,23 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--manifest")?),
         ))?;
         output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "table-schema" {
+        let table = Id::new(get("--table")?.to_str().ok_or("table ID must be UTF-8")?)?;
+        let report = server_runtime()?.block_on(catalog_apply::table_schema(
+            Path::new(get("--runtime-dir")?),
+            table,
+        ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "add-column" {
+        let receipt = server_runtime()?.block_on(catalog_apply::add_column(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+        ))?;
+        output(serde_json::to_value(receipt)?)?;
         return Ok(());
     }
     if command == "apply-catalog" {

@@ -75,6 +75,40 @@ rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest catalog.json
 
 `apply-catalog` creates tables before their initial views and prints the number of applied and unchanged definitions. Use it before loading data. Each definition commits separately. If setup is interrupted, run the same file again to continue. Definitions already applied with the same IDs and effective schema stay at their existing commits. A migrated table or a view built or replaced through the view lifecycle is reported as a conflict. Use the [write commands](#write-explicit-row-changes) to load data once setup succeeds.
 
+### Add a column to an existing table
+
+Read the table's current schema version before adding a column. The command returns the column order and primary key at the reported commit. The example uses the inventory table from the manifest above.
+
+```sh
+rowvane-daemon table-schema --runtime-dir ./runtime \
+  --table 59a9b02d-b929-412b-98fc-94e6f07dab11
+```
+
+Save a request such as `add-column.json`. Use a new operation UUID and column UUID, and set `expected_schema_version` to the version you read.
+
+```json
+{
+  "operation_id": "ca8259f4-a9c7-4ae4-ab96-a7ea8c1ad02d",
+  "table_id": "59a9b02d-b929-412b-98fc-94e6f07dab11",
+  "expected_schema_version": "1",
+  "column": {
+    "column_id": "eb17358d-f1ac-43cb-aa6e-ac6894d24865",
+    "name": "active",
+    "type": "bool",
+    "nullable": false
+  },
+  "default": {"type": "bool", "value": true}
+}
+```
+
+```sh
+rowvane-daemon add-column --runtime-dir ./runtime --request add-column.json
+```
+
+Existing rows receive the typed default. For a nullable column, omitting the default fills existing rows with typed NULL. If the command loses the reply, rerun the same request file to recover the receipt.
+
+Send the full row with the appended column for new inserts and upserts. Use the original primary key for deletes. Every new write to the table uses the new version in `schema_versions` for transactions or `schema_version` for ordered source batches. The example PostgreSQL watcher expects its original RowVane target schema. See [the mapped capture setup](#map-a-different-postgresql-table) for changing a projection.
+
 ### Register sources in the same manifest
 
 Use `"format_version": "2"` and add a `sources` array to register ordered sources between table creation and view creation. Each source needs its own stable UUID and an empty target table. The target can be in the same manifest or already in the workspace.

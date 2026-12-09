@@ -7,8 +7,9 @@ use crate::{
 use rowvane_core::{
     Error, Identifier, Result,
     durable::{
-        CatalogDefinition, CatalogOperation, DecimalU64, Id, MAX_SOURCES, SourceDefinition,
-        SourceMode, SourceRetention, TableDefinition, ViewDefinition,
+        AddColumnRequest, CatalogDefinition, CatalogOperation, DecimalU64, Id, MAX_SOURCES,
+        SchemaMigrationReceipt, SourceDefinition, SourceMode, SourceRetention, TableDefinition,
+        ViewDefinition,
     },
     sql,
 };
@@ -489,6 +490,104 @@ pub(crate) struct CheckReport {
     would_apply: usize,
     unchanged: usize,
     write_ready: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TableSchemaReport {
+    instance_id: Id,
+    run_id: Id,
+    published_commit: DecimalU64,
+    table_id: Id,
+    schema_version: DecimalU64,
+    definition: TableDefinition,
+}
+
+pub(crate) async fn table_schema(runtime_path: &Path, table_id: Id) -> Result<TableSchemaReport> {
+    let (client, status) = connect(runtime_path).await?;
+    let catalog: Catalog = client.checked_catalog().await?;
+    catalog.check(&status.instance_id, status.published_commit)?;
+    let (definition, schema_version) = catalog.effective_table(&table_id).ok_or_else(|| {
+        Error::new(
+            "TABLE_NOT_FOUND",
+            "no table has that ID in the current catalog",
+        )
+    })?;
+    if schema_version.get() == 0 || schema_version > catalog.published_commit {
+        return Err(incompatible());
+    }
+    Ok(TableSchemaReport {
+        instance_id: status.instance_id,
+        run_id: client.run_id,
+        published_commit: catalog.published_commit,
+        table_id,
+        schema_version,
+        definition: definition.clone(),
+    })
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct MigrationReport {
+    instance_id: Id,
+    run_id: Id,
+    published_commit: DecimalU64,
+    commit_id: DecimalU64,
+    outcome: String,
+    replayed_receipt: bool,
+    receipt: SchemaMigrationReceipt,
+}
+
+pub(crate) async fn add_column(
+    runtime_path: &Path,
+    request_path: &Path,
+) -> Result<MigrationReport> {
+    let request: AddColumnRequest = decode(&input_bytes(request_path, BODY_LIMIT)?)?;
+    let (mut client, status) = connect(runtime_path).await?;
+    if status.lifecycle != "ready"
+        || !status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "additive_schema_migration")
+    {
+        return Err(Error::new(
+            "SCHEMA_MIGRATION_UNAVAILABLE",
+            "adding a column needs a write-ready daemon with additive schema migration enabled",
+        ));
+    }
+    client.write_epoch = status.authority_epoch;
+    let unknown = || {
+        Error::new(
+            "SCHEMA_MIGRATION_OUTCOME_UNKNOWN",
+            "migration outcome is unknown; reconnect and rerun the exact request file",
+        )
+    };
+    let reply: MigrationReport = client
+        .checked_catalog_change("/api/v1/catalog/migrations", &request)
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.code.as_str(),
+                "CLIENT_NETWORK" | "CLIENT_PROTOCOL" | "OUTCOME_UNKNOWN"
+            ) {
+                unknown()
+            } else {
+                error
+            }
+        })?;
+    if reply.instance_id != status.instance_id
+        || reply.published_commit < status.published_commit
+        || reply.outcome != "committed"
+        || reply.receipt.operation_id != request.operation_id
+        || reply.receipt.table_id != request.table_id
+        || request.expected_schema_version.get().checked_add(1)
+            != Some(reply.receipt.schema_version.get())
+        || reply.commit_id != reply.receipt.commit
+        || reply.commit_id.get() == 0
+        || reply.commit_id > reply.published_commit
+        || (!reply.replayed_receipt && reply.commit_id <= status.published_commit)
+    {
+        return Err(unknown());
+    }
+    Ok(reply)
 }
 
 pub(crate) async fn check(runtime_path: &Path, manifest_path: &Path) -> Result<CheckReport> {

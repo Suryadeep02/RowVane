@@ -3552,6 +3552,35 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     let (_, _, stop, task) = start_submit_server(guarded, &roots.0).await;
     let before = submit_receipt(clock_zero().await);
     assert_eq!(before["clock"]["complete"], true);
+    let inspect_schema = || async {
+        run_cli(
+            &roots.0,
+            &["table-schema", "--runtime-dir", "runtime", "--table", table],
+        )
+        .await
+    };
+    let schema = submit_receipt(inspect_schema().await);
+    assert_eq!(schema["schema_version"], "1");
+    assert_eq!(schema["published_commit"], before["published_commit"]);
+    fs::write(roots.0.join("migration.json"), json!({
+        "operation_id":"e8c9742a-f0cc-4064-a70f-1ca7b69bb557","table_id":table,"expected_schema_version":"1",
+        "column":{"column_id":"e8c9742a-f0cc-4064-a70f-1ca7b69bb558","name":"verified","type":"bool","nullable":true},
+    }).to_string()).unwrap();
+    let migrate = || {
+        run_cli(
+            &roots.0,
+            &[
+                "add-column",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "migration.json",
+            ],
+        )
+    };
+    let refused = migrate().await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("SCHEMA_MIGRATION_UNAVAILABLE"));
     fs::write(
         roots.0.join("catalog.json"),
         r#"{"format_version":"1","tables":[],"views":[]}"#,
@@ -3627,6 +3656,13 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     let replay = submit_receipt(run_control().await);
     assert_eq!(replay["replayed_receipt"], true);
     assert_eq!(replay["receipt"]["commit"], "9");
+    let appended = submit_receipt(migrate().await);
+    assert_eq!(appended["receipt"]["schema_version"], "2");
+    assert_eq!(appended["replayed_receipt"], false);
+    assert_eq!(
+        submit_receipt(inspect_schema().await)["schema_version"],
+        "2"
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -4547,6 +4583,194 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
     assert!(!conflict.status.success());
     let message = String::from_utf8_lossy(&conflict.stderr);
     assert!(message.contains("CATALOG_CONFLICT") && message.contains(right));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_table_migration_recovers_an_exact_receipt_and_keeps_the_old_pin() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("f611a2fd-6f05-4179-9491-{number:012x}");
+    let (table, key, source, old_view, new_view, migration, column) =
+        (id(1), id(2), id(3), id(4), id(5), id(6), id(7));
+    let cell = |value| json!({"type":"int64","value":value});
+    let seed_column = json!({"column_id":key,"name":"id","type":"int64","nullable":false});
+    let added_column = json!({"column_id":column,"name":"units","type":"int64","nullable":false});
+    let definition = json!({"name":"items","primary_key_column_id":key,"columns":[seed_column]});
+    fs::write(roots.0.join("catalog.json"), json!({
+        "format_version":"2","tables":[{"table_id":table,"definition":definition}],
+        "sources":[{"source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":1}}],
+        "views":[{"view_id":old_view,"name":"item_ids","sql":"SELECT id FROM items"}],
+    }).to_string()).unwrap();
+    let request = json!({"operation_id":migration,"table_id":table,"expected_schema_version":"1",
+        "column":added_column,"default":cell("42")});
+    let request_text = request.to_string();
+    let request_path = roots.0.join("migration.json");
+    fs::write(&request_path, &request_text).unwrap();
+    let inspect = || async {
+        run_cli(
+            &roots.0,
+            &[
+                "table-schema",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                &table,
+            ],
+        )
+        .await
+    };
+    let migrate = || {
+        run_cli(
+            &roots.0,
+            &[
+                "add-column",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "migration.json",
+            ],
+        )
+    };
+    let batch = json!({"source_id":source,"epoch":"1","partition":0,"offset":"1","events":[
+        {"revision":"1","change":{"op":"upsert","row":[cell("11")]}},
+        {"revision":"1","change":{"op":"upsert","row":[cell("12")]}},
+    ]});
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    submit_receipt(run_catalog_apply(&roots.0).await);
+    let seeded = catalog_fixture_post(address, &auth, "source-batches", batch.clone()).await;
+    let before = submit_receipt(inspect().await);
+    assert_eq!(
+        before,
+        json!({
+            "instance_id":seeded["instance_id"],"run_id":seeded["run_id"],"published_commit":"4",
+            "table_id":table,"schema_version":"1","definition":definition,
+        })
+    );
+    let old_pin = catalog_fixture_post(
+        address,
+        &auth,
+        &format!("views/{old_view}/snapshot-handles"),
+        json!({"page_size":"1"}),
+    )
+    .await;
+    let session_path = roots.0.join("runtime/session.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/catalog/migrations ",
+        true,
+    ));
+    let lost = migrate().await;
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("SCHEMA_MIGRATION_OUTCOME_UNKNOWN"));
+    let original = relay.await.unwrap().unwrap();
+    assert_eq!(original["receipt"]["commit"], "5");
+    assert_eq!(original["replayed_receipt"], false);
+    assert_eq!(fs::read_to_string(&request_path).unwrap(), request_text);
+    let (code, pinned) = exchange(
+        address,
+        &format!(
+            "GET /api/v1/snapshot-handles/{}/pages/{} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n",
+            old_pin["handle"].as_str().unwrap(),
+            old_pin["next_cursor"].as_str().unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{pinned}");
+    assert_eq!(pinned["published_commit"], "4");
+    assert_eq!(pinned["rows"][0]["values"], json!([cell("12")]));
+    let built = catalog_fixture_post(address, &auth, "catalog/view-builds", json!({
+        "operation_id":id(8),"view_id":new_view,"name":"item_units","sql":"SELECT id, units FROM items",
+        "expected_commit":"5",
+    })).await;
+    assert_eq!(built["published_commit"], "6");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let session_path = roots.0.join("runtime/session.json");
+    let live_session = fs::read(&session_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&live_session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let delayed = tokio::spawn(async move {
+        for expected in ["GET /api/v1/status ", "POST /api/v1/catalog/migrations "] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, first, forwarded) = relay_request(stream, address).await;
+            assert!(first.starts_with(expected), "{first}");
+            let (code, reply) = exchange_text(address, &forwarded).await;
+            if expected.starts_with("POST") {
+                tokio::time::sleep(std::time::Duration::from_millis(10_250)).await;
+                fs::write(&session_path, &live_session).unwrap();
+            }
+            relay_reply(stream, code, &reply).await;
+        }
+    });
+    let recovered = submit_receipt(migrate().await);
+    delayed.await.unwrap();
+    assert_eq!(recovered["receipt"], original["receipt"]);
+    assert_eq!(recovered["replayed_receipt"], true);
+    assert_eq!(recovered["published_commit"], "6");
+    let after = submit_receipt(inspect().await);
+    assert_eq!(after["table_id"], table);
+    assert_eq!(after["schema_version"], "2");
+    assert_eq!(after["definition"]["primary_key_column_id"], key);
+    assert_eq!(
+        after["definition"]["columns"],
+        json!([seed_column, added_column])
+    );
+    assert_eq!(after["published_commit"], "6");
+    let report =
+        format!("GET /api/v1/views/{new_view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    assert_eq!(
+        exchange(address, &report).await.1["rows"][0]["values"],
+        json!([cell("11"), cell("42")])
+    );
+
+    for (mut rejected, code) in [
+        (request.clone(), "MIGRATION_CONFLICT"),
+        (request, "SCHEMA_VERSION_STALE"),
+    ] {
+        rejected["default"] = cell("43");
+        if code == "SCHEMA_VERSION_STALE" {
+            rejected["operation_id"] = json!(id(9));
+        }
+        fs::write(&request_path, rejected.to_string()).unwrap();
+        let refused = migrate().await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(code));
+    }
+    assert_eq!(submit_receipt(inspect().await)["published_commit"], "6");
+    let replayed = catalog_fixture_post(address, &auth, "source-batches", batch).await;
+    assert_eq!(replayed["receipt"], seeded["receipt"]);
+    assert_eq!(replayed["replayed_receipt"], true);
+    let mut next = json!({"source_id":source,"epoch":"1","partition":0,"offset":"2","events":[
+        {"revision":"2","change":{"op":"upsert","row":[cell("11"),cell("24")]}},
+    ]});
+    let body = next.to_string();
+    let (code, refused) = exchange(address, &format!(
+        "POST /api/v1/source-batches HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+    )).await;
+    assert_ne!(code, 200);
+    assert_eq!(refused["error"]["code"], "SCHEMA_VERSION_STALE");
+    next["schema_version"] = json!("2");
+    assert_eq!(
+        catalog_fixture_post(address, &auth, "source-batches", next).await["commit_id"],
+        "7"
+    );
+    assert_eq!(
+        exchange(address, &report).await.1["rows"][0]["values"],
+        json!([cell("11"), cell("24")])
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

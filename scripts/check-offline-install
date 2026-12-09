@@ -123,6 +123,17 @@ serve_and_check() {
     [[ $(field total_rows "$runtime/watch-after.json") == 1 ]]
     /usr/bin/grep -Fq '"value":"117"' "$runtime/watch-after.json"
     printf '%s\n' 'Installed view discovery and named watching followed a batch across two checked cuts.'
+
+    local orders=11111111-1111-4111-8111-111111111111
+    "$daemon" table-schema --runtime-dir "$runtime" --table "$orders" > "$runtime/schema-before.json"
+    [[ $(field schema_version "$runtime/schema-before.json") == 1 ]]
+    printf '{"operation_id":"46075633-1537-4f2c-88e3-3771235e0e30","table_id":"%s","expected_schema_version":"1","column":{"column_id":"430bd58e-d789-4fb4-b35d-8e2743d26e7a","name":"reviewed","type":"bool","nullable":true}}\n' "$orders" > "$runtime/migration.json"
+    "$daemon" add-column --runtime-dir "$runtime" --request "$runtime/migration.json" > "$runtime/migrated.json"
+    [[ $(field receipt.schema_version "$runtime/migrated.json") == 2 ]]
+    "$daemon" table-schema --runtime-dir "$runtime" --table "$orders" > "$runtime/schema-after.json"
+    [[ $(field schema_version "$runtime/schema-after.json") == 2 ]]
+    [[ $(field definition.columns.3.name "$runtime/schema-after.json") == reviewed ]]
+    printf '%s\n' 'Installed schema inspection and migration verified the appended column.'
   fi
   kill -TERM "$server"
   wait "$server"
