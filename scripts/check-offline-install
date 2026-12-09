@@ -214,7 +214,9 @@ serve_and_check() {
     printf 'id,segment\n17,Retail\n18,Business\n19,Retail\n' > "$runtime/customers.csv"
     "$daemon" prepare-import --runtime-dir "$runtime" --table-name customers --source "$import_source" \
       --format csv_snapshot --mode versioned --segment 1 --previous-offset 0 \
-      --input "$runtime/customers.csv" --batch-rows 2 > "$runtime/customer-import.json"
+      --input "$runtime/customers.csv" --batch-rows 2 --output "$runtime/customer-import.json" \
+      > "$runtime/customer-import-stdout.json"
+    /usr/bin/cmp "$runtime/customer-import.json" "$runtime/customer-import-stdout.json"
     [[ $(field table_id "$runtime/customer-import.json") == "$customers" ]]
     [[ $(field transaction_rows.0 "$runtime/customer-import.json") == 2 ]]
     [[ $(field transaction_rows.1 "$runtime/customer-import.json") == 1 ]]
@@ -483,6 +485,24 @@ serve_and_check() {
       --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-replay.json"
     /usr/bin/cmp "$runtime/spreadsheet-import.json" "$runtime/spreadsheet-replay.json"
     printf '%s\n' 'Installed spreadsheet plan preserved typed keys and multiline CSV through import and replay.'
+
+    local enrollment_commit
+    "$daemon" status --runtime-dir "$runtime" > "$runtime/before-enrollment.json"
+    enrollment_commit=$(field published_commit "$runtime/before-enrollment.json")
+    /bin/cat > "$runtime/enrollment-conflict.json" <<'JSON'
+{"format_version":"2","tables":[],"views":[],"sources":[{"source_id":"e9599de0-10c6-4af3-b10c-2450d260b169","definition":{"table_id":"11111111-1111-4111-8111-111111111111","mode":"versioned","partitions":1}}]}
+JSON
+    for command in check-catalog apply-catalog; do
+      if "$daemon" "$command" --runtime-dir "$runtime" --manifest "$runtime/enrollment-conflict.json" \
+        > "$runtime/enrollment-stdout.json" 2> "$runtime/enrollment-stderr.txt"; then
+        fail 'Source enrollment unexpectedly accepted a populated table.'
+      fi
+      [[ ! -s "$runtime/enrollment-stdout.json" ]]
+      /usr/bin/grep -Fq 'SOURCE_OWNERSHIP_CONFLICT' "$runtime/enrollment-stderr.txt"
+    done
+    "$daemon" status --runtime-dir "$runtime" > "$runtime/after-enrollment.json"
+    [[ $(field published_commit "$runtime/after-enrollment.json") == "$enrollment_commit" ]]
+    printf '%s\n' 'Installed catalog preflight refused a populated source table without publishing a commit.'
   fi
   kill -TERM "$server"
   wait "$server"

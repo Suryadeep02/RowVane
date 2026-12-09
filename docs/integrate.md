@@ -71,7 +71,7 @@ rowvane-daemon check-catalog --runtime-dir ./runtime --manifest catalog.json
 rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest catalog.json
 ```
 
-`check-catalog` reads the catalog and reports the checked commit, the number of new and unchanged definitions, and whether the daemon is ready for writes. It checks names, IDs and view SQL against current schemas and new tables in the manifest. When the manifest registers sources, it also checks ownership and window retention against the source inventory. `apply-catalog` runs the same checks before creating anything. When applying, the daemon still checks for changes since the read, empty inputs, initialized clocks and available resources.
+`check-catalog` reads the catalog and reports the checked commit, the number of new and unchanged definitions, and whether the daemon is ready for writes. It checks names, IDs and view SQL against current schemas and new tables in the manifest. New sources must have capacity and an unclaimed empty target with compatible retention. `apply-catalog` checks these conditions before creating definitions. The daemon checks again when each source registers.
 
 `apply-catalog` creates tables before their initial views and prints the number of applied and unchanged definitions. Use it before loading data. Each definition commits separately. If setup is interrupted, run the same file again to continue. Definitions already applied with the same IDs and effective schema stay at their existing commits. A migrated table or a view built or replaced through the view lifecycle is reported as a conflict. Use the [write commands](#write-explicit-row-changes) to load data once setup succeeds.
 
@@ -440,6 +440,32 @@ The example opens a pinned read and checks the export against its pages before d
 
 Register a source with `POST /api/v1/sources`. Send `source_id` and a `definition` with the ID of an empty target table, `partitions` and `mode`, such as `versioned`. The source owns writes to that table. Register your reporting view and then send changes to `POST /api/v1/source-batches`.
 
+#### Check source registration
+
+Use authenticated `POST /api/v1/sources/check-registration` to check an enrollment before writing. Pass `instance_id`, `run_id`, and `published_commit` from `GET /api/v1/status` as `expected`. Each entry uses the same `source_id` and `definition` as registration.
+
+```json
+{
+  "expected": {
+    "instance_id": "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+    "run_id": "6e19190c-090f-4457-a38a-f1ab310b07bc",
+    "published_commit": "125"
+  },
+  "entries": [
+    {
+      "source_id": "59a9b02d-b929-412b-a960-a2e5d76709f6",
+      "definition": {
+        "table_id": "11111111-1111-4111-8111-111111111111",
+        "mode": "versioned",
+        "partitions": 1
+      }
+    }
+  ]
+}
+```
+
+The response lists `would_register` or `already_registered` for each source at the checked cut. A proposed catalog can set `planned_table: true` for a target it will create. An existing target marked as planned causes an error. The check reads metadata and leaves registration to the write command. If the cut moves, read the current status before checking again. Older daemons without the `source_enrollment_check` capability use the existing client checks and enforce enrollment at registration.
+
 A versioned source batch has `source_id`, `epoch`, `partition`, `offset` and `events`. Epoch and offset are decimal strings. Start each partition's offset at `"1"` and advance it by one per batch. A versioned event has a decimal-string `revision` and a typed `change`, either a whole-row `upsert` or a `delete` by primary key. Track the upstream position separately and advance RowVane's offset by one even when the upstream position jumps.
 
 Read `GET /api/v1/sources/{source_id}/partitions/{partition}` after an uncertain response. Preserve the exact batch until its receipt is known. Older revisions do not replace newer values or undo a newer delete. In arrival-order mode, each event uses a null revision. For event-time reports, send explicit partition watermarks through `/api/v1/source-controls`, or a source clock through `/api/v1/source-clocks` for rolling views.
@@ -659,13 +685,13 @@ For a first change file and an empty target table, prepare a manifest from the t
 ```sh
 rowvane-daemon prepare-import --runtime-dir ./runtime \
   --table TABLE_UUID --source SOURCE_UUID --format csv --mode versioned \
-  --input ./changes.csv > ./source.json
+  --input ./changes.csv --output ./source.json
 rowvane-daemon ingest-live-file --runtime-dir ./runtime --manifest ./source.json --input ./changes.csv
 ```
 
-Add `--batch-rows 200` to `prepare-import` to group up to 200 consecutive rows in each transaction. Preparation can choose smaller groups to fit the daemon's row and byte limits. Each batch publishes its own commit, so reports can show part of the file while it loads.
+On supported daemons, preparation checks the new source's eligibility before opening the input. Use `--output` to save the manifest to a new owner-only path. The command also prints the manifest on success. Add `--batch-rows 200` to group up to 200 consecutive rows in each transaction. Preparation can choose smaller groups to fit the daemon's row and byte limits. Each batch publishes its own commit, so reports can show part of the file while it loads.
 
-To validate an exact file and manifest against a running workspace before submitting it, run the check below. It reads the current table, source and saved progress, verifies the file, and reports how many transactions and records remain to send. The check makes no new progress files and reports the commit it observed. Later writes can change the position.
+To validate an exact file and manifest against a running workspace before submitting it, run the check below. It reads the current table, source and saved progress, verifies the file, and reports how many transactions and records remain to send. If the source is new, the check verifies at that cut that the table is unclaimed and empty and the workspace can register it. The check makes no new progress files and reports the commit it observed. Later writes can change the position.
 
 ```sh
 rowvane-daemon check-import --runtime-dir ./runtime --manifest ./source.json --input ./changes.csv
@@ -763,7 +789,7 @@ Both workflows start each row at revision `1`. To send later corrections to the 
 
 ### Import successive files
 
-For a new source on an empty target, pass `--segment` and `--previous-offset` to `prepare-import`. This creates a version 2 manifest. You can start with a CSV or NDJSON change file, or load a spreadsheet snapshot as segment 1.
+For a new source on an empty target, pass `--segment` and `--previous-offset` to `prepare-import`. This creates a version 2 manifest. You can start with a CSV or NDJSON change file, or load a spreadsheet snapshot as segment 1. To use a source registered outside a file series, prepare a standalone version 1 manifest.
 
 ```sh
 rowvane-daemon prepare-import --runtime-dir ./runtime \
@@ -797,7 +823,7 @@ If the last import is unfinished, rerun it with its original file and manifest b
 
 Keep the source, target and schema the same across files. A header-only CSV or empty NDJSON segment finishes at the previous offset. In versioned mode, keep each key's revisions ordered across the series. If file order should determine which change wins, use arrival-order mode when starting the series.
 
-Prepared manifests use `keep_rows` retention. For an existing `window_only` series, keep the retention setting in its manually maintained manifest.
+New sources use `keep_rows` in prepared manifests. Preparing an explicit segment for a registered source on a daemon with enrollment checks preserves that source's retention. Keep the retention setting in manually maintained `window_only` manifests.
 
 Keep the active file and its manifest unchanged until the import finishes. After an interruption, rerun that segment. An exact rerun of the latest completed segment adds no commits when no later file is active. The importer retains just the active and latest completed segments, and refuses gaps or older segments. Use the version 1 manifest for stopped imports.
 

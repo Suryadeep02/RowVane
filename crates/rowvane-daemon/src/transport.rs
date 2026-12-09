@@ -512,10 +512,10 @@ impl App {
             None
         };
         let (body, body_budget) = if request.method() == Method::POST {
-            let limit = if matches!(route, Route::CheckSourceProgress) {
-                crate::source_handoff::MAX_INPUT_BYTES
-            } else {
-                BODY_LIMIT
+            let limit = match route {
+                Route::CheckSourceProgress => crate::source_handoff::MAX_INPUT_BYTES,
+                Route::CheckSourceEnrollment => crate::api::source_enrollment::MAX_INPUT_BYTES,
+                _ => BODY_LIMIT,
             };
             self.collect(request, limit).await?
         } else {

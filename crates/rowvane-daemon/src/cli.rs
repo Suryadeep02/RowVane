@@ -79,7 +79,7 @@ rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
-rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes]
+rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes] [--output NEW_PATH]
 rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
 rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
@@ -218,6 +218,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--segment",
             "--previous-offset",
             "--next-segment",
+            "--output",
         ],
         "draft-csv-schema" => &["--input", "--table-name", "--primary-key", "--output"],
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
@@ -692,7 +693,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             }
             _ => return Err("use --segment and --previous-offset together".into()),
         };
-        output(server_runtime()?.block_on(ingest::prepare_import(
+        let document = server_runtime()?.block_on(ingest::prepare_import(
             Path::new(get("--runtime-dir")?),
             Path::new(get("--input")?),
             ingest::PrepareOptions {
@@ -703,7 +704,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 batch_rows,
                 series,
             },
-        ))?)?;
+        ))?;
+        if let Some(path) = flags.get("--output") {
+            snapshot_export::ResultFile::write_json(Path::new(path), &document).map_err(|_| {
+                rowvane_core::Error::new(
+                    "IMPORT_MANIFEST_DESTINATION",
+                    "could not publish the manifest at a new owner-only path",
+                )
+            })?;
+        }
+        output(document)?;
         return Ok(());
     }
     if matches!(command, "ingest-live-file" | "check-import") {

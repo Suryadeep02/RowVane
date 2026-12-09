@@ -1,5 +1,5 @@
 use crate::{
-    api::{SourceInput, TableInput, ViewInput, decode},
+    api::{SourceInput, TableInput, ViewInput, decode, source_enrollment},
     client_submit::{Client, input_bytes, open_private_directory, read_session},
     snapshot_export::ResultFile,
     transport::BODY_LIMIT,
@@ -8,8 +8,9 @@ use rowvane_core::{
     Error, Identifier, Result,
     durable::{
         AddColumnRequest, CatalogDefinition, CatalogOperation, DecimalU64, DurableState, Id,
-        MAX_SOURCES, SchemaMigrationReceipt, SourceClock, SourceDefinition, SourceMode,
-        SourceRetention, TableDefinition, ViewDefinition, ViewLifecycleRequest,
+        MAX_SOURCES, SchemaMigrationReceipt, SourceClock, SourceDefinition, SourceEnrollment,
+        SourceEnrollmentState, SourceMode, SourceRetention, TableDefinition, ViewDefinition,
+        ViewLifecycleRequest,
     },
     sql,
 };
@@ -237,6 +238,13 @@ impl PublishedSource {
 }
 
 impl SourceInventory {
+    pub(crate) fn retention_of(&self, id: &Id) -> Option<SourceRetention> {
+        self.sources
+            .iter()
+            .find(|source| &source.source_id == id)
+            .map(|source| source.retention)
+    }
+
     pub(crate) fn capture(
         state: &DurableState,
         instance: &Id,
@@ -661,6 +669,11 @@ struct Preparation {
 
 async fn prepare(client: &Client, status: &Status, manifest: &Manifest) -> Result<Preparation> {
     let include_sources = !manifest.sources.is_empty();
+    let native_enrollment = include_sources
+        && status
+            .capabilities
+            .iter()
+            .any(|item| item == source_enrollment::CAPABILITY);
     if include_sources
         && !["ordered_sources", "source_inventory"]
             .iter()
@@ -705,7 +718,7 @@ async fn prepare(client: &Client, status: &Status, manifest: &Manifest) -> Resul
                 .as_ref()
                 .ok_or_else(incompatible)?
                 .contains_source(&source.source_id, &source.definition)?;
-            if !present {
+            if !native_enrollment && !present {
                 source.definition.retention.validate_new_source(
                     catalog
                         .views
@@ -716,13 +729,41 @@ async fn prepare(client: &Client, status: &Status, manifest: &Manifest) -> Resul
             Ok(present)
         })
         .collect::<Result<Vec<_>>>()?;
-    if inventory.as_ref().is_some_and(|inventory| {
-        inventory.sources.len() + sources.iter().filter(|&&present| !present).count() > MAX_SOURCES
-    }) {
+    if !native_enrollment
+        && inventory.as_ref().is_some_and(|inventory| {
+            inventory.sources.len() + sources.iter().filter(|&&present| !present).count()
+                > MAX_SOURCES
+        })
+    {
         return Err(Error::new(
             "SOURCE_LIMIT",
             "manifest sources exceed workspace capacity",
         ));
+    }
+    if native_enrollment {
+        let entries = manifest
+            .sources
+            .iter()
+            .map(|source| SourceEnrollment {
+                source_id: source.source_id.clone(),
+                definition: source.definition.clone(),
+                planned_table: catalog
+                    .effective_table(&source.definition.table_id)
+                    .is_none(),
+            })
+            .collect();
+        let checked = source_enrollment::check(
+            client,
+            &status.instance_id,
+            catalog.published_commit,
+            entries,
+        )
+        .await?;
+        if checked.iter().zip(&sources).any(|(state, present)| {
+            (*state == SourceEnrollmentState::AlreadyRegistered) != *present
+        }) {
+            return Err(incompatible());
+        }
     }
     let views = manifest
         .views

@@ -38,6 +38,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 pub(crate) mod query_preview;
 pub(crate) mod source_batch_check;
+pub(crate) mod source_enrollment;
 mod source_key;
 pub(crate) mod table_inspection;
 
@@ -64,6 +65,7 @@ pub(crate) enum Route {
     AddColumn,
     RegisterProducer,
     RegisterSource,
+    CheckSourceEnrollment,
     Sources { clocks: bool },
     CheckSourceProgress,
     SubmitSource,
@@ -138,6 +140,7 @@ impl Route {
             (&Method::GET, "/api/v1/source-progress") => Self::Sources { clocks: true },
             (&Method::POST, "/api/v1/source-progress/check") => Self::CheckSourceProgress,
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
+            (&Method::POST, source_enrollment::ROUTE) => Self::CheckSourceEnrollment,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
             (&Method::POST, "/api/v1/source-batches/check") => Self::CheckSourceBatch,
             (&Method::POST, "/api/v1/source-controls") => Self::ApplySourceControl,
@@ -530,6 +533,7 @@ impl EngineAccess {
                     | Route::QueryPreview
                     | Route::CheckSourceBatch
                     | Route::CheckSourceProgress
+                    | Route::CheckSourceEnrollment
             )
         {
             return Ok(Some(command));
@@ -1556,6 +1560,7 @@ impl PublishedRead {
                     "source_clock_details",
                     "source_progress",
                     "source_progress_check",
+                    source_enrollment::CAPABILITY,
                     "left_join",
                     "counted_aggregates",
                     "fixed_decimal",
@@ -1842,6 +1847,7 @@ impl PublishedRead {
                     },
                 )
             }
+            Route::CheckSourceEnrollment => source_enrollment::read(self, run, id, body)?,
             Route::SourceClocks(source_id) => {
                 self.reply(run, id, self.state.source_clock_details(&source_id)?)
             }
@@ -2030,6 +2036,16 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "refresh the workspace before checking the source batch again",
             false,
         ),
+        "SOURCE_ENROLLMENT_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace before checking source enrollment again",
+            false,
+        ),
+        "SOURCE_ENROLLMENT_INPUT" => (
+            StatusCode::BAD_REQUEST,
+            "choose unique source and table IDs with accurate planned table status",
+            false,
+        ),
         "SOURCE_WAIT_INPUT" => (
             StatusCode::BAD_REQUEST,
             "provide a valid RowVane source requirements document",
@@ -2136,7 +2152,6 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "PRODUCER_RECEIPT_CHANGED"
         | "PRODUCER_RESERVED"
         | "SOURCE_REGISTRATION_CONFLICT"
-        | "SOURCE_OWNERSHIP_CONFLICT"
         | "SOURCE_OWNS_TABLE"
         | "SOURCE_EPOCH_STALE"
         | "SOURCE_OFFSET_CONFLICT"
@@ -2207,6 +2222,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "SOURCE_LIMIT" | "SOURCE_KEY_LIMIT" => (
             StatusCode::INSUFFICIENT_STORAGE,
             "the source capacity is full",
+            false,
+        ),
+        "SOURCE_OWNERSHIP_CONFLICT" => (
+            StatusCode::CONFLICT,
+            "source needs an unclaimed empty table",
             false,
         ),
         "OUTCOME_UNKNOWN" => return outcome_unknown(),

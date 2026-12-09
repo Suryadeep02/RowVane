@@ -11,7 +11,10 @@ use crate::{
     paged_map::PagedMap,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(super) const VERSION: &str = "3";
 pub(crate) const WINDOW_RETENTION_VERSION: &str = "8";
@@ -76,6 +79,22 @@ pub struct SourceDefinition {
     pub mode: SourceMode,
     #[serde(default, skip_serializing_if = "SourceRetention::keeps_rows")]
     pub retention: SourceRetention,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEnrollment {
+    pub source_id: Id,
+    pub definition: SourceDefinition,
+    #[serde(default)]
+    pub planned_table: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceEnrollmentState {
+    WouldRegister,
+    AlreadyRegistered,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -447,12 +466,50 @@ impl DurableState {
         self.database.table_schema(table.as_str()).cloned()
     }
 
-    pub(crate) fn prepare_source_registration(
+    /// Check proposed source definitions against this immutable state.
+    pub fn check_source_enrollment(
         &self,
-        source_id: Id,
-        definition: SourceDefinition,
-        recovery: bool,
-    ) -> Result<DurablePreparation> {
+        entries: &[SourceEnrollment],
+    ) -> Result<Vec<SourceEnrollmentState>> {
+        if entries.is_empty() || entries.len() > MAX_SOURCES {
+            return Err(Error::new(
+                "SOURCE_ENROLLMENT_INPUT",
+                "choose a bounded group of source registrations",
+            ));
+        }
+        let mut source_ids = BTreeSet::new();
+        let mut tables = BTreeSet::new();
+        let mut states = Vec::with_capacity(entries.len());
+        let mut new_sources = 0;
+        for entry in entries {
+            if !source_ids.insert(&entry.source_id) || !tables.insert(&entry.definition.table_id) {
+                return Err(Error::new(
+                    "SOURCE_ENROLLMENT_INPUT",
+                    "source and table IDs must be unique in the check",
+                ));
+            }
+            if self
+                .source_enrollment(&entry.source_id, &entry.definition, entry.planned_table)?
+                .is_some()
+            {
+                states.push(SourceEnrollmentState::AlreadyRegistered);
+            } else {
+                states.push(SourceEnrollmentState::WouldRegister);
+                new_sources += 1;
+            }
+        }
+        if self.sources.len() + new_sources > MAX_SOURCES {
+            return Err(Error::new("SOURCE_LIMIT", "source capacity is full"));
+        }
+        Ok(states)
+    }
+
+    fn source_enrollment(
+        &self,
+        source_id: &Id,
+        definition: &SourceDefinition,
+        planned_table: bool,
+    ) -> Result<Option<&SourceRegistrationPayload>> {
         if self.database.uses_cold_rows() {
             return Err(Error::new(
                 "UNSUPPORTED_STORAGE_FORMAT",
@@ -460,11 +517,9 @@ impl DurableState {
             ));
         }
         definition.validate()?;
-        if let Some(source) = self.sources.get(&source_id) {
-            if source.registration.definition == definition {
-                return Ok(DurablePreparation::Existing(
-                    DurableReceipt::SourceRegistration(source.registration.receipt.clone()),
-                ));
+        if let Some(source) = self.sources.get(source_id) {
+            if &source.registration.definition == definition && !planned_table {
+                return Ok(Some(&source.registration));
             }
             return Err(Error::new(
                 "SOURCE_REGISTRATION_CONFLICT",
@@ -474,21 +529,41 @@ impl DurableState {
         if self.sources.len() >= MAX_SOURCES {
             return Err(Error::new("SOURCE_LIMIT", "source capacity is full"));
         }
-        if self.owns_source_table(definition.table_id.as_str())
-            || !self
-                .database
-                .table_rows(definition.table_id.as_str())?
-                .is_empty()
-        {
-            return Err(Error::new(
-                "SOURCE_OWNERSHIP_CONFLICT",
-                "source needs an unclaimed empty table",
+        let table = definition.table_id.as_str();
+        if self.owns_source_table(table) {
+            return Err(source_ownership());
+        }
+        match self.database.table_row_count(table) {
+            Err(error) if planned_table && error.code == "UNKNOWN_TABLE" => {}
+            Err(error) => return Err(error),
+            Ok(_) if planned_table => {
+                return Err(Error::new(
+                    "SOURCE_ENROLLMENT_INPUT",
+                    "the planned table already exists",
+                ));
+            }
+            Ok(0) => {
+                definition
+                    .retention
+                    .validate_new_source(self.database.has_view_on(table))?;
+                self.database.table_schema(table)?;
+            }
+            Ok(_) => return Err(source_ownership()),
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn prepare_source_registration(
+        &self,
+        source_id: Id,
+        definition: SourceDefinition,
+        recovery: bool,
+    ) -> Result<DurablePreparation> {
+        if let Some(existing) = self.source_enrollment(&source_id, &definition, false)? {
+            return Ok(DurablePreparation::Existing(
+                DurableReceipt::SourceRegistration(existing.receipt.clone()),
             ));
         }
-        definition
-            .retention
-            .validate_new_source(self.database.has_view_on(definition.table_id.as_str()))?;
-        self.source_schema(&definition.table_id)?;
         let commit = self
             .commit()
             .checked_add(1)
@@ -732,6 +807,13 @@ impl DurableState {
             budget,
         )
     }
+}
+
+fn source_ownership() -> Error {
+    Error::new(
+        "SOURCE_OWNERSHIP_CONFLICT",
+        "source needs an unclaimed empty table",
+    )
 }
 
 impl SourceDefinition {

@@ -11,7 +11,7 @@ use super::{
     validate_input, validate_manifest,
 };
 use crate::{
-    api::decode,
+    api::{decode, source_enrollment},
     catalog_apply::{Catalog, TableSelector, read_definitions},
     client_submit::{Client, open_private_directory, read_session},
     gateway::GatewayDirectory,
@@ -20,7 +20,10 @@ use crate::{
 use rowvane_core::{
     Error, Identifier, Result,
     database::MAX_MUTATION_BATCH_BYTES,
-    durable::{DecimalU64, Id, SourceMode, SourceReceipt},
+    durable::{
+        DecimalU64, Id, SourceDefinition, SourceEnrollment, SourceEnrollmentState, SourceMode,
+        SourceReceipt, SourceRetention,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -163,13 +166,42 @@ pub(crate) async fn prepare(
             "preparing the next segment needs a ready daemon",
         ));
     }
-    let catalog: Catalog = client.checked_catalog().await?;
-    catalog.check(&status.instance_id, status.published_commit)?;
+    let enrollment_check = !matches!(series, Some(PrepareSeries::Next))
+        && status
+            .capabilities
+            .iter()
+            .any(|item| item == source_enrollment::CAPABILITY);
+    let (catalog, inventory) = read_definitions(
+        &client,
+        &status.instance_id,
+        status.published_commit,
+        enrollment_check,
+    )
+    .await?;
     let (table_id, definition, version) = catalog.resolve_table(table)?;
     if version.get() == 0 || version > catalog.published_commit {
         return Err(reconcile());
     }
     let schema = definition.schema()?;
+    let retention = inventory
+        .as_ref()
+        .and_then(|inventory| inventory.retention_of(&source_id))
+        .filter(|retention| *retention != SourceRetention::KeepRows);
+    if enrollment_check {
+        check_enrollment(
+            &client,
+            &status,
+            &catalog,
+            &source_id,
+            SourceDefinition {
+                table_id: table_id.clone(),
+                partitions: 1,
+                mode,
+                retention: retention.unwrap_or_default(),
+            },
+        )
+        .await?;
+    }
     let bytes = read_file(input, MAX_FILE_BYTES)?;
     let mut manifest = Manifest {
         format_version: format_version.into(),
@@ -180,7 +212,7 @@ pub(crate) async fn prepare(
         partitions: 1,
         partition: 0,
         mode,
-        retention: None,
+        retention,
         format,
         file_sha256: format!("{:x}", Sha256::digest(&bytes)),
         primary_key_column_id: definition.primary_key_column_id.clone(),
@@ -237,6 +269,27 @@ pub(crate) async fn prepare(
         series,
     };
     super::manifest_document(&document)
+}
+
+async fn check_enrollment(
+    client: &Client,
+    status: &Status,
+    catalog: &Catalog,
+    source_id: &Id,
+    definition: SourceDefinition,
+) -> Result<SourceEnrollmentState> {
+    let states = source_enrollment::check(
+        client,
+        &status.instance_id,
+        catalog.published_commit,
+        vec![SourceEnrollment {
+            source_id: source_id.clone(),
+            definition,
+            planned_table: false,
+        }],
+    )
+    .await?;
+    states.first().copied().ok_or_else(reconcile)
 }
 
 async fn next_series_boundary(
@@ -388,6 +441,25 @@ async fn run_import(
         return Err(reconcile());
     }
     let schema = table.schema()?;
+    if status
+        .capabilities
+        .iter()
+        .any(|item| item == source_enrollment::CAPABILITY)
+    {
+        let checked = check_enrollment(
+            &client,
+            &status,
+            &catalog,
+            &manifest.source_id,
+            source_definition(&manifest),
+        )
+        .await?;
+        if check_only
+            && (checked == SourceEnrollmentState::AlreadyRegistered) != inventoried.is_some()
+        {
+            return Err(reconcile());
+        }
+    }
     let progress_file = if check_only {
         ProgressFile::for_check(&runtime, &manifest.source_id, manifest.partition)?
     } else {

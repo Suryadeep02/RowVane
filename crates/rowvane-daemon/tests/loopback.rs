@@ -15,6 +15,8 @@ mod query_preview;
 mod result_snapshot_csv;
 #[path = "loopback/source_batch_check.rs"]
 mod source_batch_check;
+#[path = "loopback/source_enrollment.rs"]
+mod source_enrollment;
 #[path = "loopback/source_handoff.rs"]
 mod source_handoff;
 #[path = "loopback/source_key.rs"]
@@ -897,47 +899,27 @@ async fn run_import_inspection(root: &std::path::Path, source: &str) -> std::pro
     .unwrap()
 }
 
-async fn relay_authenticated_gets(
+async fn relay_authenticated_reads(
     listener: tokio::net::TcpListener,
     address: SocketAddr,
     auth: String,
-    paths: Vec<String>,
+    paths: Vec<(&'static str, String)>,
 ) {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
-    for path in paths {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut reader = BufReader::new(socket);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
-        let mut authorization = None;
-        loop {
-            line.clear();
-            assert!(reader.read_line(&mut line).await.unwrap() > 0);
-            if line == "\r\n" {
-                break;
-            }
-            let (name, value) = line.split_once(':').unwrap();
-            if name.eq_ignore_ascii_case("authorization") {
-                authorization = Some(value.trim().to_owned());
-            }
-        }
+    for (method, path) in paths {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, first, forwarded) = relay_request(stream, address).await;
+        assert_eq!(first, format!("{method} {path} HTTP/1.1\r\n"));
+        let authorization = forwarded.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then_some(value.trim())
+        });
         assert_eq!(
-            authorization.as_deref(),
+            authorization,
             auth.trim_end().strip_prefix("Authorization: ")
         );
-        let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
-        let (code, body) = exchange_text(address, &request).await;
-        let response = format!(
-            "HTTP/1.1 {code} Relay\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        reader
-            .get_mut()
-            .write_all(response.as_bytes())
-            .await
-            .unwrap();
+        let (code, body) = exchange_text(address, &forwarded).await;
+        relay_reply(stream, code, &body).await;
     }
 }
 
@@ -1443,17 +1425,19 @@ async fn relay_manifest_reads(
     target: SocketAddr,
     cuts: usize,
     include_sources: bool,
+    enrollment_after_cut: Option<usize>,
     changes: Vec<String>,
 ) {
-    let definitions =
-        &["GET /api/v1/catalog ", "GET /api/v1/sources "][..1 + usize::from(include_sources)];
-    let paths = std::iter::once("GET /api/v1/status ").chain(
-        definitions
-            .iter()
-            .copied()
-            .cycle()
-            .take(cuts * definitions.len()),
-    );
+    let mut paths = vec!["GET /api/v1/status "];
+    for cut in 1..=cuts {
+        paths.push("GET /api/v1/catalog ");
+        if include_sources {
+            paths.push("GET /api/v1/sources ");
+        }
+        if enrollment_after_cut == Some(cut) {
+            paths.push("POST /api/v1/sources/check-registration ");
+        }
+    }
     let mut changes = changes.into_iter();
     timeout(std::time::Duration::from_secs(10), async {
         for expected in paths {
@@ -3764,6 +3748,7 @@ async fn catalog_preflight_checks_names_and_sql_without_writing() {
             address,
             1,
             include_sources,
+            include_sources.then_some(1),
             Vec::new(),
         ));
         let checked = submit_receipt(check().await);
@@ -5280,7 +5265,12 @@ async fn catalog_source_manifest_recovers_registration_and_deploys_a_window() {
             }))
         }).collect();
         let relay = tokio::spawn(relay_manifest_reads(
-            listener, address, pairs, true, changes,
+            listener,
+            address,
+            pairs,
+            true,
+            (pairs == 3).then_some(2),
+            changes,
         ));
         let output = run_catalog_apply(&roots.0).await;
         relay.await.unwrap();
@@ -6413,14 +6403,15 @@ async fn prepare_import_reads_effective_schema_and_produces_a_replayable_manifes
     let mut relayed: Value = serde_json::from_slice(&saved_session).unwrap();
     relayed["address"] = json!(listener.local_addr().unwrap().to_string());
     fs::write(&check_session, relayed.to_string()).unwrap();
-    let reads = tokio::spawn(relay_authenticated_gets(
+    let reads = tokio::spawn(relay_authenticated_reads(
         listener,
         address,
         auth.clone(),
         vec![
-            "/api/v1/status".into(),
-            "/api/v1/catalog".into(),
-            "/api/v1/sources".into(),
+            ("GET", "/api/v1/status".into()),
+            ("GET", "/api/v1/catalog".into()),
+            ("GET", "/api/v1/sources".into()),
+            ("POST", "/api/v1/sources/check-registration".into()),
         ],
     ));
     let checked = submit_receipt(check().await);
@@ -6531,9 +6522,12 @@ async fn prepare_import_reads_effective_schema_and_produces_a_replayable_manifes
         for expected in [
             "GET /api/v1/status ",
             "GET /api/v1/catalog ",
+            "GET /api/v1/sources ",
+            "POST /api/v1/sources/check-registration ",
             "GET /api/v1/status ",
             "GET /api/v1/catalog ",
             "GET /api/v1/sources ",
+            "POST /api/v1/sources/check-registration ",
         ] {
             let (stream, _) = listener.accept().await.unwrap();
             let (stream, first, forwarded) = relay_request(stream, address).await;
@@ -7564,7 +7558,12 @@ async fn prepare_import_groups_bounded_rows_and_recovers_exactly() {
         relayed["address"] = json!(listener.local_addr().unwrap().to_string());
         fs::write(session_file, relayed.to_string()).unwrap();
         tokio::spawn(async move {
-            for expected in ["GET /api/v1/status ", "GET /api/v1/catalog "] {
+            for expected in [
+                "GET /api/v1/status ",
+                "GET /api/v1/catalog ",
+                "GET /api/v1/sources ",
+                "POST /api/v1/sources/check-registration ",
+            ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (stream, first, forwarded) = relay_request(stream, address).await;
                 assert!(first.starts_with(expected), "{first}");
@@ -7908,13 +7907,13 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         relayed["address"] = json!(listener.local_addr().unwrap().to_string());
         fs::write(&path, relayed.to_string()).unwrap();
-        let get_only = tokio::spawn(relay_authenticated_gets(
+        let get_only = tokio::spawn(relay_authenticated_reads(
             listener,
             address,
             auth.clone(),
             vec![
-                "/api/v1/status".into(),
-                format!("/api/v1/sources/{SOURCE}/partitions/0"),
+                ("GET", "/api/v1/status".into()),
+                ("GET", format!("/api/v1/sources/{SOURCE}/partitions/0")),
             ],
         ));
         let observed = run_import_inspection(&roots.0, SOURCE).await;
@@ -7940,15 +7939,16 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         relayed["address"] = json!(listener.local_addr().unwrap().to_string());
         fs::write(&path, relayed.to_string()).unwrap();
-        let reads = tokio::spawn(relay_authenticated_gets(
+        let reads = tokio::spawn(relay_authenticated_reads(
             listener,
             address,
             auth.clone(),
             vec![
-                "/api/v1/status".into(),
-                "/api/v1/catalog".into(),
-                "/api/v1/sources".into(),
-                format!("/api/v1/sources/{SOURCE}/partitions/0"),
+                ("GET", "/api/v1/status".into()),
+                ("GET", "/api/v1/catalog".into()),
+                ("GET", "/api/v1/sources".into()),
+                ("POST", "/api/v1/sources/check-registration".into()),
+                ("GET", format!("/api/v1/sources/{SOURCE}/partitions/0")),
             ],
         ));
         let check = submit_receipt(checked_import().await);
@@ -7982,6 +7982,7 @@ async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes
                     "GET /api/v1/status ",
                     "GET /api/v1/catalog ",
                     "GET /api/v1/sources ",
+                    "POST /api/v1/sources/check-registration ",
                     &partition_route,
                 ] {
                     let (socket, _) = listener.accept().await.unwrap();
