@@ -3,6 +3,8 @@
 #[path = "../../rowvane-core/tests/oracle_support/mod.rs"]
 mod oracle_support;
 
+#[path = "loopback/catalog_dependencies.rs"]
+mod catalog_dependencies;
 #[path = "loopback/init_workspace.rs"]
 mod init_workspace;
 #[path = "loopback/keyed_result_comparison.rs"]

@@ -111,11 +111,39 @@ rowvane-daemon table-schema --runtime-dir ./runtime --table-name inventory
 
 The list shows each table's ID, name and current schema version at the reported commit. Use the exact name from the list, including its capitalization, or pass a UUID with `--table`. Schema inspection also shows the columns in write order and the primary key.
 
+### Check table and report dependencies
+
+Before changing an upstream table, list the saved reports that read it. Use the exact table name or pass `--table TABLE_ID`. The output also reports the table's current schema version and which ordered source owns it, when applicable.
+
+```sh
+rowvane-daemon describe-table --runtime-dir ./runtime --table-name orders
+rowvane-daemon describe-view --runtime-dir ./runtime --view-name 'Daily revenue'
+```
+
+`describe-view` lists the bound input tables of the current view generation, including both inputs of a join. In the console, choose a table under **Source tables**, open **Report dependencies**, and select **Read dependencies**.
+
+Each result describes one published commit. Adding a column can advance a table's schema version while preserving its reports. Replacing a view can change its input tables and increments its generation. If the workspace publishes a new commit during the request, refresh the dependency check.
+
+For direct HTTP integration, check the `catalog_dependencies` capability in live status. Send an authenticated `POST /api/v1/catalog/dependencies` with the instance ID, run ID and commit from that status. For example, to describe a sample table at commit 25, send a body like this with the IDs and commit from your workspace.
+
+```json
+{
+  "expected": {
+    "instance_id": "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+    "run_id": "30be0679-429d-4008-871f-a04271274c28",
+    "published_commit": "25"
+  },
+  "target": {"kind": "table", "selector": {"by": "name", "name": "orders"}}
+}
+```
+
+Use `kind: "view"` for a saved report, or `selector: {"by":"id","id":"…"}` to select either object by ID. An HTTP 409 with `CATALOG_DEPENDENCIES_CUT_CHANGED` asks the caller to read a new status and start again. The endpoint returns metadata without reading results or accepting writes.
+
 ### Add a column to an existing table
 
 In the console, enable writes in **Workspace**, open **Add a column**, and select the table. Choose the type and a default for existing rows, or allow NULL. If the reply is lost, use **Retry exact column addition** in the same tab. Clear any row preview made against the previous schema before composing a new batch.
 
-Read the current schema version with `table-schema` before adding a column. The example uses the inventory table from the manifest above.
+Read the current schema version with `table-schema` and use `describe-table` to see the saved reports that depend on the table. The example uses the inventory table from the manifest above.
 
 Save a request such as `add-column.json`. Use a new operation UUID and column UUID, and set `expected_schema_version` to the version you read.
 

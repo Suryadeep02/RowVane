@@ -1,6 +1,6 @@
 use crate::{
     Server,
-    api::CHECKPOINT_UNKNOWN,
+    api::{CHECKPOINT_UNKNOWN, catalog_dependencies},
     catalog_apply, catalog_compare, client_submit, demo, doctor,
     gateway::{
         ComparisonPackage, backup_workspace, check_reconciliation_decisions, gateway_retention,
@@ -81,6 +81,8 @@ rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-pl
 rowvane-daemon compare-catalog --before FILE --after FILE
 rowvane-daemon list-tables --runtime-dir PATH
 rowvane-daemon table-schema --runtime-dir PATH (--table ID | --table-name NAME)
+rowvane-daemon describe-table --runtime-dir PATH (--table ID | --table-name NAME)
+rowvane-daemon describe-view --runtime-dir PATH (--view ID | --view-name NAME)
 rowvane-daemon inspect-table --runtime-dir PATH --table ID [--key-file FILE | --after-key-file FILE | --after FILE] [--confirm-plaintext yes]
 rowvane-daemon check-source-batch --runtime-dir PATH --request FILE
 rowvane-daemon prepare-source-batch --runtime-dir PATH --request FILE --output NEW_PATH
@@ -233,7 +235,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--change",
         ],
         "compare-catalog" => &["--before", "--after"],
-        "table-schema" => &["--runtime-dir", "--table", "--table-name"],
+        "table-schema" | "describe-table" => &["--runtime-dir", "--table", "--table-name"],
+        "describe-view" => &["--runtime-dir", "--view", "--view-name"],
         "inspect-table" => &[
             "--runtime-dir",
             "--table",
@@ -945,6 +948,19 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let report = server_runtime()?.block_on(catalog_apply::table_schema(
             Path::new(get("--runtime-dir")?),
             table_selector(&flags)?,
+        ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if matches!(command, "describe-table" | "describe-view") {
+        let target = if command == "describe-table" {
+            table_selector(&flags)?.into()
+        } else {
+            view_selector(&flags)?.into()
+        };
+        let report = server_runtime()?.block_on(catalog_dependencies::describe(
+            Path::new(get("--runtime-dir")?),
+            target,
         ))?;
         output(serde_json::to_value(report)?)?;
         return Ok(());

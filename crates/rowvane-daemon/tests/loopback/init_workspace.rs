@@ -602,6 +602,44 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
     assert_eq!(code, 200);
     assert_eq!(snapshot["rows"][0]["values"][0]["value"], "41");
     let runtime_path = runtime.to_str().unwrap();
+    let dependency = submit_receipt(
+        run_cli(
+            &cwd,
+            &[
+                "describe-view",
+                "--runtime-dir",
+                runtime_path,
+                "--view",
+                VIEW,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(dependency["published_commit"], minimum);
+    assert_eq!(dependency["instance_id"], instance);
+    assert_eq!(dependency["view"]["generation"], "1");
+    let dependent_table = dependency["tables"][0]["table_id"].as_str().unwrap();
+    let dependents = submit_receipt(
+        run_cli(
+            &cwd,
+            &[
+                "describe-table",
+                "--runtime-dir",
+                runtime_path,
+                "--table",
+                dependent_table,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(dependents["published_commit"], minimum);
+    assert_eq!(dependents["table"], dependency["tables"][0]);
+    assert!(
+        dependents["views"]
+            .as_array()
+            .unwrap()
+            .contains(&dependency["view"])
+    );
     let pair_request = root.join("pair-request.json");
     fs::write(
         &pair_request,

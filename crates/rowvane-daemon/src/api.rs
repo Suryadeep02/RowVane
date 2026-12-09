@@ -37,6 +37,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
+pub(crate) mod catalog_dependencies;
 pub(crate) mod query_preview;
 pub(crate) mod source_batch_check;
 pub(crate) mod source_enrollment;
@@ -56,6 +57,7 @@ pub(crate) enum Route {
     Status,
     Ready,
     Catalog,
+    CatalogDependencies,
     TableInspection(Id),
     Validate,
     QueryPreview,
@@ -132,6 +134,7 @@ impl Route {
             (&Method::GET, "/api/v1/status") => Self::Status,
             (&Method::GET, "/api/v1/ready") => Self::Ready,
             (&Method::GET, "/api/v1/catalog") => Self::Catalog,
+            (&Method::POST, catalog_dependencies::ROUTE) => Self::CatalogDependencies,
             (&Method::POST, "/api/v1/queries/validate") => Self::Validate,
             (&Method::POST, "/api/v1/queries/preview") => Self::QueryPreview,
             (&Method::POST, "/api/v1/relationships/check") => Self::RelationshipCompleteness,
@@ -289,6 +292,7 @@ impl Route {
         matches!(
             self,
             Self::Catalog
+                | Self::CatalogDependencies
                 | Self::TableInspection(_)
                 | Self::Sources { .. }
                 | Self::CheckSourceProgress
@@ -373,24 +377,28 @@ impl ReadCut {
     }
 }
 
-struct LimitedOutput(Vec<u8>);
+struct LimitedOutput {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 impl io::Write for LimitedOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > LARGE_REPLY_BYTES.saturating_sub(self.0.len()) {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             return Err(io::Error::other("reply too large"));
         }
-        if bytes.len() > self.0.capacity() - self.0.len() {
+        if bytes.len() > self.bytes.capacity() - self.bytes.len() {
             let cap = self
-                .0
+                .bytes
                 .capacity()
                 .saturating_mul(2)
-                .clamp(1024, LARGE_REPLY_BYTES);
-            let target = cap.max(self.0.len() + bytes.len());
-            self.0
-                .try_reserve_exact(target - self.0.len())
+                .max(1024)
+                .min(self.limit);
+            let target = cap.max(self.bytes.len() + bytes.len());
+            self.bytes
+                .try_reserve_exact(target - self.bytes.len())
                 .map_err(io::Error::other)?;
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -452,9 +460,16 @@ pub(crate) fn query_candidate_rows(inputs: &[QueryBuildInput], left_join: bool) 
 }
 
 fn encode_reply(document: impl Serialize) -> Reply {
-    let mut output = LimitedOutput(Vec::new());
+    encode_reply_bounded(document, LARGE_REPLY_BYTES)
+}
+
+fn encode_reply_bounded(document: impl Serialize, limit: usize) -> Reply {
+    let mut output = LimitedOutput {
+        bytes: Vec::new(),
+        limit,
+    };
     match serde_json::to_writer(&mut output, &document) {
-        Ok(()) => Reply::Encoded(output.0),
+        Ok(()) => Reply::Encoded(output.bytes),
         Err(_) => Reply::error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "RESPONSE_LIMIT",
@@ -569,6 +584,7 @@ impl EngineAccess {
                 command.route,
                 Route::ViewSummary { .. }
                     | Route::QueryPreview
+                    | Route::CatalogDependencies
                     | Route::CheckSourceBatch
                     | Route::CheckTransaction
                     | Route::CheckSourceProgress
@@ -706,6 +722,12 @@ impl EngineAccess {
         if matches!(command.route, Route::CheckSourceProgress) {
             let reply = self
                 .check_source_progress(&command)
+                .unwrap_or_else(engine_error);
+            return (reply, command.reply_budget);
+        }
+        if matches!(command.route, Route::CatalogDependencies) {
+            let reply = self
+                .read_catalog_dependencies(&command)
                 .unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
         }
@@ -1701,6 +1723,7 @@ impl PublishedRead {
                     crate::snapshot_export::REPORT_PAIR_CAPABILITY,
                     crate::doctor::live::CAPABILITY,
                     "workspace_capacity",
+                    catalog_dependencies::CAPABILITY,
                     source_enrollment::CAPABILITY,
                     "left_join",
                     "counted_aggregates",
@@ -1789,6 +1812,9 @@ impl PublishedRead {
                     "recovery":{"replayed_frames":recovery.replayed_frames.to_string(),"repaired_tail_bytes":recovery.repaired_tail_bytes.to_string()},
                 }),
             )
+            }
+            Route::CatalogDependencies => {
+                return self.catalog_dependencies(run, id, body);
             }
             Route::Catalog => {
                 #[derive(Serialize)]
@@ -2178,6 +2204,16 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "relationship exceeds the bounded scan",
             false,
         ),
+        "CATALOG_DEPENDENCIES_CUT_CHANGED" => (
+            StatusCode::CONFLICT,
+            "refresh the workspace before describing its catalog dependencies again",
+            false,
+        ),
+        "TABLE_NOT_FOUND" | "VIEW_NOT_FOUND" => (
+            StatusCode::NOT_FOUND,
+            "no catalog entry matches the selection",
+            false,
+        ),
         "TABLE_CUT_CHANGED" => (
             StatusCode::CONFLICT,
             "refresh the workspace to inspect the current published cut",
@@ -2468,6 +2504,83 @@ mod tests {
         );
         assert_eq!(receiver.try_recv().unwrap().id, 1);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn catalog_dependencies_reads_the_published_cut_while_a_writer_is_held() {
+        let root = Root::new();
+        let data = root.0.join("data");
+        let instance = Id::new("6c574d76-6204-4d38-8a41-265caafd4140").unwrap();
+        let table = Id::new("6c574d76-6204-4d38-8a41-265caafd4141").unwrap();
+        let run = "6c574d76-6204-4d38-8a41-265caafd4142";
+        let producer = "6c574d76-6204-4d38-8a41-265caafd4143";
+        let mut store =
+            EngineStore::initialize(data, instance.clone(), StoreOptions::default()).unwrap();
+        let definition = serde_json::from_value(json!({
+            "name":"items","primary_key_column_id":"6c574d76-6204-4d38-8a41-265caafd4144",
+            "columns":[{"column_id":"6c574d76-6204-4d38-8a41-265caafd4144","name":"id","type":"int64","nullable":false}],
+        })).unwrap();
+        assert!(matches!(
+            store.create_table(table.clone(), definition),
+            CommitOutcome::Committed(_)
+        ));
+        let (staged, wait_for_stage) = channel::channel();
+        let (release, wait_for_release) = channel::channel();
+        store.set_observer(move |point, _| {
+            if point == CommitPoint::BeforeAppend {
+                staged.send(()).unwrap();
+                let _ = wait_for_release.recv_timeout(Duration::from_secs(5));
+            }
+        });
+        let task = start(move || Ok(store), run.into(), None, None).unwrap();
+        let command = |id, route, body: Value| {
+            let (reply, receive) = oneshot::channel();
+            (
+                Envelope {
+                    id,
+                    route,
+                    lifecycle: None,
+                    body: Bytes::from(body.to_string()),
+                    body_budget: None,
+                    reply_budget: None,
+                    reply,
+                },
+                receive,
+            )
+        };
+        let (write, pending) = command(
+            1,
+            Route::RegisterProducer,
+            json!({
+                "producer_id":producer,"definition":{"label":"held writer"},
+            }),
+        );
+        assert!(matches!(task.access.admit(&task.commands, write), Ok(None)));
+        wait_for_stage.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (read, _) = command(
+            2,
+            Route::CatalogDependencies,
+            json!({
+                "expected":{"instance_id":instance,"run_id":run,"published_commit":"1"},
+                "target":{"kind":"table","selector":{"by":"id","id":table}},
+            }),
+        );
+        let Ok(Some(direct)) = task.access.admit(&task.commands, read) else {
+            release.send(()).unwrap();
+            panic!("dependency inspection queued behind the held writer");
+        };
+        let (reply, _) = task.access.read(direct);
+        let (code, bytes) = reply.into_parts(2);
+        assert_eq!(code, StatusCode::OK);
+        let report: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(report["published_commit"], "1");
+        assert_eq!(report["table"]["table_id"], table.as_str());
+        assert_eq!(report["views"], json!([]));
+        release.send(()).unwrap();
+        let (reply, _) = pending.blocking_recv().unwrap();
+        assert_eq!(reply.into_parts(1).0, StatusCode::OK);
+        drop(task.commands);
+        task.thread.join().unwrap();
     }
 
     #[test]

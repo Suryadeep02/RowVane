@@ -72,6 +72,8 @@ For a loaded table, validate your SQL and choose **Build view from loaded data**
 
 Open **Source tables** in **Workspace** and choose a table. Open **Table schema** to find the columns and primary key. **Read first rows** shows up to 20 rows in primary-key order and gives the total row count. Choose **Next rows** to continue at the displayed commit. When a newer commit arrives, choose **Start over** to browse from the current first page.
 
+Open **Report dependencies** and select **Read dependencies** to see which saved reports read the table and whether an ordered source owns its writes. Check these links before changing a table or replacing a report. [Check dependencies from the CLI](integrate.md#check-table-and-report-dependencies)
+
 Use **Find row** to look up an exact key. Use **Browse after key** to go directly to the rows following that key, even if the table has no matching row. For example, enter `1000` to start at the first inventory item with an ID greater than `1000`.
 
 Enter INT64 keys as whole numbers. Plain TEXT input preserves spaces and uses LF line breaks. For a key with carriage returns or other escaped characters, select **Enter a JSON string** and paste its quoted representation from the result. Leave plain TEXT input empty to find an empty key.

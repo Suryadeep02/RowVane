@@ -563,6 +563,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                 catalog?.instance_id === cut.instance_id && catalog.run_id === cut.run_id &&
                 <TableBrowser key={connection + ":" + cut.run_id} client={client} cut={evidenceLatest} tables={tables}
                   paging={writerStatus.capabilities.includes("table_paging")}
+                  dependencies={writerStatus.capabilities.includes("catalog_dependencies")}
                   disk={writerStatus.capabilities.includes("disk_backed_base")}
                   encrypted={writerStatus.capabilities.includes("encrypted_storage")} />}
               {catalog && views.length === 0 && <p className="panel">No materialized query yet.</p>}

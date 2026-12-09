@@ -49,6 +49,16 @@ export type ColumnMigration = {
   default?: Cell;
 };
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition; schema_version?: string };
+export type TableDependencies = Cut & {
+  kind: "table";
+  table: {
+    table_id: string;
+    name: string;
+    schema_version: string;
+    source: { source_id: string; mode: "arrival_order" | "versioned"; partitions: number } | null;
+  };
+  views: { view_id: string; name: string; generation: string }[];
+};
 export type TableKey = { type: "int64" | "text"; value: string };
 export type TableQuery = { kind: "preview" } | { kind: "lookup"; key: TableKey } | { kind: "page"; after?: TableKey };
 export type TableInspection = Cut & {
@@ -334,6 +344,7 @@ const SOURCE_READINESS_BYTES = 512 * 1024;
 const SOURCE_CLOCKS_BYTES = 8 * 1024;
 const SOURCE_KEY_BYTES = 8 * 1024;
 const TABLE_INSPECTION_BYTES = 1_048_576;
+const CATALOG_DEPENDENCIES_BYTES = 1_048_576;
 const TABLE_PREVIEW_ROWS = 20;
 const QUERY_PREVIEW_BYTES = 1_048_576;
 const QUERY_PREVIEW_ROWS = 20;
@@ -818,6 +829,44 @@ function validTableKey({ type, value }: TableKey): boolean {
   return type === "int64" ? validInt64(value) : type === "text" && typeof value === "string" && validText(value);
 }
 
+function dependencyName(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !value.includes("\0") && validText(value);
+}
+
+function checkedTableDependencies(raw: unknown, tableId: string, expected: Cut): TableDependencies {
+  const value = cut(raw, expected);
+  const limit = BigInt(expected.published_commit);
+  const table = object(value.table);
+  if (value.kind !== "table" || value.published_commit !== expected.published_commit ||
+      !integer(value.request_id, 1n, MAX_U64) || table.table_id !== tableId ||
+      !dependencyName(table.name) || !integer(table.schema_version, 1n, limit) ||
+      !Array.isArray(value.views)) throw new ApiFailure("PROTOCOL_ERROR");
+  let source: TableDependencies["table"]["source"] = null;
+  if (table.source !== null) {
+    const { source_id, mode, partitions } = object(table.source);
+    if (!id(source_id) || (mode !== "arrival_order" && mode !== "versioned") ||
+        typeof partitions !== "number" || !Number.isInteger(partitions) || partitions < 1 || partitions > 32) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    source = { source_id, mode, partitions };
+  }
+  const views: TableDependencies["views"] = [];
+  const seen = new Set<string>();
+  for (const report of value.views) {
+    const { view_id, name, generation } = object(report);
+    if (!id(view_id) || seen.has(view_id) || !dependencyName(name) || !integer(generation, 1n, limit)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    seen.add(view_id);
+    views.push({ view_id, name, generation });
+  }
+  const { instance_id, run_id, published_commit } = expected;
+  return {
+    instance_id, run_id, published_commit, kind: "table", views,
+    table: { table_id: tableId, name: table.name, schema_version: table.schema_version, source },
+  };
+}
+
 function checkedSourceKey(reply: unknown, source: SourceSummary, key: TableKey, expected: Cut): SourceKeyInspection {
   const value = cut(reply, expected);
   const { source_id, table_id, epoch, schema_version, key_type, state, revision, revision_schema_version } = value;
@@ -1219,6 +1268,17 @@ export class LocalClient {
     const response = await this.#fetch(`/tables/${table}/inspect`, signal, body);
     const value = cut(await this.#readJson(response, signal, TABLE_INSPECTION_BYTES), expected);
     return checkedTableInspection(value, table, query, expected);
+  }
+
+  async describeTable(table: string, expected: Cut, signal?: AbortSignal): Promise<TableDependencies> {
+    if (!id(table)) throw new ApiFailure("PROTOCOL_ERROR");
+    const { instance_id, run_id, published_commit } = expected;
+    const body = JSON.stringify({
+      expected: { instance_id, run_id, published_commit },
+      target: { kind: "table", selector: { by: "id", id: table } },
+    });
+    const reply = await this.#fetch("/catalog/dependencies", signal, body);
+    return checkedTableDependencies(await this.#readJson(reply, signal, CATALOG_DEPENDENCIES_BYTES), table, expected);
   }
 
   async inspectSourceKey(source: SourceSummary, key: TableKey, expected: Cut, signal?: AbortSignal): Promise<SourceKeyInspection> {

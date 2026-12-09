@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { CatalogTable, Cut, LocalClient, TableInspection, TableQuery } from "./client.ts";
+import type { CatalogTable, Cut, LocalClient, TableDependencies, TableInspection, TableQuery } from "./client.ts";
 import { CellValue } from "./cell-value.tsx";
 import { ExactKeyForm } from "./exact-key-form.tsx";
 
@@ -9,6 +9,7 @@ type BrowserProps = {
   cut: Cut;
   tables: CatalogTable[];
   paging: boolean;
+  dependencies: boolean;
   encrypted: boolean;
   disk: boolean;
 };
@@ -45,7 +46,7 @@ function isOlder(candidate: Cut, latest: Cut) {
   return !sameRun(candidate, latest) || BigInt(candidate.published_commit) < BigInt(latest.published_commit);
 }
 
-function TableInspectionPanel({ client, cut, table, paging, encrypted, disk }: Omit<BrowserProps, "tables"> & { table: CatalogTable }) {
+function TableInspectionPanel({ client, cut, table, paging, dependencies, encrypted, disk }: Omit<BrowserProps, "tables"> & { table: CatalogTable }) {
   const [read, setRead] = useState<Read>();
   const [pending, setPending] = useState(false);
   const [problem, setProblem] = useState("");
@@ -129,6 +130,7 @@ function TableInspectionPanel({ client, cut, table, paging, encrypted, disk }: O
           </li>)}
       </ul>
     </details>
+    {dependencies && <TableDependencyPanel client={client} cut={cut} table={table} />}
     {disk && <p>Disk-backed tables provide a row count and schema.</p>}
     {!disk && encrypted && <p>Requesting rows decrypts them for this local tab.</p>}
     <button type="button" aria-disabled={pending} onClick={() => void inspect({ kind: paging && !disk ? "page" : "preview" })}>
@@ -144,6 +146,89 @@ function TableInspectionPanel({ client, cut, table, paging, encrypted, disk }: O
     {problem && <p role="alert">{problem}</p>}
     {read && <InspectedRows read={read} latest={cut} />}
   </>;
+}
+
+type DependencyRequest = { controller: AbortController; expected?: Cut };
+
+function TableDependencyPanel({ client, cut, table }: { client: LocalClient; cut: Cut; table: CatalogTable }) {
+  const [report, setReport] = useState<TableDependencies>();
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState("");
+  const active = useRef<DependencyRequest | undefined>(undefined);
+  const latest = useRef(cut);
+  const refresh = "The catalog changed. Read the table dependencies again.";
+
+  useLayoutEffect(() => () => {
+    active.current?.controller.abort();
+    active.current = undefined;
+  }, [client]);
+
+  useLayoutEffect(() => {
+    latest.current = cut;
+    const request = active.current;
+    if (request?.expected && isOlder(request.expected, cut)) {
+      active.current = undefined;
+      request.controller.abort();
+      setPending(false);
+      setMessage(refresh);
+    }
+  }, [cut]);
+
+  async function inspect() {
+    if (active.current) return;
+    const request: DependencyRequest = { controller: new AbortController() };
+    const { signal } = request.controller;
+    active.current = request;
+    setPending(true);
+    setReport(undefined);
+    setMessage("");
+    try {
+      const expected = await client.status(signal);
+      if (active.current !== request) return;
+      if (isOlder(expected, latest.current)) throw new ApiFailure("CATALOG_DEPENDENCIES_CUT_CHANGED");
+      request.expected = expected;
+      const read = await client.describeTable(table.catalog_id, expected, signal);
+      if (active.current !== request) return;
+      if (isOlder(read, latest.current)) throw new ApiFailure("CATALOG_DEPENDENCIES_CUT_CHANGED");
+      if (read.table.name !== table.definition.name ||
+          BigInt(read.table.schema_version) < BigInt(table.schema_version ?? "1")) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      setReport(read);
+    } catch (error) {
+      if (active.current === request) {
+        setMessage(error instanceof ApiFailure && error.code === "CATALOG_DEPENDENCIES_CUT_CHANGED" ? refresh
+          : error instanceof ApiFailure && error.code === "UNAUTHORIZED" ? "Reconnect with the current workspace capability."
+          : "Could not read table dependencies.");
+      }
+    } finally {
+      if (active.current === request) {
+        active.current = undefined;
+        setPending(false);
+      }
+    }
+  }
+
+  const stale = report !== undefined && isOlder(report, cut);
+  const source = report?.table.source;
+  return <details className="source-details dependency-details">
+    <summary>Report dependencies</summary>
+    <button type="button" aria-disabled={pending} onClick={() => void inspect()}>Read dependencies</button>
+    {pending && <p role="status">Reading table dependencies…</p>}
+    {message && <p role="alert">{message}</p>}
+    {stale && <p role="status">{refresh}</p>}
+    {report && !stale && <>
+      <p role="status">Commit {report.published_commit} · Schema version {report.table.schema_version}</p>
+      {source
+        ? <p>{source.mode === "versioned" ? "Versioned source" : "Arrival-order source"} <code>{source.source_id}</code> · {source.partitions} {source.partitions === 1 ? "partition" : "partitions"}</p>
+        : <p>App writes</p>}
+      {report.views.length > 0
+        ? <ul aria-label="Reports using this table">
+          {report.views.map((view) => <li key={view.view_id}>{view.name} · Generation {view.generation}</li>)}
+        </ul>
+        : <p>No saved reports use this table at this commit.</p>}
+    </>}
+  </details>;
 }
 
 function inspectionError(error: unknown): string {

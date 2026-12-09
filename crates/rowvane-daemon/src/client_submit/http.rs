@@ -151,8 +151,17 @@ impl Client {
         route: &str,
         request: &impl Serialize,
     ) -> Result<T> {
+        self.checked_post_bounded(route, request, JSON_LIMIT).await
+    }
+
+    pub(crate) async fn checked_post_bounded<T: DeserializeOwned>(
+        &self,
+        route: &str,
+        request: &impl Serialize,
+        limit: usize,
+    ) -> Result<T> {
         let bytes = serde_json::to_vec(request).map_err(|_| protocol())?;
-        self.exchange(Method::POST, route, bytes, JSON_LIMIT, JsonReply::Checked)
+        self.exchange(Method::POST, route, bytes, limit, JsonReply::Checked)
             .await
     }
 

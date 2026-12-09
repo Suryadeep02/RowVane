@@ -376,6 +376,14 @@ pub(super) fn batch_payload_bytes(payload: &SourceBatchPayload) -> u64 {
 }
 
 impl DurableState {
+    pub fn source_for_table(&self, table: &Id) -> Option<(&Id, &SourceDefinition)> {
+        self.sources.values().find_map(|source| {
+            let registration = &source.registration;
+            (&registration.definition.table_id == table)
+                .then_some((&registration.source_id, &registration.definition))
+        })
+    }
+
     pub fn source_inventory(&self) -> Result<Vec<SourceInventoryEntry<'_>>> {
         self.sources
             .values()

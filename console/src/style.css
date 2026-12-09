@@ -139,6 +139,7 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .report-fields label, .report-fields option { overflow-wrap: anywhere; }
 .source-details summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
 .source-details .metrics dd { overflow-wrap: anywhere; }
+.dependency-details code { overflow-wrap: anywhere; }
 .source-details .table-scroll { margin-top: .8rem; }
 .review-intent select, .reviewed-request-file input { max-inline-size: 100%; }
 .source-tables { grid-template-columns: minmax(0, 1fr); }

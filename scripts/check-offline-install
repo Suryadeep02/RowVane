@@ -278,6 +278,13 @@ serve_and_check() {
     if /usr/bin/grep -Fq 'SELECT id FROM orders' "$runtime/view-inventory.json"; then
       fail 'View discovery exposed saved SQL.'
     fi
+    "$daemon" describe-table --runtime-dir "$runtime" --table-name orders > "$runtime/order-dependencies.json"
+    "$daemon" describe-view --runtime-dir "$runtime" --view-name "$view_name" > "$runtime/watch-dependencies.json"
+    [[ $(field views.0.view_id "$runtime/order-dependencies.json") == "$view" ]]
+    [[ $(field view.generation "$runtime/watch-dependencies.json") == 1 ]]
+    [[ $(field tables.0.name "$runtime/watch-dependencies.json") == orders ]]
+    [[ $(field tables.0.schema_version "$runtime/watch-dependencies.json") == 1 ]]
+    [[ $(field published_commit "$runtime/order-dependencies.json") == "$(field published_commit "$runtime/watch-dependencies.json")" ]]
     "$daemon" watch-view --runtime-dir "$runtime" --view-name "$view_name" --preview 1 --count 2 > "$runtime/watch.ndjson" &
     watcher=$!
     for ((attempt = 0; attempt < 100; attempt++)); do
@@ -362,6 +369,11 @@ serve_and_check() {
     "$daemon" table-schema --runtime-dir "$runtime" --table "$orders" > "$runtime/schema-after.json"
     [[ $(field schema_version "$runtime/schema-after.json") == 2 ]]
     [[ $(field definition.columns.3.name "$runtime/schema-after.json") == reviewed ]]
+    "$daemon" describe-view --runtime-dir "$runtime" --view "$view" > "$runtime/migrated-dependencies.json"
+    [[ $(field tables.0.schema_version "$runtime/migrated-dependencies.json") == 2 ]]
+    [[ $(field view.generation "$runtime/migrated-dependencies.json") == 1 ]]
+    [[ $(field published_commit "$runtime/migrated-dependencies.json") == "$(field published_commit "$runtime/migrated.json")" ]]
+    printf '%s\n' 'Installed catalog dependency inspection followed the watched view through a table migration.'
     "$daemon" list-tables --runtime-dir "$runtime" > "$runtime/tables.json"
     [[ $(field tables.0.table_id "$runtime/tables.json") == "$orders" ]]
     [[ $(field tables.0.schema_version "$runtime/tables.json") == 2 ]]
