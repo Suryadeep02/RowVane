@@ -57,7 +57,7 @@ rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name N
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST]
-rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
+rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH [--format ndjson|csv]
 rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-plaintext yes]
@@ -124,7 +124,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "convert-results" => &["--input", "--output"],
         "verify-results" => &["--input", "--sha256"],
-        "compare-results" => &["--before", "--after", "--output"],
+        "compare-results" => &["--before", "--after", "--output", "--format"],
         "compare-catalog" => &["--before", "--after"],
         "table-schema" => &["--runtime-dir", "--table", "--table-name"],
         "validate-query" => &["--runtime-dir", "--input"],
@@ -252,10 +252,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     if command == "compare-results" {
+        let format = match flags.get("--format").map(|format| format.to_str()) {
+            None | Some(Some("ndjson")) => snapshot_export::ComparisonFormat::Ndjson,
+            Some(Some("csv")) => snapshot_export::ComparisonFormat::Csv,
+            _ => return Err("use --format ndjson or csv".into()),
+        };
         output(snapshot_export::compare(
             Path::new(get("--before")?),
             Path::new(get("--after")?),
             Path::new(get("--output")?),
+            format,
         )?)?;
         return Ok(());
     }

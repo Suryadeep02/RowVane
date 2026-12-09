@@ -17,7 +17,7 @@ mod pair;
 mod spool;
 mod verification;
 
-pub(crate) use compare::compare;
+pub(crate) use compare::{ComparisonFormat, compare};
 pub(crate) use convert::convert;
 pub(crate) use live::export_live;
 pub(crate) use spool::ResultFile;

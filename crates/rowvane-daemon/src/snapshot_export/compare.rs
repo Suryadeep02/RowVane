@@ -1,4 +1,10 @@
-use super::{MAX_EXPORT_BYTES, pair::Pair, spool::ResultFile, verification::Row};
+use super::{
+    MAX_EXPORT_BYTES,
+    convert::{csv_column_name, csv_field, csv_value},
+    pair::Pair,
+    spool::ResultFile,
+    verification::Row,
+};
 use rowvane_core::{
     Column, Error, Result, Value,
     durable::{DecimalU64, Id},
@@ -6,12 +12,19 @@ use rowvane_core::{
 use serde::Serialize;
 use serde_json::{Value as Json, json};
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     io::{self, BufWriter, Write},
     path::Path,
 };
 
 const FORMAT: &str = "rowvane-result-diff-v1";
+
+#[derive(Clone, Copy)]
+pub(crate) enum ComparisonFormat {
+    Ndjson,
+    Csv,
+}
 
 #[derive(Serialize)]
 struct Header<'a> {
@@ -33,7 +46,12 @@ struct Change<'a> {
     after: &'a str,
 }
 
-pub(crate) fn compare(before: &Path, after: &Path, output: &Path) -> Result<Json> {
+pub(crate) fn compare(
+    before: &Path,
+    after: &Path,
+    output: &Path,
+    format: ComparisonFormat,
+) -> Result<Json> {
     let mut before = Pair::open(before)?;
     let mut after = Pair::open(after)?;
     let left = before.header();
@@ -56,8 +74,9 @@ pub(crate) fn compare(before: &Path, after: &Path, output: &Path) -> Result<Json
         writer: BufWriter::new(publication.data_file().map_err(destination)?),
         remaining: MAX_EXPORT_BYTES,
         exceeded: false,
+        format,
     };
-    stream.record(Header {
+    let csv_columns = stream.header(Header {
         kind: "header",
         format: FORMAT,
         instance_id: &left.cut.instance_id,
@@ -96,7 +115,7 @@ pub(crate) fn compare(before: &Path, after: &Path, output: &Path) -> Result<Json
                 if before_commit == after_commit {
                     return Err(equal_cut_mismatch());
                 }
-                stream.record(Change {
+                stream.change(Change {
                     kind: "change",
                     values: &row.values,
                     before: "0",
@@ -130,13 +149,18 @@ pub(crate) fn compare(before: &Path, after: &Path, output: &Path) -> Result<Json
         .map_err(|error| destination(error.into_error()))?;
     data.sync_all().map_err(destination)?;
     publication.publish(&data).map_err(destination)?;
-    Ok(json!({
+    let mut report = json!({
         "before_commit":before_commit,
         "after_commit":after_commit,
         "added_rows":DecimalU64::new(added),
         "removed_rows":DecimalU64::new(removed),
         "changed_multiplicities":DecimalU64::new(updated),
-    }))
+    });
+    if let Some([before_column, after_column]) = csv_columns {
+        report["before_multiplicity_column"] = json!(before_column);
+        report["after_multiplicity_column"] = json!(after_column);
+    }
+    Ok(report)
 }
 
 fn write_change(
@@ -148,7 +172,7 @@ fn write_change(
     if equal_cut {
         return Err(equal_cut_mismatch());
     }
-    stream.record(Change {
+    stream.change(Change {
         kind: "change",
         values: &before.values,
         before: &before.multiplicity,
@@ -171,23 +195,74 @@ struct Output<W> {
     writer: W,
     remaining: usize,
     exceeded: bool,
+    format: ComparisonFormat,
 }
 
 impl<W: Write> Output<W> {
+    fn header(&mut self, header: Header<'_>) -> Result<Option<[String; 2]>> {
+        match self.format {
+            ComparisonFormat::Ndjson => {
+                self.record(header)?;
+                Ok(None)
+            }
+            ComparisonFormat::Csv => {
+                let names = [
+                    csv_column_name(header.columns, "rowvane_before_multiplicity"),
+                    csv_column_name(header.columns, "rowvane_after_multiplicity"),
+                ];
+                let fields = header
+                    .columns
+                    .iter()
+                    .map(|column| column.name.as_str())
+                    .chain(names.iter().map(String::as_str));
+                self.csv_row(fields.map(|field| Ok(Cow::Borrowed(field))))?;
+                Ok(Some(names))
+            }
+        }
+    }
+
+    fn change(&mut self, change: Change<'_>) -> Result<()> {
+        match self.format {
+            ComparisonFormat::Ndjson => self.record(change),
+            ComparisonFormat::Csv => self.csv_row(
+                change.values.iter().map(csv_value).chain(
+                    [change.before, change.after]
+                        .into_iter()
+                        .map(|field| Ok(Cow::Borrowed(field))),
+                ),
+            ),
+        }
+    }
+
+    fn csv_row<'a>(&mut self, fields: impl Iterator<Item = Result<Cow<'a, str>>>) -> Result<()> {
+        for (index, field) in fields.enumerate() {
+            let field = field?;
+            if index != 0 {
+                self.write_all(b",")
+                    .map_err(|error| self.write_error(error))?;
+            }
+            csv_field(self, &field).map_err(|error| self.write_error(error))?;
+        }
+        self.write_all(b"\r\n")
+            .map_err(|error| self.write_error(error))
+    }
+
     fn record(&mut self, record: impl Serialize) -> Result<()> {
         let result = serde_json::to_writer(&mut *self, &record)
             .map_err(io::Error::other)
             .and_then(|()| self.write_all(b"\n"));
-        result.map_err(|error| {
-            if self.exceeded {
-                Error::new(
-                    "EXPORT_LIMIT",
-                    "result comparison exceeds the output byte limit",
-                )
-            } else {
-                destination(error)
-            }
-        })
+        result.map_err(|error| self.write_error(error))
+    }
+
+    fn write_error(&self, error: io::Error) -> Error {
+        if self.exceeded {
+            Error::new(
+                "EXPORT_LIMIT",
+                "result comparison exceeds the output byte limit",
+            )
+        } else {
+            destination(error)
+        }
     }
 }
 
@@ -214,7 +289,7 @@ mod tests {
         session::random_id,
         snapshot_export::{ExportCut, ExportEncoder},
     };
-    use rowvane_core::{DataType, Identifier};
+    use rowvane_core::{DataType, Identifier, types::DecimalType};
     use std::{
         fs,
         os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -289,7 +364,7 @@ mod tests {
         let right = [(None, 4), (Some("new"), huge), (Some("same"), 1)];
         write_pair(&before, cut.clone(), &columns, &left);
         write_pair(&after, later.clone(), &columns, &right);
-        let report = compare(&before, &after, &output).unwrap();
+        let report = compare(&before, &after, &output, ComparisonFormat::Ndjson).unwrap();
         assert_eq!(report["added_rows"], "1");
         assert_eq!(report["removed_rows"], "1");
         assert_eq!(report["changed_multiplicities"], "1");
@@ -316,22 +391,33 @@ mod tests {
             fs::metadata(&output).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(compare(&before, &after, &output).is_err());
+        assert!(compare(&before, &after, &output, ComparisonFormat::Ndjson).is_err());
         assert_eq!(fs::read_to_string(&output).unwrap(), diff);
 
         let equal = root.0.join("equal");
-        let report = compare(&before, &before, &equal).unwrap();
+        let report = compare(&before, &before, &equal, ComparisonFormat::Ndjson).unwrap();
         assert_eq!(report["added_rows"], "0");
         assert_eq!(fs::read_to_string(equal).unwrap().lines().count(), 1);
         let denied = root.0.join("denied");
         assert_eq!(
-            compare(&after, &before, &denied).unwrap_err().code,
+            compare(&after, &before, &denied, ComparisonFormat::Ndjson)
+                .unwrap_err()
+                .code,
+            "COMPARE_CUT_MISMATCH"
+        );
+        assert!(!denied.exists());
+        assert_eq!(
+            compare(&after, &before, &denied, ComparisonFormat::Csv)
+                .unwrap_err()
+                .code,
             "COMPARE_CUT_MISMATCH"
         );
         assert!(!denied.exists());
         write_pair(&after, cut, &columns, &right);
         assert_eq!(
-            compare(&before, &after, &denied).unwrap_err().code,
+            compare(&before, &after, &denied, ComparisonFormat::Ndjson)
+                .unwrap_err()
+                .code,
             "COMPARE_CUT_MISMATCH"
         );
         assert!(!denied.exists());
@@ -339,7 +425,9 @@ mod tests {
         wrong_schema[1].name = Identifier::new("different", false).unwrap();
         write_pair(&after, later.clone(), &wrong_schema, &right);
         assert_eq!(
-            compare(&before, &after, &denied).unwrap_err().code,
+            compare(&before, &after, &denied, ComparisonFormat::Ndjson)
+                .unwrap_err()
+                .code,
             "COMPARE_CUT_MISMATCH"
         );
         assert!(!denied.exists());
@@ -348,7 +436,9 @@ mod tests {
         replaced_view.generation = DecimalU64::new(3);
         write_pair(&after, replaced_view, &columns, &right);
         assert_eq!(
-            compare(&before, &after, &denied).unwrap_err().code,
+            compare(&before, &after, &denied, ComparisonFormat::Ndjson)
+                .unwrap_err()
+                .code,
             "COMPARE_CUT_MISMATCH"
         );
         assert!(!denied.exists());
@@ -358,8 +448,79 @@ mod tests {
             .unwrap()
             .replace(r#""value":"new""#, r#""value":"oxx""#);
         fs::write(&after, corrupt).unwrap();
-        assert!(compare(&before, &after, &denied).is_err());
+        assert!(compare(&before, &after, &denied, ComparisonFormat::Ndjson).is_err());
+        assert!(compare(&before, &after, &denied, ComparisonFormat::Csv).is_err());
         assert!(!denied.exists());
+    }
+
+    #[test]
+    fn csv_changes_preserve_text_decimals_and_exact_counts_with_unique_headers() {
+        let mut output = Output {
+            writer: Vec::new(),
+            remaining: 4096,
+            exceeded: false,
+            format: ComparisonFormat::Csv,
+        };
+        let id = Id::new(&random_id().unwrap()).unwrap();
+        let decimal = DecimalType::new(38, 6).unwrap();
+        let price = "99999999999999999999999999999999.123456";
+        let columns = [
+            ("rowvane_before_multiplicity", DataType::Text, true),
+            (
+                "rowvane_after_multiplicity",
+                DataType::Decimal(decimal),
+                false,
+            ),
+        ]
+        .map(|(name, data_type, nullable)| Column {
+            name: Identifier::new(name, false).unwrap(),
+            data_type,
+            nullable,
+        });
+        let names = output
+            .header(Header {
+                kind: "header",
+                format: FORMAT,
+                instance_id: &id,
+                view_id: &id,
+                generation: DecimalU64::new(1),
+                before_commit: DecimalU64::new(2),
+                after_commit: DecimalU64::new(3),
+                columns: &columns,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            names,
+            [
+                "rowvane_before_multiplicity_",
+                "rowvane_after_multiplicity_"
+            ]
+        );
+        let huge = i128::MAX.to_string();
+        for (text, before, after) in [
+            (None, "0", huge.as_str()),
+            (Some("\\N,\"quoted\"\r\nsecond"), "1", "0"),
+        ] {
+            let values = [
+                Value::Text(text.map(str::to_owned)),
+                Value::parse_decimal(decimal, price).unwrap(),
+            ];
+            output
+                .change(Change {
+                    kind: "change",
+                    values: &values,
+                    before,
+                    after,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(output.writer).unwrap(),
+            format!(
+                "rowvane_before_multiplicity,rowvane_after_multiplicity,rowvane_before_multiplicity_,rowvane_after_multiplicity_\r\n\\N,{price},0,{huge}\r\n\"\\\\N,\"\"quoted\"\"\r\nsecond\",{price},1,0\r\n"
+            )
+        );
     }
 
     #[test]
@@ -368,7 +529,25 @@ mod tests {
             writer: Vec::new(),
             remaining: 5,
             exceeded: false,
+            format: ComparisonFormat::Ndjson,
         };
         assert_eq!(output.record("long").unwrap_err().code, "EXPORT_LIMIT");
+        let mut csv = Output {
+            writer: Vec::new(),
+            remaining: 5,
+            exceeded: false,
+            format: ComparisonFormat::Csv,
+        };
+        assert_eq!(
+            csv.change(Change {
+                kind: "change",
+                values: &[],
+                before: "12",
+                after: "34"
+            })
+            .unwrap_err()
+            .code,
+            "EXPORT_LIMIT"
+        );
     }
 }

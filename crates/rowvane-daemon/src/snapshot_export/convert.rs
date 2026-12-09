@@ -1,5 +1,5 @@
 use super::{incomplete, pair::Pair, spool::ResultFile};
-use rowvane_core::{Error, Result, Value};
+use rowvane_core::{Column, Error, Result, Value};
 use serde_json::{Value as Json, json};
 use std::{
     borrow::Cow,
@@ -11,15 +11,7 @@ pub(crate) fn convert(input: &Path, output: &Path) -> Result<Json> {
     let mut pair = Pair::open(input)?;
     let publication = ResultFile::new(output).map_err(destination)?;
     let mut writer = BufWriter::new(publication.data_file().map_err(destination)?);
-    let mut multiplicity = String::from("rowvane_multiplicity");
-    while pair
-        .header()
-        .columns
-        .iter()
-        .any(|column| column.name.as_str() == multiplicity)
-    {
-        multiplicity.push('_');
-    }
+    let multiplicity = csv_column_name(&pair.header().columns, "rowvane_multiplicity");
     for column in &pair.header().columns {
         csv_field(&mut writer, column.name.as_str()).map_err(destination)?;
         writer.write_all(b",").map_err(destination)?;
@@ -51,7 +43,15 @@ pub(crate) fn convert(input: &Path, output: &Path) -> Result<Json> {
     }))
 }
 
-fn csv_value(value: &Value) -> Result<Cow<'_, str>> {
+pub(super) fn csv_column_name(columns: &[Column], base: &str) -> String {
+    let mut name = base.to_owned();
+    while columns.iter().any(|column| column.name.as_str() == name) {
+        name.push('_');
+    }
+    name
+}
+
+pub(super) fn csv_value(value: &Value) -> Result<Cow<'_, str>> {
     if value.is_null() {
         return Ok(Cow::Borrowed(r"\N"));
     }
@@ -71,7 +71,7 @@ fn csv_value(value: &Value) -> Result<Cow<'_, str>> {
     }
 }
 
-fn csv_field(writer: &mut impl Write, field: &str) -> io::Result<()> {
+pub(super) fn csv_field(writer: &mut impl Write, field: &str) -> io::Result<()> {
     if !field.contains([',', '"', '\r', '\n']) {
         return writer.write_all(field.as_bytes());
     }

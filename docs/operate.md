@@ -100,6 +100,14 @@ rowvane-daemon compare-results --before before.ndjson --after after.ndjson --out
 
 The command verifies both pairs and creates a new owner-only NDJSON file. Its header records both commits. Each change contains the typed row and its exact before and after multiplicities. A zero count means the row was absent at that cut. The command reports added rows, removed rows and rows whose multiplicity changed.
 
+For a spreadsheet or CSV reader, choose CSV output.
+
+```sh
+rowvane-daemon compare-results --before before.ndjson --after after.ndjson --format csv --output changes.csv
+```
+
+The CSV appends before and after multiplicity columns to each changed row. The command reports their names with both commits and the change counts. The CSV follows the same NULL and text escaping as [`convert-results`](#convert-a-verified-export-to-csv). Import fields as text to preserve exact values in a spreadsheet.
+
 ## Find registered sources
 
 While the daemon is running, use its private runtime directory to list the ordered sources in your workspace.

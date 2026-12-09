@@ -4895,6 +4895,42 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
         .unwrap()
         .to_vec()
     );
+    let csv_arguments = [
+        "compare-results",
+        "--before",
+        "runtime/exports/before.ndjson",
+        "--after",
+        "runtime/exports/joined.ndjson",
+        "--format",
+        "csv",
+        "--output",
+        "changes.csv",
+    ];
+    let csv = submit_receipt(run_cli(&roots.0, &csv_arguments).await);
+    for field in [
+        "before_commit",
+        "after_commit",
+        "added_rows",
+        "removed_rows",
+        "changed_multiplicities",
+    ] {
+        assert_eq!(csv[field], counters[field]);
+    }
+    assert_eq!(
+        csv["before_multiplicity_column"],
+        "rowvane_before_multiplicity"
+    );
+    assert_eq!(
+        csv["after_multiplicity_column"],
+        "rowvane_after_multiplicity"
+    );
+    let output = roots.0.join("changes.csv");
+    let expected = "amount,rowvane_before_multiplicity,rowvane_after_multiplicity\r\n30,2,1\r\n45,0,1\r\n70,1,0\r\n";
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    let occupied = run_cli(&roots.0, &csv_arguments).await;
+    assert!(!occupied.status.success() && occupied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&occupied.stderr).contains("EXPORT_DESTINATION"));
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
 
     let replacement = json!({
         "view_id":view,"operation_id":"5d190a21-5997-4a63-bec1-17d30ff96f07",
