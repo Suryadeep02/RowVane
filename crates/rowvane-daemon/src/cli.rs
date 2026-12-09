@@ -10,7 +10,7 @@ use crate::{
     ingest, live_workspace, session, snapshot_export, source_cli, table_cli, view_cli, watch_view,
 };
 use rowvane_core::{
-    Value, canonical,
+    Identifier, Value, canonical,
     durable::{DecimalU64, Id, SourceControlAction, SourceMode},
     storage::{
         BackupLimits, BackupReport, CheckpointOutcome, ColdSource, EngineStore, StoreOptions,
@@ -57,7 +57,7 @@ rowvane-daemon list-views --runtime-dir PATH
 rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--after FILE] [--confirm-plaintext yes]
 rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
-rowvane-daemon convert-results --input FILE --output NEW_PATH
+rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST]
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH [--format ndjson|csv]
 rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
@@ -132,7 +132,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--count",
             "--confirm-plaintext",
         ],
-        "convert-results" => &["--input", "--output"],
+        "convert-results" => &[
+            "--input",
+            "--output",
+            "--format",
+            "--primary-key",
+            "--table-id",
+            "--table-name",
+            "--source",
+            "--batch-rows",
+        ],
         "verify-results" => &["--input", "--sha256"],
         "compare-results" => &["--before", "--after", "--output", "--format"],
         "compare-catalog" => &["--before", "--after"],
@@ -430,10 +439,43 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     if command == "convert-results" {
-        output(snapshot_export::convert(
-            Path::new(get("--input")?),
-            Path::new(get("--output")?),
-        )?)?;
+        let input = Path::new(get("--input")?);
+        let path = Path::new(get("--output")?);
+        let batch_rows = requested_batch_rows(flags.get("--batch-rows"))?;
+        let target = match (
+            flags.get("--table-id"),
+            flags.get("--table-name"),
+            flags.get("--source"),
+        ) {
+            (None, None, None) if batch_rows.is_none() => None,
+            (Some(table), Some(name), Some(source)) => Some(snapshot_export::SnapshotDestination {
+                table_id: Id::new(table.to_str().ok_or("table ID must be UTF-8")?)?,
+                table_name: Identifier::new(
+                    name.to_str().ok_or("table name must be UTF-8")?,
+                    true,
+                )?,
+                source_id: Id::new(source.to_str().ok_or("source ID must be UTF-8")?)?,
+                batch_rows,
+            }),
+            _ => return Err("supply --table-id, --table-name and --source together".into()),
+        };
+        let result = match flags.get("--format").map(|format| format.to_str()) {
+            None | Some(Some("csv"))
+                if !flags.contains_key("--primary-key") && target.is_none() =>
+            {
+                snapshot_export::convert(input, path)?
+            }
+            Some(Some("csv_snapshot")) => snapshot_export::convert_snapshot(
+                input,
+                path,
+                get("--primary-key")?
+                    .to_str()
+                    .ok_or("primary key name must be UTF-8")?,
+                target,
+            )?,
+            _ => return Err("use csv, or csv_snapshot with --primary-key NAME".into()),
+        };
+        output(result)?;
         return Ok(());
     }
     if command == "verify-results" {
@@ -465,16 +507,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Some("arrival_order") => SourceMode::ArrivalOrder,
             _ => return Err("use --mode versioned or arrival_order".into()),
         };
-        let batch_rows = flags
-            .get("--batch-rows")
-            .map(|value| {
-                value
-                    .to_str()
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .filter(|count| (1..=ingest::MAX_TRANSACTION_ROWS).contains(count))
-                    .ok_or("--batch-rows must be from 1 through 1000")
-            })
-            .transpose()?;
+        let batch_rows = requested_batch_rows(flags.get("--batch-rows"))?;
         let decimal_flag = |flag| -> Result<DecimalU64> {
             get(flag)?
                 .to_str()
@@ -1004,6 +1037,18 @@ fn table_selector(flags: &BTreeMap<String, OsString>) -> Result<catalog_apply::T
         )),
         _ => Err("choose exactly one of --table or --table-name".into()),
     }
+}
+
+fn requested_batch_rows(value: Option<&OsString>) -> Result<Option<usize>> {
+    Ok(value
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|count| (1..=ingest::MAX_TRANSACTION_ROWS).contains(count))
+                .ok_or("--batch-rows must be from 1 through 1000")
+        })
+        .transpose()?)
 }
 
 fn output(v: serde_json::Value) -> io::Result<()> {

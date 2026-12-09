@@ -107,21 +107,20 @@ impl Publication {
             Self::check_parent(runtime, &self.parent)?;
         }
         if explicit_plaintext_output {
-            let file = Self::create_leaf(&self.parent, &self.target_name)?;
+            let file = Self::create_leaf(&self.parent, &self.target_name, libc::O_WRONLY)?;
             self.direct_target = Some(identity(&file)?);
             Ok(file)
         } else {
-            Self::create_leaf(&self.stage, ROWS)
+            Self::create_leaf(&self.stage, ROWS, libc::O_WRONLY)
         }
     }
 
     pub(super) fn manifest_file(&self) -> io::Result<File> {
-        Self::create_leaf(&self.stage, MANIFEST)
+        Self::create_leaf(&self.stage, MANIFEST, libc::O_WRONLY)
     }
 
-    fn create_leaf(directory: &File, name: &CStr) -> io::Result<File> {
-        let flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    fn create_leaf(directory: &File, name: &CStr, access: libc::c_int) -> io::Result<File> {
+        let flags = access | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let file = open_at(directory, name, flags, 0o600)?;
         if !session::private(&file.metadata()?, 0o600) {
             return Err(io::Error::other("export file is not owner-only"));
@@ -198,7 +197,7 @@ impl ResultFile {
     }
 
     pub(crate) fn data_file(&self) -> io::Result<File> {
-        Publication::create_leaf(&self.stage, ROWS)
+        Publication::create_leaf(&self.stage, ROWS, libc::O_RDWR)
     }
 
     pub(crate) fn publish(&self, data: &File) -> io::Result<()> {

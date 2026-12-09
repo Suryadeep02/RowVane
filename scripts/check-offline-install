@@ -28,6 +28,23 @@ else:
   fi
 }
 
+json_object() {
+  if [[ "$platform" == 'Darwin arm64' ]]; then
+    /usr/bin/plutil -extract "$1" json -o - "$2"
+  else
+    /usr/bin/python3 -I -B -c '
+import json
+import sys
+
+with open(sys.argv[2], encoding="utf-8") as report:
+    value = json.load(report)[sys.argv[1]]
+if not isinstance(value, dict):
+    raise SystemExit("expected a JSON object")
+print(json.dumps(value, separators=(",", ":")))
+' "$1" "$2"
+  fi
+}
+
 serve_and_check() {
   local engine=$1 runtime=$2 gateway=$3 expected=$4 address bearer
   /bin/mkdir -m 700 "$runtime"
@@ -281,6 +298,34 @@ serve_and_check() {
     "$daemon" source-status --runtime-dir "$runtime" --source "$series_source" --partition 0 > "$runtime/series-source.json"
     [[ $(field high_water "$runtime/series-source.json") == 3 ]]
     printf '%s\n' 'Installed batch check reported the proposed outcome at the unchanged source offset.'
+
+    local snapshot_view=f145b140-c968-4567-a533-4de4409051b4
+    local copied_table=bf200159-e3df-464a-999f-0524b520ee40 copied_source=a584c1b1-44d9-47d4-81c5-3c5290729e8a
+    printf '{"operation_id":"c2c56263-e7dc-46c3-8885-f310feb9ced0","view_id":"%s","name":"Series snapshot","sql":"%s","expected_commit":"%s"}\n' \
+      "$snapshot_view" 'SELECT id FROM \"Series rows\"' "$(field published_commit "$first_page")" > "$runtime/series-view.json"
+    "$daemon" build-view --runtime-dir "$runtime" --request "$runtime/series-view.json" > "$runtime/series-view-built.json"
+    "$daemon" export-live-results --runtime-dir "$runtime" --view "$snapshot_view" --name series.ndjson > "$runtime/series-export.json"
+    "$daemon" convert-results --input "$runtime/exports/series.ndjson" --output "$runtime/copied.csv" \
+      --format csv_snapshot --primary-key id --table-id "$copied_table" --table-name 'Copied series' \
+      --source "$copied_source" --batch-rows 10 > "$runtime/copied-plan.json"
+    [[ $(field published_commit "$runtime/copied-plan.json") == "$(field published_commit "$runtime/series-export.json")" ]]
+    [[ $(field import_manifest.transaction_rows.0 "$runtime/copied-plan.json") == 10 ]]
+    [[ $(field import_manifest.transaction_rows.1 "$runtime/copied-plan.json") == 10 ]]
+    [[ $(field import_manifest.transaction_rows.2 "$runtime/copied-plan.json") == 3 ]]
+    json_object catalog_manifest "$runtime/copied-plan.json" > "$runtime/copied-catalog.json"
+    json_object import_manifest "$runtime/copied-plan.json" > "$runtime/copied-import.json"
+    "$daemon" apply-catalog --runtime-dir "$runtime" --manifest "$runtime/copied-catalog.json" > "$runtime/copied-table.json"
+    "$daemon" check-import --runtime-dir "$runtime" --manifest "$runtime/copied-import.json" \
+      --input "$runtime/copied.csv" > "$runtime/copied-check.json"
+    [[ $(field remaining_records "$runtime/copied-check.json") == 23 ]]
+    "$daemon" ingest-live-file --runtime-dir "$runtime" --manifest "$runtime/copied-import.json" \
+      --input "$runtime/copied.csv" > "$runtime/copied-receipt.json"
+    [[ $(field high_water "$runtime/copied-receipt.json") == 3 ]]
+    "$daemon" inspect-table --runtime-dir "$runtime" --table "$copied_table" \
+      --after-key-file "$runtime/series-after-key.json" > "$runtime/copied-seek.json"
+    [[ $(field rows.0.0.value "$runtime/copied-seek.json") == 23 ]]
+    [[ $(field total_rows "$runtime/copied-seek.json") == 23 ]]
+    printf '%s\n' 'Installed snapshot CSV conversion loaded the verified rows through its generated manifests.'
   fi
   kill -TERM "$server"
   wait "$server"

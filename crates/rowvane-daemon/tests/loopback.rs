@@ -5,6 +5,8 @@ mod oracle_support;
 
 #[path = "loopback/query_preview.rs"]
 mod query_preview;
+#[path = "loopback/result_snapshot_csv.rs"]
+mod result_snapshot_csv;
 #[path = "loopback/source_batch_check.rs"]
 mod source_batch_check;
 #[path = "loopback/source_handoff.rs"]

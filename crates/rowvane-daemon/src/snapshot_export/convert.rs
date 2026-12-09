@@ -75,6 +75,10 @@ pub(super) fn csv_field(writer: &mut impl Write, field: &str) -> io::Result<()> 
     if !field.contains([',', '"', '\r', '\n']) {
         return writer.write_all(field.as_bytes());
     }
+    csv_quoted(writer, field)
+}
+
+pub(super) fn csv_quoted(writer: &mut impl Write, field: &str) -> io::Result<()> {
     writer.write_all(b"\"")?;
     let mut fragments = field.split('"');
     writer.write_all(fragments.next().unwrap_or_default().as_bytes())?;
@@ -85,7 +89,7 @@ pub(super) fn csv_field(writer: &mut impl Write, field: &str) -> io::Result<()> 
     writer.write_all(b"\"")
 }
 
-fn destination(error: io::Error) -> Error {
+pub(super) fn destination(error: io::Error) -> Error {
     Error::new("EXPORT_DESTINATION", error.to_string())
 }
 

@@ -99,6 +99,40 @@ CSV columns follow the export order. The final column holds each row's exact mul
 
 After parsing the CSV, read `\N` as NULL. A text value that starts with a backslash has one extra leading backslash in the CSV. Remove one from a field with two or more leading backslashes to recover the text. An empty field is empty text.
 
+### Convert a verified result for import
+
+Use a CSV snapshot to load a verified result into an empty RowVane table. Choose a non-null INT64 or TEXT column whose values are unique in the whole result. The other columns must fit source table types, and each exported row must have multiplicity one. A report with repeated rows or a result-only type such as INT128 needs a different query before it can become a source snapshot.
+
+```sh
+rowvane-daemon convert-results --input inventory.ndjson --output inventory.csv \
+  --format csv_snapshot --primary-key sku
+```
+
+The CSV uses the exact result column names in order. It carries SQL NULL as unquoted `null` and text as quoted fields. Quoted line breaks, backslashes and the literal text `null` survive import. Each output uses the 16 MiB CSV snapshot limit and an owner-only file at a new path.
+
+To create the destination table and import manifest together, give the new table and source their own UUIDs. This example requests batches of up to 200 rows. RowVane reduces a group when a CSV or encoded request would exceed its byte budget.
+
+```sh
+umask 077
+table_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+source_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+rowvane-daemon convert-results --input inventory.ndjson --output inventory.csv \
+  --format csv_snapshot --primary-key sku --table-id "$table_id" \
+  --table-name inventory --source "$source_id" --batch-rows 200 > destination.json
+jq -c '.catalog_manifest' destination.json > inventory-catalog.json
+jq -c '.import_manifest' destination.json > inventory-import.json
+```
+
+Run these commands against the destination workspace. Keep the generated files for retries so the table columns, source ID and exact captured bytes stay together.
+
+```sh
+rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest inventory-catalog.json
+rowvane-daemon check-import --runtime-dir ./runtime --manifest inventory-import.json --input inventory.csv
+rowvane-daemon ingest-live-file --runtime-dir ./runtime --manifest inventory-import.json --input inventory.csv
+```
+
+If the destination needs smaller batches, run `prepare-import` with its current limits before starting ingestion. Keep its saved manifest and CSV together after the first batch. For an existing compatible empty table, use the CSV and [prepare the snapshot](integrate.md#load-an-initial-snapshot-csv) with that table's ID.
+
 ## Compare two result exports
 
 Keep each NDJSON file with its sibling completion manifest. Both exports must come from the same workspace, view generation and typed schema. The after cut must be at or after the before cut. You can compare a stopped export with a live one.

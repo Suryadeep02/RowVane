@@ -20,7 +20,7 @@ use rowvane_core::{
     Error, Result,
     durable::{
         DecimalU64, DurableReceipt, Id, SourceDefinition, SourceMode, SourceRetention,
-        SourceStatus, StoredColumn,
+        SourceStatus, StoredColumn, TableDefinition,
     },
     storage::{CommitOutcome, EngineStore, StoreOptions},
 };
@@ -31,9 +31,9 @@ use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 use transactions::{Transactions, at_record, confirm, stage};
 
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MAX_TRANSACTION_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_TRANSACTION_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_TRANSACTION_ROWS: usize = 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -63,6 +63,50 @@ struct Manifest {
     primary_key_column_id: Id,
     columns: Vec<StoredColumn>,
     transaction_rows: Option<Vec<usize>>,
+}
+
+fn manifest_document(manifest: &impl Serialize) -> Result<Value> {
+    // The CLI adds one newline to the compact document.
+    crate::json_size::wire_size(manifest, MAX_MANIFEST_BYTES as usize - 1)
+        .ok_or_else(invalid_manifest)?;
+    serde_json::to_value(manifest).map_err(|_| invalid_manifest())
+}
+
+pub(crate) fn initial_snapshot_manifest(
+    table_id: &Id,
+    source_id: &Id,
+    definition: &TableDefinition,
+    file_sha256: String,
+    grouping: Option<(&[u8], usize)>,
+) -> Result<Value> {
+    let mut manifest = Manifest {
+        format_version: "1".into(),
+        source_id: source_id.clone(),
+        table_id: table_id.clone(),
+        epoch: DecimalU64::new(1),
+        schema_version: None,
+        partitions: 1,
+        partition: 0,
+        mode: SourceMode::Versioned,
+        retention: None,
+        format: Encoding::CsvSnapshot,
+        file_sha256,
+        primary_key_column_id: definition.primary_key_column_id.clone(),
+        columns: definition.columns.clone(),
+        transaction_rows: None,
+    };
+    validate_manifest(&manifest, "1")?;
+    if let Some((bytes, max_rows)) = grouping {
+        let records = Records::new(bytes, manifest.format, definition.schema()?)?;
+        manifest.transaction_rows = live::plan_groups(
+            Transactions::new(&manifest, records),
+            table_id,
+            max_rows,
+            crate::transport::BODY_LIMIT,
+            0,
+        )?;
+    }
+    manifest_document(&manifest)
 }
 
 pub(crate) fn run(

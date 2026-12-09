@@ -235,10 +235,7 @@ pub(crate) async fn prepare(
         manifest: &manifest,
         series,
     };
-    // Reserve a byte for the newline printed by the CLI.
-    serde_json::to_writer(ByteBudget(MAX_MANIFEST_BYTES as usize - 1), &document)
-        .map_err(|_| invalid_manifest())?;
-    serde_json::to_value(document).map_err(|_| invalid_manifest())
+    super::manifest_document(&document)
 }
 
 async fn next_series_boundary(
@@ -772,7 +769,7 @@ struct GroupSize {
     mutation_bytes: usize,
 }
 
-fn plan_groups(
+pub(super) fn plan_groups(
     mut transactions: Transactions<'_>,
     table_id: &Id,
     row_limit: usize,
