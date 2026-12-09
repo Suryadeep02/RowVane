@@ -168,6 +168,132 @@ async fn run_cli(root: &std::path::Path, args: &[&str]) -> std::process::Output 
     .unwrap()
 }
 
+#[tokio::test]
+async fn live_status_reads_one_authenticated_cut_across_restart() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let data = roots.0.join("data");
+    let runtime = roots.0.join("runtime");
+    let session_path = runtime.join("session.json");
+    let live = [
+        "status",
+        "--runtime-dir",
+        "runtime",
+        "--require-ready",
+        "yes",
+    ];
+    let stopped = ["status", "--data-dir", "data"];
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), &data, &runtime)
+        .await
+        .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let original_session: Value =
+        serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed = original_session.clone();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    let session_bytes = relayed.to_string();
+    fs::write(&session_path, &session_bytes).unwrap();
+    let authorized = auth.clone();
+    let relay = tokio::spawn(async move {
+        for scenario in ["ready", "building", "building", "wrong run"] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (socket, method, request) = relay_request(socket, address).await;
+            assert_eq!(method, "GET /api/v1/status HTTP/1.1\r\n");
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&authorized.to_ascii_lowercase())
+            );
+            let (code, mut response) = exchange(address, &request).await;
+            assert_eq!(code, 200);
+            if scenario == "building" {
+                response["view_build"] = json!({
+                    "operation_id":"6e38fc04-a890-4c01-9b03-1a4e88f9e9b9",
+                    "view_id":"cb6ebd6a-a374-484d-8468-296ae83c2608","phase":"building",
+                });
+            }
+            if scenario == "wrong run" {
+                response["run_id"] = json!("569e8a5b-0820-4ec4-a32b-da5b731bc7ea");
+            }
+            relay_reply(socket, code, &response.to_string()).await;
+        }
+    });
+    let before_files = fs::read_dir(&runtime).unwrap().count();
+    let initial = submit_receipt(run_cli(&roots.0, &live).await);
+    let busy = submit_receipt(run_cli(&roots.0, &["status", "--runtime-dir", "runtime"]).await);
+    assert_eq!(busy["ready"], false);
+    assert_eq!(busy["view_build"]["phase"], "building");
+    let busy_gate = run_cli(&roots.0, &live).await;
+    assert!(!busy_gate.status.success() && busy_gate.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&busy_gate.stderr).contains("WORKSPACE_NOT_READY"));
+    let wrong_run = run_cli(&roots.0, &live).await;
+    assert!(!wrong_run.status.success() && wrong_run.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong_run.stderr).contains("CLIENT_PROTOCOL"));
+    relay.await.unwrap();
+    assert_eq!(initial["run_id"], original_session["run_id"]);
+    assert_eq!(initial["lifecycle"], "ready");
+    assert_eq!(initial["ready"], true);
+    assert_eq!(initial["published_commit"], "0");
+    assert_eq!(fs::read_to_string(&session_path).unwrap(), session_bytes);
+    assert_eq!(fs::read_dir(&runtime).unwrap().count(), before_files);
+    assert!(
+        !initial
+            .to_string()
+            .contains(original_session["bearer_token"].as_str().unwrap())
+    );
+    fs::write(&session_path, original_session.to_string()).unwrap();
+    assert!(!run_cli(&roots.0, &stopped).await.status.success());
+
+    catalog_fixture_post(address, &auth, "producers", json!({
+        "producer_id":"2fcd3883-9998-4377-a3e3-0ea3b79b0baf","definition":{"label":"status fixture"},
+    })).await;
+    catalog_fixture_post(address, &auth, "admin/checkpoints", json!({})).await;
+    let current = submit_receipt(run_cli(&roots.0, &live).await);
+    assert_eq!(current["published_commit"], "1");
+    assert_eq!(current["checkpoint"]["cut"], "1");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let cold = submit_receipt(run_cli(&roots.0, &stopped).await);
+    assert_eq!(cold["published_commit"], "1");
+    assert_eq!(cold["lifecycle"], "closed");
+    assert!(cold.get("run_id").is_none());
+
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), &data, &runtime)
+        .await
+        .unwrap();
+    let (address, _, stop, task) = start_submit_server(server, &roots.0).await;
+    let current_session = fs::read(&session_path).unwrap();
+    let resumed = submit_receipt(run_cli(&roots.0, &live).await);
+    assert_ne!(resumed["run_id"], initial["run_id"]);
+    assert_eq!(resumed["instance_id"], initial["instance_id"]);
+    assert_eq!(resumed["published_commit"], current["published_commit"]);
+    let mut stale = original_session;
+    stale["address"] = json!(address.to_string());
+    fs::write(&session_path, stale.to_string()).unwrap();
+    let denied = run_cli(&roots.0, &live).await;
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("UNAUTHORIZED"));
+    fs::write(&session_path, current_session).unwrap();
+    for args in [
+        ["status", "--runtime-dir", "runtime", "--data-dir", "data"],
+        ["status", "--data-dir", "data", "--require-ready", "yes"],
+        [
+            "status",
+            "--runtime-dir",
+            "runtime",
+            "--require-ready",
+            "no",
+        ],
+    ] {
+        let rejected = run_cli(&roots.0, &args).await;
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 async fn run_live_export(
     root: &std::path::Path,
     view: &str,
@@ -3511,6 +3637,21 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     .await
     .unwrap();
     let (_, _, stop, task) = start_submit_server(gateway, &roots.0).await;
+    let gateway_status = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "status",
+                "--runtime-dir",
+                "runtime",
+                "--require-ready",
+                "yes",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(gateway_status["ready"], true);
+    assert_eq!(gateway_status["delivery_gateway"]["health"], "ready");
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     submit_receipt(
@@ -3550,6 +3691,27 @@ async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windo
     .await
     .unwrap();
     let (_, _, stop, task) = start_submit_server(guarded, &roots.0).await;
+    let guarded_status =
+        submit_receipt(run_cli(&roots.0, &["status", "--runtime-dir", "runtime"]).await);
+    assert_eq!(guarded_status["lifecycle"], "reconciliation_required");
+    assert_eq!(guarded_status["ready"], false);
+    assert_eq!(
+        guarded_status["delivery_gateway"]["health"],
+        "reconciliation_required"
+    );
+    let readiness = run_cli(
+        &roots.0,
+        &[
+            "status",
+            "--runtime-dir",
+            "runtime",
+            "--require-ready",
+            "yes",
+        ],
+    )
+    .await;
+    assert!(!readiness.status.success() && readiness.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&readiness.stderr).contains("WORKSPACE_NOT_READY"));
     let before = submit_receipt(clock_zero().await);
     assert_eq!(before["clock"]["complete"], true);
     let inspect_schema = || async {

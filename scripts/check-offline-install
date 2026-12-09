@@ -63,10 +63,21 @@ serve_and_check() {
     /bin/sleep 0.1
   done
   [[ $(field api_major "$runtime/status.json") == 1 ]]
+  "$daemon" status --runtime-dir "$runtime" > "$runtime/operator-status.json"
+  [[ $(field run_id "$runtime/operator-status.json") == "$(field run_id "$runtime/session.json")" ]]
+  [[ $(field published_commit "$runtime/operator-status.json") == "$(field published_commit "$runtime/status.json")" ]]
   if [[ "$expected" == true ]]; then
     [[ $(field lifecycle "$runtime/status.json") == reconciliation_required ]]
+    [[ $(field ready "$runtime/operator-status.json") == false ]]
+    if "$daemon" status --runtime-dir "$runtime" --require-ready yes > "$runtime/readiness.json" 2> "$runtime/readiness.err"; then
+      fail 'A guarded workspace reported it could admit writes.'
+    fi
+    [[ ! -s "$runtime/readiness.json" ]]
+    /usr/bin/grep -Fq WORKSPACE_NOT_READY "$runtime/readiness.err"
   else
     [[ $(field lifecycle "$runtime/status.json") == ready ]]
+    "$daemon" status --runtime-dir "$runtime" --require-ready yes > "$runtime/readiness.json"
+    [[ $(field ready "$runtime/readiness.json") == true ]]
   fi
   printf 'header = "Authorization: Bearer %s"\n' "$bearer" |
     /usr/bin/curl -q -fsS --max-time 5 --config - "$base/api/v1/catalog" -o "$runtime/catalog.json"

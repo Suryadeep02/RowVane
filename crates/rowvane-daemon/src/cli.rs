@@ -7,7 +7,7 @@ use crate::{
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
         restore_workspace, verify_workspace_backup,
     },
-    ingest, session, snapshot_export, source_cli, view_cli, watch_view,
+    ingest, live_status, session, snapshot_export, source_cli, view_cli, watch_view,
 };
 use rowvane_core::{
     canonical,
@@ -40,6 +40,7 @@ rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--consol
 rowvane-daemon serve --config PATH
 rowvane-daemon doctor --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon doctor --config PATH
+rowvane-daemon status --runtime-dir PATH [--require-ready yes]
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
 rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PATH
@@ -190,8 +191,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--input",
             "--progress-dir",
         ],
-        "init" | "status" | "checkpoint" | "compact-history" | "inspect-log"
-        | "export-diagnostics" => &["--data-dir", "--config"],
+        "status" => &["--data-dir", "--config", "--runtime-dir", "--require-ready"],
+        "init" | "checkpoint" | "compact-history" | "inspect-log" | "export-diagnostics" => {
+            &["--data-dir", "--config"]
+        }
         _ => return Err("unknown command. See --help".into()),
     };
     let mut flags = BTreeMap::new();
@@ -211,6 +214,25 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if command == "status" {
+        let require_ready = match flags.get("--require-ready") {
+            None => false,
+            Some(value) if value == "yes" => true,
+            Some(_) => return Err("use --require-ready yes".into()),
+        };
+        if let Some(runtime) = flags.get("--runtime-dir") {
+            if flags.contains_key("--data-dir") || flags.contains_key("--config") {
+                return Err("use --runtime-dir separately from --data-dir or --config".into());
+            }
+            let status =
+                server_runtime()?.block_on(live_status::read(Path::new(runtime), require_ready))?;
+            output(serde_json::to_value(status)?)?;
+            return Ok(());
+        }
+        if require_ready {
+            return Err("--require-ready needs --runtime-dir".into());
+        }
+    }
     if command == "compare-results" {
         output(snapshot_export::compare(
             Path::new(get("--before")?),

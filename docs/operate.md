@@ -114,6 +114,16 @@ In the console, open **Sources** and expand a source to see its partition offset
 
 Use a source ID and partition number with `inspect-import` to check local file progress. An authenticated `GET /api/v1/sources/{source_id}/clocks` returns the clock details for one source when the daemon advertises `source_clock_details`. The latest receipt is available from `GET /api/v1/sources/{source_id}/partitions/{partition}`.
 
+## Check a running workspace
+
+```sh
+rowvane-daemon status --runtime-dir ./runtime
+```
+
+The JSON reports the current run, published commit, checkpoint, any view operation in progress, and gateway health when configured. Add `--require-ready yes` in a script that needs a workspace accepting writes. A fault, pending reconciliation, or view operation that pauses writes makes that check fail.
+
+Use `status --data-dir ./data` to inspect a stopped workspace.
+
 ## Diagnose startup
 
 With the daemon stopped, run `doctor` with the same options you pass to `serve`.
