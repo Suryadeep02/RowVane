@@ -151,14 +151,16 @@ serve_and_check() {
 
     local customers=22222222-2222-4222-8222-222222222222
     local import_source=3652b4cb-6284-4666-a242-5b675809d13d
-    printf 'id,segment\n17,Retail\n' > "$runtime/customers.csv"
+    printf 'id,segment\n17,Retail\n18,Business\n19,Retail\n' > "$runtime/customers.csv"
     "$daemon" prepare-import --runtime-dir "$runtime" --table "$customers" --source "$import_source" \
-      --format csv_snapshot --mode versioned --input "$runtime/customers.csv" > "$runtime/customer-import.json"
+      --format csv_snapshot --mode versioned --input "$runtime/customers.csv" --batch-rows 2 > "$runtime/customer-import.json"
+    [[ $(field transaction_rows.0 "$runtime/customer-import.json") == 2 ]]
+    [[ $(field transaction_rows.1 "$runtime/customer-import.json") == 1 ]]
     [[ ! -e "$runtime/imports" ]]
     "$daemon" ingest-live-file --runtime-dir "$runtime" --manifest "$runtime/customer-import.json" \
       --input "$runtime/customers.csv" > "$runtime/customers-receipt.json"
-    [[ $(field high_water "$runtime/customers-receipt.json") == 1 ]]
-    printf '%s\n' 'Installed CSV snapshot preparation produced a manifest and loaded the original file.'
+    [[ $(field high_water "$runtime/customers-receipt.json") == 2 ]]
+    printf '%s\n' 'Installed CSV snapshot preparation grouped three original rows into two checked batches.'
   fi
   kill -TERM "$server"
   wait "$server"

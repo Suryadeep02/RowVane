@@ -1,5 +1,6 @@
 use super::{
-    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Manifest, invalid_manifest,
+    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TRANSACTION_BYTES, Manifest,
+    invalid_manifest,
     live_cursor::{Cursor, Opening},
     progress::{Progress, ProgressFile, SourcePosition},
     read_file, reconcile,
@@ -17,9 +18,10 @@ use crate::{
 };
 use rowvane_core::{
     Error, Result,
+    database::MAX_MUTATION_BATCH_BYTES,
     durable::{DecimalU64, Id, SourceMode, SourceReceipt},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -102,6 +104,7 @@ pub(crate) async fn prepare(
     format: Encoding,
     mode: SourceMode,
     input: &Path,
+    batch_rows: Option<usize>,
 ) -> Result<Value> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
@@ -130,7 +133,7 @@ pub(crate) async fn prepare(
     }
     let schema = definition.schema()?;
     let bytes = read_file(input, MAX_FILE_BYTES)?;
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         format_version: "1".into(),
         source_id,
         table_id,
@@ -147,14 +150,26 @@ pub(crate) async fn prepare(
         transaction_rows: None,
     };
     validate_manifest(&manifest, "1")?;
+    let mut transactions =
+        Transactions::new(&manifest, Records::new(&bytes, format, schema)?).check_snapshot_keys();
+    let row_limit = batch_rows
+        .unwrap_or(1)
+        .min(usize::try_from(status.limits.max_batch_ops.get()).unwrap_or(usize::MAX));
+    if row_limit > 1 {
+        manifest.transaction_rows = plan_groups(
+            transactions,
+            &manifest.table_id,
+            row_limit,
+            status.limits.request_bytes.min(BODY_LIMIT),
+        )?;
+    } else {
+        while let Some(batch) = transactions.next(None)? {
+            check_request_bounds(&batch, &status.limits)?;
+        }
+    }
     // Reserve a byte for the newline printed by the CLI.
     serde_json::to_writer(ByteBudget(MAX_MANIFEST_BYTES as usize - 1), &manifest)
         .map_err(|_| invalid_manifest())?;
-    let mut transactions =
-        Transactions::new(&manifest, Records::new(&bytes, format, schema)?).check_snapshot_keys();
-    while let Some(batch) = transactions.next(None)? {
-        check_request_bounds(&batch, &status.limits)?;
-    }
     serde_json::to_value(manifest).map_err(|_| invalid_manifest())
 }
 
@@ -441,21 +456,114 @@ fn preflight_requests(
     Ok(())
 }
 
+struct GroupSize {
+    rows: usize,
+    start_byte: usize,
+    encoded_bytes: usize,
+    mutation_bytes: usize,
+}
+
+fn plan_groups(
+    mut transactions: Transactions<'_>,
+    table_id: &Id,
+    row_limit: usize,
+    byte_limit: usize,
+) -> Result<Option<Vec<usize>>> {
+    let mut groups = None;
+    let mut offset = 1;
+    let mut current: Option<GroupSize> = None;
+    // The generated manifest supplies one validated record at a time for planning.
+    while let Some(mut record) = transactions.next(None)? {
+        let event = &record.request.events[0];
+        let event_bytes = encoded_size(event, byte_limit).ok_or_else(|| request_limit(&record))?;
+        // An event can contribute at most one staged mutation. Use that upper bound even when keys repeat.
+        let mutation_bytes = encoded_size(
+            &event.change.mutation(table_id),
+            MAX_MUTATION_BATCH_BYTES - 2,
+        )
+        .ok_or_else(|| request_limit(&record))?;
+        current = match current.take() {
+            Some(mut group)
+                if group.rows < row_limit
+                    && group.encoded_bytes + 1 + event_bytes <= byte_limit
+                    && group.mutation_bytes + 1 + mutation_bytes <= MAX_MUTATION_BATCH_BYTES
+                    && record.position.next_byte - group.start_byte <= MAX_TRANSACTION_BYTES =>
+            {
+                group.rows += 1;
+                group.encoded_bytes += 1 + event_bytes;
+                group.mutation_bytes += 1 + mutation_bytes;
+                Some(group)
+            }
+            finished => {
+                if let Some(group) = finished {
+                    record_group(&mut groups, offset, group.rows)?;
+                    offset += 1;
+                }
+                record.request.offset = DecimalU64::new(offset);
+                record.request.events.clear();
+                // The empty array includes both brackets. Each later event adds one comma.
+                let overhead = encoded_size(&record.request, byte_limit)
+                    .ok_or_else(|| request_limit(&record))?;
+                if overhead + event_bytes > byte_limit {
+                    return Err(request_limit(&record));
+                }
+                Some(GroupSize {
+                    rows: 1,
+                    start_byte: record.start_byte,
+                    encoded_bytes: overhead + event_bytes,
+                    mutation_bytes: 2 + mutation_bytes,
+                })
+            }
+        };
+    }
+    if let Some(group) = current {
+        record_group(&mut groups, offset, group.rows)?;
+    }
+    Ok(groups)
+}
+
+fn record_group(groups: &mut Option<Vec<usize>>, offset: u64, rows: usize) -> Result<()> {
+    if rows == 1 && groups.is_none() {
+        return Ok(());
+    }
+    // Even single-digit sizes and commas at this count exceed the manifest budget.
+    if offset > MAX_MANIFEST_BYTES / 2 {
+        return Err(Error::new(
+            "IMPORT_MANIFEST",
+            "grouped import manifest exceeds its byte limit",
+        ));
+    }
+    groups
+        .get_or_insert_with(|| vec![1; (offset - 1) as usize])
+        .push(rows);
+    Ok(())
+}
+
+fn encoded_size(value: &impl Serialize, limit: usize) -> Option<usize> {
+    let mut budget = ByteBudget(limit);
+    serde_json::to_writer(&mut budget, value).ok()?;
+    Some(limit - budget.0)
+}
+
 fn check_request_bounds(batch: &Batch, limits: &Limits) -> Result<()> {
     let max_bytes = limits.request_bytes.min(BODY_LIMIT);
     if batch.request.events.len() as u64 > limits.max_batch_ops.get()
         || serde_json::to_writer(ByteBudget(max_bytes), &batch.request).is_err()
     {
-        return Err(at_record(
-            Error::new(
-                "IMPORT_LIMIT",
-                "encoded transaction exceeds the daemon batch limit",
-            ),
-            batch.start_line,
-            batch.start_byte,
-        ));
+        return Err(request_limit(batch));
     }
     Ok(())
+}
+
+fn request_limit(batch: &Batch) -> Error {
+    at_record(
+        Error::new(
+            "IMPORT_LIMIT",
+            "encoded transaction exceeds the daemon batch limit",
+        ),
+        batch.start_line,
+        batch.start_byte,
+    )
 }
 
 fn verify_receipt(

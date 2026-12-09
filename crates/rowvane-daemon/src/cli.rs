@@ -65,7 +65,7 @@ rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
-rowvane-daemon prepare-import --runtime-dir PATH --table ID --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH
+rowvane-daemon prepare-import --runtime-dir PATH --table ID --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N]
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon source-control --runtime-dir PATH --request FILE
@@ -132,6 +132,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--format",
             "--mode",
             "--input",
+            "--batch-rows",
         ],
         "list-sources" | "list-views" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
@@ -272,6 +273,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Some("arrival_order") => SourceMode::ArrivalOrder,
             _ => return Err("use --mode versioned or arrival_order".into()),
         };
+        let batch_rows = flags
+            .get("--batch-rows")
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|count| (1..=ingest::MAX_TRANSACTION_ROWS).contains(count))
+                    .ok_or("--batch-rows must be from 1 through 1000")
+            })
+            .transpose()?;
         output(server_runtime()?.block_on(ingest::prepare_import(
             Path::new(get("--runtime-dir")?),
             table,
@@ -279,6 +290,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             format,
             mode,
             Path::new(get("--input")?),
+            batch_rows,
         ))?)?;
         return Ok(());
     }

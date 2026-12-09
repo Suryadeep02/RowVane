@@ -859,7 +859,7 @@ impl SourceChange {
         }
     }
 
-    fn mutation(&self, table: &Id) -> Mutation {
+    pub fn mutation(&self, table: &Id) -> Mutation {
         match self {
             Self::Upsert { row } => Mutation::Upsert {
                 table_id: table.as_str().into(),

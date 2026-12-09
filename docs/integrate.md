@@ -405,6 +405,8 @@ rowvane-daemon prepare-import --runtime-dir ./runtime \
 rowvane-daemon ingest-live-file --runtime-dir ./runtime --manifest ./source.json --input ./changes.csv
 ```
 
+Add `--batch-rows 200` to `prepare-import` to group up to 200 consecutive rows in each transaction. Preparation can choose smaller groups to fit the daemon's row and byte limits. Each batch publishes its own commit, so reports can show part of the file while it loads.
+
 Live progress is kept under `runtime/imports/SOURCE_ID-PARTITION/`. Keep that runtime directory between runs. After an interruption, rerun the same command with the same file and manifest. The command checks the pending batch and resumes from its durable receipt. A successful rerun keeps the existing source offset.
 
 For a stopped daemon, use the same manifest and input with an existing owner-only progress directory. To resume an import started online, pass its existing `runtime/imports/SOURCE_ID-PARTITION/` directory as `--progress-dir`.
@@ -432,7 +434,7 @@ To start a new versioned source from an ordinary CSV, use an empty table that ha
 ```sh
 rowvane-daemon prepare-import --runtime-dir ./runtime \
   --table TABLE_UUID --source SOURCE_UUID --format csv_snapshot --mode versioned \
-  --input ./inventory.csv > ./snapshot.json
+  --input ./inventory.csv --batch-rows 200 > ./snapshot.json
 rowvane-daemon ingest-live-file --runtime-dir ./runtime \
   --manifest ./snapshot.json --input ./inventory.csv
 ```

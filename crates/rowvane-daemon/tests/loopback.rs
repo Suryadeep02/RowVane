@@ -5357,6 +5357,316 @@ async fn ordinary_csv_snapshot_import_recovers_a_lost_first_batch() {
 }
 
 #[tokio::test]
+async fn prepare_import_groups_bounded_rows_and_recovers_exactly() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let options = StoreOptions {
+        limits: rowvane_core::limits::Limits {
+            max_batch_ops: 2,
+            ..Default::default()
+        },
+        ..StoreOptions::default()
+    };
+    let roots = Roots::with_options(options.clone());
+    let start = || async {
+        let server = Server::bind_options(
+            "127.0.0.1:0".parse().unwrap(),
+            &roots.0.join("data"),
+            &roots.0.join("runtime"),
+            None,
+            None,
+            options.clone(),
+        )
+        .await
+        .unwrap();
+        start_submit_server(server, &roots.0).await
+    };
+    let id = |number| format!("2093d8e7-b312-4555-9177-{number:012x}");
+    let (table, key, note, view, source) = (id(1), id(2), id(3), id(4), id(6));
+    let (address, auth, stop, task) = start().await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/tables",
+        json!({
+            "table_id":table,"definition":{"name":"items","primary_key_column_id":key,"columns":[
+                {"column_id":key,"name":"id","type":"int64","nullable":false},
+                {"column_id":note,"name":"note","type":"text","nullable":false},
+            ]},
+        }),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"Grouped import","sql":"SELECT id, note FROM items",
+        }),
+    )
+    .await;
+    let long = "x".repeat(120);
+    let data = format!("id,note\n1,a\n2,b\n3,{long}\n4,d\n5,e\n");
+    fs::write(roots.0.join("snapshot.csv"), &data).unwrap();
+    let (root, table_id, source_id) = (&roots.0, table.as_str(), source.as_str());
+    let prepare = |rows| async move {
+        run_cli(
+            root,
+            &[
+                "prepare-import",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                table_id,
+                "--source",
+                source_id,
+                "--format",
+                "csv_snapshot",
+                "--mode",
+                "versioned",
+                "--input",
+                "snapshot.csv",
+                "--batch-rows",
+                rows,
+            ],
+        )
+        .await
+    };
+    let prepared = prepare("10").await;
+    let manifest = submit_receipt(prepared);
+    assert_eq!(manifest["transaction_rows"], json!([2, 2, 1]));
+    assert_eq!(
+        manifest["file_sha256"],
+        format!("{:x}", Sha256::digest(data.as_bytes()))
+    );
+    assert!(submit_receipt(prepare("1").await)["transaction_rows"].is_null());
+    for invalid in ["0", "1001"] {
+        let refused = prepare(invalid).await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("batch-rows"));
+    }
+
+    let session_path = roots.0.join("runtime/session.json");
+    let session_file = &session_path;
+    let relay_with_limit = |bytes: usize| {
+        let live_session = fs::read(session_file).unwrap();
+        let restore_path = session_file.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let mut relayed: Value = serde_json::from_slice(&live_session).unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(session_file, relayed.to_string()).unwrap();
+        tokio::spawn(async move {
+            for expected in ["GET /api/v1/status ", "GET /api/v1/catalog "] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (stream, first, forwarded) = relay_request(stream, address).await;
+                assert!(first.starts_with(expected), "{first}");
+                let (code, mut reply) = exchange(address, &forwarded).await;
+                if expected.contains("/status") {
+                    assert_eq!(reply["limits"]["max_batch_ops"], "2");
+                    reply["limits"]["request_bytes"] = json!(bytes);
+                }
+                relay_reply(stream, code, &reply.to_string()).await;
+            }
+            fs::write(restore_path, live_session).unwrap();
+        })
+    };
+    let constrained = relay_with_limit(340);
+    let prepared = prepare("10").await;
+    constrained.await.unwrap();
+    let exact = prepared.stdout.clone();
+    assert_eq!(
+        submit_receipt(prepared)["transaction_rows"],
+        json!([2, 1, 2])
+    );
+    let tiny = relay_with_limit(100);
+    let oversized = prepare("10").await;
+    tiny.await.unwrap();
+    assert!(!oversized.status.success());
+    assert!(oversized.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("IMPORT_LIMIT"));
+    let arrival = |key| {
+        json!({"revision":null,"change":{"op":"upsert","row":[
+            {"type":"int64","value":format!("{key}")},{"type":"text","value":"é\""},
+        ]}})
+    };
+    let ndjson = (10..30)
+        .map(|key| arrival(key).to_string() + "\n")
+        .collect::<String>();
+    fs::write(roots.0.join("arrival.ndjson"), ndjson).unwrap();
+    let exact_capacity = json!({"source_id":source,"epoch":"1","partition":0,"offset":"9",
+        "events":[arrival(10),arrival(11)],
+    })
+    .to_string()
+    .len();
+    let digit_boundary = relay_with_limit(exact_capacity);
+    let arrival_manifest = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "prepare-import",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                table_id,
+                "--source",
+                source_id,
+                "--format",
+                "ndjson",
+                "--mode",
+                "arrival_order",
+                "--input",
+                "arrival.ndjson",
+                "--batch-rows",
+                "2",
+            ],
+        )
+        .await,
+    );
+    digit_boundary.await.unwrap();
+    assert_eq!(
+        arrival_manifest["transaction_rows"],
+        json!([2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1])
+    );
+    assert!(!roots.0.join("runtime/imports").exists());
+    fs::write(roots.0.join("snapshot.json"), exact).unwrap();
+    let ingest = || {
+        run_cli(
+            root,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "snapshot.json",
+                "--input",
+                "snapshot.csv",
+            ],
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/source-batches ",
+        true,
+    ));
+    let lost = ingest().await;
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("OUTCOME_UNKNOWN"));
+    let durable = relay.await.unwrap().unwrap();
+    assert_eq!(durable["commit_id"], "4");
+    assert_eq!(
+        durable["receipt"]["outcomes"],
+        json!(["applied", "applied"])
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start().await;
+    let result = submit_receipt(ingest().await);
+    assert_eq!(result["high_water"], "3");
+    assert_eq!(result["published_commit"], "6");
+    assert_eq!(submit_receipt(ingest().await)["published_commit"], "6");
+    let report =
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let (_, loaded) = exchange(address, &report).await;
+    let rows: Vec<_> = loaded["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["values"][1]["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(rows, ["a", "b", &long, "d", "e"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn prepared_import_groups_respect_the_engine_mutation_byte_limit() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("72df71b8-e2e8-4f9a-a07e-{number:012x}");
+    let (table, key, note, source, view) = (id(1), id(2), id(3), id(4), id(5));
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":table,"definition":{"name":"wide_items","primary_key_column_id":key,"columns":[
+            {"column_id":key,"name":"id","type":"int64","nullable":false},
+            {"column_id":note,"name":"note","type":"text","nullable":false},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"Number of items","sql":"SELECT COUNT(*) AS n FROM wide_items",
+        }),
+    )
+    .await;
+    let wide = "x".repeat(16_270);
+    let mut data = String::from("id,note\n");
+    for key in 1..=64 {
+        data.push_str(&format!("{key},{wide}\n"));
+    }
+    fs::write(roots.0.join("wide.csv"), data).unwrap();
+    let prepared = run_cli(
+        &roots.0,
+        &[
+            "prepare-import",
+            "--runtime-dir",
+            "runtime",
+            "--table",
+            &table,
+            "--source",
+            &source,
+            "--format",
+            "csv_snapshot",
+            "--mode",
+            "versioned",
+            "--input",
+            "wide.csv",
+            "--batch-rows",
+            "64",
+        ],
+    )
+    .await;
+    let manifest = submit_receipt(prepared);
+    fs::write(roots.0.join("prepared.json"), manifest.to_string()).unwrap();
+    let imported = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "prepared.json",
+                "--input",
+                "wide.csv",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(manifest["transaction_rows"], json!([63, 1]));
+    assert_eq!(imported["high_water"], "2");
+    let report =
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    assert_eq!(
+        exchange(address, &report).await.1["rows"][0]["values"][0]["value"],
+        "64"
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes() {
     use serde_json::json;
     use sha2::{Digest, Sha256};

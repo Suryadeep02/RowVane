@@ -11,7 +11,7 @@ impl Write for RequestBytes {
             .0
             .checked_add(b.len())
             .ok_or_else(|| io::Error::other("request size overflow"))?;
-        if next > 1_048_576 {
+        if next > MAX_MUTATION_BATCH_BYTES {
             return Err(io::Error::other("request exceeds 1 MiB"));
         }
         self.0 = next;

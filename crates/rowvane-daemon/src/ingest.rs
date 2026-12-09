@@ -30,7 +30,7 @@ use transactions::{Transactions, at_record, confirm, stage};
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_TRANSACTION_BYTES: usize = 1024 * 1024;
-const MAX_TRANSACTION_ROWS: usize = 1_000;
+pub(crate) const MAX_TRANSACTION_ROWS: usize = 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
