@@ -38,6 +38,8 @@ The Retail total moves from **20,000** to **21,500** cents. Business stays at **
 
 To inspect a fixed result while newer writes arrive, choose **Open paged snapshot**. **Prepare export** offers result rows and a completion manifest for that same cut. Download both, then close the snapshot to release it.
 
+Use **Compare with current** while a result is pinned to see added rows, removed rows and changes in multiplicity. The two results must use the same view generation. The console compares up to 1,000 distinct rows and 4 MiB per snapshot, and keeps the original page open.
+
 ## Create your own table
 
 In **Workspace**, enable writes and open **Create a table**. Give the table a name, add its columns, and select a non-null INT64 or TEXT column as the primary key. For a name that includes spaces or uppercase letters, use double quotes around that name in SQL.

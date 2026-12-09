@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { ApiFailure } from "../src/client.ts";
+import { comparePinnedSnapshot } from "../src/snapshot-comparison.ts";
+
+const columns = [{ name: "label", data_type: "text", nullable: true }];
+const cut = {
+  instance_id: "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+  run_id: "30be0679-429d-4008-871f-a04271274c28",
+  view_id: "2d6f549d-f544-43bb-85a3-0cafbf928bb8",
+  generation: "2",
+};
+const oldRows = [[null, "1"], ["gone", "1"], ["\ue000", "9007199254740993"], ["\u{10000}", "2"]];
+const newRows = [[null, "1"], ["added", "4"], ["\ue000", "9007199254740994"], ["\u{10000}", "1"]];
+const row = ([value, multiplicity]) => ({ values: [{ type: "text", value }], multiplicity });
+const snapshot = (handle, published_commit, rows) => ({ ...cut, handle, published_commit, columns,
+  offset: "0", rows: rows.map(row), next_cursor: null,
+  total_rows: String(rows.length), total_multiplicity: String(rows.reduce((sum, entry) => sum + BigInt(entry[1]), 0n)),
+});
+const pinned = snapshot("30be0679-429d-4008-871f-a04271274c29", "25", oldRows);
+const current = snapshot("30be0679-429d-4008-871f-a04271274c30", "28", newRows);
+const line = (record) => JSON.stringify(record) + "\n";
+
+function resultStream(page, corrupt = false) {
+  const { handle, columns, rows, offset, next_cursor, ...identity } = page;
+  const header = { ...identity, kind: "header", format: "rowvane-results-v1", columns };
+  const data = line(header) + rows.map((row) => line({ kind: "row", ...row })).join("");
+  const sha256 = corrupt ? "f".repeat(64) : createHash("sha256").update(data).digest("hex");
+  return new Response(data + line({ ...identity, kind: "complete", format: header.format,
+    bytes: String(Buffer.byteLength(data)), sha256 })).body;
+}
+
+function browser(after = current, stream = (page) => resultStream(page)) {
+  const released = [];
+  const seen = [];
+  return { released, seen, client: {
+    async openSnapshot(id, cut, size) {
+      assert.equal(id, pinned.view_id);
+      assert.equal(cut.run_id, pinned.run_id);
+      assert.equal(size, 1);
+      return after;
+    },
+    async snapshotExportStream(page, _signal, confirmed) {
+      seen.push([page.handle, confirmed]);
+      return stream(page, confirmed);
+    },
+    async releaseSnapshot(page) { released.push(page.handle); },
+  } };
+}
+
+test("compares complete typed result bags with exact multiplicity and releases only the current lease", async () => {
+  const { client, released } = browser();
+  const result = await comparePinnedSnapshot(client, pinned, current, () => false);
+  assert.equal(result.beforeCommit, "25");
+  assert.equal(result.afterCommit, "28");
+  assert.deepEqual(result.rows.map(({ values, before, after }) => [values[0].value, before, after]), [
+    ["added", "0", "4"], ["gone", "1", "0"], ["\ue000", "9007199254740993", "9007199254740994"],
+    ["\u{10000}", "2", "1"],
+  ]);
+  assert.deepEqual(released, [current.handle]);
+});
+
+test("failed or cancelled comparisons never release the original pin", async () => {
+  for (const [after, read, code] of [
+    [{ ...current, generation: "3" }, null, "COMPARE_INCOMPATIBLE"],
+    [{ ...current, total_rows: "1001" }, null, "COMPARE_LIMIT"],
+    [current, (page) => resultStream(page, page.handle === current.handle), "EXPORT_INCOMPLETE"],
+    [current, (page) => { if (page.handle === pinned.handle) throw new ApiFailure("SNAPSHOT_EXPIRED"); },
+      "PINNED_SNAPSHOT_EXPIRED"],
+  ]) {
+    const { client, released, seen } = browser(after, read ?? undefined);
+    await assert.rejects(comparePinnedSnapshot(client, pinned, current, () => false), { code });
+    assert.deepEqual(released, [current.handle]);
+    if (read === null) assert.deepEqual(seen, []);
+  }
+  const repeated = browser({ ...current, handle: pinned.handle });
+  await assert.rejects(comparePinnedSnapshot(repeated.client, pinned, current, () => false), { code: "PROTOCOL_ERROR" });
+  assert.deepEqual(repeated.released, []);
+  const cancelled = browser();
+  const controller = new AbortController();
+  const open = cancelled.client.openSnapshot;
+  cancelled.client.openSnapshot = async (...args) => {
+    controller.abort();
+    return open(...args);
+  };
+  await assert.rejects(comparePinnedSnapshot(cancelled.client, pinned, current, () => false, controller.signal), { name: "AbortError" });
+  assert.deepEqual(cancelled.released, [current.handle]);
+  assert.deepEqual(cancelled.seen, []);
+});
+
+test("encrypted comparison uses one explicit consent and closes the temporary lease if declined", async () => {
+  const read = (page, confirmed) => {
+    if (!confirmed) throw new ApiFailure("PLAINTEXT_EXPORT_CONFIRMATION");
+    return resultStream(page);
+  };
+  const declined = browser(current, read);
+  assert.equal(await comparePinnedSnapshot(declined.client, pinned, current, () => false), undefined);
+  assert.deepEqual(declined.released, [current.handle]);
+  const accepted = browser(current, read);
+  let prompts = 0;
+  const result = await comparePinnedSnapshot(accepted.client, pinned, current, () => { prompts++; return true; });
+  assert.equal(prompts, 1);
+  assert.equal(result.rows.length, 4);
+  assert.deepEqual(accepted.seen, [[pinned.handle, false], [pinned.handle, true], [current.handle, true]]);
+  assert.deepEqual(accepted.released, [current.handle]);
+});

@@ -24,7 +24,7 @@ function matchesCut(record: Record<string, unknown>, page: SnapshotPage): boolea
   return record.format === FORMAT && PINNED_FIELDS.every((field) => record[field] === page[field]);
 }
 
-function compareTuple(left: Cell[], right: Cell[], encoder: TextEncoder): number {
+export function compareTuple(left: Cell[], right: Cell[], encoder: TextEncoder): number {
   for (const [index, cell] of left.entries()) {
     const a = cell.value;
     const b = right[index]!.value;
@@ -46,6 +46,24 @@ function compareTuple(left: Cell[], right: Cell[], encoder: TextEncoder): number
 }
 
 export async function collectSnapshotExport(stream: ReadableStream<Uint8Array>, page: SnapshotPage, maxBytes = MAX_EXPORT_BYTES) {
+  const { payload, manifest } = await verifySnapshotStream(stream, page, maxBytes);
+  return { data: new Blob([payload], { type: "application/x-ndjson" }), manifest, columns: page.columns };
+}
+
+export async function collectSnapshotRows(stream: ReadableStream<Uint8Array>, page: SnapshotPage, maxBytes: number) {
+  const rows: SnapshotPage["rows"] = [];
+  const expectedRows = BigInt(page.total_rows);
+  await verifySnapshotStream(stream, page, maxBytes, (row) => {
+    if (BigInt(rows.length) >= expectedRows) throw new ApiFailure("EXPORT_INCOMPLETE");
+    rows.push(row);
+  });
+  return rows;
+}
+
+async function verifySnapshotStream(
+  stream: ReadableStream<Uint8Array>, page: SnapshotPage, maxBytes: number,
+  onRow?: (row: SnapshotPage["rows"][number]) => void,
+) {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let length = 0;
@@ -108,6 +126,7 @@ export async function collectSnapshotExport(stream: ReadableStream<Uint8Array>, 
       throw new ApiFailure("EXPORT_INCOMPLETE");
     }
     if (previous && compareTuple(previous, row.values, encoder) >= 0) throw new ApiFailure("EXPORT_INCOMPLETE");
+    onRow?.(row);
     previous = row.values;
     weight += BigInt(row.multiplicity);
     rows++;
@@ -118,7 +137,7 @@ export async function collectSnapshotExport(stream: ReadableStream<Uint8Array>, 
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", payload));
   const digest = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
   if (digest !== manifest.sha256) throw new ApiFailure("EXPORT_INCOMPLETE");
-  return { data: new Blob([payload], { type: "application/x-ndjson" }), manifest, columns: page.columns };
+  return { payload, manifest };
 }
 
 function csvField(text: string): string {

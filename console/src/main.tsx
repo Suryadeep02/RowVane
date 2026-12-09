@@ -14,6 +14,8 @@ import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport, createSnapshotCsv } from "./snapshot-export.ts";
+import { comparePinnedSnapshot } from "./snapshot-comparison.ts";
+import type { SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
 import type { PendingViewOperation, ViewOperationSession } from "./query-editor.tsx";
@@ -33,7 +35,10 @@ function errorText(error: unknown): string {
     case "SNAPSHOT_LIMIT":
     case "RESPONSE_LIMIT": return "This result exceeds the whole snapshot limit.";
     case "SNAPSHOT_LEASE_LIMIT": return "The snapshot lease limit is full. Release a paged result or wait for it to expire.";
-    case "SNAPSHOT_EXPIRED": return "This snapshot expired. Open a fresh result to continue.";
+    case "SNAPSHOT_EXPIRED":
+    case "PINNED_SNAPSHOT_EXPIRED": return "This snapshot expired. Open a fresh result to continue.";
+    case "COMPARE_INCOMPATIBLE": return "The view generation or columns changed. Open a new snapshot to compare that result.";
+    case "COMPARE_LIMIT": return "Comparison supports up to 1,000 distinct rows and 4 MiB per snapshot.";
     case "EXPORT_LIMIT": return "Export incomplete. The data exceeds the export byte limit.";
     case "EXPORT_INCOMPLETE": return "Export incomplete. The data and checksum could not be verified.";
     case "PROTOCOL_ERROR": return "The engine response did not match this console’s expected format.";
@@ -521,31 +526,42 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
   const [expired, setExpired] = useState(false);
   const [message, setMessage] = useState<string>();
   const [download, setDownload] = useState<VerifiedDownload>();
+  const [comparison, setComparison] = useState<SnapshotComparison>();
   const mounted = useRef(true);
   const busy = useRef(false);
   const held = useRef<SnapshotPage | undefined>(undefined);
-  const exportRequest = useRef<AbortController | undefined>(undefined);
+  const streamRequest = useRef<AbortController | undefined>(undefined);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      exportRequest.current?.abort();
+      streamRequest.current?.abort();
       if (held.current) void client.releaseSnapshot(held.current).catch(() => {});
     };
   }, [client]);
 
-  async function interact(action: "open" | "next" | "release" | "export") {
-    if (busy.current || (action === "next" && !held.current?.next_cursor) || (action === "export" && !held.current)) return;
+  async function interact(action: "open" | "next" | "release" | "export" | "compare") {
+    if (busy.current || (action === "next" && !held.current?.next_cursor) ||
+        ((action === "export" || action === "compare") && !held.current)) return;
     busy.current = true;
     setPending(true);
     setMessage(undefined);
-    if (action !== "next") setDownload(undefined);
+    if (action !== "next" && action !== "compare") setDownload(undefined);
+    if (action === "open" || action === "release" || action === "compare") setComparison(undefined);
     try {
+      if (action === "compare") {
+        const controller = new AbortController();
+        streamRequest.current = controller;
+        const result = await comparePinnedSnapshot(client, held.current!, cut,
+          () => mounted.current && window.confirm("Compare these results as plaintext in this tab?"), controller.signal);
+        if (mounted.current) setComparison(result);
+        return;
+      }
       if (action === "export") {
         const page = held.current!;
         const controller = new AbortController();
-        exportRequest.current = controller;
+        streamRequest.current = controller;
         const stream = await client.snapshotExportStream(page, controller.signal).catch((error: unknown) => {
           if (!(error instanceof ApiFailure) || error.code !== "PLAINTEXT_EXPORT_CONFIRMATION") throw error;
           if (!mounted.current || !window.confirm("Export these results as an unencrypted file?")) return undefined;
@@ -581,7 +597,8 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
       setExpired(false);
     } catch (error) {
       if (!mounted.current) return;
-      if (error instanceof ApiFailure && error.code === "SNAPSHOT_EXPIRED") {
+      if (error instanceof ApiFailure && (error.code === "PINNED_SNAPSHOT_EXPIRED" ||
+          (action !== "compare" && error.code === "SNAPSHOT_EXPIRED"))) {
         held.current = undefined;
         setExpired(true);
       } else if (!held.current && display) {
@@ -594,7 +611,7 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
           ? "A result row or its schema exceeds the page byte limit." : errorText(error));
       }
     } finally {
-      exportRequest.current = undefined;
+      streamRequest.current = undefined;
       busy.current = false;
       if (mounted.current) setPending(false);
     }
@@ -614,6 +631,8 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
             onClick={() => { void interact("next"); }}>Next page</button>
           {exporting && <button type="button" aria-disabled={pending || expired}
             onClick={() => { void interact("export"); }}>Prepare export</button>}
+          {exporting && <button type="button" aria-disabled={pending || expired}
+            onClick={() => { void interact("compare"); }}>Compare with current</button>}
           <button type="button" aria-disabled={pending} onClick={() => { void interact("release"); }}>Close snapshot</button>
         </>}
       </div>}
@@ -622,6 +641,7 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
       {download && <ExportDownloads key={download.name} download={download} />}
     </section>}
     {display ? <ResultTable snapshot={display} caption={caption} /> : snapshot && <ResultTable snapshot={snapshot} />}
+    {comparison && <ResultComparison comparison={comparison} />}
   </>;
 }
 
@@ -715,6 +735,32 @@ function ResultTable({ snapshot, caption }: { snapshot: MaterializedResult; capt
       </div>
     </section>
   );
+}
+
+function ResultComparison({ comparison }: { comparison: SnapshotComparison }) {
+  return <section className="panel result">
+    <h2>Result changes</h2>
+    <p className="result-meta" role="status">
+      Pinned commit {comparison.beforeCommit} · Current commit {comparison.afterCommit} · Generation {comparison.generation}
+    </p>
+    {comparison.rows.length ? <div className="table-scroll" tabIndex={0} role="region" aria-label="Changed result rows">
+      <table>
+        <caption>{comparison.rows.length} changed result {comparison.rows.length === 1 ? "row" : "rows"}</caption>
+        <thead><tr>
+          {comparison.columns.map((column, index) => <th key={index} scope="col">{column.name}<span>{column.data_type}</span></th>)}
+          <th scope="col">Change</th>
+          <th scope="col">Before multiplicity</th>
+          <th scope="col">Current multiplicity</th>
+        </tr></thead>
+        <tbody>{comparison.rows.map((row, index) => <tr key={index}>
+          {row.values.map((cell, column) => <td key={column}><CellValue cell={cell} /></td>)}
+          <td>{row.before === "0" ? "Added" : row.after === "0" ? "Removed" : "Multiplicity changed"}</td>
+          <td className="numeric">{row.before}</td>
+          <td className="numeric">{row.after}</td>
+        </tr>)}</tbody>
+      </table>
+    </div> : <p>No result changes at these commits.</p>}
+  </section>;
 }
 
 function CellValue({ cell }: { cell: Cell }) {
