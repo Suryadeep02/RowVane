@@ -392,7 +392,13 @@ The command checks the schema and source ownership at one published cut. Tables 
 
 Each file can contain up to 1,000 changes, or fewer if the workspace sets a lower limit. Prepare large imports in several batches so each request fits the native transaction check. The check also applies workspace conditions such as the current cut and work budget.
 
-Use the resulting `batch.json` with [the native writer](#write-explicit-row-changes). To require that a write applies to a specific cut, register the client first and put the current `published_commit` from `status` in the input document's optional `expected_commit`. If the catalog changes after preparation, read the new schema, prepare a new file, and check it before submitting.
+Use the resulting `batch.json` with [the native writer](#write-explicit-row-changes) or open it in the console. For the console, enable writes in **Workspace** and choose the file under **Prepared transaction file**. **Check transaction file** shows the operation count and which commit was checked. **Submit checked file** sends it through the browser writer. If the reply is lost, use **Check outcome** to look up the producer's receipt.
+
+For a batch built in Workspace, use **Check batch** and then **Download checked transaction** to save the typed request. Keep the file if the rows are hard to recreate. If the console still shows an unresolved batch after a reload, select the original file and choose **Attach original file**. The console checks the stored request fingerprint. Use **Retry exact batch** to send it.
+
+This file workflow uses the direct browser writer in an original workspace. For a released paired restore, follow the [gateway's reviewed request workflow](operate.md#back-up-and-restore).
+
+To require that a write applies to a specific cut, enable the intended writer first and put the current `published_commit` from `status` in the input document's optional `expected_commit`. That guard still applies when you submit the prepared file from the console. If the catalog changes after preparation, read the new schema, prepare a new file, and check it before submitting.
 
 ### Write explicit row changes
 

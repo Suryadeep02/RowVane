@@ -346,6 +346,7 @@ export class ApiFailure extends Error {
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX_U64 = (1n << 64n) - 1n;
 export const MAX_TRANSACTION_BYTES = 1_048_576;
+const TRANSACTION_METADATA_BYTES = 65_536;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
 const SOURCE_INVENTORY_BYTES = 128 * 1024;
@@ -1749,7 +1750,8 @@ export class LocalClient {
     const { instance_id, run_id, published_commit } = expected;
     const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request: input });
     if (new TextEncoder().encode(body).length > MAX_TRANSACTION_BYTES) throw new ApiFailure("TRANSACTION_CHECK_LIMIT");
-    const value = cut(await this.#request("/transactions/check", signal, body), expected);
+    const reply = await this.#fetch("/transactions/check", signal, body);
+    const value = cut(await this.#readJson(reply, signal, TRANSACTION_METADATA_BYTES), expected);
     const { producer_id, sequence, request_sha256, state, receipt_commit, operation_count, changed_key_count } = value;
     if (value.published_commit !== published_commit || producer_id !== input.producer_id || sequence !== input.sequence ||
         !digest(request_sha256) || operation_count !== input.mutations.length.toString() ||
@@ -1794,7 +1796,8 @@ export class LocalClient {
   }
 
   async #fingerprint(body: string, producer: string, sequence: string, expected: Cut, signal?: AbortSignal) {
-    const value = cut(await this.#request("/transactions/fingerprint", signal, body), expected);
+    const reply = await this.#fetch("/transactions/fingerprint", signal, body);
+    const value = cut(await this.#readJson(reply, signal, TRANSACTION_METADATA_BYTES), expected);
     if (
       value.request_encoding !== "1" || value.producer_id !== producer ||
       value.sequence !== sequence || !digest(value.request_sha256)

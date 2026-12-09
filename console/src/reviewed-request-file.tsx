@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { ApiFailure, gatewaySubmissionBody, hasAvailableReview, MAX_TRANSACTION_BYTES } from "./client.ts";
+import { ApiFailure, gatewaySubmissionBody, hasAvailableReview } from "./client.ts";
 import type { Cut, GatewayIdentity, LocalClient, ReviewedReapplication, Status, TransactionBatch } from "./client.ts";
 import { writerMessage } from "./workspace-writes.tsx";
+import { readTransactionFile } from "./transaction-file.ts";
 
 function checkError(error: unknown): string {
   if (error instanceof ApiFailure) {
@@ -64,16 +65,7 @@ export function ReviewedRequestFile({ client, session, cut, review, slot, sequen
     setError("");
     setBusy(true);
     try {
-      if (file.size > MAX_TRANSACTION_BYTES) throw new ApiFailure("REQUEST_FILE_LIMIT");
-      const bytes = await file.arrayBuffer();
-      operation.signal.throwIfAborted();
-      if (bytes.byteLength > MAX_TRANSACTION_BYTES) throw new ApiFailure("REQUEST_FILE_LIMIT");
-      let text: string;
-      try {
-        text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-      } catch {
-        throw new ApiFailure("REQUEST_FILE_INPUT");
-      }
+      const text = await readTransactionFile(file, operation.signal);
       const live = await client.status(operation.signal);
       if (live.instance_id !== session.instance_id || live.run_id !== session.run_id ||
           live.authority_epoch !== session.authority_epoch || live.delivery_gateway?.producer_id !== producer ||

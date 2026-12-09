@@ -56,7 +56,7 @@ export function GuardedGatewayWorkspace({ client, status }: { client: LocalClien
   </section>;
 }
 
-export function GatewayWorkspace({ client, session, status, catalog, cut, columnCut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
+export function GatewayWorkspace({ client, session, status, catalog, cut, observedCut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
   hidden, watermarkPending, sourceActions }:
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
@@ -322,7 +322,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, column
       canWrite={ready && !pending && !catalogPending && !columnBusy} busy={!!busy || registering}
       authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
     {(status.capabilities.includes("additive_schema_migration") || columnMigration.pending) &&
-      <ColumnEditor client={client} cut={columnCut} authority={status.authority_epoch}
+      <ColumnEditor client={client} cut={observedCut} authority={status.authority_epoch}
         tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
         canWrite={ready && !pending && !catalogPending && !tableCreation.pending && status.capabilities.includes("additive_schema_migration")}
         canCheck={status.lifecycle === "ready" && status.capabilities.includes("schema_migration_check")}

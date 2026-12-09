@@ -4,6 +4,7 @@ import { BrowserWriter } from "./browser-writer.ts";
 import { ApiFailure, catalogTables, catalogViews } from "./client.ts";
 import type { Catalog, CatalogView, Cut, LocalClient, Status } from "./client.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
+import { PreparedTransactionFile } from "./prepared-transaction-file.tsx";
 import { QueryEditor } from "./query-editor.tsx";
 import type { ViewOperationSession } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
@@ -20,6 +21,10 @@ const writerMessages: Record<string, string> = {
   WRITER_METADATA_INVALID: "The stored producer metadata needs manual reconciliation.",
   STALE_PREVIEW: "The published commit changed. Refresh and review the batch again.",
   SCHEMA_VERSION_STALE: "The table schema changed. Review the preview against the current columns.",
+  REQUEST_FILE_CHECK_REQUIRED: "Check the transaction file before submitting it.",
+  REQUEST_FILE_MISMATCH: "The transaction fingerprint changed. Check the file again.",
+  PENDING_FILE_MISMATCH: "That file does not match the pending batch. Choose the original request file.",
+  WRITER_AUTHORITY_CHANGED: "Prepared transaction files require the original workspace write authority.",
   UNAUTHORIZED: "The local session expired. Reconnect using the current capability.",
   UNAVAILABLE: "The local engine is unavailable.",
   BODY_LIMIT: "The gateway request exceeds its size limit.",
@@ -51,7 +56,7 @@ export type WorkspaceWriteProps = {
   status: Status;
   catalog?: Catalog;
   cut: Cut;
-  columnCut: Cut;
+  observedCut: Cut;
   selected?: CatalogView;
   onChanged: (viewId?: string) => void;
   onTableCreated: (commit: string) => void;
@@ -66,13 +71,14 @@ export type WorkspaceWriteProps = {
 };
 
 export function WorkspaceWrites({
-  client, session, status, catalog, cut, columnCut, selected, onChanged, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
+  client, session, status, catalog, cut, observedCut, selected, onChanged, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
   hidden, watermarkPending, sourceActions,
 }: WorkspaceWriteProps) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
   });
   const [registering, setRegistering] = useState(false);
+  const [fileBusy, setFileBusy] = useState(false);
   const catalogPending = viewOperation.pending !== null || watermarkPending;
   const writerRef = useRef<BrowserWriter | null>(null);
   const attachedClient = useRef<LocalClient | null>(null);
@@ -124,7 +130,7 @@ export function WorkspaceWrites({
     } else {
       void enable(false);
     }
-  }, [client, supported, view.busy, registering]);
+  }, [client, supported, view.busy, registering, fileBusy]);
 
   async function action(label: string, perform: (writer: BrowserWriter) => Promise<unknown>, allowPendingView = false) {
     const writer = writerRef.current;
@@ -147,6 +153,23 @@ export function WorkspaceWrites({
     }
   }
 
+  async function readPrepared<T>(read: (writer: BrowserWriter) => Promise<T>) {
+    const writer = writerRef.current;
+    if (!writer || active.current || registering || attachedClient.current !== client) throw new ApiFailure("WRITER_NOT_READY");
+    active.current = true;
+    setFileBusy(true);
+    const previous = writer.receipt?.commit;
+    try {
+      return await read(writer);
+    } finally {
+      active.current = false;
+      if (alive.current) {
+        setFileBusy(false);
+        if (writer.receipt && writer.receipt.commit !== previous) onChanged();
+      }
+    }
+  }
+
   const { writer, busy, error } = view;
   const tables = catalogTables(catalog);
   const sample = matchesRevenueSample(tables);
@@ -157,6 +180,7 @@ export function WorkspaceWrites({
   const pending = writer?.metadata.pending;
   const columnBusy = !!columnMigration.pending || columnMigration.active;
   const needsSetup = !writer || writer.state === "registration_required";
+  const otherWork = !!busy || registering || fileBusy;
   function authorizeRegistration() {
     const writer = writerRef.current;
     if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
@@ -170,7 +194,7 @@ export function WorkspaceWrites({
         {status.usage && status.limits && <p>{status.usage.registered_producers} of {status.limits.producer_slots} producer slots in use.</p>}
         {!supported ? <p>Local writes require a daemon with durable receipts and request fingerprints.</p> : (
           <>
-            {needsSetup && <button type="button" disabled={!!busy || status.lifecycle !== "ready"}
+            {needsSetup && <button type="button" disabled={otherWork || status.lifecycle !== "ready"}
               onClick={() => void enable(true)}>Enable writes in this tab</button>}
             {writer && <>
               <p className="result-instance">Producer <span className="numeric">{writer.metadata.producer_id}</span></p>
@@ -189,8 +213,8 @@ export function WorkspaceWrites({
                 : `Outcome unknown for sequence ${pending.sequence}. Check the producer status before sending any other batch.`}</p>
               <p>Closing this tab can lose the payload needed for an exact retry.</p>
               <div className="editor-actions">
-                <button type="button" disabled={!!busy || registering} onClick={() => void action("Checking outcome", (writer) => writer.inspect())}>Check outcome</button>
-                {writer?.canRetry && <button type="button" disabled={!!busy || registering}
+                <button type="button" disabled={otherWork} onClick={() => void action("Checking outcome", (writer) => writer.inspect())}>Check outcome</button>
+                {writer?.canRetry && <button type="button" disabled={otherWork}
                   onClick={() => void action("Retrying exact batch", (writer) => writer.retry())}>Retry exact batch</button>}
               </div>
             </div>}
@@ -206,21 +230,21 @@ export function WorkspaceWrites({
         )}
       </section>
       <TableEditor client={client} cut={cut} authority={status.authority_epoch}
-        canWrite={ready && !pending && !catalogPending && !columnBusy} busy={!!busy || registering}
+        canWrite={ready && !pending && !catalogPending && !columnBusy} busy={otherWork}
         authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
       {(status.capabilities.includes("additive_schema_migration") || columnMigration.pending) &&
-        <ColumnEditor client={client} cut={columnCut} authority={status.authority_epoch}
+        <ColumnEditor client={client} cut={observedCut} authority={status.authority_epoch}
           tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
           canWrite={ready && !pending && !catalogPending && !tableCreation.pending && status.capabilities.includes("additive_schema_migration")}
           canCheck={status.lifecycle === "ready" && status.capabilities.includes("schema_migration_check")}
-          busy={!!busy || registering} authorize={authorizeRegistration} onWriting={setRegistering}
+          busy={otherWork} authorize={authorizeRegistration} onWriting={setRegistering}
           onChanged={onColumnMigrated} session={columnMigration} />}
       <QueryEditor client={client} cut={cut}
         tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
         sample={sample} canWrite={ready && !pending && !columnBusy && !watermarkPending}
         previewRows={!hidden && status.capabilities.includes("query_preview")}
         encrypted={status.capabilities.includes("encrypted_storage")}
-        otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
+        otherWrite={!!busy || fileBusy} registering={registering} onRegistering={setRegistering}
         lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
         countedAggregates={status.capabilities.includes("counted_aggregates")}
         fixedDecimal={status.capabilities.includes("fixed_decimal")}
@@ -232,15 +256,25 @@ export function WorkspaceWrites({
       <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
         confirmedSequence={writer?.metadata.high_water_sequence}
-        canSubmit={ready && !pending && !catalogPending && !columnBusy} busy={!!busy || registering || !!pending || !!catalogPending || columnBusy}
+        canSubmit={ready && !pending && !catalogPending && !columnBusy} busy={otherWork || !!pending || !!catalogPending || columnBusy}
         checkScope={writer && ready && status.capabilities.includes("transaction_check")
-          ? { client, cut, producer: writer.metadata.producer_id, authority: status.authority_epoch } : undefined}
+          ? { client, cut: observedCut, producer: writer.metadata.producer_id, authority: status.authority_epoch,
+            encrypted: status.capabilities.includes("encrypted_storage") } : undefined}
         submit={(batch, expected, versions) =>
           action("Submitting batch", (writer) => writer.submit(batch, expected, versions))} />
+      {status.authority_epoch === undefined && status.capabilities.includes("transaction_check") && <PreparedTransactionFile
+        client={client} cut={observedCut} authority={status.authority_epoch} writer={writer}
+        ready={ready && !pending && !catalogPending && !columnBusy}
+        busy={!!busy || registering}
+        canAttach={attachedClient.current === client && status.lifecycle === "ready" && !!pending &&
+          writer?.state === "pending_unconfirmed" && !writer.canRetry && !catalogPending && !columnBusy}
+        review={(contents, signal) => readPrepared((writer) => writer.checkRequestFile(contents, signal))}
+        attach={(contents, signal) => readPrepared((writer) => writer.attachPendingFile(contents, signal))}
+        submit={(proof, scope) => action("Submitting batch", (writer) => writer.submitCheckedFile(proof, scope))} />}
       </div>
       {sourceActions?.({
         ready: ready && !pending && !viewOperation.pending && !tableCreation.pending && !columnBusy,
-        busy: !!busy || registering, authorize: authorizeRegistration, onWriting: setRegistering,
+        busy: otherWork, authorize: authorizeRegistration, onWriting: setRegistering,
       })}
     </>
   );

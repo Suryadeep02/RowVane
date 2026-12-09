@@ -38,3 +38,16 @@ test("direct transaction checks refuse contradictory results and preserve an exa
     await assert.rejects(observe({ ...preview, ...changed }).checkTransaction(request, cut), { code: "PROTOCOL_ERROR" });
   }
 });
+
+test("transaction checks and fingerprints refuse oversized streamed metadata", async () => {
+  const reply = { ...preview, request_encoding: "1", payload: "x".repeat(256 * 1_024) };
+  const response = () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(reply)));
+      controller.close();
+    },
+  }));
+  const client = new LocalClient(token, async () => response());
+  await assert.rejects(client.checkTransaction(request, cut), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(client.fingerprint(request, cut), { code: "PROTOCOL_ERROR" });
+});

@@ -608,7 +608,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                 : <GatewayWorkspace key={writerStatus.authority_epoch ?? status.instance_id}
                   client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
                   tableCreation={tableCreation} onTableCreated={tableCreated}
-                  columnMigration={columnMigration} columnCut={evidenceLatest} onColumnMigrated={refreshCatalog}
+                  columnMigration={columnMigration} observedCut={evidenceLatest} onColumnMigrated={refreshCatalog}
                   viewOperation={viewOperation} onViewChanged={refreshCatalog}
                   hidden={page !== "Workspace"} watermarkPending={!!watermarkSession.pending} sourceActions={renderSources}
                   onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
@@ -619,7 +619,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   </section>{renderSources()}</>
                 : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
                   tableCreation={tableCreation} onTableCreated={tableCreated}
-                  columnMigration={columnMigration} columnCut={evidenceLatest} onColumnMigrated={refreshCatalog}
+                  columnMigration={columnMigration} observedCut={evidenceLatest} onColumnMigrated={refreshCatalog}
                   viewOperation={viewOperation} onViewChanged={refreshCatalog}
                   hidden={page !== "Workspace"} watermarkPending={!!watermarkSession.pending} sourceActions={renderSources}
                   onChanged={(id) => { void refresh(id); }} />}

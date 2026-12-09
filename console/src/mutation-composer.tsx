@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { CatalogTable, Cut, LocalClient, Mutation, SchemaVersions, TransactionCheck } from "./client.ts";
+import type { CatalogTable, Cut, LocalClient, Mutation, SchemaVersions, TransactionBatch, TransactionCheck } from "./client.ts";
 import { ComposeFieldError, composeMutation } from "./compose.ts";
+import { downloadJson } from "./download-json.ts";
 import { revenueSample } from "./sample.ts";
 
-type CheckScope = { client: LocalClient; cut: Cut; producer: string; authority?: string };
+type CheckScope = { client: LocalClient; cut: Cut; producer: string; authority?: string; encrypted: boolean };
 
 function checkFailure(problem: unknown): string {
   if (problem instanceof ApiFailure) {
@@ -46,7 +47,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const [samplePreview, setSamplePreview] = useState(false);
   const [error, setError] = useState<Error>();
   const [checking, setChecking] = useState(false);
-  const [checked, setChecked] = useState<TransactionCheck>();
+  const [review, setReview] = useState<{ report: TransactionCheck; request: TransactionBatch }>();
   const [checkError, setCheckError] = useState("");
   const checkInFlight = useRef<AbortController | undefined>(undefined);
   const submittedSequence = useRef<string | undefined>(undefined);
@@ -58,10 +59,11 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const schemaVersion = (id: string) => tables.find((item) => item.catalog_id === id)?.schema_version ?? "1";
   const staleSchema = batch.some((operation) => draftVersions[operation.table_id] !== schemaVersion(operation.table_id));
   const blocked = !canSubmit || busy || staleSchema || (samplePreview && !sampleViewRegistered) || (useGuard && previewCommit !== commit);
+  const checked = review?.report;
 
   useLayoutEffect(() => {
     setChecking(false);
-    setChecked(undefined);
+    setReview(undefined);
     setCheckError("");
     return () => {
       checkInFlight.current?.abort();
@@ -79,14 +81,14 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
     if (!checkScope || !sequence || blocked || checkInFlight.current || !batch.length) return;
     const operation = new AbortController();
     checkInFlight.current = operation;
-    setChecked(undefined);
+    setReview(undefined);
     setCheckError("");
     setChecking(true);
     try {
-      const result = await checkScope.client.checkTransaction({ producer_id: checkScope.producer, sequence,
-        expected_commit: useGuard ? previewCommit : null, mutations: batch, schema_versions: versionGuards() },
+      const request = { expected_commit: useGuard ? previewCommit : null, mutations: batch, schema_versions: versionGuards() };
+      const result = await checkScope.client.checkTransaction({ producer_id: checkScope.producer, sequence, ...request },
       checkScope.cut, operation.signal);
-      if (checkInFlight.current === operation) setChecked(result);
+      if (checkInFlight.current === operation) setReview({ report: result, request });
     } catch (problem) {
       if (checkInFlight.current === operation) setCheckError(checkFailure(problem));
     } finally {
@@ -95,6 +97,12 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
         setChecking(false);
       }
     }
+  }
+
+  function downloadCheckedBatch() {
+    if (!review || review.report.state !== "would_commit" || !checkScope || blocked || checking) return;
+    if (checkScope.encrypted && !window.confirm("Download this transaction as an unencrypted file?")) return;
+    downloadJson("rowvane-transaction.json", review.request, 0);
   }
 
   useEffect(() => {
@@ -250,6 +258,8 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
             : `Check passed at commit ${checked.published_commit}. ${checked.operation_count} ${checked.operation_count === "1" ? "operation" : "operations"} would change ${checked.changed_key_count} ${checked.changed_key_count === "1" ? "key" : "keys"}.`}</p>}
           <div className="editor-actions">
             {checkScope && <button type="button" disabled={blocked || checking || !sequence} onClick={() => void checkBatch()}>Check batch</button>}
+            {checked?.state === "would_commit" && <button type="button" disabled={blocked || checking}
+              onClick={downloadCheckedBatch}>Download checked transaction</button>}
             <button type="button" className="primary"
               disabled={blocked || checking}
               onClick={() => {
