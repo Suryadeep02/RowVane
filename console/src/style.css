@@ -96,6 +96,9 @@ caption { text-align: left; padding: .15rem 0 .65rem; color: var(--muted); }
 th, td { padding: .65rem .8rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 th { background: #212637; font-weight: 600; }
 th span { display: block; color: var(--muted); font-weight: 400; font-size: .84rem; }
+.result-sort { display: flex; align-items: center; justify-content: space-between; gap: .4rem;
+  width: 100%; background: transparent; border-color: transparent; padding: .24rem; text-align: left; font-weight: inherit; }
+.result-sort span { display: inline; }
 .null { color: #d7c7fa; padding: .15rem .4rem; background: #332946; border-radius: .3rem; }
 .text-cell { white-space: break-spaces; }
 .editor { display: grid; gap: .85rem; }

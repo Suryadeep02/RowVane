@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, Ref } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
@@ -13,7 +13,7 @@ import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
-import { collectSnapshotExport, createSnapshotCsv } from "./snapshot-export.ts";
+import { cellSortKey, collectSnapshotExport, compareCellKeys, createSnapshotCsv } from "./snapshot-export.ts";
 import { comparePinnedSnapshot } from "./snapshot-comparison.ts";
 import type { SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
@@ -584,6 +584,8 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
   client: LocalClient; viewId: string; cut: Cut; snapshot?: Snapshot; wholeLimit?: boolean; paging: boolean; exporting: boolean;
 }) {
   const [display, setDisplay] = useState<SnapshotPage>();
+  const [sorting, setSorting] = useState<ResultSort & { generation: string }>();
+  const sort = sorting?.generation === snapshot?.generation ? sorting : undefined;
   const [pending, setPending] = useState(false);
   const [expired, setExpired] = useState(false);
   const [message, setMessage] = useState<string>();
@@ -702,7 +704,15 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
       {message && <p role="alert">{message}</p>}
       {download && <ExportDownloads key={download.name} download={download} />}
     </section>}
-    {display ? <ResultTable snapshot={display} caption={caption} /> : snapshot && <ResultTable snapshot={snapshot} />}
+    {display ? <ResultTable snapshot={display} caption={caption} /> : snapshot && <ResultTable snapshot={snapshot}
+      sort={sort} onSort={(column) => {
+        if (sort?.column === column && sort.direction === "descending") {
+          setSorting(undefined);
+        } else {
+          setSorting({ column, generation: snapshot.generation,
+            direction: sort?.column === column ? "descending" : "ascending" });
+        }
+      }} />}
     {comparison && <ResultComparison comparison={comparison} />}
   </>;
 }
@@ -767,7 +777,33 @@ function ExportDownloads({ download }: { download: VerifiedDownload }) {
   </>;
 }
 
-function ResultTable({ snapshot, caption }: { snapshot: MaterializedResult; caption?: string }) {
+type ResultSort = { column: number; direction: "ascending" | "descending" };
+
+function ResultTable({ snapshot, caption, sort, onSort }: {
+  snapshot: MaterializedResult; caption?: string; sort?: ResultSort; onSort?: (column: number) => void;
+}) {
+  const rows = useMemo(() => {
+    if (!sort) return snapshot.rows;
+    const encoder = new TextEncoder();
+    const factor = sort.direction === "ascending" ? 1 : -1;
+    const useMultiplicity = sort.column === snapshot.columns.length;
+    return snapshot.rows.map((row) => ({
+      row, key: useMultiplicity ? BigInt(row.multiplicity) : cellSortKey(row.values[sort.column]!, encoder),
+    })).sort((a, b) => factor * compareCellKeys(a.key, b.key)).map(({ row }) => row);
+  }, [snapshot.rows, snapshot.columns.length, sort]);
+
+  function heading(name: string, index: number, type?: string) {
+    const direction = sort?.column === index ? sort.direction : undefined;
+    return <th key={index} scope="col" aria-sort={direction}>
+      {onSort ? <button type="button" className="result-sort"
+        aria-label={index === snapshot.columns.length ? "Sort by row multiplicity" : undefined}
+        onClick={() => onSort(index)}>
+        {name}<span aria-hidden="true">{direction === "ascending" ? "▲" : direction === "descending" ? "▼" : "↕"}</span>
+      </button> : name}
+      {type && <span>{type}</span>}
+    </th>;
+  }
+
   return (
     <section className="panel result">
       <h2>Materialized result</h2>
@@ -779,19 +815,22 @@ function ResultTable({ snapshot, caption }: { snapshot: MaterializedResult; capt
       </p>
       <div className="table-scroll" tabIndex={0} role="region" aria-label="Materialized result table">
         <table>
-          <caption>{caption ?? `${snapshot.rows.length} distinct result ${snapshot.rows.length === 1 ? "row" : "rows"}`}</caption>
+          <caption>{caption ?? `${rows.length} distinct result ${rows.length === 1 ? "row" : "rows"}`}
+            {onSort && <span className="visually-hidden">. Use a column button to cycle through ascending,
+              descending and original order.</span>}
+          </caption>
           <thead><tr>
-            {snapshot.columns.map((column, index) => <th key={index} scope="col">{column.name}<span>{column.data_type}</span></th>)}
-            <th scope="col">Multiplicity</th>
+            {snapshot.columns.map((column, index) => heading(column.name, index, column.data_type))}
+            {heading("Multiplicity", snapshot.columns.length)}
           </tr></thead>
           <tbody>
-            {snapshot.rows.map((row, index) => (
+            {rows.map((row, index) => (
               <tr key={index}>
                 {row.values.map((cell, column) => <td key={column}><CellValue cell={cell} /></td>)}
                 <td className="numeric">{row.multiplicity}</td>
               </tr>
             ))}
-            {snapshot.rows.length === 0 && <tr><td colSpan={snapshot.columns.length + 1}>No rows.</td></tr>}
+            {rows.length === 0 && <tr><td colSpan={snapshot.columns.length + 1}>No rows.</td></tr>}
           </tbody>
         </table>
       </div>

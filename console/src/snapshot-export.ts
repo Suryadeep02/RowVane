@@ -24,23 +24,35 @@ function matchesCut(record: Record<string, unknown>, page: SnapshotPage): boolea
   return record.format === FORMAT && PINNED_FIELDS.every((field) => record[field] === page[field]);
 }
 
+type CellSortKey = bigint | boolean | Uint8Array | null;
+
+export function cellSortKey(cell: Cell, encoder: TextEncoder): CellSortKey {
+  const value = cell.value;
+  if (typeof value !== "string") return value;
+  // Validated decimals in the same column use the same scale.
+  return cell.type === "text" ? encoder.encode(value) : BigInt(value.replace(".", ""));
+}
+
+export function compareCellKeys(left: CellSortKey, right: CellSortKey): number {
+  if (left === right) return 0;
+  if (left === null) return -1;
+  if (right === null) return 1;
+  if (typeof left === "boolean") return left ? 1 : -1;
+  if (typeof left === "bigint") return left < (right as bigint) ? -1 : 1;
+  const bytes = right as Uint8Array;
+  const limit = Math.min(left.length, bytes.length);
+  for (let i = 0; i < limit; i++) {
+    if (left[i] !== bytes[i]) return left[i]! - bytes[i]!;
+  }
+  return left.length - bytes.length;
+}
+
 export function compareTuple(left: Cell[], right: Cell[], encoder: TextEncoder): number {
   for (const [index, cell] of left.entries()) {
-    const a = cell.value;
-    const b = right[index]!.value;
-    if (a === b) continue;
-    if (a === null) return -1;
-    if (b === null) return 1;
-    if (typeof a === "boolean") return a ? 1 : -1;
-    if (cell.type !== "text") {
-      // Both cells have the column's validated scale, so compare unscaled integers.
-      return BigInt(a.replace(".", "")) < BigInt((b as string).replace(".", "")) ? -1 : 1;
-    }
-    const aBytes = encoder.encode(a);
-    const bBytes = encoder.encode(b as string);
-    const difference = aBytes.findIndex((byte, i) => i < bBytes.length && byte !== bBytes[i]);
-    if (difference >= 0) return aBytes[difference]! - bBytes[difference]!;
-    if (aBytes.length !== bBytes.length) return aBytes.length - bBytes.length;
+    const other = right[index]!;
+    if (cell.value === other.value) continue;
+    const order = compareCellKeys(cellSortKey(cell, encoder), cellSortKey(other, encoder));
+    if (order) return order;
   }
   return 0;
 }
