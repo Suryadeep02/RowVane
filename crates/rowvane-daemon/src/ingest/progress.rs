@@ -2,7 +2,7 @@ use super::{SourceStatus, reconcile, storage};
 use crate::{
     api::decode,
     gateway::{GatewayDirectory, contains_directory},
-    session::{private, random_id, require_no_extended_acl},
+    session::{private, private_child, random_id, require_no_extended_acl},
 };
 use rowvane_core::{
     Error, Result,
@@ -77,6 +77,22 @@ impl Progress {
         engine: Option<&SourceStatus>,
         epoch: DecimalU64,
     ) -> Result<()> {
+        self.verify_position(
+            engine.map(|engine| SourcePosition {
+                epoch: engine.epoch,
+                high_water: engine.high_water,
+                latest_request_sha256: engine.latest_request_sha256.as_deref(),
+                latest_receipt: engine.latest_receipt.as_ref(),
+            }),
+            epoch,
+        )
+    }
+
+    pub(super) fn verify_position(
+        &self,
+        engine: Option<SourcePosition<'_>>,
+        epoch: DecimalU64,
+    ) -> Result<()> {
         if self.version != 1
             || self.confirmed.as_ref().is_some_and(|value| {
                 value.position.offset.get() == 0 || value.receipt.offset != value.position.offset
@@ -97,15 +113,14 @@ impl Progress {
         if engine.epoch != epoch {
             return Err(reconcile());
         }
-        let engine_hash = engine.latest_request_sha256.as_deref();
+        let engine_hash = engine.latest_request_sha256;
         if engine.high_water.get() == self.high_water() {
             let confirmed_hash = self
                 .confirmed
                 .as_ref()
                 .map(|value| value.position.request_sha256.as_str());
             let confirmed_receipt = self.confirmed.as_ref().map(|value| &value.receipt);
-            if engine_hash == confirmed_hash && engine.latest_receipt.as_ref() == confirmed_receipt
-            {
+            if engine_hash == confirmed_hash && engine.latest_receipt == confirmed_receipt {
                 return Ok(());
             }
         } else if self.pending.as_ref().is_some_and(|pending| {
@@ -120,7 +135,15 @@ impl Progress {
 
 pub(super) struct ProgressFile {
     directory: GatewayDirectory,
+    runtime_scope: Option<(GatewayDirectory, GatewayDirectory)>,
     _lock: File,
+}
+
+pub(super) struct SourcePosition<'a> {
+    pub(super) epoch: DecimalU64,
+    pub(super) high_water: DecimalU64,
+    pub(super) latest_request_sha256: Option<&'a str>,
+    pub(super) latest_receipt: Option<&'a SourceReceipt>,
 }
 
 impl ProgressFile {
@@ -137,6 +160,29 @@ impl ProgressFile {
             ));
         }
         require_no_extended_acl(&directory.folder).map_err(|_| storage())?;
+        Self::lock(directory)
+    }
+
+    pub(super) fn in_runtime(
+        runtime: &GatewayDirectory,
+        source: &Id,
+        partition: u32,
+    ) -> Result<Self> {
+        let imports = private_child(runtime, c"imports").map_err(|_| storage())?;
+        let name = CString::new(format!("{}-{partition}", source.as_str()))
+            .expect("canonical source ID and partition contain no NUL");
+        let directory = private_child(&imports, &name).map_err(|_| storage())?;
+        let runtime = GatewayDirectory {
+            path: runtime.path.clone(),
+            folder: runtime.folder.try_clone().map_err(|_| storage())?,
+        };
+        let mut progress = Self::lock(directory)?;
+        progress.runtime_scope = Some((runtime, imports));
+        progress.verify()?;
+        Ok(progress)
+    }
+
+    fn lock(directory: GatewayDirectory) -> Result<Self> {
         let lock = open(
             &directory.folder,
             c"progress.lock",
@@ -151,12 +197,21 @@ impl ProgressFile {
         })?;
         Ok(Self {
             directory,
+            runtime_scope: None,
             _lock: lock,
         })
     }
 
+    fn verify(&self) -> Result<()> {
+        if let Some((runtime, imports)) = &self.runtime_scope {
+            runtime.verify().map_err(|_| storage())?;
+            imports.verify().map_err(|_| storage())?;
+        }
+        self.directory.verify().map_err(|_| storage())
+    }
+
     pub(super) fn load(&self) -> Result<Option<Progress>> {
-        self.directory.verify().map_err(|_| storage())?;
+        self.verify()?;
         let file = match open(&self.directory.folder, PROGRESS, libc::O_RDONLY) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -172,12 +227,12 @@ impl ProgressFile {
         let progress = decode(&bytes).map_err(|_| reconcile())?;
         // A prior run can have installed the file just before its directory sync.
         self.directory.folder.sync_all().map_err(|_| storage())?;
-        self.directory.verify().map_err(|_| storage())?;
+        self.verify()?;
         Ok(Some(progress))
     }
 
     pub(super) fn save(&self, progress: &Progress) -> Result<()> {
-        self.directory.verify().map_err(|_| storage())?;
+        self.verify()?;
         let directory = &self.directory.folder;
         let name = CString::new(format!(
             ".rowvane-import-{}.tmp",
@@ -206,7 +261,7 @@ impl ProgressFile {
         }
         install?;
         directory.sync_all().map_err(|_| storage())?;
-        self.directory.verify().map_err(|_| storage())
+        self.verify()
     }
 }
 

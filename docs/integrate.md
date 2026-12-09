@@ -7,7 +7,7 @@ Run the daemon on the same machine as your app. Your app writes changes to RowVa
 | A script that applies explicit row changes | Use `rowvane-daemon submit` for writes and the HTTP API for reads. |
 | A changing upstream feed with a revision for each key | Use a versioned source and submit source batches. |
 | A live PostgreSQL orders table | Run the [transactional outbox example](#connect-live-postgresql). |
-| A CSV or NDJSON file of changes | Import it with the daemon stopped and retain the progress directory. |
+| A CSV or NDJSON file of changes | [Import it with the daemon running or stopped](#import-a-file). |
 | A dashboard or job that reads results | Fetch a snapshot or page through a pinned result. |
 
 ## Run the Python example
@@ -208,7 +208,15 @@ The adapter reads an immutable NDJSON file of complete, ordered transactions for
 
 ## Import a file
 
-Stop the daemon and create a mode 0700 progress directory.
+Use the live command to load a file while the daemon keeps serving reports.
+
+```sh
+rowvane-daemon ingest-live-file --runtime-dir ./runtime --manifest ./source.json --input ./changes.csv
+```
+
+Live progress is kept under `runtime/imports/SOURCE_ID-PARTITION/`. Keep that runtime directory between runs. After an interruption, rerun the same command with the same file and manifest. The command checks the pending batch and resumes from its durable receipt. A successful rerun keeps the existing source offset.
+
+For a stopped daemon, use the same manifest and input with an existing owner-only progress directory. To resume an import started online, pass its existing `runtime/imports/SOURCE_ID-PARTITION/` directory as `--progress-dir`.
 
 ```sh
 mkdir -m 700 ./import-progress
@@ -224,4 +232,4 @@ CSV starts with `op,revision` followed by the table columns in order. Use `upser
 {"revision":"3","change":{"op":"delete","key":{"type":"int64","value":"1"}}}
 ```
 
-The file limit is 16 MiB. Each transaction can contain up to 1,000 records and 1 MiB. Rerun with the same input, manifest and progress directory after an interruption.
+The file limit is 16 MiB. Each transaction can contain up to 1,000 records and 1 MiB of input. Before registering the source, the live command checks each batch it still needs to send against the running daemon's request and batch limits. Keep the input, manifest and progress directory together when resuming.

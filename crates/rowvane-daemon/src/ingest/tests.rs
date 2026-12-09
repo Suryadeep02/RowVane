@@ -132,6 +132,88 @@ impl Drop for Fixture {
     }
 }
 
+#[tokio::test]
+async fn live_import_recovers_a_committed_cold_batch_above_the_current_operation_limit() {
+    use crate::{
+        Server,
+        client_submit::{Client, open_private_directory, read_session},
+    };
+    use std::time::Duration;
+
+    let (fixture, manifest) = Fixture::new();
+    let data = fixture.0.join("data");
+    let runtime = fixture.0.join("runtime");
+    fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    let mut store = EngineStore::open(&data, StoreOptions::default()).unwrap();
+    let input_path = fixture.0.join("input.ndjson");
+    let input = fs::read(&input_path).unwrap();
+    let manifest_path = fixture.0.join("manifest.json");
+    let table = store.current_table_definition(&manifest.table_id).unwrap();
+    let runtime_fd = open_private_directory(&runtime).unwrap();
+    let progress_file = ProgressFile::in_runtime(&runtime_fd, &manifest.source_id, 0).unwrap();
+    let (mut progress, _) =
+        load_progress(&manifest, &progress_file, store.instance_id().clone(), None).unwrap();
+    let mut transactions = Transactions::new(
+        &manifest,
+        Records::new(&input, Encoding::Ndjson, table.schema().unwrap()).unwrap(),
+    );
+    let first = transactions.next(None).unwrap().unwrap();
+    assert_eq!(first.request.events.len(), 2);
+    stage(&progress_file, &mut progress, &first.position).unwrap();
+    let DurableReceipt::Source(retained) = committed(store.submit_source(first.request)).unwrap()
+    else {
+        panic!("missing cold receipt")
+    };
+    let committed_cut = store.published_commit();
+    drop(progress_file);
+    drop(store);
+
+    let mut options = StoreOptions::default();
+    options.limits.max_batch_ops = 1;
+    let server = Server::bind_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &data,
+        &runtime,
+        None,
+        None,
+        options,
+    )
+    .await
+    .unwrap();
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let job = tokio::spawn(server.run(async {
+        let _ = shutdown.await;
+    }));
+    let client = Client::new(read_session(&runtime_fd).unwrap()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.checked_get::<Value>("/api/v1/status").await {
+                Ok(_) => break,
+                Err(error) if error.code == "NOT_READY" => {
+                    tokio::time::sleep(Duration::from_millis(10)).await
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(retained.offset.get(), 1);
+    let fresh = live::run(&runtime, &manifest_path, &input_path)
+        .await
+        .unwrap();
+    assert_eq!(fresh["high_water"], "2");
+    assert_eq!(fresh["published_commit"], (committed_cut + 1).to_string());
+    assert_eq!(
+        live::run(&runtime, &manifest_path, &input_path)
+            .await
+            .unwrap(),
+        fresh
+    );
+    stop.send(()).unwrap();
+    job.await.unwrap().unwrap();
+}
+
 #[test]
 fn imported_requests_use_the_table_schema_version() {
     let (fixture, mut manifest) = Fixture::new();

@@ -5,7 +5,7 @@ use crate::{
 };
 use rowvane_core::{
     Error, Identifier, Result,
-    durable::{CatalogDefinition, CatalogOperation, DecimalU64, Id},
+    durable::{CatalogDefinition, CatalogOperation, DecimalU64, Id, TableDefinition},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
@@ -58,9 +58,9 @@ struct Status {
 }
 
 #[derive(Deserialize)]
-struct Catalog {
+pub(crate) struct Catalog {
     instance_id: Id,
-    published_commit: DecimalU64,
+    pub(crate) published_commit: DecimalU64,
     operations: Vec<RecordedDefinition>,
     tables: Vec<CurrentTable>,
     views: Vec<CurrentView>,
@@ -76,6 +76,8 @@ struct RecordedDefinition {
 #[derive(Deserialize)]
 struct CurrentTable {
     table_id: Id,
+    schema_version: DecimalU64,
+    definition: TableDefinition,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +89,24 @@ struct CurrentView {
 }
 
 impl Catalog {
+    pub(crate) fn effective_table(&self, id: &Id) -> Option<(&TableDefinition, DecimalU64)> {
+        if let Some(table) = self.tables.iter().find(|table| &table.table_id == id) {
+            return Some((&table.definition, table.schema_version));
+        }
+        let original = self
+            .operations
+            .iter()
+            .find(|entry| &entry.catalog_id == id)?;
+        match &original.definition {
+            CatalogDefinition::Table(table)
+                if original.operation == CatalogOperation::CreateTable =>
+            {
+                Some((table, DecimalU64::new(1)))
+            }
+            _ => None,
+        }
+    }
+
     fn contains_table(&self, input: &TableInput) -> Result<bool> {
         if self
             .tables
@@ -131,7 +151,7 @@ impl Catalog {
         Ok(true)
     }
 
-    fn check(&self, instance: &Id, minimum: DecimalU64) -> Result<()> {
+    pub(crate) fn check(&self, instance: &Id, minimum: DecimalU64) -> Result<()> {
         if &self.instance_id != instance || self.published_commit < minimum {
             return Err(incompatible());
         }
@@ -182,7 +202,7 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
     let manifest = Manifest::read(manifest_path)?;
     let runtime = open_private_directory(runtime_path)?;
     let mut client = Client::new(read_session(&runtime)?)?;
-    let status: Status = client.checked_status().await?;
+    let status: Status = client.checked_get("/api/v1/status").await?;
     if status.api_major != 1 || status.lifecycle != "ready" {
         return Err(Error::new(
             "CATALOG_UNAVAILABLE",
@@ -213,7 +233,7 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
             report.unchanged += 1;
         } else {
             let reply = client
-                .write_catalog("/api/v1/catalog/tables", table)
+                .checked_post("/api/v1/catalog/tables", table)
                 .await
                 .map_err(write_error)?;
             report.record(reply, Some(&table.table_id), None)?;
@@ -224,7 +244,7 @@ pub(crate) async fn apply(runtime_path: &Path, manifest_path: &Path) -> Result<R
             report.unchanged += 1;
         } else {
             let reply = client
-                .write_catalog("/api/v1/catalog/views", view)
+                .checked_post("/api/v1/catalog/views", view)
                 .await
                 .map_err(write_error)?;
             report.record(reply, None, Some(&view.view_id))?;

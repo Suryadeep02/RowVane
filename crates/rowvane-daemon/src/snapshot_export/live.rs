@@ -59,7 +59,7 @@ pub(crate) async fn export_live(
 ) -> Result<Completion> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
-    let status: Status = client.checked_status().await?;
+    let status: Status = client.checked_get("/api/v1/status").await?;
     let supports = |name| {
         status
             .capabilities

@@ -53,6 +53,7 @@ rowvane-daemon export-results --data-dir PATH --view ID --commit current --outpu
 rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--confirm-plaintext yes]
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
+rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
@@ -86,6 +87,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "register-client" => &["--runtime-dir", "--client-dir"],
         "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
         "apply-catalog" => &["--runtime-dir", "--manifest"],
+        "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
         "serve" | "doctor" => &[
             "--data-dir",
             "--runtime-dir",
@@ -158,6 +160,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if command == "ingest-live-file" {
+        output(server_runtime()?.block_on(ingest::run_live(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--manifest")?),
+            Path::new(get("--input")?),
+        ))?)?;
+        return Ok(());
+    }
     if command == "apply-catalog" {
         let report = server_runtime()?.block_on(catalog_apply::apply(
             Path::new(get("--runtime-dir")?),

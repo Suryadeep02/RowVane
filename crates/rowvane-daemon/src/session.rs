@@ -1,8 +1,16 @@
+use crate::gateway::GatewayDirectory;
 use std::{
+    ffi::{CStr, OsStr},
     fs::{self, File, OpenOptions},
     io::{self, Write},
     net::SocketAddr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
     path::Path,
 };
 
@@ -31,6 +39,52 @@ pub(crate) fn random_id() -> io::Result<String> {
 pub(crate) fn private(metadata: &fs::Metadata, mode: u32) -> bool {
     // SAFETY: geteuid has no arguments and reads the process's effective identity.
     metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == mode
+}
+
+pub(crate) fn private_child(
+    parent: &GatewayDirectory,
+    name: &CStr,
+) -> io::Result<GatewayDirectory> {
+    parent.verify()?;
+    let parent_fd = parent.folder.as_raw_fd();
+    // SAFETY: parent owns the open descriptor and name is a live single-component C string.
+    if unsafe { libc::mkdirat(parent_fd, name.as_ptr(), 0o700) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    // SAFETY: the parent FD and child name remain live, and no creation flags are used.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful openat transferred a new FD.
+    let folder = unsafe { File::from_raw_fd(fd) };
+    let metadata = folder.metadata()?;
+    if !private(&metadata, 0o700) || metadata.dev() != parent.folder.metadata()?.dev() {
+        return Err(permission(
+            "child must be a private directory on the parent volume",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if !mount_id(&parent.folder).is_some_and(|id| mount_id(&folder) == Some(id)) {
+        return Err(permission("child must share the parent mount"));
+    }
+    require_no_extended_acl(&folder)?;
+    let child = GatewayDirectory {
+        path: parent.path.join(OsStr::from_bytes(name.to_bytes())),
+        folder,
+    };
+    child.verify()?;
+    parent.folder.sync_all()?;
+    Ok(child)
 }
 
 #[cfg(target_os = "linux")]

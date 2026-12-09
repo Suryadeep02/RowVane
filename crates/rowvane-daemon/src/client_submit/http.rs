@@ -79,10 +79,10 @@ impl Client {
             .await
     }
 
-    pub(crate) async fn checked_status<T: DeserializeOwned>(&self) -> Result<T> {
+    pub(crate) async fn checked_get<T: DeserializeOwned>(&self, route: &str) -> Result<T> {
         self.exchange(
             Method::GET,
-            "/api/v1/status",
+            route,
             Vec::new(),
             JSON_LIMIT,
             JsonReply::Checked,
@@ -101,7 +101,7 @@ impl Client {
         .await
     }
 
-    pub(crate) async fn write_catalog<T: DeserializeOwned>(
+    pub(crate) async fn checked_post<T: DeserializeOwned>(
         &self,
         route: &str,
         request: &impl Serialize,

@@ -1,15 +1,18 @@
+mod live;
 mod progress;
 mod records;
 #[cfg(test)]
 mod tests;
+mod transactions;
 
 use crate::api::decode;
-use progress::{Binding, Confirmed, Position, Progress, ProgressFile};
+pub(crate) use live::run as run_live;
+use progress::{Binding, Progress, ProgressFile};
 use records::Records;
 use rowvane_core::{
     Error, Result,
     durable::{
-        DecimalU64, DurableReceipt, Id, SourceBatch, SourceDefinition, SourceMode, SourceRetention,
+        DecimalU64, DurableReceipt, Id, SourceDefinition, SourceMode, SourceRetention,
         SourceStatus, StoredColumn,
     },
     storage::{CommitOutcome, EngineStore, StoreOptions},
@@ -18,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
+use transactions::{Transactions, at_record, confirm, stage};
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -59,6 +63,21 @@ pub(crate) fn run(
     progress_dir: &Path,
     options: StoreOptions,
 ) -> Result<Value> {
+    let (manifest, bytes) = load_input(manifest, input)?;
+    let data = std::path::absolute(data).map_err(|_| storage())?;
+    let leaf = data.file_name().ok_or_else(storage)?;
+    let parent = data
+        .parent()
+        .ok_or_else(storage)?
+        .canonicalize()
+        .map_err(|_| storage())?;
+    let data = parent.join(leaf);
+    let progress_file = ProgressFile::open(progress_dir, &data)?;
+    let mut store = EngineStore::open(&data, options)?;
+    import(&mut store, &manifest, &bytes, &progress_file)
+}
+
+fn load_input(manifest: &Path, input: &Path) -> Result<(Manifest, Vec<u8>)> {
     let manifest: Manifest = decode(&read_file(manifest, MAX_MANIFEST_BYTES)?).map_err(|_| {
         Error::new(
             "IMPORT_MANIFEST",
@@ -84,17 +103,7 @@ pub(crate) fn run(
             "unsupported source or transaction bounds",
         ));
     }
-    let data = std::path::absolute(data).map_err(|_| storage())?;
-    let leaf = data.file_name().ok_or_else(storage)?;
-    let parent = data
-        .parent()
-        .ok_or_else(storage)?
-        .canonicalize()
-        .map_err(|_| storage())?;
-    let data = parent.join(leaf);
-    let progress_file = ProgressFile::open(progress_dir, &data)?;
-    let mut store = EngineStore::open(&data, options)?;
-    import(&mut store, &manifest, &bytes, &progress_file)
+    Ok((manifest, bytes))
 }
 
 fn import(
@@ -120,20 +129,50 @@ fn import(
     {
         return Err(reconcile());
     }
+    let records = Records::new(bytes, manifest.format, table.schema()?)?;
+    let (mut progress, first_run) = load_progress(
+        manifest,
+        progress_file,
+        store.instance_id().clone(),
+        store
+            .write_authority()
+            .map(|authority| authority.epoch.clone()),
+    )?;
+    let position = match store.source_status(&manifest.source_id, manifest.partition) {
+        Ok(position) => Some(position),
+        Err(error) if error.code == "UNKNOWN_SOURCE" => None,
+        Err(error) => return Err(error),
+    };
+    progress.verify_engine(position.as_ref(), manifest.epoch)?;
+    committed(store.register_source(manifest.source_id.clone(), source_definition(manifest)))?;
+    if first_run {
+        progress_file.save(&progress)?;
+    }
+    import_transactions(store, manifest, records, progress_file, &mut progress)?;
+    Ok(summary(
+        manifest,
+        progress,
+        DecimalU64::new(store.published_commit()),
+    ))
+}
+
+fn load_progress(
+    manifest: &Manifest,
+    progress_file: &ProgressFile,
+    instance_id: Id,
+    write_epoch: Option<Id>,
+) -> Result<(Progress, bool)> {
     let binding = Binding {
         manifest_sha256: format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(manifest).map_err(|_| storage())?)
         ),
-        instance_id: store.instance_id().clone(),
-        write_epoch: store
-            .write_authority()
-            .map(|authority| authority.epoch.clone()),
+        instance_id,
+        write_epoch,
     };
-    let mut records = Records::new(bytes, manifest.format, table.schema()?)?;
     let saved = progress_file.load()?;
     let first_run = saved.is_none();
-    let mut progress = match saved {
+    let progress = match saved {
         Some(progress) => {
             if progress.binding != binding {
                 if manifest.retention.is_some() {
@@ -157,133 +196,48 @@ fn import(
         }
         None => Progress::new(binding),
     };
-    let position = match store.source_status(&manifest.source_id, manifest.partition) {
-        Ok(position) => Some(position),
-        Err(error) if error.code == "UNKNOWN_SOURCE" => None,
-        Err(error) => return Err(error),
-    };
-    progress.verify_engine(position.as_ref(), manifest.epoch)?;
-    committed(store.register_source(
-        manifest.source_id.clone(),
-        SourceDefinition {
-            table_id: manifest.table_id.clone(),
-            mode: manifest.mode,
-            retention: manifest.retention.unwrap_or_default(),
-            partitions: manifest.partitions,
-        },
-    ))?;
-    if first_run {
-        progress_file.save(&progress)?;
+    Ok((progress, first_run))
+}
+
+fn source_definition(manifest: &Manifest) -> SourceDefinition {
+    SourceDefinition {
+        table_id: manifest.table_id.clone(),
+        mode: manifest.mode,
+        retention: manifest.retention.unwrap_or_default(),
+        partitions: manifest.partitions,
     }
-    import_transactions(store, manifest, &mut records, progress_file, &mut progress)?;
-    Ok(json!({
+}
+
+fn summary(manifest: &Manifest, progress: Progress, published_commit: DecimalU64) -> Value {
+    json!({
         "source_id":manifest.source_id,
         "partition":manifest.partition,
         "epoch":manifest.epoch,
         "high_water":progress.high_water().to_string(),
-        "published_commit":store.published_commit().to_string(),
+        "published_commit":published_commit,
         "latest_receipt":progress.confirmed.map(|confirmed| confirmed.receipt),
-    }))
+    })
 }
 
 fn import_transactions(
     store: &mut EngineStore,
     manifest: &Manifest,
-    records: &mut Records<'_>,
+    records: Records<'_>,
     progress_file: &ProgressFile,
     progress: &mut Progress,
 ) -> Result<()> {
-    let resume = progress.high_water();
-    let mut sizes = manifest
-        .transaction_rows
-        .as_ref()
-        .map(|sizes| sizes.iter().copied());
-    let mut offset = 0;
-    while let Some(size) = sizes
-        .as_mut()
-        .map_or_else(|| (!records.done()).then_some(1), Iterator::next)
-    {
-        offset += 1;
-        let start_byte = records.byte;
-        let start_line = records.line;
-        let mut events = Vec::new();
-        for _ in 0..size {
-            let line = records.line;
-            let byte = records.byte;
-            let text = records
-                .next()
-                .ok_or_else(|| records::invalid(line, byte, "incomplete transaction"))?;
-            if records.byte - start_byte > MAX_TRANSACTION_BYTES {
-                return Err(records::invalid(
-                    line,
-                    byte,
-                    "transaction exceeds the byte limit",
-                ));
-            }
-            if offset > resume {
-                events.push(records.event(text, manifest.mode).map_err(|_| {
-                    records::invalid(line, byte, "invalid operation, revision or typed row")
-                })?);
-            }
-        }
-        if offset <= resume {
-            if offset == resume
-                && progress.confirmed.as_ref().is_none_or(|confirmed| {
-                    confirmed.position.next_byte != records.byte
-                        || confirmed.position.next_line != records.line
-                })
-            {
-                return Err(reconcile());
-            }
-            continue;
-        }
-        let request = SourceBatch {
-            schema_version: manifest.schema_version,
-            source_id: manifest.source_id.clone(),
-            epoch: manifest.epoch,
-            partition: manifest.partition,
-            offset: DecimalU64::new(offset),
-            events,
-        };
-        let pending = Position {
-            offset: request.offset,
-            next_byte: records.byte,
-            next_line: records.line,
-            request_sha256: request.fingerprint()?,
-        };
-        if let Some(existing) = &progress.pending {
-            if *existing != pending {
-                return Err(reconcile());
-            }
-        } else {
-            progress.pending = Some(pending.clone());
-            progress_file.save(progress)?;
-        }
-        let result = committed(store.submit_source(request)).map_err(|error| {
-            Error::new(
-                &error.code,
-                format!("line {start_line}, byte {start_byte}: {}", error.message),
-            )
-        })?;
+    let mut transactions = Transactions::new(manifest, records);
+    while let Some(batch) = transactions.next(progress.confirmed.as_ref())? {
+        stage(progress_file, progress, &batch.position)?;
+        let result = committed(store.submit_source(batch.request))
+            .map_err(|error| at_record(error, batch.start_line, batch.start_byte))?;
         let DurableReceipt::Source(receipt) = result else {
             return Err(storage());
         };
-        progress.pending = None;
-        progress.confirmed = Some(Confirmed {
-            position: pending,
-            receipt,
-        });
-        progress_file.save(progress)?;
+        confirm(progress_file, progress, batch.position, receipt)?;
     }
-    if offset < resume || progress.pending.is_some() {
+    if progress.pending.is_some() {
         return Err(reconcile());
-    }
-    if !records.done() {
-        return Err(records::invalid(
-            records.line,
-            records.byte,
-            "record outside declared transactions",
-        ));
     }
     Ok(())
 }

@@ -2126,6 +2126,205 @@ async fn catalog_manifest_creates_a_joined_report_and_reruns_without_new_commits
 }
 
 #[tokio::test]
+async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    const TABLE: &str = "3b66b75b-2a7e-47a8-8b28-60db82974001";
+    const KEY: &str = "3b66b75b-2a7e-47a8-8b28-60db82974002";
+    const VALUE: &str = "3b66b75b-2a7e-47a8-8b28-60db82974003";
+    const VIEW: &str = "3b66b75b-2a7e-47a8-8b28-60db82974004";
+    const SOURCE: &str = "3b66b75b-2a7e-47a8-8b28-60db82974005";
+    const PROGRESS: &str = "runtime/imports/3b66b75b-2a7e-47a8-8b28-60db82974005-0";
+    let columns = json!([
+        {"column_id":KEY,"name":"id","type":"int64","nullable":false},
+        {"column_id":VALUE,"name":"quantity","type":"int64","nullable":true}
+    ]);
+
+    for (format, input, resume_stopped) in [
+        (
+            "csv",
+            "op,revision,id,quantity\nupsert,1,11,null\nupsert,2,11,25\n",
+            true,
+        ),
+        (
+            "ndjson",
+            concat!(
+                "{\"revision\":\"1\",\"change\":{\"op\":\"upsert\",\"row\":[{\"type\":\"int64\",\"value\":\"11\"},{\"type\":\"int64\",\"value\":null}]}}\n",
+                "{\"revision\":\"2\",\"change\":{\"op\":\"upsert\",\"row\":[{\"type\":\"int64\",\"value\":\"11\"},{\"type\":\"int64\",\"value\":\"25\"}]}}\n",
+            ),
+            false,
+        ),
+    ] {
+        let roots = Roots::new();
+        fs::write(roots.0.join("input"), input).unwrap();
+        let manifest = json!({
+            "format_version":"1","source_id":SOURCE,"table_id":TABLE,"epoch":"1","partitions":1,"partition":0,
+            "mode":"versioned","format":format,"file_sha256":format!("{:x}",Sha256::digest(input)),
+            "primary_key_column_id":KEY,"columns":columns,"transaction_rows":[1,1],
+        });
+        fs::write(roots.0.join("source.json"), manifest.to_string()).unwrap();
+        let ingest = |stopped| {
+            let root = roots.0.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"));
+                command.current_dir(root);
+                if stopped {
+                    command.args([
+                        "ingest-file",
+                        "--data-dir",
+                        "data",
+                        "--progress-dir",
+                        PROGRESS,
+                    ]);
+                } else {
+                    command.args(["ingest-live-file", "--runtime-dir", "runtime"]);
+                }
+                command
+                    .args(["--manifest", "source.json", "--input", "input"])
+                    .output()
+                    .unwrap()
+            })
+        };
+        let (address, auth, stop, server) = start_client_server(&roots).await;
+        for (route, body) in [
+            (
+                "/catalog/tables",
+                json!({"table_id":TABLE,"definition":{
+                    "name":"inventory","primary_key_column_id":KEY,"columns":columns,
+                }}),
+            ),
+            (
+                "/catalog/views",
+                json!({"view_id":VIEW,"name":"stock","sql":"SELECT id, quantity FROM inventory"}),
+            ),
+        ] {
+            let body = body.to_string();
+            let request = format!(
+                "POST /api/v1{route} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            assert_eq!(exchange(address, &request).await.0, 200);
+        }
+        let pinned = format!(
+            "POST /api/v1/views/{VIEW}/snapshot-handles HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: 17\r\n\r\n{{\"page_size\":\"1\"}}"
+        );
+        let (code, lease) = exchange(address, &pinned).await;
+        assert_eq!(code, 200, "{lease}");
+        assert_eq!(lease["published_commit"], "2");
+        let path = roots.0.join("runtime/session.json");
+        let original_session = fs::read(&path).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut relayed: Value = serde_json::from_slice(&original_session).unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&path, relayed.to_string()).unwrap();
+        let relay = tokio::spawn(drop_first_reply(
+            listener,
+            address,
+            "POST /api/v1/source-batches ",
+            true,
+        ));
+        let lost = ingest(false).await.unwrap();
+        assert!(
+            !lost.status.success(),
+            "{}",
+            String::from_utf8_lossy(&lost.stderr)
+        );
+        assert!(String::from_utf8_lossy(&lost.stderr).contains("OUTCOME_UNKNOWN"));
+        let receipt = relay.await.unwrap().unwrap();
+        assert_eq!(receipt["receipt"]["offset"], "1");
+        assert_eq!(receipt["commit_id"], "4");
+        let saved: Value = serde_json::from_slice(
+            &fs::read(roots.0.join(PROGRESS).join("progress.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["pending"]["offset"], "1");
+        assert!(saved["confirmed"].is_null());
+        fs::write(&path, original_session).unwrap();
+        let handle = lease["handle"].as_str().unwrap();
+        let original_cut = format!(
+            "GET /api/v1/snapshot-handles/{handle}/export HTTP/1.0\r\nHost: {address}\r\n{auth}\r\n"
+        );
+        let (code, body) = exchange_text(address, &original_cut).await;
+        assert_eq!(code, 200);
+        let header: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            (
+                header["published_commit"].as_str(),
+                header["total_rows"].as_str()
+            ),
+            (Some("2"), Some("0"))
+        );
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        if resume_stopped {
+            let finished = ingest(true).await.unwrap();
+            assert!(
+                finished.status.success(),
+                "{}",
+                String::from_utf8_lossy(&finished.stderr)
+            );
+        }
+
+        let (address, auth, stop, server) = start_client_server(&roots).await;
+        let applied = ingest(false).await.unwrap();
+        assert!(
+            applied.status.success(),
+            "{}",
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        let position: Value = serde_json::from_slice(&applied.stdout).unwrap();
+        assert_eq!(position["high_water"], "2");
+        assert_eq!(position["published_commit"], "5");
+        let replay = ingest(false).await.unwrap();
+        assert!(
+            replay.status.success(),
+            "{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        assert_eq!(replay.stdout, applied.stdout);
+        let request =
+            format!("GET /api/v1/views/{VIEW}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+        let (code, corrected) = exchange(address, &request).await;
+        assert_eq!(code, 200);
+        assert_eq!(corrected["rows"][0]["values"][1]["value"], "25");
+        let progress_file = roots.0.join(PROGRESS).join("progress.json");
+        let original_progress = fs::read(&progress_file).unwrap();
+        fs::write(roots.0.join("input"), input.replace("25", "26")).unwrap();
+        let changed = ingest(false).await.unwrap();
+        assert!(!changed.status.success());
+        assert!(String::from_utf8_lossy(&changed.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+        assert_eq!(fs::read(&progress_file).unwrap(), original_progress);
+        fs::write(roots.0.join("input"), input).unwrap();
+        let mut changed_manifest = manifest.clone();
+        changed_manifest["transaction_rows"] = json!([2]);
+        fs::write(roots.0.join("source.json"), changed_manifest.to_string()).unwrap();
+        let rebound = ingest(false).await.unwrap();
+        assert!(!rebound.status.success());
+        assert!(String::from_utf8_lossy(&rebound.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+        assert_eq!(fs::read(&progress_file).unwrap(), original_progress);
+        fs::write(roots.0.join("source.json"), manifest.to_string()).unwrap();
+
+        let migration = json!({
+            "table_id":TABLE,"operation_id":"3b66b75b-2a7e-47a8-8b28-60db82974006","expected_schema_version":"1",
+            "column":{"column_id":"3b66b75b-2a7e-47a8-8b28-60db82974007","name":"active","type":"bool","nullable":true},
+        }).to_string();
+        let request = format!(
+            "POST /api/v1/catalog/migrations HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{migration}",
+            migration.len()
+        );
+        let (code, body) = exchange(address, &request).await;
+        assert_eq!(code, 200, "{body}");
+        let stale = ingest(false).await.unwrap();
+        assert!(!stale.status.success());
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("SCHEMA_VERSION_STALE"));
+        assert_eq!(fs::read(progress_file).unwrap(), original_progress);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn native_loopback_authenticates_before_routing_and_reports_current_run() {
     let roots = Roots::new();
     let bind = "127.0.0.1:0".parse().unwrap();

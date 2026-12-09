@@ -1,0 +1,325 @@
+use super::{
+    Manifest, load_input, load_progress,
+    progress::{Progress, ProgressFile, SourcePosition},
+    reconcile,
+    records::Records,
+    source_definition, summary,
+    transactions::{Batch, Transactions, at_record, confirm, stage},
+};
+use crate::{
+    catalog_apply::Catalog,
+    client_submit::{Client, open_private_directory, read_session},
+    transport::BODY_LIMIT,
+};
+use rowvane_core::{
+    Error, Result,
+    durable::{DecimalU64, Id, SourceReceipt},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    path::Path,
+};
+
+#[derive(Deserialize)]
+struct Status {
+    api_major: u16,
+    instance_id: Id,
+    published_commit: DecimalU64,
+    authority_epoch: Option<Id>,
+    lifecycle: String,
+    capabilities: Vec<String>,
+    limits: Limits,
+}
+
+#[derive(Deserialize)]
+struct Limits {
+    request_bytes: usize,
+    max_batch_ops: DecimalU64,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    instance_id: Id,
+    published_commit: DecimalU64,
+    epoch: DecimalU64,
+    partition: u32,
+    high_water: DecimalU64,
+    schema_version: Option<DecimalU64>,
+    latest_request_sha256: Option<String>,
+    latest_receipt: Option<SourceReceipt>,
+}
+
+impl Source {
+    fn position(&self) -> SourcePosition<'_> {
+        SourcePosition {
+            epoch: self.epoch,
+            high_water: self.high_water,
+            latest_request_sha256: self.latest_request_sha256.as_deref(),
+            latest_receipt: self.latest_receipt.as_ref(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    instance_id: Id,
+    published_commit: DecimalU64,
+    source_id: Id,
+    partition: Option<u32>,
+    commit_id: DecimalU64,
+    outcome: String,
+    replayed_receipt: bool,
+    receipt: Option<SourceReceipt>,
+}
+
+impl Reply {
+    fn check(&self, manifest: &Manifest, instance: &Id, minimum: DecimalU64) -> Result<()> {
+        if &self.instance_id != instance
+            || self.source_id != manifest.source_id
+            || self.outcome != "committed"
+            || self.published_commit < minimum
+            || self.commit_id.get() == 0
+            || self.published_commit < self.commit_id
+            || (!self.replayed_receipt && self.commit_id <= minimum)
+        {
+            return Err(reconcile());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path) -> Result<Value> {
+    let (manifest, bytes) = load_input(manifest_path, input)?;
+    let runtime = open_private_directory(runtime_path)?;
+    let mut client = Client::new(read_session(&runtime)?)?;
+    let status: Status = client.checked_get("/api/v1/status").await?;
+    if status.api_major != 1
+        || status.lifecycle != "ready"
+        || !status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "ordered_sources")
+    {
+        return Err(Error::new(
+            "IMPORT_UNAVAILABLE",
+            "live import needs a ready daemon with source support",
+        ));
+    }
+    let catalog: Catalog = client.checked_catalog().await?;
+    catalog.check(&status.instance_id, status.published_commit)?;
+    let (table, schema_version) = catalog
+        .effective_table(&manifest.table_id)
+        .ok_or_else(reconcile)?;
+    if schema_version != manifest.schema_version.unwrap_or(DecimalU64::new(1)) {
+        return Err(Error::new(
+            "SCHEMA_VERSION_STALE",
+            "import manifest uses another table schema version",
+        ));
+    }
+    if table.columns != manifest.columns
+        || table.primary_key_column_id != manifest.primary_key_column_id
+    {
+        return Err(reconcile());
+    }
+    let schema = table.schema()?;
+    client.write_epoch = status.authority_epoch.clone();
+    let progress_file =
+        ProgressFile::in_runtime(&runtime, &manifest.source_id, manifest.partition)?;
+    let (mut progress, first_run) = load_progress(
+        &manifest,
+        &progress_file,
+        status.instance_id.clone(),
+        status.authority_epoch,
+    )?;
+    let source_route = format!(
+        "/api/v1/sources/{}/partitions/{}",
+        manifest.source_id.as_str(),
+        manifest.partition
+    );
+    let existing = source(
+        &client,
+        &source_route,
+        &manifest,
+        &status.instance_id,
+        catalog.published_commit,
+    )
+    .await?;
+    progress.verify_position(existing.as_ref().map(Source::position), manifest.epoch)?;
+    let recovered = existing
+        .as_ref()
+        .filter(|source| source.high_water.get() > progress.high_water());
+    let preflight = Transactions::new(
+        &manifest,
+        Records::new(&bytes, manifest.format, schema.clone())?,
+    );
+    preflight_requests(preflight, &status.limits, &progress, recovered)?;
+    let before = existing
+        .as_ref()
+        .map_or(catalog.published_commit, |source| source.published_commit);
+    let registration: Reply = client
+        .checked_post(
+            "/api/v1/sources",
+            &json!({
+                "source_id": manifest.source_id, "definition": source_definition(&manifest),
+            }),
+        )
+        .await
+        .map_err(delivery_error)?;
+    registration.check(&manifest, &status.instance_id, before)?;
+    if first_run {
+        progress_file.save(&progress)?;
+    }
+    let mut published = registration.published_commit;
+    let mut transactions =
+        Transactions::new(&manifest, Records::new(&bytes, manifest.format, schema)?);
+    while let Some(batch) = transactions.next(progress.confirmed.as_ref())? {
+        stage(&progress_file, &mut progress, &batch.position)?;
+        if let Some(source) = recovered.filter(|source| source.high_water == batch.request.offset) {
+            // The retained source status already matches the staged request digest.
+            // Confirm the receipt directly, including writes too large to resend over HTTP.
+            let receipt = source.latest_receipt.clone().ok_or_else(reconcile)?;
+            confirm(&progress_file, &mut progress, batch.position, receipt)?;
+            continue;
+        }
+        let reply: Reply = client
+            .checked_post("/api/v1/source-batches", &batch.request)
+            .await
+            .map_err(|error| {
+                at_record(delivery_error(error), batch.start_line, batch.start_byte)
+            })?;
+        reply.check(&manifest, &status.instance_id, published)?;
+        let receipt = reply.receipt.ok_or_else(reconcile)?;
+        if reply.partition != Some(manifest.partition) || receipt.commit != reply.commit_id {
+            return Err(reconcile());
+        }
+        verify_receipt(&receipt, &batch, &progress, reply.published_commit)?;
+        confirm(&progress_file, &mut progress, batch.position, receipt)?;
+        published = reply.published_commit;
+    }
+    if progress.pending.is_some() {
+        return Err(reconcile());
+    }
+    let final_source = source(
+        &client,
+        &source_route,
+        &manifest,
+        &status.instance_id,
+        published,
+    )
+    .await?
+    .ok_or_else(reconcile)?;
+    progress.verify_position(Some(final_source.position()), manifest.epoch)?;
+    Ok(summary(&manifest, progress, final_source.published_commit))
+}
+
+async fn source(
+    client: &Client,
+    route: &str,
+    manifest: &Manifest,
+    instance: &Id,
+    minimum: DecimalU64,
+) -> Result<Option<Source>> {
+    match client.checked_get::<Source>(route).await {
+        Ok(source) => {
+            if &source.instance_id != instance
+                || source.published_commit < minimum
+                || source.partition != manifest.partition
+                || source.schema_version.unwrap_or(DecimalU64::new(1))
+                    != manifest.schema_version.unwrap_or(DecimalU64::new(1))
+            {
+                return Err(reconcile());
+            }
+            Ok(Some(source))
+        }
+        Err(error) if error.code == "UNKNOWN_SOURCE" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn preflight_requests(
+    mut transactions: Transactions<'_>,
+    limits: &Limits,
+    progress: &Progress,
+    recovered: Option<&Source>,
+) -> Result<()> {
+    let max_bytes = limits.request_bytes.min(BODY_LIMIT);
+    while let Some(batch) = transactions.next(progress.confirmed.as_ref())? {
+        if let Some(source) = recovered.filter(|source| source.high_water == batch.request.offset) {
+            if progress.pending.as_ref() != Some(&batch.position) {
+                return Err(reconcile());
+            }
+            verify_receipt(
+                source.latest_receipt.as_ref().ok_or_else(reconcile)?,
+                &batch,
+                progress,
+                source.published_commit,
+            )?;
+            continue;
+        }
+        if batch.request.events.len() as u64 > limits.max_batch_ops.get()
+            || serde_json::to_writer(ByteBudget(max_bytes), &batch.request).is_err()
+        {
+            return Err(at_record(
+                Error::new(
+                    "IMPORT_LIMIT",
+                    "encoded transaction exceeds the daemon batch limit",
+                ),
+                batch.start_line,
+                batch.start_byte,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_receipt(
+    receipt: &SourceReceipt,
+    batch: &Batch,
+    progress: &Progress,
+    published: DecimalU64,
+) -> Result<()> {
+    if receipt.offset != batch.request.offset
+        || receipt.commit.get() == 0
+        || receipt.commit > published
+        || progress
+            .confirmed
+            .as_ref()
+            .is_some_and(|confirmed| receipt.commit <= confirmed.receipt.commit)
+        || receipt.outcomes.len() != batch.request.events.len()
+        || receipt.changed_key_count.get() > batch.request.events.len() as u64
+    {
+        return Err(reconcile());
+    }
+    Ok(())
+}
+
+struct ByteBudget(usize);
+
+impl Write for ByteBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("request exceeds byte limit"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn delivery_error(error: Error) -> Error {
+    if matches!(
+        error.code.as_str(),
+        "CLIENT_NETWORK" | "CLIENT_PROTOCOL" | "OUTCOME_UNKNOWN"
+    ) {
+        return Error::new(
+            "OUTCOME_UNKNOWN",
+            "rerun this live import with the same manifest and input",
+        );
+    }
+    error
+}
