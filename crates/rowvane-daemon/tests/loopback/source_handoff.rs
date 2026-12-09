@@ -563,6 +563,11 @@ async fn source_handoff_requires_one_coherent_inventory_and_preserves_exact_larg
     };
     let first_cut = "18014398509481990";
     let later_cut = "18014398509481991";
+    let ended_inventory = |commit, first, second| {
+        let mut inventory = inventory(commit, first, second);
+        inventory["sources"][0]["partitions"][0]["partition_ended"] = json!(true);
+        inventory
+    };
     for (replies, refusal) in [
         (
             vec![
@@ -595,6 +600,20 @@ async fn source_handoff_requires_one_coherent_inventory_and_preserves_exact_larg
         (
             vec![inventory("15", minimum, minimum)],
             Some("SOURCE_WAIT_PROTOCOL"),
+        ),
+        (
+            vec![
+                ended_inventory(first_cut, minimum, below),
+                inventory(first_cut, minimum, below),
+            ],
+            Some("SOURCE_WAIT_REGRESSED"),
+        ),
+        (
+            vec![
+                ended_inventory(first_cut, minimum, below),
+                ended_inventory(later_cut, "9007199254740994", minimum),
+            ],
+            Some("SOURCE_WAIT_REGRESSED"),
         ),
     ] {
         let (listener, original) = relay_inventory(&roots).await;
@@ -845,6 +864,298 @@ async fn source_handoff_refuses_a_proof_from_before_a_divergent_paired_restore()
         fs::read_to_string(roots.0.join("runtime/exports/checked.ndjson"))
             .unwrap()
             .contains("restored branch")
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn source_handoff_waits_for_the_effective_watermark_and_checks_it_before_export() {
+    let roots = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let id = |n| format!("933f347d-1ebe-4a2a-84cd-{n:012x}");
+    let (table, source, view) = (id(1), id(2), id(3));
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":table,"definition":{"name":"deliveries","primary_key_column_id":id(4),"columns":[
+            {"column_id":id(4),"name":"id","type":"int64","nullable":false},
+            {"column_id":id(5),"name":"recorded_at","type":"timestamp_utc","nullable":false},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "sources",
+        json!({
+            "source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":2},
+        }),
+    )
+    .await;
+    let registered = catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"Delivery report","sql":"SELECT id, recorded_at FROM deliveries",
+        }),
+    )
+    .await;
+    let threshold = "9007199254740993";
+    catalog_fixture_post(address, &auth, "catalog/views", json!({
+        "view_id":id(6),"name":"Delivery windows",
+        "sql":"SELECT TUMBLE_START(recorded_at, 10, 0, 0, 10000) AS bucket, COUNT(*) AS deliveries FROM deliveries GROUP BY TUMBLE_START(recorded_at, 10, 0, 0, 10000)",
+    })).await;
+    let timestamp = |value| json!({"type":"timestamp_utc","value":value});
+    let requirements = json!({
+        "format_version":"2","instance_id":registered["instance_id"],"lineage":{"kind":"original"},
+        "positions":[
+            {"source_id":source,"epoch":"1","partition":0,"min_offset":"1"},
+            {"source_id":source,"epoch":"1","partition":1,"min_offset":"1"},
+        ],
+        "watermarks":[{"source_id":source,"epoch":"1","min_watermark":timestamp(threshold)}],
+    });
+    write_json(&roots, "watermarks.json", &requirements);
+    for (partition, key) in [(0, "1"), (1, "2")] {
+        catalog_fixture_post(
+            address,
+            &auth,
+            "source-batches",
+            json!({
+                "source_id":source,"epoch":"1","partition":partition,"offset":"1","events":[
+                    {"revision":"1","change":{"op":"upsert","row":[
+                        {"type":"int64","value":key},timestamp("9007199254740000"),
+                    ]}},
+                ],
+            }),
+        )
+        .await;
+    }
+    let control = |partition, sequence, action| {
+        json!({
+            "source_id":source,"epoch":"1","partition":partition,"sequence":sequence,
+            "expected_offset":"1","action":action,
+        })
+    };
+    let advance = |value| json!({"op":"advance_watermark","watermark":timestamp(value)});
+    let first = catalog_fixture_post(
+        address,
+        &auth,
+        "source-controls",
+        control(0, "1", advance("9007199254740995")),
+    )
+    .await;
+    let root = &roots.0;
+    let check = |file| async move {
+        run_cli(
+            root,
+            &[
+                "check-source-progress",
+                "--runtime-dir",
+                "runtime",
+                "--requirements",
+                file,
+            ],
+        )
+        .await
+    };
+    let waiting = submit_receipt(check("watermarks.json").await);
+    assert_eq!(waiting["kind"], "rowvane-source-progress-v1");
+    assert_eq!(waiting["status"], "waiting");
+    assert_eq!(waiting["published_commit"], first["published_commit"]);
+    assert_eq!(waiting["positions"][0]["state"], "reached");
+    assert_eq!(waiting["positions"][1]["state"], "reached");
+    assert_eq!(waiting["watermarks"][0]["state"], "waiting");
+    assert!(waiting["watermarks"][0]["observed_watermark"].is_null());
+    let (code, _) = exchange(
+        address,
+        &format!("GET /api/v1/source-progress HTTP/1.1\r\nHost: {address}\r\n\r\n",),
+    )
+    .await;
+    assert_eq!(code, 401);
+    let mut base =
+        submit_receipt(run_cli(root, &["list-sources", "--runtime-dir", "runtime"]).await);
+    let mut with_clocks = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "list-sources",
+                "--runtime-dir",
+                "runtime",
+                "--watermarks",
+                "yes",
+            ],
+        )
+        .await,
+    );
+    let clocks = with_clocks
+        .as_object_mut()
+        .unwrap()
+        .remove("clocks")
+        .unwrap();
+    base.as_object_mut().unwrap().remove("request_id");
+    with_clocks.as_object_mut().unwrap().remove("request_id");
+    assert_eq!(with_clocks, base);
+    assert_eq!(
+        clocks,
+        json!([{"source_id":source,"clock":{"watermark":null,"complete":false}}])
+    );
+    catalog_fixture_post(
+        address,
+        &auth,
+        "source-controls",
+        control(1, "1", advance("9007199254740992")),
+    )
+    .await;
+
+    let working = roots.0.clone();
+    let mut waiter =
+        tokio::spawn(async move { wait_sources(&working, "watermarks.json", "12").await });
+    assert!(
+        timeout(Duration::from_millis(350), &mut waiter)
+            .await
+            .is_err(),
+        "offsets and the faster partition must not substitute for the effective watermark"
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    assert!(
+        timeout(Duration::from_millis(300), &mut waiter)
+            .await
+            .is_err()
+    );
+    let reached = catalog_fixture_post(
+        address,
+        &auth,
+        "source-controls",
+        control(1, "2", advance(threshold)),
+    )
+    .await;
+    assert_ne!(reached["run_id"], first["run_id"]);
+    let proof = submit_receipt(
+        timeout(Duration::from_secs(6), waiter)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(proof["format_version"], "2");
+    assert_eq!(proof["run_id"], reached["run_id"]);
+    assert_eq!(proof["published_commit"], reached["published_commit"]);
+    assert_eq!(
+        proof["watermarks"],
+        json!([{
+            "source_id":source,"table_id":table,"epoch":"1","min_watermark":timestamp(threshold),
+            "observed_watermark":timestamp(threshold),"source_complete":false,
+        }])
+    );
+    assert_eq!(proof["positions"][0]["high_water"], "1");
+    assert_eq!(proof["positions"][1]["high_water"], "1");
+    assert!(!roots.0.join("runtime/exports").exists());
+    let ready = submit_receipt(check("watermarks.json").await);
+    assert_eq!(ready["status"], "ready");
+    assert_eq!(
+        ready["watermarks"][0]["observed_watermark"],
+        timestamp(threshold)
+    );
+    assert_eq!(ready["watermarks"][0]["state"], "reached");
+    let correction = json!({
+        "source_id":source,"epoch":"1","partition":0,"offset":"2","events":[
+            {"revision":"2","change":{"op":"upsert","row":[
+                {"type":"int64","value":"1"},timestamp("9007199254740001"),
+            ]}},
+        ],
+    })
+    .to_string();
+    let (code, refusal) = exchange(address, &format!(
+        "POST /api/v1/source-batches HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{correction}",
+        correction.len(),
+    )).await;
+    assert_ne!(code, 200, "{refusal}");
+    assert_eq!(refusal["error"]["code"], "WINDOW_FINAL");
+    assert_eq!(submit_receipt(check("watermarks.json").await), ready);
+
+    let root = &roots.0;
+    let view_id = view.as_str();
+    let export = |name| async move {
+        run_cli(
+            root,
+            &[
+                "export-live-results",
+                "--runtime-dir",
+                "runtime",
+                "--view",
+                view_id,
+                "--name",
+                name,
+                "--after",
+                "watermark-proof.json",
+            ],
+        )
+        .await
+    };
+    let mut inflated = proof.clone();
+    inflated["watermarks"][0]["observed_watermark"] = timestamp("9007199254740994");
+    write_json(&roots, "watermark-proof.json", &inflated);
+    assert_refused(export("inflated.ndjson").await, "SOURCE_HANDOFF_MISMATCH");
+    assert!(!roots.0.join("runtime/exports").exists());
+    let mut lineage_changed = proof.clone();
+    lineage_changed["lineage"] = json!({"kind":"released","authority_epoch":id(20)});
+    write_json(&roots, "watermark-proof.json", &lineage_changed);
+    assert_refused(
+        export("changed-lineage.ndjson").await,
+        "SOURCE_HANDOFF_MISMATCH",
+    );
+    assert!(!roots.0.join("runtime/exports").exists());
+    write_json(&roots, "watermark-proof.json", &ready);
+    assert_refused(export("report.ndjson").await, "SOURCE_HANDOFF_INPUT");
+    assert!(!roots.0.join("runtime/exports").exists());
+    write_json(&roots, "watermark-proof.json", &proof);
+    let delivered = submit_receipt(export("delivered.ndjson").await);
+    assert_eq!(delivered["published_commit"], proof["published_commit"]);
+    assert_eq!(delivered["total_rows"], "2");
+
+    let end = || json!({"op":"end_partition"});
+    catalog_fixture_post(address, &auth, "source-controls", control(0, "2", end())).await;
+    catalog_fixture_post(address, &auth, "source-controls", control(1, "3", end())).await;
+    let mut too_late = requirements;
+    too_late["positions"] = json!([]);
+    too_late["watermarks"][0]["min_watermark"] = timestamp("9007199254740996");
+    let mut unmet = too_late.clone();
+    unmet["positions"] = json!([
+        {"source_id":source,"epoch":"1","partition":0,"min_offset":"2"},
+        {"source_id":source,"epoch":"1","partition":1,"min_offset":"1"},
+    ]);
+    write_json(&roots, "unmet.json", &unmet);
+    let blocked = submit_receipt(check("unmet.json").await);
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["positions"][0]["state"], "ended_below_threshold");
+    assert_eq!(blocked["positions"][1]["state"], "reached");
+    assert_eq!(
+        blocked["watermarks"][0]["observed_watermark"],
+        timestamp("9007199254740995")
+    );
+    assert_eq!(blocked["watermarks"][0]["state"], "ended_below_threshold");
+    let mut malformed = unmet;
+    malformed["watermarks"][0]["min_watermark"] = json!({"type":"timestamp_utc","value":null});
+    write_json(&roots, "bad-clock.json", &malformed);
+    assert_refused(check("bad-clock.json").await, "SOURCE_WAIT_INPUT");
+    write_json(&roots, "unreachable.json", &too_late);
+    assert_refused(
+        wait_sources(&roots.0, "unreachable.json", "2").await,
+        "SOURCE_WAIT_ENDED",
+    );
+    let still_valid = submit_receipt(export("after-end.ndjson").await);
+    assert_eq!(still_valid["total_rows"], "2");
+    assert!(
+        still_valid["published_commit"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > delivered["published_commit"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

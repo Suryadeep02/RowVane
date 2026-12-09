@@ -8,8 +8,8 @@ use rowvane_core::{
     Error, Identifier, Result,
     durable::{
         AddColumnRequest, CatalogDefinition, CatalogOperation, DecimalU64, Id, MAX_SOURCES,
-        SchemaMigrationReceipt, SourceDefinition, SourceMode, SourceRetention, TableDefinition,
-        ViewDefinition, ViewLifecycleRequest,
+        SchemaMigrationReceipt, SourceClock, SourceDefinition, SourceMode, SourceRetention,
+        TableDefinition, ViewDefinition, ViewLifecycleRequest,
     },
     sql,
 };
@@ -158,9 +158,11 @@ struct CurrentView {
 #[derive(Deserialize)]
 pub(crate) struct SourceInventory {
     instance_id: Id,
+    pub(crate) run_id: Option<Id>,
     published_commit: DecimalU64,
     pub(crate) lineage: Option<SourceLineage>,
     sources: Vec<PublishedSource>,
+    clocks: Option<Vec<PublishedClock>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -191,6 +193,13 @@ struct PublishedSource {
     epoch: Option<DecimalU64>,
     schema_version: Option<DecimalU64>,
     partitions: Vec<PublishedPartition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishedClock {
+    source_id: Id,
+    clock: SourceClock,
 }
 
 #[derive(Deserialize)]
@@ -278,16 +287,7 @@ impl SourceInventory {
     }
 
     pub(crate) fn progress(&self, id: &Id, partition: u32) -> Result<(&Id, InventoryPosition)> {
-        let source = self
-            .sources
-            .iter()
-            .find(|entry| &entry.source_id == id)
-            .ok_or_else(|| {
-                Error::new(
-                    "UNKNOWN_SOURCE",
-                    format!("source {} is not registered", id.as_str()),
-                )
-            })?;
+        let source = self.registered_source(id)?;
         let part = source.partitions.get(partition as usize).ok_or_else(|| {
             Error::new(
                 "SOURCE_PARTITION",
@@ -295,6 +295,68 @@ impl SourceInventory {
             )
         })?;
         Ok((&source.table_id, source.position(part)?))
+    }
+
+    pub(crate) fn source_clock(&self, id: &Id) -> Result<(&Id, DecimalU64, SourceClock)> {
+        let source = self.registered_source(id)?;
+        let epoch = source.epoch.ok_or_else(incompatible)?;
+        let clock = self
+            .clocks
+            .as_ref()
+            .and_then(|clocks| {
+                clocks
+                    .iter()
+                    .find(|record| &record.source_id == id)
+                    .map(|record| record.clock)
+            })
+            .ok_or_else(incompatible)?;
+        Ok((&source.table_id, epoch, clock))
+    }
+
+    pub(crate) fn check_clocks(&self, run: &Id) -> Result<()> {
+        let clocks = self.clocks.as_ref().ok_or_else(|| {
+            Error::new(
+                "SOURCE_WAIT_CLOCK_UNAVAILABLE",
+                "the daemon's published source inventory does not include watermark evidence",
+            )
+        })?;
+        if self.run_id.as_ref() != Some(run)
+            || (!self.sources.is_empty() && self.published_commit.get() == 0)
+            || clocks.len() != self.sources.len()
+            || self.sources.iter().zip(clocks).any(|(source, record)| {
+                source.source_id != record.source_id
+                    || source.epoch.is_none_or(|epoch| epoch.get() == 0)
+                    || source
+                        .schema_version
+                        .is_none_or(|version| version.get() == 0 || version > self.published_commit)
+                    || source.partitions.iter().any(|part| {
+                        part.partition_ended.is_none()
+                            || part
+                                .high_water
+                                .is_none_or(|offset| offset > self.published_commit)
+                    })
+                    || record.clock.complete
+                        != source
+                            .partitions
+                            .iter()
+                            .all(|part| part.partition_ended == Some(true))
+            })
+        {
+            return Err(incompatible());
+        }
+        Ok(())
+    }
+
+    fn registered_source(&self, id: &Id) -> Result<&PublishedSource> {
+        self.sources
+            .iter()
+            .find(|entry| &entry.source_id == id)
+            .ok_or_else(|| {
+                Error::new(
+                    "UNKNOWN_SOURCE",
+                    format!("source {} is not registered", id.as_str()),
+                )
+            })
     }
 
     fn matching_source(

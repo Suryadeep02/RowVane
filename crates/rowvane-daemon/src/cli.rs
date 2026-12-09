@@ -56,6 +56,7 @@ rowvane-daemon export-results --data-dir PATH --view ID --commit current --outpu
 rowvane-daemon list-views --runtime-dir PATH
 rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--after FILE] [--confirm-plaintext yes]
 rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS
+rowvane-daemon check-source-progress --runtime-dir PATH --requirements FILE
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST]
@@ -79,7 +80,7 @@ rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progre
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes]
 rowvane-daemon check-import --runtime-dir PATH --manifest PATH --input PATH
-rowvane-daemon list-sources --runtime-dir PATH
+rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes]
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon inspect-source-key --runtime-dir PATH --source ID --key-file FILE
 rowvane-daemon prepare-source-control --runtime-dir PATH --source ID --partition N (--watermark TIME | --end-partition yes)
@@ -126,6 +127,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--confirm-plaintext",
         ],
         "wait-source" => &["--runtime-dir", "--requirements", "--timeout"],
+        "check-source-progress" => &["--runtime-dir", "--requirements"],
         "watch-view" => &[
             "--runtime-dir",
             "--view",
@@ -198,7 +200,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--previous-offset",
             "--next-segment",
         ],
-        "list-sources" | "list-views" | "list-tables" => &["--runtime-dir"],
+        "list-sources" => &["--runtime-dir", "--watermarks"],
+        "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
         "prepare-source-control" => &[
             "--runtime-dir",
@@ -444,9 +447,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     if command == "list-sources" {
+        let route = match flags.get("--watermarks") {
+            None => "/api/v1/sources",
+            Some(value) if value == "yes" => crate::source_handoff::CLOCK_INVENTORY,
+            Some(_) => return Err("use --watermarks yes to include effective source clocks".into()),
+        };
         let runtime = client_submit::open_private_directory(Path::new(get("--runtime-dir")?))?;
         let client = client_submit::Client::new(client_submit::read_session(&runtime)?)?;
-        output(server_runtime()?.block_on(client.checked_get_large("/api/v1/sources"))?)?;
+        output(server_runtime()?.block_on(client.checked_get_large(route))?)?;
         return Ok(());
     }
     if command == "check-source-batch" {
@@ -772,6 +780,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Duration::from_secs(seconds),
         ))?;
         output(serde_json::to_value(proof)?)?;
+        return Ok(());
+    }
+    if command == "check-source-progress" {
+        let report = server_runtime()?.block_on(crate::source_handoff::check(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--requirements")?),
+        ))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if matches!(command, "submit" | "register-client") {

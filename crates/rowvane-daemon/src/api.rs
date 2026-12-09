@@ -13,8 +13,9 @@ use rowvane_core::{
     durable::{
         AddColumnRequest, CatalogDefinition, DecimalU64, DurableReceipt, DurableState, Id,
         MAX_PRODUCERS, ProducerSlotKey, ProducerSlotRequest, RegistrationDefinition, Request,
-        RollingClock, SourceBatch, SourceControl, SourceDefinition, SourceInventoryEntry,
-        TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
+        RollingClock, SourceBatch, SourceClock, SourceControl, SourceDefinition,
+        SourceInventoryEntry, TableDefinition, Transition, ViewLifecycleReceipt,
+        ViewLifecycleRequest,
     },
     journal::{MAX_GROUP_FRAMES, MAX_GROUP_PAYLOAD_BYTES},
     sql,
@@ -62,7 +63,7 @@ pub(crate) enum Route {
     AddColumn,
     RegisterProducer,
     RegisterSource,
-    Sources,
+    Sources { clocks: bool },
     SubmitSource,
     CheckSourceBatch,
     ApplySourceControl,
@@ -131,7 +132,8 @@ impl Route {
             (&Method::POST, "/api/v1/catalog/view-replacements") => Self::ReplaceView,
             (&Method::POST, "/api/v1/catalog/migrations") => Self::AddColumn,
             (&Method::POST, "/api/v1/producers") => Self::RegisterProducer,
-            (&Method::GET, "/api/v1/sources") => Self::Sources,
+            (&Method::GET, "/api/v1/sources") => Self::Sources { clocks: false },
+            (&Method::GET, "/api/v1/source-progress") => Self::Sources { clocks: true },
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
             (&Method::POST, "/api/v1/source-batches/check") => Self::CheckSourceBatch,
@@ -272,7 +274,7 @@ impl Route {
             self,
             Self::Catalog
                 | Self::TableInspection(_)
-                | Self::Sources
+                | Self::Sources { .. }
                 | Self::ViewSummary { .. }
                 | Self::Validate
                 | Self::QueryPreview
@@ -1751,18 +1753,42 @@ impl PublishedRead {
                 self.reply(run, id, json!({"key": key, "high_water_sequence": info.high_water_sequence.to_string(),
                     "latest_request_sha256": info.latest_request_sha256, "latest_receipt": info.latest_receipt}))
             }
-            Route::Sources => {
+            Route::Sources {
+                clocks: include_clocks,
+            } => {
                 #[derive(Serialize)]
                 struct Inventory<'a> {
                     lineage: &'a SourceLineage,
                     sources: Vec<SourceInventoryEntry<'a>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    clocks: Option<Vec<InventoryClock<'a>>>,
                 }
+                #[derive(Serialize)]
+                struct InventoryClock<'a> {
+                    source_id: &'a Id,
+                    clock: SourceClock,
+                }
+                let sources = self.state.source_inventory()?;
+                let clocks = include_clocks
+                    .then(|| {
+                        sources
+                            .iter()
+                            .map(|source| {
+                                Ok(InventoryClock {
+                                    source_id: source.source_id,
+                                    clock: self.state.source_clock(source.source_id)?,
+                                })
+                            })
+                            .collect::<rowvane_core::Result<_>>()
+                    })
+                    .transpose()?;
                 self.reply(
                     run,
                     id,
                     Inventory {
                         lineage: &self.source_lineage,
-                        sources: self.state.source_inventory()?,
+                        sources,
+                        clocks,
                     },
                 )
             }

@@ -70,6 +70,8 @@ An encrypted workspace requires `--confirm-plaintext yes`. Consume an export onl
 
 Use the successful output from `wait-source` to make the export check the workspace's write history, source bindings, epochs and offsets before it opens a snapshot. A proof stays valid across a restart of that history. The export runs at or after the checked commit and can include later corrections. The completion manifest reports the actual exported commit. [Prepare the source requirements](integrate.md#wait-for-several-source-partitions)
 
+If the requirements include a watermark, the export also checks the effective source clock against the proof. The report still uses its own window retention at the exported commit. Choose a threshold and export schedule that leave the window visible. [Wait for event-time progress](integrate.md#wait-for-event-time-progress)
+
 ```sh
 rowvane-daemon export-live-results --runtime-dir ./runtime \
   --view-name 'Daily revenue' --name revenue.ndjson --after source-proof.json
@@ -179,6 +181,8 @@ rowvane-daemon list-sources --runtime-dir ./runtime
 ```
 
 The JSON response shows the published commit, source and table IDs, schema version, mode, retention, and each partition's last committed offset and end status. Sources are sorted by ID and partitions by number. An unused partition starts at offset zero. Local integrations can read the same inventory with authenticated `GET /api/v1/sources`.
+
+Add `--watermarks yes` to include a `clocks` list with each source's effective UTC watermark and completion flag at that same cut. The authenticated route for this inventory is `GET /api/v1/source-progress`. [Check a report’s source requirements](integrate.md#wait-for-event-time-progress)
 
 In the console, open **Sources** and expand a source to see its partition offsets, control sequences and end states. Select **Clock details** to see which partitions are still waiting for a watermark, the effective watermark and the rolling evaluation time. Time values are UTC microseconds since the Unix epoch. Select **Refresh** to read the current published cut.
 

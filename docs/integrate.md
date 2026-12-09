@@ -227,6 +227,36 @@ rowvane-daemon wait-source --runtime-dir ./runtime --requirements feeds.json \
 
 The command checks every requested offset at one published commit and reads only source metadata. A restart of the same workspace can resume the wait within the original deadline. A restored workspace has a different lineage even if it keeps the same instance ID and reaches the same offsets. Update the requirements after checking the restored history. An ended partition below its target or an elapsed deadline causes an error. Use the output only after a successful exit. [Export after the checked cut](operate.md#export-after-sources-reach-a-cut)
 
+### Wait for event-time progress
+
+Use version 2 when your report also needs an effective source watermark. Run `list-sources --runtime-dir ./runtime --watermarks yes` to see the offsets, workspace lineage and effective clocks at the same cut.
+
+```json
+{
+  "format_version": "2",
+  "instance_id": "24460d1e-a893-4c7d-ad9d-f8ef93bf9a74",
+  "lineage": {"kind":"original"},
+  "positions": [
+    {"source_id":"59a9b02d-b929-412b-98fc-94e6f07dab15","epoch":"1","partition":0,"min_offset":"125"}
+  ],
+  "watermarks": [
+    {"source_id":"59a9b02d-b929-412b-98fc-94e6f07dab15","epoch":"1","min_watermark":{"type":"timestamp_utc","value":"1775433600000000"}}
+  ]
+}
+```
+
+Set `positions` to an empty array when only event time matters. Specify one watermark per source as signed UTC microseconds since the Unix epoch, using the typed value shown above. The effective watermark waits for all active partitions and uses their lowest reported time. Once a source is fully ended, the clock shows the highest retained partition watermark. A completed source that never reported a watermark or stopped below the threshold cannot meet the requirement.
+
+Use the same `wait-source` command with this file. Its output records the requested and observed watermark alongside any offsets. The authenticated `GET /api/v1/source-progress` endpoint returns the underlying clock-aware inventory.
+
+To see what is blocking a report immediately, run:
+
+```sh
+rowvane-daemon check-source-progress --runtime-dir ./runtime --requirements feeds.json
+```
+
+The report lists every requested offset and clock with its current value and state. `ready` means all requirements have reached their targets. `waiting` means at least one is still pending. `blocked` means a partition or source ended below its target. All three observations exit successfully. Use `wait-source` to save the proof that `export-live-results --after` accepts.
+
 ### Inspect a source key
 
 For a versioned source, save an exact typed primary key in a local JSON file.

@@ -375,6 +375,35 @@ serve_and_check() {
       > "$runtime/expected-customer-updates.csv"
     /usr/bin/cmp "$runtime/customer-updates.csv" "$runtime/expected-customer-updates.csv"
     printf '%s\n' 'Installed keyed comparison reported one corrected, removed and added customer and filtered the CSV.'
+
+    local min_watermark=9007199254740993
+    printf '{"format_version":"2","instance_id":"%s","lineage":{"kind":"original"},"positions":[{"source_id":"%s","epoch":"1","partition":0,"min_offset":"3"}],"watermarks":[{"source_id":"%s","epoch":"1","min_watermark":{"type":"timestamp_utc","value":"%s"}},{"source_id":"%s","epoch":"1","min_watermark":{"type":"timestamp_utc","value":"%s"}}]}\n' \
+      "$(field instance_id "$runtime/operator-status.json")" "$series_source" \
+      "$series_source" "$min_watermark" "$import_source" "$min_watermark" > "$runtime/time-requirements.json"
+    "$daemon" check-source-progress --runtime-dir "$runtime" --requirements "$runtime/time-requirements.json" \
+      > "$runtime/time-waiting.json"
+    [[ $(field status "$runtime/time-waiting.json") == waiting ]]
+    [[ $(field positions.0.state "$runtime/time-waiting.json") == reached ]]
+    [[ $(field watermarks.1.state "$runtime/time-waiting.json") == waiting ]]
+    local advancing_source
+    for advancing_source in "$series_source" "$import_source"; do
+      "$daemon" prepare-source-control --runtime-dir "$runtime" --source "$advancing_source" \
+        --partition 0 --watermark "$min_watermark" > "$runtime/time-control.json"
+      "$daemon" source-control --runtime-dir "$runtime" --request "$runtime/time-control.json" > "$runtime/time-receipt.json"
+    done
+    "$daemon" list-sources --runtime-dir "$runtime" --watermarks yes > "$runtime/time-inventory.json"
+    "$daemon" check-source-progress --runtime-dir "$runtime" --requirements "$runtime/time-requirements.json" \
+      > "$runtime/time-ready.json"
+    [[ $(field status "$runtime/time-ready.json") == ready ]]
+    [[ $(field published_commit "$runtime/time-ready.json") == "$(field published_commit "$runtime/time-inventory.json")" ]]
+    [[ $(field watermarks.1.observed_watermark.value "$runtime/time-ready.json") == "$min_watermark" ]]
+    "$daemon" wait-source --runtime-dir "$runtime" --requirements "$runtime/time-requirements.json" \
+      --timeout 5 > "$runtime/time-proof.json"
+    [[ $(field format_version "$runtime/time-proof.json") == 2 ]]
+    "$daemon" export-live-results --runtime-dir "$runtime" --view "$customer_view" --name at-watermark.ndjson \
+      --after "$runtime/time-proof.json" > "$runtime/at-watermark.json"
+    [[ $(field published_commit "$runtime/at-watermark.json") == "$(field published_commit "$runtime/time-proof.json")" ]]
+    printf '%s\n' 'Installed watermark progress checks and guarded export agreed at one source cut.'
   fi
   kill -TERM "$server"
   wait "$server"

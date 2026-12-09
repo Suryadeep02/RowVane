@@ -9,7 +9,7 @@ use super::{
     state::EngineCandidate,
 };
 use crate::{Error, Result, Value};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -40,9 +40,13 @@ impl SourceControl {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceClock {
-    #[serde(serialize_with = "serialize_watermark")]
+    #[serde(
+        serialize_with = "serialize_watermark",
+        deserialize_with = "deserialize_watermark"
+    )]
     pub watermark: Option<i64>,
     pub complete: bool,
 }
@@ -77,6 +81,18 @@ fn serialize_watermark<S: Serializer>(
     watermark
         .map(|micros| Value::TimestampUtc(Some(micros)))
         .serialize(serializer)
+}
+
+fn deserialize_watermark<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    match Option::<Value>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Value::TimestampUtc(Some(micros))) => Ok(Some(micros)),
+        Some(_) => Err(serde::de::Error::custom(
+            "expected a typed UTC watermark or null",
+        )),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
