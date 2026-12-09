@@ -72,7 +72,7 @@ impl RollingClockPayload {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct RollingClockStatus {
     pub time: Value,
     pub sequence: DecimalU64,

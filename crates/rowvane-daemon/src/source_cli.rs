@@ -5,7 +5,7 @@ use crate::{
 };
 use rowvane_core::{
     Error, Result, Value,
-    durable::{CommitReceipt, DecimalU64, Id, SourceControl},
+    durable::{CommitReceipt, DecimalU64, Id, RollingClock, RollingClockStatus, SourceControl},
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -20,21 +20,20 @@ struct Workspace {
     capabilities: Vec<String>,
 }
 
+impl Workspace {
+    fn supports(&self, capability: &str) -> bool {
+        self.api_major == 1
+            && self
+                .capabilities
+                .iter()
+                .any(|offered| offered == capability)
+    }
+}
+
 async fn open_workspace(runtime_path: &Path) -> Result<(Client, Workspace)> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let workspace: Workspace = client.checked_get("/api/v1/status").await?;
-    if workspace.api_major != 1
-        || !workspace
-            .capabilities
-            .iter()
-            .any(|capability| capability == "source_watermarks")
-    {
-        return Err(Error::new(
-            "SOURCE_CONTROL_UNAVAILABLE",
-            "this daemon does not support source watermarks",
-        ));
-    }
     Ok((client, workspace))
 }
 
@@ -58,6 +57,8 @@ struct PartitionPosition {
     control_sequence: DecimalU64,
     latest_control_sha256: Option<String>,
     latest_control_receipt: Option<CommitReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rolling_clock: Option<RollingClockStatus>,
 }
 
 #[derive(Serialize)]
@@ -73,6 +74,12 @@ pub(crate) async fn status(
     partition: u32,
 ) -> Result<PartitionReport> {
     let (client, workspace) = open_workspace(runtime_path).await?;
+    if !workspace.supports("source_watermarks") {
+        return Err(Error::new(
+            "SOURCE_CONTROL_UNAVAILABLE",
+            "this daemon does not support source watermarks",
+        ));
+    }
     let route = format!(
         "/api/v1/sources/{}/partitions/{partition}",
         source_id.as_str()
@@ -92,14 +99,23 @@ pub(crate) async fn status(
                 && position.partition_watermark.is_none()
                 && !position.partition_ended
         }
-        (Some(digest), Some(receipt)) => {
-            position.control_sequence.get() > 0
-                && is_digest(digest)
-                && receipt.commit >= position.control_sequence
-                && receipt.commit <= position.published_commit
-        }
+        (Some(digest), Some(receipt)) => valid_latest(
+            position.control_sequence,
+            digest,
+            receipt,
+            position.published_commit,
+        ),
         _ => false,
     };
+    let rolling_valid = position.rolling_clock.as_ref().is_none_or(|rolling| {
+        matches!(rolling.time, Value::TimestampUtc(Some(_)))
+            && valid_latest(
+                rolling.sequence,
+                &rolling.latest_request_sha256,
+                &rolling.latest_receipt,
+                position.published_commit,
+            )
+    });
     if position.instance_id != workspace.instance_id
         || position.published_commit < workspace.published_commit
         || position.partition != partition
@@ -109,6 +125,7 @@ pub(crate) async fn status(
         || !watermark(&position.partition_watermark)
         || !watermark(&position.clock.watermark)
         || !latest_valid
+        || !rolling_valid
     {
         return Err(Error::new(
             "SOURCE_STATUS_PROTOCOL",
@@ -121,13 +138,23 @@ pub(crate) async fn status(
     })
 }
 
+fn valid_latest(
+    sequence: DecimalU64,
+    digest: &str,
+    receipt: &CommitReceipt,
+    cut: DecimalU64,
+) -> bool {
+    sequence.get() > 0 && is_digest(digest) && receipt.commit >= sequence && receipt.commit <= cut
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ControlReport {
     instance_id: Id,
     run_id: Id,
     published_commit: DecimalU64,
     source_id: Id,
-    partition: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partition: Option<u32>,
     sequence: DecimalU64,
     outcome: String,
     commit_id: DecimalU64,
@@ -135,35 +162,102 @@ pub(crate) struct ControlReport {
     receipt: CommitReceipt,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Command {
+    Control(SourceControl),
+    Clock(RollingClock),
+}
+
+struct CommandScope<'a> {
+    source_id: &'a Id,
+    sequence: DecimalU64,
+    partition: Option<u32>,
+    route: &'static str,
+    capability: &'static str,
+    label: &'static str,
+    unavailable: &'static str,
+    unknown_outcome: &'static str,
+}
+
+impl Command {
+    fn scope(&self) -> CommandScope<'_> {
+        match self {
+            Self::Control(request) => CommandScope {
+                source_id: &request.source_id,
+                sequence: request.sequence,
+                partition: Some(request.partition),
+                route: "/api/v1/source-controls",
+                capability: "source_watermarks",
+                label: "source control",
+                unavailable: "SOURCE_CONTROL_UNAVAILABLE",
+                unknown_outcome: "SOURCE_CONTROL_OUTCOME_UNKNOWN",
+            },
+            Self::Clock(request) => CommandScope {
+                source_id: &request.source_id,
+                sequence: request.sequence,
+                partition: None,
+                route: "/api/v1/source-clocks",
+                capability: "rolling_windows",
+                label: "rolling clock",
+                unavailable: "SOURCE_CLOCK_UNAVAILABLE",
+                unknown_outcome: "SOURCE_CLOCK_OUTCOME_UNKNOWN",
+            },
+        }
+    }
+}
+
 pub(crate) async fn control(runtime_path: &Path, request_path: &Path) -> Result<ControlReport> {
     let input = input_bytes(request_path, BODY_LIMIT)?;
-    let request: SourceControl = decode(&input)?;
+    submit(runtime_path, Command::Control(decode(&input)?)).await
+}
+
+pub(crate) async fn clock(runtime_path: &Path, request_path: &Path) -> Result<ControlReport> {
+    let input = input_bytes(request_path, BODY_LIMIT)?;
+    submit(runtime_path, Command::Clock(decode(&input)?)).await
+}
+
+async fn submit(runtime_path: &Path, request: Command) -> Result<ControlReport> {
+    let scope = request.scope();
     let (mut client, workspace) = open_workspace(runtime_path).await?;
-    if workspace.lifecycle != "ready" {
+    if workspace.lifecycle != "ready" || !workspace.supports(scope.capability) {
         return Err(Error::new(
-            "SOURCE_CONTROL_UNAVAILABLE",
-            "source control needs a write-ready workspace",
+            scope.unavailable,
+            format!(
+                "{} needs a write-ready workspace with {} enabled",
+                scope.label, scope.capability
+            ),
         ));
     }
     client.write_epoch = workspace.authority_epoch;
-    let reply: ControlReport = client
-        .checked_post("/api/v1/source-controls", &request)
-        .await
-        .map_err(|error| {
-            if matches!(
-                error.code.as_str(),
-                "CLIENT_NETWORK" | "CLIENT_PROTOCOL" | "OUTCOME_UNKNOWN"
-            ) {
-                outcome_unknown()
-            } else {
-                error
-            }
-        })?;
+    let outcome_unknown = || {
+        Error::new(
+            scope.unknown_outcome,
+            format!(
+                "{} outcome is unknown; reconnect and rerun the exact request file",
+                scope.label
+            ),
+        )
+    };
+    let reply: ControlReport =
+        client
+            .checked_post(scope.route, &request)
+            .await
+            .map_err(|error| {
+                if matches!(
+                    error.code.as_str(),
+                    "CLIENT_NETWORK" | "CLIENT_PROTOCOL" | "OUTCOME_UNKNOWN"
+                ) {
+                    outcome_unknown()
+                } else {
+                    error
+                }
+            })?;
     if reply.instance_id != workspace.instance_id
         || reply.published_commit < workspace.published_commit
-        || reply.source_id != request.source_id
-        || reply.partition != request.partition
-        || reply.sequence != request.sequence
+        || &reply.source_id != scope.source_id
+        || reply.partition != scope.partition
+        || reply.sequence != scope.sequence
         || reply.outcome != "committed"
         || reply.commit_id != reply.receipt.commit
         || reply.commit_id.get() == 0
@@ -173,11 +267,4 @@ pub(crate) async fn control(runtime_path: &Path, request_path: &Path) -> Result<
         return Err(outcome_unknown());
     }
     Ok(reply)
-}
-
-fn outcome_unknown() -> Error {
-    Error::new(
-        "SOURCE_CONTROL_OUTCOME_UNKNOWN",
-        "source control outcome is unknown; reconnect and rerun the exact request file",
-    )
 }

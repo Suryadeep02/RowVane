@@ -60,6 +60,7 @@ rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon source-control --runtime-dir PATH --request FILE
+rowvane-daemon source-clock --runtime-dir PATH --request FILE
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
@@ -99,7 +100,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
         "list-sources" => &["--runtime-dir"],
-        "source-control" => &["--runtime-dir", "--request"],
+        "source-control" | "source-clock" => &["--runtime-dir", "--request"],
         "inspect-import" | "source-status" => &["--runtime-dir", "--source", "--partition"],
         "serve" | "doctor" => &[
             "--data-dir",
@@ -187,11 +188,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(server_runtime()?.block_on(client.checked_get("/api/v1/sources"))?)?;
         return Ok(());
     }
-    if command == "source-control" {
-        let receipt = server_runtime()?.block_on(source_cli::control(
-            Path::new(get("--runtime-dir")?),
-            Path::new(get("--request")?),
-        ))?;
+    if matches!(command, "source-control" | "source-clock") {
+        let runtime = Path::new(get("--runtime-dir")?);
+        let request = Path::new(get("--request")?);
+        let receipt = if command == "source-clock" {
+            server_runtime()?.block_on(source_cli::clock(runtime, request))?
+        } else {
+            server_runtime()?.block_on(source_cli::control(runtime, request))?
+        };
         output(serde_json::to_value(receipt)?)?;
         return Ok(());
     }

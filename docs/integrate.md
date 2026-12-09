@@ -124,6 +124,25 @@ rowvane-daemon source-control --runtime-dir ./runtime --request control.json
 
 Use `{"op": "end_partition"}` as the action when the partition has finished. RowVane keeps one effective watermark across active partitions and waits for each active partition to report one. If a reply is lost, reconnect and rerun the original request file. Keep its sequence and offset until you resolve the outcome.
 
+### Set the clock for a rolling report
+
+Apply a catalog with the table, a source that keeps rows, and an empty `views` array. Save the starting clock in `clock.json` and send it before you register a rolling view.
+
+```json
+{
+  "source_id": "59a9b02d-b929-412b-98fc-94e6f07dab15",
+  "epoch": "1",
+  "sequence": "1",
+  "time": {"type": "timestamp_utc", "value": "1704067200000000"}
+}
+```
+
+```sh
+rowvane-daemon source-clock --runtime-dir ./runtime --request clock.json
+```
+
+Add the view to your manifest and rerun `apply-catalog`. For a ten-second rolling report with five seconds of future buffering, use `WHERE ROLLING_LAST(seen_at, 10000000, 5000000)` with a non-null UTC timestamp column. The clock comes from your request. As it advances, expired rows leave the result and eligible buffered rows enter it in the same commit. Use the `rolling_clock` field from `source-status` to read the current value and sequence. If a reply is lost, rerun the exact file before advancing again.
+
 ### Copy a catalog to a fresh workspace
 
 Export the current table schemas, source registrations and saved SQL to a new owner-only file.

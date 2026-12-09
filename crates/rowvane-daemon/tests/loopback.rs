@@ -2372,6 +2372,151 @@ async fn native_live_export_reads_a_large_cut_while_writes_continue() {
 }
 
 #[tokio::test]
+async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("1c610c20-decc-4e6f-b9f4-{number:012x}");
+    let (table, window_table, source, window_source, view) = (id(1), id(2), id(3), id(4), id(5));
+    let time = |value: &str| json!({"type":"timestamp_utc","value":value});
+    let clock = |source: &str, sequence: &str, instant: &str| {
+        json!({
+            "source_id":source,"epoch":"1","sequence":sequence,"time":time(instant),
+        })
+    };
+    let table_input = |table_id: &str, name: &str, key: String, timestamp: String| {
+        json!({
+            "table_id":table_id,"definition":{"name":name,"primary_key_column_id":key,"columns":[
+                {"column_id":key,"name":"id","type":"int64","nullable":false},
+                {"column_id":timestamp,"name":"seen_at","type":"timestamp_utc","nullable":false}
+            ]},
+        })
+    };
+    fs::write(roots.0.join("catalog.json"), json!({
+        "format_version":"2","tables":[
+            table_input(&table,"observations",id(6),id(7)),table_input(&window_table,"archived",id(8),id(9)),
+        ],
+        "sources":[
+            {"source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":1}},
+            {"source_id":window_source,"definition":{"table_id":window_table,
+                "mode":"versioned","retention":"window_only","partitions":1}},
+        ],
+        "views":[],
+    }).to_string()).unwrap();
+    let path = roots.0.join("clock.json");
+    let apply = || {
+        run_source_cli(
+            &roots.0,
+            &[
+                "source-clock",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "clock.json",
+            ],
+        )
+    };
+    let status = || async {
+        submit_receipt(
+            run_source_cli(
+                &roots.0,
+                &[
+                    "source-status",
+                    "--runtime-dir",
+                    "runtime",
+                    "--source",
+                    &source,
+                    "--partition",
+                    "0",
+                ],
+            )
+            .await,
+        )
+    };
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    assert_eq!(
+        submit_receipt(run_catalog_apply(&roots.0).await)["published_commit"],
+        "4"
+    );
+    assert!(status().await.get("rolling_clock").is_none());
+    fs::write(&path, clock(&source, "1", "100").to_string()).unwrap();
+    let seeded = submit_receipt(apply().await);
+    assert_eq!(seeded["commit_id"], "5");
+    assert!(seeded.get("partition").is_none());
+    assert_eq!(status().await["rolling_clock"]["time"], time("100"));
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"rolling_report",
+            "sql":"SELECT id FROM observations WHERE ROLLING_LAST(seen_at, 10, 5)",
+        }),
+    )
+    .await;
+    catalog_fixture_post(address,&auth,"source-batches",json!({
+        "source_id":source,"epoch":"1","partition":0,"offset":"1","events":[
+            {"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":"1"},time("91")]}},
+            {"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":"2"},time("104")]}},
+        ],
+    })).await;
+    let request = |address, auth: &str| {
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n")
+    };
+    let rows = |value| json!([{"values":[{"type":"int64","value":value}],"multiplicity":"1"}]);
+    let (_, initial) = exchange(address, &request(address, &auth)).await;
+    assert_eq!(initial["published_commit"], "7");
+    assert_eq!(initial["rows"], rows("1"));
+    let advanced = clock(&source, "2", "104").to_string();
+    fs::write(&path, &advanced).unwrap();
+    let session = roots.0.join("runtime/session.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(session, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/source-clocks ",
+        true,
+    ));
+    let lost = apply().await;
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("SOURCE_CLOCK_OUTCOME_UNKNOWN"));
+    assert_eq!(relay.await.unwrap().unwrap()["commit_id"], "8");
+    let (_, corrected) = exchange(address, &request(address, &auth)).await;
+    assert_eq!(corrected["published_commit"], "8");
+    assert_eq!(corrected["rows"], rows("2"));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), advanced);
+    let replay = submit_receipt(apply().await);
+    assert_eq!(replay["published_commit"], "8");
+    assert_eq!(replay["receipt"]["commit"], "8");
+    assert_eq!(replay["replayed_receipt"], true);
+    let position = status().await;
+    assert_eq!(position["control_sequence"], "0");
+    assert_eq!(position["rolling_clock"]["sequence"], "2");
+    assert_eq!(position["rolling_clock"]["time"], time("104"));
+    assert_eq!(position["rolling_clock"]["latest_receipt"]["commit"], "8");
+    for (rejected, code) in [
+        (clock(&source, "2", "105"), "ROLLING_CLOCK_CONFLICT"),
+        (clock(&source, "3", "103"), "ROLLING_CLOCK_REGRESSION"),
+        (clock(&window_source, "1", "100"), "WINDOW_ONLY_SOURCE"),
+    ] {
+        fs::write(&path, rejected.to_string()).unwrap();
+        let output = apply().await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(code));
+    }
+    assert_eq!(status().await["published_commit"], "8");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windows() {
     use serde_json::json;
 
