@@ -2,12 +2,12 @@ use super::{
     GatewayDirectory, WorkspaceRestore,
     cold::{existing_file, open_at, owner_file},
     workspace_reconcile::{
-        ComparisonPackage, ReconciliationReport, SubmissionEvidence, digest, observed_restored_cut,
-        open_reconciliation,
+        ComparisonPackage, ReconciliationReport, StoppedReconciliation, SubmissionEvidence, digest,
+        observed_restored_cut, open_reconciliation,
     },
     workspace_restore_marker,
 };
-use crate::session;
+use crate::{session, snapshot_export::ResultFile};
 use rowvane_core::{
     Error, Result, canonical,
     durable::{DecimalU64, Id},
@@ -28,7 +28,7 @@ use std::{
 const DECISION_FILE: &std::ffi::CStr = c"WORKSPACE_RECONCILIATION";
 const DECISION_TEMP: &std::ffi::CStr = c"WORKSPACE_RECONCILIATION.tmp";
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024;
-const MAX_DECISIONS: usize = 32;
+pub(crate) const MAX_DECISIONS: usize = 32;
 const KIND: &str = "rowvane_workspace_decisions";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,17 +38,17 @@ pub(super) enum DecisionPoint {
     Published,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Confirmation {
+pub(crate) struct Confirmation<A = DecisionAction> {
     operation_id: Id,
     report_sha256: String,
-    decisions: Vec<Decision>,
+    decisions: Vec<Decision<A>>,
 }
 
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Decision {
+struct Decision<A = DecisionAction> {
     #[serde(skip_serializing_if = "Option::is_none")]
     authority_epoch: Option<Id>,
     slot: u32,
@@ -56,16 +56,40 @@ struct Decision {
     sequence: DecimalU64,
     submission_id: Id,
     request_sha256: String,
-    action: DecisionAction,
+    action: A,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_request_sha256: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum DecisionAction {
+pub(crate) enum DecisionAction {
     Discard,
     Reapply,
+}
+
+#[derive(Serialize)]
+pub(crate) struct DecisionCheck {
+    operation_id: Id,
+    report_sha256: String,
+    decision_count: usize,
+    #[serde(flatten)]
+    status: DecisionCheckStatus,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum DecisionCheckStatus {
+    Valid,
+    AlreadyRecorded { receipt_sha256: String },
+}
+
+enum ValidatedConfirmation {
+    Unrecorded {
+        confirmation: Confirmation,
+        report: Value,
+    },
+    Recorded(DecisionReceipt),
 }
 
 #[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -129,6 +153,104 @@ impl Decision {
     }
 }
 
+pub(crate) fn prepare_reconciliation_decisions(
+    workspace: &Path,
+    comparison: Option<ComparisonPackage<'_>>,
+    output: Option<&Path>,
+    options: &StoreOptions,
+    limits: &BackupLimits,
+) -> Result<Confirmation<Option<DecisionAction>>> {
+    let mut stopped = open_reconciliation(workspace, options)?;
+    if prior_receipt(&stopped)?.is_some() {
+        return Err(decision_conflict());
+    }
+    let package = output
+        .and(comparison)
+        .map(|package| GatewayDirectory::open(package.path).map_err(|_| draft_output()))
+        .transpose()?;
+    let comparison = comparison.map(|input| ComparisonPackage {
+        path: package.as_ref().map_or(input.path, |root| &root.path),
+        ..input
+    });
+    let report = stopped.report(comparison, limits)?;
+    let decisions = report
+        .decisions_needed()
+        .take(MAX_DECISIONS + 1)
+        .map(|entry| Decision {
+            authority_epoch: entry.authority_epoch.clone(),
+            slot: entry.slot,
+            generation: entry.generation,
+            sequence: entry.sequence,
+            submission_id: entry.submission_id.clone(),
+            request_sha256: entry.request_sha256.clone(),
+            action: None,
+            new_request_sha256: None,
+        })
+        .collect::<Vec<_>>();
+    if decisions.len() > MAX_DECISIONS {
+        return Err(invalid());
+    }
+    let draft = Confirmation {
+        operation_id: Id::new(&session::random_id().map_err(|_| storage())?)?,
+        report_sha256: report.report_sha256,
+        decisions,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&draft).map_err(|_| invalid())?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(invalid());
+    }
+    if let Some(output) = output {
+        let mut protected = vec![&stopped.root.folder];
+        if let Some(package) = &package {
+            package.verify().map_err(|_| draft_output())?;
+            protected.push(&package.folder);
+        }
+        let staged = ResultFile::new_outside(output, &protected).map_err(|_| draft_output())?;
+        let mut file = staged.data_file().map_err(|_| draft_output())?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .and_then(|_| staged.publish(&file))
+            .map_err(|_| draft_output())?;
+    }
+    Ok(draft)
+}
+
+pub(crate) fn check_reconciliation_decisions(
+    workspace: &Path,
+    comparison: Option<ComparisonPackage<'_>>,
+    confirmation: &Path,
+    options: &StoreOptions,
+    limits: &BackupLimits,
+) -> Result<DecisionCheck> {
+    let (_stopped, checked) =
+        validate_confirmation(workspace, comparison, confirmation, options, limits)?;
+    Ok(match checked {
+        ValidatedConfirmation::Unrecorded {
+            confirmation,
+            report,
+        } => {
+            let prospective_epoch = confirmation.operation_id.clone();
+            let receipt = build_receipt(prospective_epoch, confirmation, report)?;
+            encode_bounded(&receipt)?;
+            DecisionCheck {
+                operation_id: receipt.operation_id,
+                report_sha256: receipt.report_sha256,
+                decision_count: receipt.decisions.len(),
+                status: DecisionCheckStatus::Valid,
+            }
+        }
+        ValidatedConfirmation::Recorded(receipt) => DecisionCheck {
+            operation_id: receipt.operation_id,
+            report_sha256: receipt.report_sha256,
+            decision_count: receipt.decisions.len(),
+            status: DecisionCheckStatus::AlreadyRecorded {
+                receipt_sha256: receipt.receipt_sha256,
+            },
+        },
+    })
+}
+
 pub(crate) fn record_reconciliation_decisions(
     workspace: &Path,
     comparison: Option<ComparisonPackage<'_>>,
@@ -147,6 +269,32 @@ pub(super) fn record_decisions_observed(
     limits: &BackupLimits,
     observe: impl FnMut(DecisionPoint),
 ) -> Result<DecisionReceipt> {
+    let (stopped, checked) =
+        validate_confirmation(workspace, comparison, confirmation, options, limits)?;
+    match checked {
+        ValidatedConfirmation::Recorded(prior) => {
+            synchronize_receipt(&stopped.root)?;
+            Ok(prior)
+        }
+        ValidatedConfirmation::Unrecorded {
+            confirmation,
+            report,
+        } => {
+            let epoch = Id::new(&session::random_id().map_err(|_| storage())?)?;
+            let receipt = build_receipt(epoch, confirmation, report)?;
+            publish_receipt(&stopped.root, &receipt, observe)?;
+            Ok(receipt)
+        }
+    }
+}
+
+fn validate_confirmation(
+    workspace: &Path,
+    comparison: Option<ComparisonPackage<'_>>,
+    confirmation: &Path,
+    options: &StoreOptions,
+    limits: &BackupLimits,
+) -> Result<(StoppedReconciliation, ValidatedConfirmation)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -155,8 +303,7 @@ pub(super) fn record_decisions_observed(
     let input = file.metadata().map_err(|_| invalid())?;
     let (mut confirmation, _) = read_document::<Confirmation>(file)?;
     let mut stopped = open_reconciliation(workspace, options)?;
-    let root = &stopped.root;
-    match existing_file(root, DECISION_TEMP, libc::O_RDONLY) {
+    match existing_file(&stopped.root, DECISION_TEMP, libc::O_RDONLY) {
         Ok(pending) => {
             let pending = pending.metadata().map_err(|_| storage())?;
             if (input.dev(), input.ino()) == (pending.dev(), pending.ino()) {
@@ -166,42 +313,53 @@ pub(super) fn record_decisions_observed(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err(storage()),
     }
-    match existing_file(root, DECISION_FILE, libc::O_RDONLY) {
-        Ok(file) => {
-            let prior = verify_receipt(&stopped.restored, file)?;
-            confirmation.decisions.sort();
-            if prior.operation_id != confirmation.operation_id
-                || prior.report_sha256 != confirmation.report_sha256
-                || prior.decisions != confirmation.decisions
-            {
-                return Err(Error::new(
-                    "RECONCILIATION_DECISION_CONFLICT",
-                    "the workspace already has a different decision receipt",
-                ));
-            }
-            synchronize_receipt(root)?;
-            Ok(prior)
+    if let Some(prior) = prior_receipt(&stopped)? {
+        confirmation.decisions.sort();
+        if prior.operation_id != confirmation.operation_id
+            || prior.report_sha256 != confirmation.report_sha256
+            || prior.decisions != confirmation.decisions
+        {
+            return Err(decision_conflict());
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let verified = stopped.report(comparison, limits)?;
-            check_decisions(&verified, &mut confirmation)?;
-            let report = serde_json::to_value(verified).map_err(|_| invalid())?;
-            let mut receipt = DecisionReceipt {
-                kind: KIND.into(),
-                format_version: "1".into(),
-                operation_id: confirmation.operation_id,
-                authority_epoch: Id::new(&session::random_id().map_err(|_| storage())?)?,
-                report_sha256: confirmation.report_sha256,
-                report,
-                decisions: confirmation.decisions,
-                receipt_sha256: String::new(),
-            };
-            receipt.receipt_sha256 = checksum(&receipt)?;
-            publish_receipt(&stopped.root, &receipt, observe)?;
-            Ok(receipt)
-        }
+        return Ok((stopped, ValidatedConfirmation::Recorded(prior)));
+    }
+    let verified = stopped.report(comparison, limits)?;
+    check_decisions(&verified, &mut confirmation)?;
+    let report = serde_json::to_value(verified).map_err(|_| invalid())?;
+    Ok((
+        stopped,
+        ValidatedConfirmation::Unrecorded {
+            confirmation,
+            report,
+        },
+    ))
+}
+
+fn prior_receipt(stopped: &StoppedReconciliation) -> Result<Option<DecisionReceipt>> {
+    match existing_file(&stopped.root, DECISION_FILE, libc::O_RDONLY) {
+        Ok(file) => verify_receipt(&stopped.restored, file).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(storage()),
     }
+}
+
+fn build_receipt(
+    authority_epoch: Id,
+    confirmation: Confirmation,
+    report: Value,
+) -> Result<DecisionReceipt> {
+    let mut receipt = DecisionReceipt {
+        kind: KIND.into(),
+        format_version: "1".into(),
+        operation_id: confirmation.operation_id,
+        authority_epoch,
+        report_sha256: confirmation.report_sha256,
+        report,
+        decisions: confirmation.decisions,
+        receipt_sha256: String::new(),
+    };
+    receipt.receipt_sha256 = checksum(&receipt)?;
+    Ok(receipt)
 }
 
 pub(crate) fn inspect_reconciliation_decisions(
@@ -339,15 +497,20 @@ fn encode(receipt: &DecisionReceipt) -> Result<Vec<u8>> {
     canonical::encode(&serde_json::to_value(receipt).map_err(|_| invalid())?)
 }
 
+fn encode_bounded(receipt: &DecisionReceipt) -> Result<Vec<u8>> {
+    let bytes = encode(receipt)?;
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
 fn publish_receipt(
     root: &GatewayDirectory,
     receipt: &DecisionReceipt,
     mut observe: impl FnMut(DecisionPoint),
 ) -> Result<()> {
-    let bytes = encode(receipt)?;
-    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(invalid());
-    }
+    let bytes = encode_bounded(receipt)?;
     let mut pending =
         open_at(root, DECISION_TEMP, libc::O_WRONLY | libc::O_CREAT).map_err(|_| storage())?;
     owner_file(&pending).map_err(|_| storage())?;
@@ -392,6 +555,20 @@ fn invalid() -> Error {
     Error::new(
         "RECONCILIATION_DECISIONS",
         "provide one explicit valid decision for each unresolved retained submission",
+    )
+}
+
+fn decision_conflict() -> Error {
+    Error::new(
+        "RECONCILIATION_DECISION_CONFLICT",
+        "the workspace already has a decision receipt for a different confirmation",
+    )
+}
+
+fn draft_output() -> Error {
+    Error::new(
+        "RECONCILIATION_DRAFT_OUTPUT",
+        "provide a new output path outside the restored workspace and comparison package",
     )
 }
 

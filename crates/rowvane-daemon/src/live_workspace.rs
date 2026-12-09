@@ -1,16 +1,17 @@
 use crate::{
-    api::CHECKPOINT_UNKNOWN,
+    api::{CHECKPOINT_UNKNOWN, ReadCut},
     client_submit::{
-        Client, check_runtime_path, open_private_directory, read_session, read_session_if_present,
-        same_live_session,
+        Client, check_runtime_path, is_digest, open_private_directory, read_session,
+        read_session_if_present, same_live_session,
     },
+    gateway::MAX_DECISIONS,
 };
 use rowvane_core::{
     Error, Result,
     durable::{DecimalU64, Id},
 };
 use serde::{Deserialize, Serialize};
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
 
 #[derive(Deserialize, Serialize)]
@@ -97,6 +98,90 @@ pub(crate) async fn read(runtime_path: &Path, require_ready: bool) -> Result<Sta
         return Err(not_ready());
     }
     Ok(status)
+}
+
+#[derive(Deserialize, Serialize)]
+struct ReviewInventory {
+    #[serde(flatten)]
+    cut: ReadCut,
+    reapplications: Vec<ReviewedRequest>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedRequest {
+    review: usize,
+    submission_id: Id,
+    new_request_sha256: String,
+    submitted: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct WorkspaceReapplications {
+    authority_epoch: Id,
+    #[serde(flatten)]
+    inventory: ReviewInventory,
+}
+
+pub(crate) async fn list_reapplications(runtime_path: &Path) -> Result<WorkspaceReapplications> {
+    let runtime = open_private_directory(runtime_path)?;
+    let client = Client::new(read_session(&runtime)?)?;
+    let status = checked_status(&client).await?;
+    let authority_epoch = status
+        .authority_epoch
+        .filter(|_| {
+            status.lifecycle == Availability::Ready
+                && status
+                    .delivery_gateway
+                    .as_ref()
+                    .is_some_and(|gateway| gateway.health == Availability::Ready)
+                && status
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "reviewed_reapplication")
+        })
+        .ok_or_else(|| {
+            Error::new(
+                "WORKSPACE_REAPPLICATION_UNAVAILABLE",
+                "use a running released workspace with a healthy delivery gateway",
+            )
+        })?;
+    let inventory: ReviewInventory = client
+        .checked_get("/api/v1/workspace/reapplications")
+        .await?;
+    inventory.validate(&status.instance_id, &status.run_id, status.published_commit)?;
+    if !same_live_session(runtime_path, &runtime, &client)? {
+        return Err(Error::new(
+            "WORKSPACE_CHANGED",
+            "the live session changed while listing reviewed requests",
+        ));
+    }
+    Ok(WorkspaceReapplications {
+        authority_epoch,
+        inventory,
+    })
+}
+
+impl ReviewInventory {
+    fn validate(&self, instance: &Id, run: &Id, minimum_commit: DecimalU64) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        if &self.cut.instance_id != instance
+            || &self.cut.run_id != run
+            || self.cut.published_commit < minimum_commit
+            || self.reapplications.len() > MAX_DECISIONS
+            || !self.reapplications.iter().all(|entry| {
+                (1..=MAX_DECISIONS).contains(&entry.review)
+                    && seen.insert(entry.review)
+                    && is_digest(&entry.new_request_sha256)
+            })
+        {
+            return Err(Error::new(
+                "CLIENT_PROTOCOL",
+                "invalid reviewed reapplication inventory",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) async fn wait_ready(runtime_path: &Path, wait: Duration) -> Result<Status> {

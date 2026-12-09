@@ -42,6 +42,63 @@ fn success(output: Output) -> serde_json::Value {
 }
 
 #[test]
+fn fingerprint_request_uses_the_same_typed_mutation_digest_as_the_gateway() {
+    use rowvane_core::durable::{Request, request_sha256};
+    use serde_json::json;
+    let root = Root::new();
+    let file = root.0.join("batch.json");
+    let command = || run(&root.0, &["fingerprint-request", "--request", "batch.json"]);
+    let table_id = "4ef7bec2-5a29-4fb8-b106-d13326067b14";
+    let operations = json!([
+        {"op":"insert", "table_id":table_id, "row":[{"type":"text", "value":"private text"}]},
+        {"op":"insert", "table_id":table_id, "row":[{"type":"int64", "value":"9007199254740993"}]},
+    ]);
+    let batch =
+        json!({"expected_commit":"5", "mutations":operations, "schema_versions":{table_id:"7"}});
+    let durable: Request = serde_json::from_value(json!({
+        "expected_commit":batch["expected_commit"],
+        "operations":operations,
+        "schema_versions":batch["schema_versions"],
+    }))
+    .unwrap();
+    let expected = request_sha256(&durable).unwrap();
+    fs::write(&file, serde_json::to_vec_pretty(&batch).unwrap()).unwrap();
+    assert_eq!(
+        success(command()),
+        json!({
+            "format_version":"1", "request_sha256":expected, "operation_count":2,
+        })
+    );
+    fs::write(
+        &file,
+        format!(
+            "{{\"mutations\":{},\"schema_versions\":{},\"expected_commit\":\"5\"}}",
+            operations, batch["schema_versions"]
+        ),
+    )
+    .unwrap();
+    assert_eq!(success(command())["request_sha256"], expected);
+    for edit in [
+        json!({"expected_commit":"6", "mutations":operations, "schema_versions":batch["schema_versions"]}),
+        json!({"expected_commit":"5", "mutations":[operations[1], operations[0]], "schema_versions":batch["schema_versions"]}),
+        json!({"expected_commit":"5", "mutations":operations, "schema_versions":{table_id:"8"}}),
+    ] {
+        fs::write(&file, serde_json::to_vec(&edit).unwrap()).unwrap();
+        assert_ne!(success(command())["request_sha256"], expected);
+    }
+    for invalid in [
+        br#"{"mutations":[],"mutations":[]}"#.to_vec(),
+        br#"{"mutations":[],"sequence":"1"}"#.to_vec(),
+        vec![b' '; 1_048_577],
+    ] {
+        fs::write(&file, invalid).unwrap();
+        let refused = command();
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+    }
+}
+
+#[test]
 fn retention_report_and_compaction_use_the_stopped_owner() {
     use rowvane_core::{
         durable::{Id, RegistrationDefinition},

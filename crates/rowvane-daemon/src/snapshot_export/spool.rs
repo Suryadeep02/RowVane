@@ -217,7 +217,18 @@ impl ResultFile {
     }
 
     pub(crate) fn new(output: &Path) -> io::Result<Self> {
+        Self::new_outside(output, &[])
+    }
+
+    pub(crate) fn new_outside(output: &Path, protected: &[&File]) -> io::Result<Self> {
         let (parent, name) = destination(output)?;
+        for root in protected {
+            if within(&parent, root)? {
+                return Err(io::Error::other(
+                    "output must be outside protected directories",
+                ));
+            }
+        }
         let target_name = CString::new(name.as_bytes())?;
         require_absent(&parent, &target_name)?;
         let (stage_name, stage) = create_stage(&parent)?;

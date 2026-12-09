@@ -411,12 +411,7 @@ pub(crate) async fn run(runtime: &Path, directory: &Path, action: Action<'_>) ->
 }
 
 fn prepare(state: &State, path: &Path, run_id: &Id) -> Result<Pending> {
-    let batch: Batch = decode(&input_bytes(path, BODY_LIMIT)?)?;
-    let request = Request {
-        expected_commit: batch.expected_commit,
-        operations: batch.mutations,
-        schema_versions: batch.schema_versions,
-    };
+    let request = read_batch(path)?;
     let pending = Pending {
         sequence: state.next()?,
         sha256: request_sha256(&request)?,
@@ -430,6 +425,24 @@ fn prepare(state: &State, path: &Path, run_id: &Id) -> Result<Pending> {
         ));
     }
     Ok(pending)
+}
+
+pub(crate) fn fingerprint_request(path: &Path) -> Result<Value> {
+    let request = read_batch(path)?;
+    Ok(json!({
+        "format_version":"1",
+        "request_sha256":crate::gateway::submission_fingerprint(&request)?,
+        "operation_count":request.operations.len(),
+    }))
+}
+
+fn read_batch(path: &Path) -> Result<Request> {
+    let batch: Batch = decode(&input_bytes(path, BODY_LIMIT)?)?;
+    Ok(Request {
+        expected_commit: batch.expected_commit,
+        operations: batch.mutations,
+        schema_versions: batch.schema_versions,
+    })
 }
 
 fn required_option<'de, D: Deserializer<'de>, T: Deserialize<'de>>(

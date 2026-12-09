@@ -72,8 +72,9 @@ impl Root {
 #[test]
 fn encrypted_workspace_backup_verifies_engine_and_gateway_with_one_key() {
     use super::super::{
-        backup_workspace, gateway_retention, inspect_reconciliation,
-        record_reconciliation_decisions, restore_workspace, verify_workspace_backup,
+        backup_workspace, check_reconciliation_decisions, gateway_retention,
+        inspect_reconciliation, prepare_reconciliation_decisions, record_reconciliation_decisions,
+        restore_workspace, verify_workspace_backup,
     };
     use rowvane_core::{
         privacy::WorkspaceKey,
@@ -188,10 +189,54 @@ fn encrypted_workspace_backup_verifies_engine_and_gateway_with_one_key() {
     .unwrap();
     assert_eq!(report["submission_evidence"][0]["requires_decision"], true);
     let confirmation = root.0.join("decision.json");
-    fs::write(&confirmation, serde_json::to_vec(&json!({
-        "operation_id":id(956), "report_sha256":report["report_sha256"],
-        "decisions":[{"slot":1,"generation":"1","sequence":"1","submission_id":pending.id,"request_sha256":pending.sha256,"action":"discard"}],
-    })).unwrap()).unwrap();
+    let wrong_comparison = Some(ComparisonPackage {
+        path: &new_package,
+        options: &options,
+    });
+    assert!(
+        prepare_reconciliation_decisions(
+            &output,
+            wrong_comparison,
+            Some(&confirmation),
+            &options,
+            &limits
+        )
+        .is_err()
+    );
+    assert!(!confirmation.exists());
+    let mut prepared = serde_json::to_value(
+        prepare_reconciliation_decisions(
+            &output,
+            comparison,
+            Some(&confirmation),
+            &options,
+            &limits,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prepared["report_sha256"], report["report_sha256"]);
+    assert_eq!(
+        prepared["decisions"],
+        json!([{
+            "slot":1,"generation":"1","sequence":"1","submission_id":pending.id,
+            "request_sha256":pending.sha256,"action":null,
+        }])
+    );
+    assert!(!prepared.to_string().contains("987654321"));
+    assert!(
+        check_reconciliation_decisions(&output, comparison, &confirmation, &options, &limits)
+            .is_err()
+    );
+    prepared["decisions"][0]["action"] = json!("discard");
+    fs::write(&confirmation, serde_json::to_vec(&prepared).unwrap()).unwrap();
+    let checked = serde_json::to_value(
+        check_reconciliation_decisions(&output, comparison, &confirmation, &options, &limits)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(checked["status"], "valid");
+    assert_eq!(checked["decision_count"], 1);
     assert!(
         record_reconciliation_decisions(&output, comparison, &confirmation, &options, &limits)
             .is_ok()

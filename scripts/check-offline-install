@@ -96,6 +96,11 @@ serve_and_check() {
     fi
     [[ ! -s "$runtime/checkpoint.json" ]]
     /usr/bin/grep -Fq CHECKPOINT_UNAVAILABLE "$runtime/checkpoint.err"
+    if "$daemon" list-workspace-reapplications --runtime-dir "$runtime" > "$runtime/reviews.json" 2> "$runtime/reviews.err"; then
+      fail 'A guarded workspace reported released reapplication reviews.'
+    fi
+    [[ ! -s "$runtime/reviews.json" ]]
+    /usr/bin/grep -Fq WORKSPACE_REAPPLICATION_UNAVAILABLE "$runtime/reviews.err"
   else
     [[ $(field lifecycle "$runtime/status.json") == ready ]]
     "$daemon" status --runtime-dir "$runtime" --require-ready yes > "$runtime/readiness.json"
@@ -551,6 +556,41 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   "$daemon" restore-workspace --package backup --workspace-dir restored > restored.json
   serve_and_check restored/engine restored-runtime restored/gateway true
   printf '%s\n' 'Verified paired backup, restored doctor and guarded offline startup passed.'
+
+  "$daemon" inspect-workspace-recovery --workspace-dir restored > recovery-report.json
+  "$daemon" prepare-workspace-decisions --workspace-dir restored --output decisions.json > recovery-draft.json
+  [[ $(field report_sha256 decisions.json) == "$(field report_sha256 recovery-report.json)" ]]
+  [[ $(field operation_id decisions.json) == "$(field operation_id recovery-draft.json)" ]]
+  "$daemon" check-workspace-decisions --workspace-dir restored --decisions decisions.json > recovery-check.json
+  [[ $(field status recovery-check.json) == valid && $(field decision_count recovery-check.json) == 0 ]]
+  [[ ! -e restored/WORKSPACE_RECONCILIATION && ! -e restored/WORKSPACE_RECONCILIATION.tmp ]]
+  "$daemon" record-workspace-decisions --workspace-dir restored --decisions decisions.json > recovery-receipt.json
+  "$daemon" check-workspace-decisions --workspace-dir restored --decisions decisions.json > recovery-recorded.json
+  receipt_sha256=$(field receipt_sha256 recovery-receipt.json)
+  [[ $(field status recovery-recorded.json) == already_recorded ]]
+  [[ $(field receipt_sha256 recovery-recorded.json) == "$receipt_sha256" ]]
+
+  printf '%s\n' '{"mutations":[]}' > recovery-batch.json
+  printf '%s\n' '{ "schema_versions": {}, "expected_commit": null, "mutations": [] }' > recovery-batch-equivalent.json
+  "$daemon" fingerprint-request --request recovery-batch.json > recovery-fingerprint.json
+  "$daemon" fingerprint-request --request recovery-batch-equivalent.json > recovery-equivalent.json
+  /usr/bin/cmp recovery-fingerprint.json recovery-equivalent.json
+  [[ $(field request_sha256 recovery-fingerprint.json) =~ ^[0-9a-f]{64}$ ]]
+
+  "$daemon" release-workspace --workspace-dir restored --receipt-sha256 "$receipt_sha256" > recovery-release.json
+  /bin/mkdir -m 700 released-runtime
+  "$daemon" serve --data-dir restored/engine --gateway-dir restored/gateway --runtime-dir released-runtime \
+    --bind 127.0.0.1:0 --console-dir "$assets" > released-runtime/listen.json &
+  server=$!
+  "$daemon" status --runtime-dir released-runtime --wait-ready 10 > released-runtime/status.json
+  "$daemon" list-workspace-reapplications --runtime-dir released-runtime > released-runtime/reviews.json
+  [[ $(field authority_epoch released-runtime/reviews.json) == "$(field authority_epoch recovery-release.json)" ]]
+  [[ $(field run_id released-runtime/reviews.json) == "$(field run_id released-runtime/status.json)" ]]
+  /usr/bin/grep -Fq '"reapplications":[]' released-runtime/reviews.json
+  kill -TERM "$server"
+  wait "$server"
+  server=
+  printf '%s\n' 'Installed recovery draft, receipt check, typed fingerprint and released review listing passed.'
   exit 0
 fi
 

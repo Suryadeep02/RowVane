@@ -264,21 +264,45 @@ rowvane-daemon restore-workspace --package ./backup --workspace-dir ./restored
 
 Start the restored workspace with `--data-dir ./restored/engine`, `--gateway-dir ./restored/gateway`, and a separate runtime directory. Reads are available while delivery and writes are paused for reconciliation.
 
-Before enabling writes, stop the restored daemon and inspect its pending submissions. Add `--comparison-package PATH` if you have a newer verified backup of the same workspace.
+Before enabling writes, stop the restored daemon. Inspect the submissions retained at the restored cut and prepare a private decision draft.
 
 ```sh
 rowvane-daemon inspect-workspace-recovery --workspace-dir ./restored
+rowvane-daemon prepare-workspace-decisions --workspace-dir ./restored --output ./decisions.json
 ```
 
-Create `decisions.json` with a new UUIDv4 `operation_id`, the report's `report_sha256`, and a `decisions` array. For each entry in `submission_evidence` marked `requires_decision`, copy `slot`, `generation`, `sequence`, `submission_id`, `request_sha256`, and `authority_epoch` when present. Choose `discard` or `reapply` for its `action`. For `reapply`, also include the reviewed `new_request_sha256`. Use an empty array if there are no decisions to make. Record the decisions with the same comparison options used for the report.
+If you have a newer verified backup of the same workspace, use `--comparison-package PATH` on inspection, preparation, checking, and recording. Add `--comparison-key-file PATH` if that backup uses a different key. Use the restored workspace's `--config PATH` for its key and storage settings.
+
+Save the draft to a new file outside the restored workspace and comparison package. It contains the report hash and one `action: null` for each submission that needs a decision. Leave the report hash and submission identities as generated. Set `action` to `discard` to close a submission without another write. Set it to `reapply` to authorize an exact replacement request. A draft with an empty `decisions` array can be checked as-is.
+
+For each `reapply`, save the reviewed batch using the same JSON fields as `submit --request`. Include `mutations` and any `expected_commit` or `schema_versions` that should apply to the replacement. Copy `request_sha256` from the following command into that entry's `new_request_sha256`.
 
 ```sh
+rowvane-daemon fingerprint-request --request ./replacement.json
+```
+
+The fingerprint uses typed mutations in their original order. Whitespace and object key order can change independently of the fingerprint. Use the same typed batch when applying the reviewed request.
+
+Check the edited draft while the workspace is stopped. A `valid` result confirms that the file matches the verified report and supplies a decision for every required submission. `already_recorded` identifies a matching receipt if you rerun the check before release. The workspace remains guarded until you explicitly use `release-workspace` with the recorded receipt hash.
+
+```sh
+rowvane-daemon check-workspace-decisions --workspace-dir ./restored --decisions ./decisions.json
 rowvane-daemon record-workspace-decisions --workspace-dir ./restored --decisions ./decisions.json
 rowvane-daemon inspect-workspace-decisions --workspace-dir ./restored
 rowvane-daemon release-workspace --workspace-dir ./restored --receipt-sha256 SHA256
 ```
 
-Replace `SHA256` with the decision receipt hash. Keep the restored workspace and receipt while you verify that applications reconnect and use the current write authority.
+Replace `SHA256` with `receipt_sha256` from the decision receipt. Restart the restored workspace using its engine, gateway, and runtime directories. List the reviews available in the released workspace.
+
+```sh
+rowvane-daemon list-workspace-reapplications --runtime-dir ./restored-runtime
+```
+
+The list includes the current write authority, the published commit, and each review's original submission ID and replacement fingerprint. `submitted: true` means the gateway accepted a replacement for that review. Check the replacement's delivery receipt for its engine outcome. Keep the restored workspace and decision receipt while you verify that applications reconnect under the new write authority.
+
+In the console, open **Submission intent** in the gateway editor and choose **Reapply** for the original submission ID. Use the console when its editor can reproduce the exact reviewed batch, including mutation order, text values, the expected-commit checkbox, and schema guards. The editor derives schema guards from the open catalog.
+
+To apply an exact reviewed file from an integration, send an authenticated `POST /api/v1/clients/{slot}/reapply` with `X-RowVane-Write-Epoch` set to the released authority. Use the outer `review` number from the list. In `submission`, include the typed batch fields from the reviewed file, the fresh `submission_id`, the client slot's `generation`, its next `sequence`, and `sha256` set to the replacement fingerprint. Keep that submission identity and request if you need to retry or look up the receipt.
 
 ## Configure storage and delivery
 

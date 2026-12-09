@@ -3,9 +3,10 @@ use crate::{
     api::CHECKPOINT_UNKNOWN,
     catalog_apply, catalog_compare, client_submit, demo, doctor,
     gateway::{
-        ComparisonPackage, backup_workspace, gateway_retention, inspect_reconciliation,
-        inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
-        restore_workspace, verify_workspace_backup,
+        ComparisonPackage, backup_workspace, check_reconciliation_decisions, gateway_retention,
+        inspect_reconciliation, inspect_reconciliation_decisions, prepare_reconciliation_decisions,
+        record_reconciliation_decisions, release_workspace, restore_workspace,
+        verify_workspace_backup,
     },
     ingest, live_workspace, session, snapshot_export, source_cli, source_handoff, table_cli,
     view_cli, watch_view,
@@ -50,9 +51,12 @@ rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PAT
 rowvane-daemon verify-workspace-backup --package PATH
 rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_PATH
 rowvane-daemon inspect-workspace-recovery --workspace-dir PATH [--comparison-package PATH] [--comparison-key-file PATH]
+rowvane-daemon prepare-workspace-decisions --workspace-dir PATH [--comparison-package PATH] [--comparison-key-file PATH] [--output NEW_PATH]
+rowvane-daemon check-workspace-decisions --workspace-dir PATH --decisions FILE [--comparison-package PATH] [--comparison-key-file PATH]
 rowvane-daemon record-workspace-decisions --workspace-dir PATH --decisions FILE [--comparison-package PATH] [--comparison-key-file PATH]
 rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
+rowvane-daemon list-workspace-reapplications --runtime-dir PATH
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
 rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-generation N] [--after PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
@@ -90,6 +94,7 @@ rowvane-daemon prepare-source-control --runtime-dir PATH --source ID --partition
 rowvane-daemon source-control --runtime-dir PATH --request FILE
 rowvane-daemon source-clock --runtime-dir PATH --request FILE
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
+rowvane-daemon fingerprint-request --request FILE
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
 Init and stopped maintenance commands also accept --config PATH. Restore requires an explicit --data-dir.";
@@ -251,7 +256,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--comparison-key-file",
             "--config",
         ],
-        "record-workspace-decisions" => &[
+        "prepare-workspace-decisions" => &[
+            "--workspace-dir",
+            "--comparison-package",
+            "--comparison-key-file",
+            "--output",
+            "--config",
+        ],
+        "check-workspace-decisions" | "record-workspace-decisions" => &[
             "--workspace-dir",
             "--decisions",
             "--comparison-package",
@@ -260,7 +272,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "inspect-workspace-decisions" => &["--workspace-dir", "--config"],
         "release-workspace" => &["--workspace-dir", "--receipt-sha256", "--config"],
+        "list-workspace-reapplications" => &["--runtime-dir"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
+        "fingerprint-request" => &["--request"],
         "retention-report" => &[
             "--data-dir",
             "--config",
@@ -319,6 +333,19 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         }
     }
     let get = |name: &str| flags.get(name).ok_or_else(|| format!("missing {name}"));
+    if command == "fingerprint-request" {
+        output(client_submit::fingerprint_request(Path::new(get(
+            "--request",
+        )?))?)?;
+        return Ok(());
+    }
+    if command == "list-workspace-reapplications" {
+        let report = server_runtime()?.block_on(live_workspace::list_reapplications(Path::new(
+            get("--runtime-dir")?,
+        )))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
     if matches!(command, "status" | "checkpoint") {
         let require_ready = match flags.get("--require-ready") {
             None => false,
@@ -1175,6 +1202,24 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             &options,
             &backup_limits,
         )?)?)?,
+        "prepare-workspace-decisions" => {
+            output(serde_json::to_value(prepare_reconciliation_decisions(
+                Path::new(get("--workspace-dir")?),
+                comparison,
+                flags.get("--output").map(Path::new),
+                &options,
+                &backup_limits,
+            )?)?)?
+        }
+        "check-workspace-decisions" => {
+            output(serde_json::to_value(check_reconciliation_decisions(
+                Path::new(get("--workspace-dir")?),
+                comparison,
+                Path::new(get("--decisions")?),
+                &options,
+                &backup_limits,
+            )?)?)?
+        }
         "record-workspace-decisions" => {
             output(serde_json::to_value(record_reconciliation_decisions(
                 Path::new(get("--workspace-dir")?),

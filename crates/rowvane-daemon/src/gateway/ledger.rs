@@ -1330,17 +1330,30 @@ fn valid_digest(sha256: &str) -> bool {
 }
 
 fn submission_bytes(submission: &Submission, request: &Request) -> Result<Vec<u8>> {
+    let bytes = bounded_request_bytes(request)?;
+    if request_digest(&bytes) != submission.sha256 {
+        return Err(Error::new(
+            "CLIENT_DIGEST_MISMATCH",
+            "submission digest does not match its typed request",
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn submission_fingerprint(request: &Request) -> Result<String> {
+    Ok(request_digest(&bounded_request_bytes(request)?))
+}
+
+fn request_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn bounded_request_bytes(request: &Request) -> Result<Vec<u8>> {
     let bytes = request_bytes(request)?;
     if bytes.len() > MAX_SUBMISSION_BYTES {
         return Err(Error::new(
             "GATEWAY_BODY_LIMIT",
             "canonical submission exceeds the gateway byte limit",
-        ));
-    }
-    if format!("{:x}", Sha256::digest(&bytes)) != submission.sha256 {
-        return Err(Error::new(
-            "CLIENT_DIGEST_MISMATCH",
-            "submission digest does not match its typed request",
         ));
     }
     Ok(bytes)

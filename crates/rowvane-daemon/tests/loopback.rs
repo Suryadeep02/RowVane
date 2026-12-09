@@ -23,6 +23,8 @@ mod source_handoff;
 mod source_key;
 #[path = "loopback/table_inspection.rs"]
 mod table_inspection;
+#[path = "loopback/workspace_recovery.rs"]
+mod workspace_recovery;
 
 use rowvane_core::{
     durable::Id,

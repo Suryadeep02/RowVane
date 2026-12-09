@@ -1166,10 +1166,18 @@ async fn source_handoff_refuses_a_proof_from_before_a_divergent_paired_restore()
         )
         .await,
     );
+    let list_reviews = || async {
+        run_cli(
+            &roots.0,
+            &["list-workspace-reapplications", "--runtime-dir", "runtime"],
+        )
+        .await
+    };
     let (_, _, stop, task) = serve("restored/engine", "restored/gateway").await;
     let guarded =
         submit_receipt(run_cli(&roots.0, &["list-sources", "--runtime-dir", "runtime"]).await);
     assert_eq!(guarded["lineage"]["kind"], "guarded");
+    assert_refused(list_reviews().await, "WORKSPACE_REAPPLICATION_UNAVAILABLE");
     let digest = guarded["lineage"]["backup_index_sha256"].as_str().unwrap();
     assert_eq!(digest.len(), 64);
     assert_refused(
@@ -1192,13 +1200,70 @@ async fn source_handoff_refuses_a_proof_from_before_a_divergent_paired_restore()
     write_json(&roots, "guarded-proof.json", &guard_proof);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    write_json(
-        &roots,
-        "decisions.json",
-        &json!({
-            "operation_id":id(6),"report_sha256":report["report_sha256"],"decisions":[],
-        }),
+    let prepare = |destination: &'static str| {
+        let root = &roots.0;
+        async move {
+            run_cli(
+                root,
+                &[
+                    "prepare-workspace-decisions",
+                    "--workspace-dir",
+                    "restored",
+                    "--output",
+                    destination,
+                ],
+            )
+            .await
+        }
+    };
+    let draft = submit_receipt(prepare("decisions.json").await);
+    assert_eq!(draft["report_sha256"], report["report_sha256"]);
+    assert_eq!(draft["decisions"], json!([]));
+    let draft_path = roots.0.join("decisions.json");
+    let draft_bytes = std::fs::read(&draft_path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&draft_bytes).unwrap(),
+        draft
     );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&draft_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_refused(
+        prepare("decisions.json").await,
+        "RECONCILIATION_DRAFT_OUTPUT",
+    );
+    assert_eq!(std::fs::read(&draft_path).unwrap(), draft_bytes);
+    std::os::unix::fs::symlink("restored", roots.0.join("restore-alias")).unwrap();
+    for reserved in [
+        "restore-alias/WORKSPACE_RECONCILIATION",
+        "restored/WORKSPACE_RECONCILIATION.tmp",
+        "restore-alias/gateway/delivery.sqlite3",
+    ] {
+        assert_refused(prepare(reserved).await, "RECONCILIATION_DRAFT_OUTPUT");
+        assert!(!roots.0.join(reserved).exists());
+    }
+    let check = || async {
+        run_cli(
+            &roots.0,
+            &[
+                "check-workspace-decisions",
+                "--workspace-dir",
+                "restored",
+                "--decisions",
+                "decisions.json",
+            ],
+        )
+        .await
+    };
+    let checked = submit_receipt(check().await);
+    assert_eq!(checked["status"], "valid");
+    assert_eq!(checked["operation_id"], draft["operation_id"]);
+    assert_eq!(checked["report_sha256"], draft["report_sha256"]);
+    assert_eq!(checked["decision_count"], 0);
+    let receipt_path = roots.0.join("restored/WORKSPACE_RECONCILIATION");
+    assert!(!receipt_path.exists());
     let decision = submit_receipt(
         run_cli(
             &roots.0,
@@ -1212,6 +1277,11 @@ async fn source_handoff_refuses_a_proof_from_before_a_divergent_paired_restore()
         )
         .await,
     );
+    let recorded = std::fs::read(&receipt_path).unwrap();
+    let checked = submit_receipt(check().await);
+    assert_eq!(checked["status"], "already_recorded");
+    assert_eq!(checked["receipt_sha256"], decision["receipt_sha256"]);
+    assert_eq!(std::fs::read(&receipt_path).unwrap(), recorded);
     let release = submit_receipt(
         run_cli(
             &roots.0,
@@ -1227,6 +1297,11 @@ async fn source_handoff_refuses_a_proof_from_before_a_divergent_paired_restore()
     );
     let (address, auth, stop, task) = serve("restored/engine", "restored/gateway").await;
     let authority = release["authority_epoch"].as_str().unwrap();
+    let reviews = submit_receipt(list_reviews().await);
+    assert_eq!(reviews["authority_epoch"], authority);
+    assert_eq!(reviews["instance_id"], guarded["instance_id"]);
+    assert_eq!(reviews["published_commit"], guard_proof["published_commit"]);
+    assert_eq!(reviews["reapplications"], json!([]));
     let auth = format!("{auth}X-RowVane-Write-Epoch: {authority}\r\n");
     let alternate =
         catalog_fixture_post(address, &auth, "source-batches", batch("restored branch")).await;
