@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(super) const VERSION: &str = "3";
 pub(crate) const WINDOW_RETENTION_VERSION: &str = "8";
 const MAX_PARTITIONS: u32 = 32;
-pub(super) const MAX_KEYS: usize = 100_000;
+pub const MAX_SOURCE_KEYS: usize = 100_000;
 pub const MAX_SOURCES: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -1020,7 +1020,7 @@ fn apply_revision(
                 "a new revision of a retired row requires a new dataset",
             ));
         }
-    } else if revisions.len() == MAX_KEYS {
+    } else if revisions.len() == MAX_SOURCE_KEYS {
         return Err(Error::new(
             "SOURCE_KEY_LIMIT",
             "source revision and tombstone capacity is full",
@@ -1029,8 +1029,8 @@ fn apply_revision(
     if *unreserved_edits != 0 {
         // Each event can edit at most one marker. An all-stale or duplicate
         // batch shares all revision pages without allocating edit workspace.
-        let growth =
-            (*unreserved_edits - usize::from(previous.is_some())).min(MAX_KEYS - revisions.len());
+        let growth = (*unreserved_edits - usize::from(previous.is_some()))
+            .min(MAX_SOURCE_KEYS - revisions.len());
         revisions.reserve_edits(*unreserved_edits, growth, budget)?;
         *unreserved_edits = 0;
     }

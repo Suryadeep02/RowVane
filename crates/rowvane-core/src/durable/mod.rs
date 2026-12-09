@@ -34,9 +34,10 @@ pub use rolling_clock::{RollingClock, RollingClockPayload, RollingClockStatus};
 pub use snapshot::{ProducerSnapshot, SnapshotTable, StateSnapshot};
 pub(crate) use source::WINDOW_RETENTION_VERSION;
 pub use source::{
-    MAX_SOURCES, SourceBatch, SourceBatchPayload, SourceChange, SourceDefinition, SourceEvent,
-    SourceInventoryEntry, SourceMode, SourceOutcome, SourcePartitionSummary, SourceReceipt,
-    SourceRegistrationPayload, SourceRetention, SourceRevision, SourceSnapshot, SourceStatus,
+    MAX_SOURCE_KEYS, MAX_SOURCES, SourceBatch, SourceBatchPayload, SourceChange, SourceDefinition,
+    SourceEvent, SourceInventoryEntry, SourceMode, SourceOutcome, SourcePartitionSummary,
+    SourceReceipt, SourceRegistrationPayload, SourceRetention, SourceRevision, SourceSnapshot,
+    SourceStatus,
 };
 pub(crate) use source::{SourceRevisionRecord, SourceSnapshotRef};
 pub use source_control::{

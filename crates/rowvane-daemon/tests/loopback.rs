@@ -5134,6 +5134,229 @@ async fn prepare_import_reads_effective_schema_and_produces_a_replayable_manifes
 }
 
 #[tokio::test]
+async fn ordinary_csv_snapshot_import_recovers_a_lost_first_batch() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let roots = Roots::new();
+    let id = |number| format!("30b2ef2c-bf72-4556-b389-{number:012x}");
+    let (table, key, units, note, active, source, view) =
+        (id(1), id(2), id(3), id(4), id(5), id(6), id(7));
+    fs::write(
+        roots.0.join("catalog.json"),
+        json!({
+            "format_version":"1","tables":[{"table_id":table,"definition":{
+                "name":"inventory","primary_key_column_id":key,"columns":[
+                    {"column_id":key,"name":"id","type":"int64","nullable":false},
+                    {"column_id":units,"name":"units","type":"int64","nullable":false},
+                    {"column_id":note,"name":"note","type":"text","nullable":true},
+                ],
+            }}],"views":[],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    submit_receipt(run_catalog_apply(&roots.0).await);
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/migrations",
+        json!({
+            "operation_id":id(8),"table_id":table,"expected_schema_version":"1",
+            "column":{"column_id":active,"name":"active","type":"bool","nullable":false},
+            "default":{"type":"bool","value":true},
+        }),
+    )
+    .await;
+    catalog_fixture_post(address, &auth, "catalog/views", json!({
+        "view_id":view,"name":"Stock snapshot","sql":"SELECT id, units, note, active FROM inventory",
+    })).await;
+
+    let input = roots.0.join("snapshot.csv");
+    let manifest_path = roots.0.join("snapshot.json");
+    let data =
+        "id,units,note,active\n1,4,\"retail, north\",true\n2,0,\"null\",false\n3,7,null,true\n";
+    fs::write(&input, data).unwrap();
+    let (root, table_id, source_id) = (&roots.0, table.as_str(), source.as_str());
+    let prepare = |mode| async move {
+        run_cli(
+            root,
+            &[
+                "prepare-import",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                table_id,
+                "--source",
+                source_id,
+                "--format",
+                "csv_snapshot",
+                "--mode",
+                mode,
+                "--input",
+                "snapshot.csv",
+            ],
+        )
+        .await
+    };
+    let ingest = || {
+        run_cli(
+            &roots.0,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "snapshot.json",
+                "--input",
+                "snapshot.csv",
+            ],
+        )
+    };
+    let prepared = prepare("versioned").await;
+    let exact_bytes = prepared.stdout.clone();
+    let manifest = submit_receipt(prepared);
+    assert_eq!(manifest["format"], "csv_snapshot");
+    assert_eq!(manifest["schema_version"], "2");
+    assert_eq!(
+        manifest["file_sha256"],
+        format!("{:x}", Sha256::digest(data))
+    );
+    assert!(!roots.0.join("runtime/imports").exists());
+    let inventory = format!("GET /api/v1/sources HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let (_, untouched) = exchange(address, &inventory).await;
+    assert_eq!(untouched["published_commit"], "3");
+    assert_eq!(untouched["sources"], json!([]));
+    for (invalid, reason) in [
+        (
+            "units,id,note,active\n1,4,none,true\n",
+            "CSV header differs",
+        ),
+        (
+            "id,units,note,active\n1,4,none,maybe\n",
+            "invalid operation, revision or typed row",
+        ),
+        (
+            "id,units,note,active\n1,4,old,true\n1,9,new,false\n",
+            "duplicate snapshot key",
+        ),
+    ] {
+        fs::write(&input, invalid).unwrap();
+        let bad = prepare("versioned").await;
+        assert!(!bad.status.success());
+        assert!(bad.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains(reason));
+        let mut manual = manifest.clone();
+        manual["file_sha256"] = json!(format!("{:x}", Sha256::digest(invalid)));
+        fs::write(&manifest_path, manual.to_string()).unwrap();
+        let refused = ingest().await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(reason));
+    }
+    fs::write(&manifest_path, &exact_bytes).unwrap();
+    let changed = ingest().await;
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+    fs::write(&input, data).unwrap();
+    let wrong_mode = prepare("arrival_order").await;
+    assert!(!wrong_mode.status.success());
+    assert!(String::from_utf8_lossy(&wrong_mode.stderr).contains("IMPORT_MANIFEST"));
+    let mut series = manifest.clone();
+    series["format_version"] = json!("2");
+    series["segment"] = json!("1");
+    series["previous_offset"] = json!("0");
+    fs::write(&manifest_path, series.to_string()).unwrap();
+    let wrong_series = ingest().await;
+    assert!(!wrong_series.status.success());
+    assert!(String::from_utf8_lossy(&wrong_series.stderr).contains("IMPORT_MANIFEST"));
+    fs::write(&manifest_path, exact_bytes).unwrap();
+    let stopped = run_cli(
+        root,
+        &[
+            "ingest-file",
+            "--data-dir",
+            "data",
+            "--progress-dir",
+            "not-opened",
+            "--manifest",
+            "snapshot.json",
+            "--input",
+            "snapshot.csv",
+        ],
+    )
+    .await;
+    assert!(!stopped.status.success());
+    assert!(
+        String::from_utf8_lossy(&stopped.stderr).contains("CSV snapshots require ingest-live-file")
+    );
+    assert!(!roots.0.join("not-opened").exists());
+    let (_, unchanged) = exchange(address, &inventory).await;
+    assert_eq!(unchanged["published_commit"], "3");
+    assert_eq!(unchanged["sources"], json!([]));
+
+    let session_path = roots.0.join("runtime/session.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/source-batches ",
+        true,
+    ));
+    let lost = ingest().await;
+    assert!(!lost.status.success());
+    let error = String::from_utf8_lossy(&lost.stderr);
+    assert!(error.contains("OUTCOME_UNKNOWN"), "{error}");
+    let committed = relay.await.unwrap().unwrap();
+    assert_eq!(committed["receipt"]["offset"], "1");
+    assert_eq!(committed["commit_id"], "5");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let recovered = submit_receipt(ingest().await);
+    assert_eq!(recovered["high_water"], "3");
+    assert_eq!(recovered["published_commit"], "7");
+    assert_eq!(submit_receipt(ingest().await)["published_commit"], "7");
+    let watched = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "watch-view",
+                "--runtime-dir",
+                "runtime",
+                "--view-name",
+                "Stock snapshot",
+                "--preview",
+                "3",
+                "--count",
+                "1",
+            ],
+        )
+        .await,
+    );
+    let result: Vec<_> = watched["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!(&row["values"].as_array().unwrap()[2..]))
+        .collect();
+    assert_eq!(
+        result,
+        vec![
+            json!([{"type":"text","value":"retail, north"},{"type":"bool","value":true}]),
+            json!([{"type":"text","value":"null"},{"type":"bool","value":false}]),
+            json!([{"type":"text","value":null},{"type":"bool","value":true}]),
+        ]
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes() {
     use serde_json::json;
     use sha2::{Digest, Sha256};

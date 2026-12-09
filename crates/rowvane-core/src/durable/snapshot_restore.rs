@@ -3,7 +3,7 @@ use super::{
     producer_slot::{self, ProducerSlots},
     snapshot::{checkpoint_error, incompatible},
     source::{
-        MAX_KEYS, MAX_SOURCES, RegisteredSource, SourceRegistry, batch_payload_bytes,
+        MAX_SOURCE_KEYS, MAX_SOURCES, RegisteredSource, SourceRegistry, batch_payload_bytes,
         registry_bytes, revision_allocation_bytes, revision_bytes,
     },
     *,
@@ -455,7 +455,7 @@ impl SnapshotBuilder {
                 && (!record.deleted
                     || source.registration.definition.retention != SourceRetention::WindowOnly
                     || source.controls.is_empty()))
-            || source.revisions.len() >= MAX_KEYS
+            || source.revisions.len() >= MAX_SOURCE_KEYS
             || source
                 .revisions
                 .keys()

@@ -425,9 +425,23 @@ CSV starts with `op,revision` followed by the table columns in order. Use `upser
 
 The file limit is 16 MiB. Each transaction can contain up to 1,000 records and 1 MiB of input. Before registering the source, the live command checks each batch it still needs to send against the running daemon's request and batch limits. Keep the input, manifest and progress directory together when resuming.
 
+### Load an initial snapshot CSV
+
+To start a new versioned source from an ordinary CSV, use an empty table that has no registered source. Put the target column names in the first line and in table order. You can load up to 100,000 rows with unique primary keys. For example, an inventory file with two columns can start with `sku,quantity` and a row such as `12,4`.
+
+```sh
+rowvane-daemon prepare-import --runtime-dir ./runtime \
+  --table TABLE_UUID --source SOURCE_UUID --format csv_snapshot --mode versioned \
+  --input ./inventory.csv > ./snapshot.json
+rowvane-daemon ingest-live-file --runtime-dir ./runtime \
+  --manifest ./snapshot.json --input ./inventory.csv
+```
+
+The live importer starts each row at revision `1`. It checks duplicate keys and hashes the original CSV. Use unquoted `null` for a nullable field and quote `"null"` for that literal text. Keep the original file and manifest to resume. To send later corrections to this source, use its next offset and a higher revision for each changed key. [Ordered source example](#send-upstream-changes-with-a-source)
+
 ### Import successive files
 
-For a new source on an empty target, use a version 2 manifest with `ingest-live-file`. Start with the manifest above and set `format_version` to `"2"`. Use `"partitions": 1` and `"partition": 0`. Add `"segment": "1"` and `"previous_offset": "0"` for the first file.
+For a new source on an empty target, use a version 2 manifest with `ingest-live-file`. Start with a `csv` or `ndjson` change-file manifest from [the import instructions](#import-a-file) and set `format_version` to `"2"`. Use `"partitions": 1` and `"partition": 0`. Add `"segment": "1"` and `"previous_offset": "0"` for the first file.
 
 For the next file, increase `segment` by one, set `previous_offset` to the prior run's `high_water`, and update the file hash and transaction sizes. Keep the same source, partition, target and schema. A header-only CSV or empty NDJSON segment can finish at the previous offset. In versioned mode, keep each key's revisions ordered across the series. If file order should determine which change wins, choose arrival-order mode when starting the series.
 

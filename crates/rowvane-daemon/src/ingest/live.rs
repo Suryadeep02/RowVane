@@ -7,7 +7,7 @@ use super::{
     series::{Segment, SegmentState},
     source_definition, summary,
     transactions::{Batch, Transactions, at_record, confirm_position, stage_pending},
-    validate_input,
+    validate_input, validate_manifest,
 };
 use crate::{
     api::decode,
@@ -146,10 +146,12 @@ pub(crate) async fn prepare(
         columns: definition.columns.clone(),
         transaction_rows: None,
     };
+    validate_manifest(&manifest, "1")?;
     // Reserve a byte for the newline printed by the CLI.
     serde_json::to_writer(ByteBudget(MAX_MANIFEST_BYTES as usize - 1), &manifest)
         .map_err(|_| invalid_manifest())?;
-    let mut transactions = Transactions::new(&manifest, Records::new(&bytes, format, schema)?);
+    let mut transactions =
+        Transactions::new(&manifest, Records::new(&bytes, format, schema)?).check_snapshot_keys();
     while let Some(batch) = transactions.next(None)? {
         check_request_bounds(&batch, &status.limits)?;
     }
@@ -246,7 +248,8 @@ pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path)
         &manifest,
         Records::new(&bytes, manifest.format, schema.clone())?,
         base,
-    );
+    )
+    .check_snapshot_keys();
     preflight_requests(preflight, &status.limits, cursor.progress(), recovered)?;
     if matches!(
         opening,

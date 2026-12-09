@@ -151,14 +151,14 @@ serve_and_check() {
 
     local customers=22222222-2222-4222-8222-222222222222
     local import_source=3652b4cb-6284-4666-a242-5b675809d13d
-    printf 'op,revision,id,segment\nupsert,1,17,Retail\n' > "$runtime/customers.csv"
+    printf 'id,segment\n17,Retail\n' > "$runtime/customers.csv"
     "$daemon" prepare-import --runtime-dir "$runtime" --table "$customers" --source "$import_source" \
-      --format csv --mode versioned --input "$runtime/customers.csv" > "$runtime/customer-import.json"
+      --format csv_snapshot --mode versioned --input "$runtime/customers.csv" > "$runtime/customer-import.json"
     [[ ! -e "$runtime/imports" ]]
     "$daemon" ingest-live-file --runtime-dir "$runtime" --manifest "$runtime/customer-import.json" \
       --input "$runtime/customers.csv" > "$runtime/customers-receipt.json"
     [[ $(field high_water "$runtime/customers-receipt.json") == 1 ]]
-    printf '%s\n' 'Installed import preparation validated a file and produced a working manifest.'
+    printf '%s\n' 'Installed CSV snapshot preparation produced a manifest and loaded the original file.'
   fi
   kill -TERM "$server"
   wait "$server"

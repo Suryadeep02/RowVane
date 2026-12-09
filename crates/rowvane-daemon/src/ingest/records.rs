@@ -1,7 +1,7 @@
 use super::Encoding;
 use crate::api::decode;
 use rowvane_core::{
-    DataType, Error, Result, Schema, Value,
+    DataType, Error, Result, Row, Schema, Value,
     durable::{DecimalU64, SourceChange, SourceEvent, SourceMode},
 };
 
@@ -22,8 +22,13 @@ impl<'a> Records<'a> {
             byte: 0,
             line: 1,
         };
-        if format == Encoding::Csv {
-            let expected = ["op", "revision"].into_iter().chain(
+        if format != Encoding::Ndjson {
+            let prefix: &[&str] = if format == Encoding::Csv {
+                &["op", "revision"]
+            } else {
+                &[]
+            };
+            let expected = prefix.iter().copied().chain(
                 records
                     .schema
                     .columns()
@@ -34,7 +39,7 @@ impl<'a> Records<'a> {
             let raw = header_reader.next().unwrap_or_default();
             let fields = std::str::from_utf8(strip_line_ending(raw))
                 .ok()
-                .and_then(|text| csv_fields(text, 2 + records.schema.columns().len()));
+                .and_then(|text| csv_fields(text, prefix.len() + records.schema.columns().len()));
             if fields.is_none_or(|fields| !fields.iter().map(|(v, _)| v.as_str()).eq(expected)) {
                 return Err(invalid(
                     1,
@@ -49,6 +54,10 @@ impl<'a> Records<'a> {
 
     pub(super) fn done(&self) -> bool {
         self.byte == self.bytes.len()
+    }
+
+    pub(super) fn primary_key(&self) -> usize {
+        self.schema.primary_key()
     }
 
     pub(super) fn next(&mut self) -> Option<&'a [u8]> {
@@ -69,6 +78,16 @@ impl<'a> Records<'a> {
         let event: SourceEvent = match self.format {
             Encoding::Ndjson => decode(bytes).map_err(|_| invalid_event())?,
             Encoding::Csv => self.csv_event(bytes, mode).ok_or_else(invalid_event)?,
+            Encoding::CsvSnapshot => {
+                let text = std::str::from_utf8(bytes).map_err(|_| invalid_event())?;
+                let fields =
+                    csv_fields(text, self.schema.columns().len()).ok_or_else(invalid_event)?;
+                let row = self.csv_row(&fields).ok_or_else(invalid_event)?;
+                SourceEvent {
+                    revision: Some(DecimalU64::new(1)),
+                    change: SourceChange::Upsert { row },
+                }
+            }
         };
         if event.revision.is_some() != (mode == SourceMode::Versioned) {
             return Err(invalid_event());
@@ -109,11 +128,7 @@ impl<'a> Records<'a> {
         let primary = self.schema.primary_key();
         let change = match operation.0.as_str() {
             "upsert" => SourceChange::Upsert {
-                row: values
-                    .iter()
-                    .zip(self.schema.columns())
-                    .map(|(value, column)| scalar(value, column.data_type))
-                    .collect::<Option<_>>()?,
+                row: self.csv_row(values)?,
             },
             "delete"
                 if values
@@ -128,6 +143,14 @@ impl<'a> Records<'a> {
             _ => return None,
         };
         Some(SourceEvent { revision, change })
+    }
+
+    fn csv_row(&self, values: &[(String, bool)]) -> Option<Row> {
+        values
+            .iter()
+            .zip(self.schema.columns())
+            .map(|(value, column)| scalar(value, column.data_type))
+            .collect()
     }
 }
 

@@ -37,6 +37,7 @@ const MAX_TRANSACTION_ROWS: usize = 1_000;
 pub(crate) enum Encoding {
     Ndjson,
     Csv,
+    CsvSnapshot,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -84,6 +85,12 @@ pub(crate) fn run(
 fn load_input(manifest: &Path, input: &Path) -> Result<(Manifest, Vec<u8>)> {
     let manifest: Manifest =
         decode(&read_file(manifest, MAX_MANIFEST_BYTES)?).map_err(|_| invalid_manifest())?;
+    if manifest.format == Encoding::CsvSnapshot {
+        return Err(Error::new(
+            "IMPORT_UNAVAILABLE",
+            "CSV snapshots require ingest-live-file",
+        ));
+    }
     let bytes = read_file(input, MAX_FILE_BYTES)?;
     validate_input(&manifest, &bytes, "1")?;
     Ok((manifest, bytes))
@@ -100,6 +107,10 @@ fn validate_input(manifest: &Manifest, bytes: &[u8], version: &str) -> Result<()
     if manifest.file_sha256 != format!("{:x}", Sha256::digest(bytes)) {
         return Err(reconcile());
     }
+    validate_manifest(manifest, version)
+}
+
+fn validate_manifest(manifest: &Manifest, version: &str) -> Result<()> {
     if manifest.format_version != version
         || manifest.epoch.get() != 1
         || !(1..=32).contains(&manifest.partitions)
@@ -113,6 +124,17 @@ fn validate_input(manifest: &Manifest, bytes: &[u8], version: &str) -> Result<()
         return Err(Error::new(
             "IMPORT_MANIFEST",
             "unsupported source or transaction bounds",
+        ));
+    }
+    if manifest.format == Encoding::CsvSnapshot
+        && (version != "1"
+            || manifest.partitions != 1
+            || manifest.mode != SourceMode::Versioned
+            || manifest.retention == Some(SourceRetention::WindowOnly))
+    {
+        return Err(Error::new(
+            "IMPORT_MANIFEST",
+            "CSV snapshots require a version 1 live manifest with one versioned partition that keeps rows",
         ));
     }
     Ok(())

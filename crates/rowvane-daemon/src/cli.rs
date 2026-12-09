@@ -65,7 +65,7 @@ rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
-rowvane-daemon prepare-import --runtime-dir PATH --table ID --source ID --format csv|ndjson --mode versioned|arrival_order --input PATH
+rowvane-daemon prepare-import --runtime-dir PATH --table ID --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon source-control --runtime-dir PATH --request FILE
@@ -264,7 +264,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let format = match get("--format")?.to_str() {
             Some("csv") => ingest::Encoding::Csv,
             Some("ndjson") => ingest::Encoding::Ndjson,
-            _ => return Err("use --format csv or ndjson".into()),
+            Some("csv_snapshot") => ingest::Encoding::CsvSnapshot,
+            _ => return Err("use --format csv, ndjson or csv_snapshot".into()),
         };
         let mode = match get("--mode")?.to_str() {
             Some("versioned") => SourceMode::Versioned,

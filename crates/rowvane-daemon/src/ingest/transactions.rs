@@ -1,14 +1,14 @@
 use super::{
-    MAX_TRANSACTION_BYTES, Manifest,
+    Encoding, MAX_TRANSACTION_BYTES, Manifest,
     progress::{Confirmed, Position, Progress, ProgressFile},
     reconcile, records,
     records::Records,
 };
 use rowvane_core::{
-    Error, Result,
-    durable::{DecimalU64, SourceBatch, SourceReceipt},
+    Error, Result, Value,
+    durable::{DecimalU64, MAX_SOURCE_KEYS, SourceBatch, SourceChange, SourceReceipt},
 };
-use std::{iter::Copied, slice::Iter};
+use std::{collections::BTreeSet, iter::Copied, slice::Iter};
 
 pub(super) struct Transactions<'a> {
     manifest: &'a Manifest,
@@ -16,6 +16,7 @@ pub(super) struct Transactions<'a> {
     sizes: Option<Copied<Iter<'a, usize>>>,
     base: u64,
     offset: u64,
+    snapshot_keys: Option<BTreeSet<Value>>,
 }
 
 pub(super) struct Batch {
@@ -40,7 +41,13 @@ impl<'a> Transactions<'a> {
                 .map(|sizes| sizes.iter().copied()),
             base,
             offset: base,
+            snapshot_keys: None,
         }
+    }
+
+    pub(super) fn check_snapshot_keys(mut self) -> Self {
+        self.snapshot_keys = (self.manifest.format == Encoding::CsvSnapshot).then(BTreeSet::new);
+        self
     }
 
     pub(super) fn next(&mut self, confirmed: Option<&Confirmed>) -> Result<Option<Batch>> {
@@ -72,9 +79,24 @@ impl<'a> Transactions<'a> {
                     ));
                 }
                 if self.offset > resume {
-                    events.push(self.records.event(text, self.manifest.mode).map_err(|_| {
+                    let event = self.records.event(text, self.manifest.mode).map_err(|_| {
                         records::invalid(line, byte, "invalid operation, revision or typed row")
-                    })?);
+                    })?;
+                    if let Some(keys) = &mut self.snapshot_keys
+                        && let SourceChange::Upsert { row } = &event.change
+                    {
+                        if keys.len() >= MAX_SOURCE_KEYS {
+                            return Err(records::invalid(
+                                line,
+                                byte,
+                                "snapshot exceeds the source key limit",
+                            ));
+                        }
+                        if !keys.insert(row[self.records.primary_key()].clone()) {
+                            return Err(records::invalid(line, byte, "duplicate snapshot key"));
+                        }
+                    }
+                    events.push(event);
                 }
             }
             if self.offset <= resume {
