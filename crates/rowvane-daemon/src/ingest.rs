@@ -10,7 +10,7 @@ mod transactions;
 
 use crate::api::decode;
 pub(crate) use inspect::run as inspect_import;
-pub(crate) use live::run as run_live;
+pub(crate) use live::{prepare as prepare_import, run as run_live};
 use progress::{Binding, Progress, ProgressFile};
 use records::Records;
 use rowvane_core::{
@@ -34,7 +34,7 @@ const MAX_TRANSACTION_ROWS: usize = 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Encoding {
+pub(crate) enum Encoding {
     Ndjson,
     Csv,
 }

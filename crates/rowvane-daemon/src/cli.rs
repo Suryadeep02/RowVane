@@ -11,7 +11,7 @@ use crate::{
 };
 use rowvane_core::{
     canonical,
-    durable::{DecimalU64, Id},
+    durable::{DecimalU64, Id, SourceMode},
     storage::{
         BackupLimits, BackupReport, CheckpointOutcome, ColdSource, EngineStore, StoreOptions,
         restore_backup, verify_backup_with_options,
@@ -65,6 +65,7 @@ rowvane-daemon build-view --runtime-dir PATH --request FILE
 rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
+rowvane-daemon prepare-import --runtime-dir PATH --table ID --source ID --format csv|ndjson --mode versioned|arrival_order --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon source-control --runtime-dir PATH --request FILE
@@ -124,6 +125,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
+        "prepare-import" => &[
+            "--runtime-dir",
+            "--table",
+            "--source",
+            "--format",
+            "--mode",
+            "--input",
+        ],
         "list-sources" | "list-views" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
         "inspect-import" | "source-status" => &["--runtime-dir", "--source", "--partition"],
@@ -247,6 +256,29 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Path::new(get("--input")?),
             Path::new(get("--output")?),
         )?)?;
+        return Ok(());
+    }
+    if command == "prepare-import" {
+        let table = Id::new(get("--table")?.to_str().ok_or("table ID must be UTF-8")?)?;
+        let source = Id::new(get("--source")?.to_str().ok_or("source ID must be UTF-8")?)?;
+        let format = match get("--format")?.to_str() {
+            Some("csv") => ingest::Encoding::Csv,
+            Some("ndjson") => ingest::Encoding::Ndjson,
+            _ => return Err("use --format csv or ndjson".into()),
+        };
+        let mode = match get("--mode")?.to_str() {
+            Some("versioned") => SourceMode::Versioned,
+            Some("arrival_order") => SourceMode::ArrivalOrder,
+            _ => return Err("use --mode versioned or arrival_order".into()),
+        };
+        output(server_runtime()?.block_on(ingest::prepare_import(
+            Path::new(get("--runtime-dir")?),
+            table,
+            source,
+            format,
+            mode,
+            Path::new(get("--input")?),
+        ))?)?;
         return Ok(());
     }
     if command == "ingest-live-file" {

@@ -4955,6 +4955,185 @@ async fn native_view_lifecycle_replays_a_replacement_and_keeps_its_old_generatio
 }
 
 #[tokio::test]
+async fn prepare_import_reads_effective_schema_and_produces_a_replayable_manifest() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let roots = Roots::new();
+    let id = |number| format!("b68b3257-9843-4285-bf75-{number:012x}");
+    let (table, key, label, units, source) = (id(1), id(2), id(3), id(4), id(5));
+    let columns = json!([
+        {"column_id":key,"name":"id","type":"int64","nullable":false},
+        {"column_id":label,"name":"label","type":"text","nullable":false},
+    ]);
+    let appended = json!({"column_id":units,"name":"units","type":"int64","nullable":true});
+    fs::write(
+        roots.0.join("catalog.json"),
+        json!({
+            "format_version":"1","tables":[{"table_id":table,"definition":{
+                "name":"items","primary_key_column_id":key,"columns":columns,
+            }}],"views":[],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    submit_receipt(run_catalog_apply(&roots.0).await);
+    let migrated = catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/migrations",
+        json!({
+            "operation_id":id(6),"table_id":table,"expected_schema_version":"1","column":appended,
+        }),
+    )
+    .await;
+    assert_eq!(migrated["commit_id"], "2");
+
+    let input = roots.0.join("input.csv");
+    let data = "op,revision,id,label,units\nupsert,1,1,seed,4\nupsert,2,1,corrected,null\n";
+    fs::write(&input, data).unwrap();
+    let (root, table_id, source_id) = (&roots.0, table.as_str(), source.as_str());
+    let prepare = |encoding, mode, path| async move {
+        run_cli(
+            root,
+            &[
+                "prepare-import",
+                "--runtime-dir",
+                "runtime",
+                "--table",
+                table_id,
+                "--source",
+                source_id,
+                "--format",
+                encoding,
+                "--mode",
+                mode,
+                "--input",
+                path,
+            ],
+        )
+        .await
+    };
+    let first = prepare("csv", "versioned", "input.csv").await;
+    let prepared = first.stdout.clone();
+    let manifest = submit_receipt(first);
+    assert_eq!(manifest["format_version"], "1");
+    assert_eq!(manifest["schema_version"], "2");
+    assert_eq!(manifest["table_id"], table);
+    assert_eq!(manifest["source_id"], source);
+    assert_eq!(
+        manifest["file_sha256"],
+        format!("{:x}", Sha256::digest(data))
+    );
+    assert_eq!(
+        manifest["columns"],
+        json!([columns[0], columns[1], appended])
+    );
+    assert!(!roots.0.join("runtime/imports").exists());
+    let inventory = format!("GET /api/v1/sources HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let (_, untouched) = exchange(address, &inventory).await;
+    assert_eq!(untouched["published_commit"], "2");
+    assert_eq!(untouched["sources"], json!([]));
+    fs::write(
+        roots.0.join("arrival.ndjson"),
+        "{\"revision\":null,\"change\":{\"op\":\"delete\",\"key\":{\"type\":\"int64\",\"value\":\"1\"}}}\n",
+    )
+    .unwrap();
+    let arrival = submit_receipt(prepare("ndjson", "arrival_order", "arrival.ndjson").await);
+    assert_eq!(arrival["format"], "ndjson");
+    assert_eq!(arrival["mode"], "arrival_order");
+    fs::write(
+        roots.0.join("bad.csv"),
+        "op,revision,id,label,units\nupsert,1,1,seed,bad\n",
+    )
+    .unwrap();
+    let refused = prepare("csv", "versioned", "bad.csv").await;
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("invalid operation, revision or typed row")
+    );
+    let session_path = roots.0.join("runtime/session.json");
+    let live_session = fs::read(&session_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&live_session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let limited = tokio::spawn(async move {
+        for expected in ["GET /api/v1/status ", "GET /api/v1/catalog "] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, first, forwarded) = relay_request(stream, address).await;
+            assert!(first.starts_with(expected), "{first}");
+            let (code, mut reply) = exchange(address, &forwarded).await;
+            if expected.contains("/status") {
+                reply["limits"]["request_bytes"] = json!(64);
+            }
+            relay_reply(stream, code, &reply.to_string()).await;
+        }
+        fs::write(session_path, live_session).unwrap();
+    });
+    let oversized = prepare("csv", "versioned", "input.csv").await;
+    limited.await.unwrap();
+    assert!(!oversized.status.success());
+    assert!(oversized.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("IMPORT_LIMIT"));
+    fs::write(roots.0.join("prepared.json"), prepared).unwrap();
+    let ingest = || {
+        run_cli(
+            &roots.0,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "prepared.json",
+                "--input",
+                "input.csv",
+            ],
+        )
+    };
+    fs::write(&input, data.replace("seed", "changed")).unwrap();
+    let changed = ingest().await;
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+    let (_, after) = exchange(address, &inventory).await;
+    for field in ["instance_id", "run_id", "published_commit", "sources"] {
+        assert_eq!(after[field], untouched[field]);
+    }
+    assert!(!roots.0.join("runtime/imports").exists());
+    fs::write(&input, data).unwrap();
+
+    let view = id(7);
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"loaded","sql":"SELECT id, label, units FROM items",
+        }),
+    )
+    .await;
+    let loaded = submit_receipt(ingest().await);
+    assert_eq!(loaded["high_water"], "2");
+    let repeated = submit_receipt(ingest().await);
+    assert_eq!(repeated["high_water"], "2");
+    assert_eq!(repeated["published_commit"], loaded["published_commit"]);
+    let report =
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    assert_eq!(
+        exchange(address, &report).await.1["rows"],
+        json!([
+            {"values":[{"type":"int64","value":"1"},{"type":"text","value":"corrected"},
+                {"type":"int64","value":null}],"multiplicity":"1"},
+        ])
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes() {
     use serde_json::json;
     use sha2::{Digest, Sha256};

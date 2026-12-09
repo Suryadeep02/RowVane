@@ -1,5 +1,5 @@
 use super::{
-    MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Manifest, invalid_manifest,
+    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Manifest, invalid_manifest,
     live_cursor::{Cursor, Opening},
     progress::{Progress, ProgressFile, SourcePosition},
     read_file, reconcile,
@@ -17,7 +17,7 @@ use crate::{
 };
 use rowvane_core::{
     Error, Result,
-    durable::{DecimalU64, Id, SourceReceipt},
+    durable::{DecimalU64, Id, SourceMode, SourceReceipt},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,6 +93,67 @@ impl Reply {
         }
         Ok(())
     }
+}
+
+pub(crate) async fn prepare(
+    runtime_path: &Path,
+    table_id: Id,
+    source_id: Id,
+    format: Encoding,
+    mode: SourceMode,
+    input: &Path,
+) -> Result<Value> {
+    let runtime = open_private_directory(runtime_path)?;
+    let client = Client::new(read_session(&runtime)?)?;
+    let status: Status = client.checked_get("/api/v1/status").await?;
+    if status.api_major != 1
+        || !status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "ordered_sources")
+    {
+        return Err(Error::new(
+            "IMPORT_UNAVAILABLE",
+            "import preparation needs a daemon with source support",
+        ));
+    }
+    let catalog: Catalog = client.checked_catalog().await?;
+    catalog.check(&status.instance_id, status.published_commit)?;
+    let (definition, version) = catalog.effective_table(&table_id).ok_or_else(|| {
+        Error::new(
+            "TABLE_NOT_FOUND",
+            "no table has that ID in the current catalog",
+        )
+    })?;
+    if version.get() == 0 || version > catalog.published_commit {
+        return Err(reconcile());
+    }
+    let schema = definition.schema()?;
+    let bytes = read_file(input, MAX_FILE_BYTES)?;
+    let manifest = Manifest {
+        format_version: "1".into(),
+        source_id,
+        table_id,
+        epoch: DecimalU64::new(1),
+        schema_version: (version.get() > 1).then_some(version),
+        partitions: 1,
+        partition: 0,
+        mode,
+        retention: None,
+        format,
+        file_sha256: format!("{:x}", Sha256::digest(&bytes)),
+        primary_key_column_id: definition.primary_key_column_id.clone(),
+        columns: definition.columns.clone(),
+        transaction_rows: None,
+    };
+    // Reserve a byte for the newline printed by the CLI.
+    serde_json::to_writer(ByteBudget(MAX_MANIFEST_BYTES as usize - 1), &manifest)
+        .map_err(|_| invalid_manifest())?;
+    let mut transactions = Transactions::new(&manifest, Records::new(&bytes, format, schema)?);
+    while let Some(batch) = transactions.next(None)? {
+        check_request_bounds(&batch, &status.limits)?;
+    }
+    serde_json::to_value(manifest).map_err(|_| invalid_manifest())
 }
 
 pub(crate) async fn run(runtime_path: &Path, manifest_path: &Path, input: &Path) -> Result<Value> {
@@ -359,7 +420,6 @@ fn preflight_requests(
     progress: &Progress,
     recovered: Option<&Source>,
 ) -> Result<()> {
-    let max_bytes = limits.request_bytes.min(BODY_LIMIT);
     while let Some(batch) = transactions.next(progress.confirmed.as_ref())? {
         if let Some(source) = recovered.filter(|source| source.high_water == batch.request.offset) {
             if progress.pending.as_ref() != Some(&batch.position) {
@@ -373,18 +433,24 @@ fn preflight_requests(
             )?;
             continue;
         }
-        if batch.request.events.len() as u64 > limits.max_batch_ops.get()
-            || serde_json::to_writer(ByteBudget(max_bytes), &batch.request).is_err()
-        {
-            return Err(at_record(
-                Error::new(
-                    "IMPORT_LIMIT",
-                    "encoded transaction exceeds the daemon batch limit",
-                ),
-                batch.start_line,
-                batch.start_byte,
-            ));
-        }
+        check_request_bounds(&batch, limits)?;
+    }
+    Ok(())
+}
+
+fn check_request_bounds(batch: &Batch, limits: &Limits) -> Result<()> {
+    let max_bytes = limits.request_bytes.min(BODY_LIMIT);
+    if batch.request.events.len() as u64 > limits.max_batch_ops.get()
+        || serde_json::to_writer(ByteBudget(max_bytes), &batch.request).is_err()
+    {
+        return Err(at_record(
+            Error::new(
+                "IMPORT_LIMIT",
+                "encoded transaction exceeds the daemon batch limit",
+            ),
+            batch.start_line,
+            batch.start_byte,
+        ));
     }
     Ok(())
 }

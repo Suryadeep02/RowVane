@@ -394,9 +394,12 @@ The adapter reads an immutable NDJSON file of complete, ordered transactions for
 
 ## Import a file
 
-Use the live command to load a file while the daemon keeps serving reports.
+For a first change file and an empty target table, prepare a manifest from the table's current schema. Use your target table UUID and a new source UUID. The preparation command validates the file and prints the manifest with its SHA-256 and one transaction per record. Run the live importer with that manifest to load the file while the daemon serves reports.
 
 ```sh
+rowvane-daemon prepare-import --runtime-dir ./runtime \
+  --table TABLE_UUID --source SOURCE_UUID --format csv --mode versioned \
+  --input ./changes.csv > ./source.json
 rowvane-daemon ingest-live-file --runtime-dir ./runtime --manifest ./source.json --input ./changes.csv
 ```
 
@@ -412,7 +415,7 @@ rowvane-daemon ingest-file --data-dir ./data --manifest ./source.json \
 
 The manifest supplies `format_version: "1"`, a UUIDv4 `source_id`, `epoch: "1"`, `partitions: 1`, `partition: 0`, the target `table_id`, `primary_key_column_id`, and `columns` from the catalog. Set `format` to `csv` or `ndjson`, `mode` to `versioned` or `arrival_order`, and `file_sha256` to the input's hex SHA-256. An optional `transaction_rows` array groups record counts into batches.
 
-CSV starts with `op,revision` followed by the table columns in order. Use `upsert` for a whole row and `delete` with only the key filled in. Unquoted `null` means SQL NULL. For arrival order, leave the CSV revision empty. Each record stays on one line. This is an NDJSON delete in versioned mode.
+CSV starts with `op,revision` followed by the table columns in order. Use `upsert` for a whole row and `delete` with only the key filled in. Unquoted `null` means SQL NULL. For arrival order, leave the CSV revision empty or set the NDJSON `revision` to `null`. Each record stays on one line. This is an NDJSON delete in versioned mode.
 
 ```json
 {"revision":"3","change":{"op":"delete","key":{"type":"int64","value":"1"}}}
