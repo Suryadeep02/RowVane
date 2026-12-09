@@ -143,6 +143,20 @@ async fn catalog_fixture_post(address: SocketAddr, auth: &str, route: &str, valu
     reply
 }
 
+async fn run_source_cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let root = root.to_owned();
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"))
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 async fn run_live_export(
     root: &std::path::Path,
     view: &str,
@@ -2353,6 +2367,382 @@ async fn native_live_export_reads_a_large_cut_while_writes_continue() {
         assert_eq!(row["values"][0]["value"], index.to_string());
         assert_eq!(row["multiplicity"], "1");
     }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn source_control_cli_recovers_a_lost_reply_and_closes_two_partition_windows() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let table = "e8c9742a-f0cc-4064-a70f-1ca7b69bb551";
+    let key = "e8c9742a-f0cc-4064-a70f-1ca7b69bb552";
+    let timestamp = "e8c9742a-f0cc-4064-a70f-1ca7b69bb553";
+    let source = "e8c9742a-f0cc-4064-a70f-1ca7b69bb554";
+    let view = "e8c9742a-f0cc-4064-a70f-1ca7b69bb555";
+    let time = |value: &str| json!({"type":"timestamp_utc","value":value});
+    let watermark = |value: &str| json!({"op":"advance_watermark","watermark":time(value)});
+    let control = |partition, sequence: &str, offset: &str, action| {
+        json!({
+            "source_id":source,"epoch":"1","partition":partition,"sequence":sequence,
+            "expected_offset":offset,"action":action,
+        })
+    };
+    let request_path = roots.0.join("control.json");
+    let run_control = || {
+        run_source_cli(
+            &roots.0,
+            &[
+                "source-control",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "control.json",
+            ],
+        )
+    };
+    let clock_zero = || async {
+        run_source_cli(
+            &roots.0,
+            &[
+                "source-status",
+                "--runtime-dir",
+                "runtime",
+                "--source",
+                source,
+                "--partition",
+                "0",
+            ],
+        )
+        .await
+    };
+    fs::write(roots.0.join("catalog.json"), json!({
+        "format_version":"2",
+        "tables":[{"table_id":table,"definition":{"name":"samples","primary_key_column_id":key,
+            "columns":[{"column_id":key,"name":"id","type":"int64","nullable":false},
+                {"column_id":timestamp,"name":"seen_at","type":"timestamp_utc","nullable":false}]}}],
+        "sources":[{"source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":2}}],
+        "views":[{"view_id":view,"name":"points",
+            "sql":"SELECT TUMBLE_START(seen_at, 10, 0, 0, 20) AS bucket, COUNT(*) AS points FROM samples GROUP BY TUMBLE_START(seen_at, 10, 0, 0, 20)"}],
+    }).to_string()).unwrap();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    assert_eq!(
+        submit_receipt(run_catalog_apply(&roots.0).await)["published_commit"],
+        "3"
+    );
+    let first = submit_receipt(clock_zero().await);
+    assert_eq!(first["source_id"], source);
+    assert_eq!(first["high_water"], "0");
+    assert_eq!(first["control_sequence"], "0");
+    assert_eq!(first["clock"]["watermark"], Value::Null);
+    for (partition, row) in [(0, "1"), (1, "2")] {
+        catalog_fixture_post(address, &auth, "source-batches", json!({
+            "source_id":source,"epoch":"1","partition":partition,"offset":"1","events":[{
+                "revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":row},time("1")]},
+            }],
+        })).await;
+    }
+    let first_control = control(0, "1", "1", watermark("30")).to_string();
+    fs::write(&request_path, &first_control).unwrap();
+    let session = roots.0.join("runtime/session.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&fs::read(&session).unwrap()).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/source-controls ",
+        true,
+    ));
+    let lost = run_control().await;
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("SOURCE_CONTROL_OUTCOME_UNKNOWN"));
+    assert_eq!(relay.await.unwrap().unwrap()["commit_id"], "6");
+    assert_eq!(fs::read_to_string(&request_path).unwrap(), first_control);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let recovered = submit_receipt(run_control().await);
+    assert_eq!(recovered["source_id"], source);
+    assert_eq!(recovered["partition"], 0);
+    assert_eq!(recovered["sequence"], "1");
+    assert_eq!(recovered["published_commit"], "6");
+    assert_eq!(recovered["receipt"]["commit"], "6");
+    assert_eq!(recovered["replayed_receipt"], true);
+    let report = submit_receipt(clock_zero().await);
+    assert_eq!(report["partition_watermark"], time("30"));
+    assert_eq!(report["clock"]["watermark"], Value::Null);
+    assert_eq!(report["latest_control_receipt"]["commit"], "6");
+    let second = control(1, "1", "1", watermark("5"));
+    fs::write(
+        &request_path,
+        control(1, "1", "0", watermark("5")).to_string(),
+    )
+    .unwrap();
+    let offset = run_control().await;
+    assert!(!offset.status.success());
+    assert!(String::from_utf8_lossy(&offset.stderr).contains("SOURCE_OFFSET_CONFLICT"));
+    fs::write(&request_path, second.to_string()).unwrap();
+    assert_eq!(submit_receipt(run_control().await)["commit_id"], "7");
+    let report = submit_receipt(clock_zero().await);
+    assert_eq!(report["clock"]["watermark"], time("5"));
+    let query =
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    assert_eq!(
+        exchange(address, &query).await.1["rows"][0]["values"][1]["value"],
+        "2"
+    );
+    fs::write(
+        &request_path,
+        control(1, "2", "1", watermark("4")).to_string(),
+    )
+    .unwrap();
+    let backward = run_control().await;
+    assert!(!backward.status.success());
+    assert!(String::from_utf8_lossy(&backward.stderr).contains("WATERMARK_REGRESSION"));
+
+    fs::write(
+        &request_path,
+        control(1, "2", "1", json!({"op":"end_partition"})).to_string(),
+    )
+    .unwrap();
+    assert_eq!(submit_receipt(run_control().await)["commit_id"], "8");
+    assert_eq!(
+        submit_receipt(clock_zero().await)["clock"]["watermark"],
+        time("30")
+    );
+    assert_eq!(exchange(address, &query).await.1["rows"], json!([]));
+    for (request, code) in [
+        (second, "SOURCE_CONTROL_EXPIRED"),
+        (
+            control(1, "3", "1", watermark("31")),
+            "SOURCE_PARTITION_ENDED",
+        ),
+    ] {
+        fs::write(&request_path, request.to_string()).unwrap();
+        let refused = run_control().await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(code));
+    }
+    fs::write(
+        &request_path,
+        control(0, "2", "1", json!({"op":"end_partition"})).to_string(),
+    )
+    .unwrap();
+    assert_eq!(submit_receipt(run_control().await)["commit_id"], "9");
+    let report = submit_receipt(clock_zero().await);
+    assert_eq!(report["partition_ended"], true);
+    assert_eq!(
+        report["clock"],
+        json!({"watermark":time("30"),"complete":true})
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(roots.0.join("gateway"))
+        .unwrap();
+    let gateway = Server::bind_gateway(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+        &roots.0.join("gateway"),
+    )
+    .await
+    .unwrap();
+    let (_, _, stop, task) = start_submit_server(gateway, &roots.0).await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    submit_receipt(
+        run_source_cli(
+            &roots.0,
+            &[
+                "backup-workspace",
+                "--data-dir",
+                "data",
+                "--gateway-dir",
+                "gateway",
+                "--package",
+                "backup",
+            ],
+        )
+        .await,
+    );
+    submit_receipt(
+        run_source_cli(
+            &roots.0,
+            &[
+                "restore-workspace",
+                "--package",
+                "backup",
+                "--workspace-dir",
+                "restored",
+            ],
+        )
+        .await,
+    );
+    let guarded = Server::bind_gateway(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("restored/engine"),
+        &roots.0.join("runtime"),
+        &roots.0.join("restored/gateway"),
+    )
+    .await
+    .unwrap();
+    let (_, _, stop, task) = start_submit_server(guarded, &roots.0).await;
+    let before = submit_receipt(clock_zero().await);
+    assert_eq!(before["clock"]["complete"], true);
+    let refused = run_control().await;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("SOURCE_CONTROL_UNAVAILABLE"));
+    assert_eq!(
+        submit_receipt(clock_zero().await)["published_commit"],
+        before["published_commit"]
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let report = submit_receipt(
+        run_source_cli(
+            &roots.0,
+            &["inspect-workspace-recovery", "--workspace-dir", "restored"],
+        )
+        .await,
+    );
+    fs::write(
+        roots.0.join("decisions.json"),
+        json!({
+            "operation_id":"e8c9742a-f0cc-4064-a70f-1ca7b69bb556",
+            "report_sha256":report["report_sha256"],"decisions":[],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let decision = submit_receipt(
+        run_source_cli(
+            &roots.0,
+            &[
+                "record-workspace-decisions",
+                "--workspace-dir",
+                "restored",
+                "--decisions",
+                "decisions.json",
+            ],
+        )
+        .await,
+    );
+    submit_receipt(
+        run_source_cli(
+            &roots.0,
+            &[
+                "release-workspace",
+                "--workspace-dir",
+                "restored",
+                "--receipt-sha256",
+                decision["receipt_sha256"].as_str().unwrap(),
+            ],
+        )
+        .await,
+    );
+    let released = Server::bind_gateway(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("restored/engine"),
+        &roots.0.join("runtime"),
+        &roots.0.join("restored/gateway"),
+    )
+    .await
+    .unwrap();
+    let (_, _, stop, task) = start_submit_server(released, &roots.0).await;
+    let replay = submit_receipt(run_control().await);
+    assert_eq!(replay["replayed_receipt"], true);
+    assert_eq!(replay["receipt"]["commit"], "9");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn source_control_cli_status_accepts_a_large_committed_data_receipt() {
+    use serde_json::json;
+
+    let options = StoreOptions {
+        limits: rowvane_core::limits::Limits {
+            max_batch_ops: 13_000,
+            ..Default::default()
+        },
+        ..StoreOptions::default()
+    };
+    let roots = Roots::with_options(options.clone());
+    let server = Server::bind_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+        None,
+        None,
+        options,
+    )
+    .await
+    .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let table = "e8c9742a-f0cc-4064-a70f-1ca7b69bb551";
+    let key = "e8c9742a-f0cc-4064-a70f-1ca7b69bb552";
+    let source = "e8c9742a-f0cc-4064-a70f-1ca7b69bb553";
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/tables",
+        json!({
+            "table_id":table,"definition":{"name":"keys","primary_key_column_id":key,
+                "columns":[{"column_id":key,"name":"id","type":"int64","nullable":false}]},
+        }),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "sources",
+        json!({
+            "source_id":source,"definition":{"table_id":table,"mode":"versioned","partitions":1},
+        }),
+    )
+    .await;
+    let event = json!({"revision":"1","change":{"op":"delete","key":{"type":"int64","value":"1"}}});
+    catalog_fixture_post(
+        address,
+        &auth,
+        "source-batches",
+        json!({
+            "source_id":source,"epoch":"1","partition":0,"offset":"1","events":vec![event;12_300],
+        }),
+    )
+    .await;
+    let request = format!(
+        "GET /api/v1/sources/{source}/partitions/0 HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"
+    );
+    let (code, reply) = exchange_text(address, &request).await;
+    assert_eq!(code, 200);
+    assert!(reply.len() > 128 * 1024);
+    let status = submit_receipt(
+        run_source_cli(
+            &roots.0,
+            &[
+                "source-status",
+                "--runtime-dir",
+                "runtime",
+                "--source",
+                source,
+                "--partition",
+                "0",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(status["high_water"], "1");
+    assert_eq!(status["control_sequence"], "0");
+    assert!(status.get("latest_receipt").is_none());
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

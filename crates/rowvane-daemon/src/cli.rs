@@ -7,7 +7,7 @@ use crate::{
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
         restore_workspace, verify_workspace_backup,
     },
-    ingest, session, snapshot_export,
+    ingest, session, snapshot_export, source_cli,
 };
 use rowvane_core::{
     canonical,
@@ -58,6 +58,8 @@ rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-pl
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
+rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
+rowvane-daemon source-control --runtime-dir PATH --request FILE
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon submit --runtime-dir PATH --client-dir PATH [--request PATH]
 rowvane-daemon register-client --runtime-dir PATH --client-dir PATH
@@ -97,7 +99,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
         "list-sources" => &["--runtime-dir"],
-        "inspect-import" => &["--runtime-dir", "--source", "--partition"],
+        "source-control" => &["--runtime-dir", "--request"],
+        "inspect-import" | "source-status" => &["--runtime-dir", "--source", "--partition"],
         "serve" | "doctor" => &[
             "--data-dir",
             "--runtime-dir",
@@ -184,18 +187,30 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(server_runtime()?.block_on(client.checked_get("/api/v1/sources"))?)?;
         return Ok(());
     }
-    if command == "inspect-import" {
+    if command == "source-control" {
+        let receipt = server_runtime()?.block_on(source_cli::control(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+        ))?;
+        output(serde_json::to_value(receipt)?)?;
+        return Ok(());
+    }
+    if matches!(command, "inspect-import" | "source-status") {
         let source = Id::new(get("--source")?.to_str().ok_or("source ID must be UTF-8")?)?;
         let partition = get("--partition")?
             .to_str()
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|&partition| partition < 32)
             .ok_or("partition must be an integer from 0 through 31")?;
-        output(server_runtime()?.block_on(ingest::inspect_import(
-            Path::new(get("--runtime-dir")?),
-            &source,
-            partition,
-        ))?)?;
+        let runtime = Path::new(get("--runtime-dir")?);
+        let result = if command == "source-status" {
+            let report =
+                server_runtime()?.block_on(source_cli::status(runtime, source, partition))?;
+            serde_json::to_value(report)?
+        } else {
+            server_runtime()?.block_on(ingest::inspect_import(runtime, &source, partition))?
+        };
+        output(result)?;
         return Ok(());
     }
     if command == "convert-results" {

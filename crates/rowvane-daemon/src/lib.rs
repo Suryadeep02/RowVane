@@ -15,6 +15,7 @@ mod relationships;
 mod session;
 mod snapshot_export;
 mod snapshot_leases;
+mod source_cli;
 mod transport;
 
 #[cfg(test)]

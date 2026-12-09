@@ -96,6 +96,34 @@ Add this `sources` member to the inventory manifest above and change its format 
 
 For a tumbling report, give the target table a non-null `timestamp_utc` column and use `TUMBLE_START` in the view's SELECT and GROUP BY. Choose `"window_only"` for a versioned source when base rows can retire after their windows expire. Run the same manifest again after an interruption. RowVane checks the source's table, mode, retention and partition count and keeps its existing offsets and watermarks.
 
+### Advance a source watermark
+
+Read the partition's current data offset, control sequence, and watermark from the running daemon.
+
+```sh
+rowvane-daemon list-sources --runtime-dir ./runtime
+rowvane-daemon source-status --runtime-dir ./runtime --source SOURCE_ID --partition 0
+```
+
+Save the control you want to apply in `control.json`. Use the registered source ID and epoch, the partition's next control sequence, and its current `high_water` as `expected_offset`. A UTC watermark uses microseconds.
+
+```json
+{
+  "source_id": "59a9b02d-b929-412b-98fc-94e6f07dab15",
+  "epoch": "1",
+  "partition": 0,
+  "sequence": "1",
+  "expected_offset": "125",
+  "action": {"op": "advance_watermark", "watermark": {"type": "timestamp_utc", "value": "1704067200000000"}}
+}
+```
+
+```sh
+rowvane-daemon source-control --runtime-dir ./runtime --request control.json
+```
+
+Use `{"op": "end_partition"}` as the action when the partition has finished. RowVane keeps one effective watermark across active partitions and waits for each active partition to report one. If a reply is lost, reconnect and rerun the original request file. Keep its sequence and offset until you resolve the outcome.
+
 ### Copy a catalog to a fresh workspace
 
 Export the current table schemas, source registrations and saved SQL to a new owner-only file.

@@ -14,12 +14,12 @@ use tokio::{net::TcpStream, time::timeout};
 use zeroize::Zeroizing;
 
 const JSON_LIMIT: usize = 128 * 1024;
-const CATALOG_REPLY_NODES: usize = 2_000_000;
+const LARGE_REPLY_NODES: usize = 2_000_000;
 
 enum JsonReply {
     Writer,
     Checked,
-    Catalog,
+    Large,
 }
 
 #[derive(Deserialize)]
@@ -91,12 +91,16 @@ impl Client {
     }
 
     pub(crate) async fn checked_catalog<T: DeserializeOwned>(&self) -> Result<T> {
+        self.checked_get_large("/api/v1/catalog").await
+    }
+
+    pub(crate) async fn checked_get_large<T: DeserializeOwned>(&self, route: &str) -> Result<T> {
         self.exchange(
             Method::GET,
-            "/api/v1/catalog",
+            route,
             Vec::new(),
             crate::api::LARGE_REPLY_BYTES,
-            JsonReply::Catalog,
+            JsonReply::Large,
         )
         .await
     }
@@ -225,7 +229,7 @@ fn parse_reply(bytes: &[u8], limit: usize, encoding: JsonReply) -> Result<Value>
     }
     let text = std::str::from_utf8(bytes).map_err(|_| protocol())?;
     match encoding {
-        JsonReply::Catalog => canonical::parse_json_with_limits(text, limit, CATALOG_REPLY_NODES),
+        JsonReply::Large => canonical::parse_json_with_limits(text, limit, LARGE_REPLY_NODES),
         _ => canonical::parse_json_with_byte_limit(text, limit),
     }
     .map_err(|_| protocol())
@@ -269,7 +273,7 @@ fn refusal(bytes: &[u8]) -> Result<Error> {
     Ok(Error::new(code, message))
 }
 
-pub(super) fn is_digest(value: &str) -> bool {
+pub(crate) fn is_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -353,7 +357,7 @@ mod tests {
         assert!(encoded.len() < limit);
         assert!(parse_reply(&encoded, limit, JsonReply::Checked).is_err());
         assert_eq!(
-            parse_reply(&encoded, limit, JsonReply::Catalog).unwrap()["operations"]
+            parse_reply(&encoded, limit, JsonReply::Large).unwrap()["operations"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -363,7 +367,7 @@ mod tests {
             parse_reply(
                 br#"{"operations":[],"operations":[]}"#,
                 limit,
-                JsonReply::Catalog
+                JsonReply::Large
             )
             .is_err()
         );
