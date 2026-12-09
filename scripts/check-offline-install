@@ -661,6 +661,18 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   printf '%s\n' 'Installed native slot activation, checked delivery, retirement and generation reuse passed.'
   printf '%s\n' 'Installed write proof guarded a verified export and refused a retired producer receipt.'
   printf '%s\n' 'Installed report pair verified both saved views at one published commit.'
+  "$daemon" verify-report-pair --input released-runtime/exports/report-bundle \
+    --expect-request report-pair.json > verified-report-pair.json
+  /usr/bin/cmp paired-export.json verified-report-pair.json
+  "$daemon" convert-report-pair --input released-runtime/exports/report-bundle \
+    --expect-request report-pair.json --name report-csv > converted-report-pair.json
+  [[ $(field published_commit converted-report-pair.json) == "$(field published_commit verified-report-pair.json)" ]]
+  for report_view in 554ecd7b-100a-4c05-b0f9-dcd485809eb9 f145b140-c968-4567-a533-4de4409051b4; do
+    "$daemon" convert-results --input "released-runtime/exports/report-bundle/$report_view.ndjson" \
+      --output "$report_view.single.csv" > "$report_view.single.json"
+    /usr/bin/cmp "$report_view.single.csv" "released-runtime/exports/report-csv/$report_view.csv"
+  done
+  printf '%s\n' 'Installed offline bundle verification and paired CSV conversion matched both original report files.'
   exit 0
 fi
 

@@ -355,7 +355,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn open_at(
+pub(super) fn open_at(
     directory: &File,
     name: &CStr,
     flags: libc::c_int,

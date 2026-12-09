@@ -26,13 +26,20 @@ impl Pair {
             path.push(".manifest.json");
             path
         });
+        let manifest = open_input(&manifest_path)?;
+        Self::from_files(open_input(input)?, manifest)
+    }
+
+    pub(super) fn from_files(data: File, completion: File) -> Result<Self> {
+        check_input(&completion, FOOTER_LIMIT)?;
+        check_input(&data, MAX_EXPORT_BYTES)?;
         let mut manifest = Vec::new();
-        open_input(&manifest_path, FOOTER_LIMIT)?
+        completion
             .take(FOOTER_LIMIT as u64 + 1)
             .read_to_end(&mut manifest)
             .map_err(|_| incomplete())?;
         let manifest = parse(&manifest, FOOTER_LIMIT)?;
-        let mut reader = BufReader::new(open_input(input, MAX_EXPORT_BYTES)?);
+        let mut reader = BufReader::new(data);
         let mut line = Vec::new();
         if !line_at_most(&mut reader, &mut line, MAX_EXPORT_BYTES)? {
             return Err(incomplete());
@@ -73,17 +80,20 @@ impl Pair {
     }
 }
 
-fn open_input(path: &Path, limit: usize) -> Result<File> {
-    let file = OpenOptions::new()
+fn open_input(path: &Path) -> Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|_| incomplete())?;
+        .map_err(|_| incomplete())
+}
+
+fn check_input(file: &File, limit: usize) -> Result<()> {
     let metadata = file.metadata().map_err(|_| incomplete())?;
     if !metadata.is_file() || metadata.len() > limit as u64 {
         return Err(incomplete());
     }
-    Ok(file)
+    Ok(())
 }
 
 fn line_at_most(reader: &mut impl BufRead, line: &mut Vec<u8>, limit: usize) -> Result<bool> {

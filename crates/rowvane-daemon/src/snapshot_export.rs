@@ -25,7 +25,7 @@ pub(crate) use csv_snapshot::{SnapshotDestination, convert_snapshot};
 pub(crate) use live::{ExportGuard, export_live, wait_for_export};
 pub(crate) use report_pair::{
     MAX_REPORT_PAIR_REQUEST_BYTES, REPORT_PAIR_CAPABILITY, REPORT_SNAPSHOTS_ROUTE, ReportView,
-    check_report_views, export_report_pair,
+    check_report_views, convert_report_pair, export_report_pair, verify_report_pair,
 };
 pub(crate) use spool::ResultFile;
 

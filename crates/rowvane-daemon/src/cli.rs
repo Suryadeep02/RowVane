@@ -68,6 +68,8 @@ rowvane-daemon check-source-progress --runtime-dir PATH --requirements FILE
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--expect-instance ID] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST] [--expect-instance ID] [--expect-view ID] [--expect-generation N] [--min-commit N] [--output NEW_PATH]
+rowvane-daemon verify-report-pair --input DIRECTORY [--expect-request FILE]
+rowvane-daemon convert-report-pair --input DIRECTORY --name NEW_DIR [--expect-request FILE]
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH [--format ndjson|csv] [--primary-key NAME [--change added|removed|updated]]
 rowvane-daemon check-catalog --runtime-dir PATH (--manifest FILE | --plan FILE)
 rowvane-daemon apply-catalog --runtime-dir PATH (--manifest FILE | --plan FILE)
@@ -182,6 +184,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--source",
             "--batch-rows",
         ],
+        "verify-report-pair" => &["--input", "--expect-request"],
+        "convert-report-pair" => &["--input", "--name", "--expect-request"],
         "verify-results" => &[
             "--input",
             "--sha256",
@@ -700,6 +704,23 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             _ => return Err("use csv, or csv_snapshot with --primary-key NAME".into()),
         };
         output(result)?;
+        return Ok(());
+    }
+    if command == "verify-report-pair" {
+        let report = snapshot_export::verify_report_pair(
+            Path::new(get("--input")?),
+            flags.get("--expect-request").map(Path::new),
+        )?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "convert-report-pair" {
+        let report = snapshot_export::convert_report_pair(
+            Path::new(get("--input")?),
+            get("--name")?,
+            flags.get("--expect-request").map(Path::new),
+        )?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if command == "verify-results" {

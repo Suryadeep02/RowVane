@@ -22,6 +22,9 @@ pub(crate) const REPORT_SNAPSHOTS_ROUTE: &str = "/api/v1/report-snapshots";
 pub(crate) const REPORT_PAIR_CAPABILITY: &str = "report_pair_export";
 pub(crate) const MAX_REPORT_PAIR_REQUEST_BYTES: usize = 4096;
 
+mod offline;
+pub(crate) use offline::{convert_report_pair, verify_report_pair};
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReportView {
@@ -34,6 +37,18 @@ pub(crate) struct ReportView {
 struct ReportRequest {
     format_version: String,
     views: [ReportView; 2],
+}
+
+impl ReportRequest {
+    fn read(path: &Path) -> Result<Self> {
+        let bytes = input_bytes(path, MAX_REPORT_PAIR_REQUEST_BYTES).map_err(|_| invalid())?;
+        let request: Self = decode(&bytes).map_err(|_| invalid())?;
+        if request.format_version != "1" {
+            return Err(invalid());
+        }
+        check_report_views(&request.views)?;
+        Ok(request)
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,12 +94,7 @@ pub(crate) async fn export_report_pair(
     consent: bool,
     guard: Option<ExportGuard<'_>>,
 ) -> Result<ReportCompletion> {
-    let bytes = input_bytes(request_path, MAX_REPORT_PAIR_REQUEST_BYTES).map_err(|_| invalid())?;
-    let request: ReportRequest = decode(&bytes).map_err(|_| invalid())?;
-    if request.format_version != "1" {
-        return Err(invalid());
-    }
-    check_report_views(&request.views)?;
+    let request = ReportRequest::read(request_path)?;
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
@@ -104,8 +114,7 @@ pub(crate) async fn export_report_pair(
         .views
         .each_ref()
         .map(|view| format!("{}.ndjson", view.view_id.as_str()));
-    let mut publication =
-        ReportDirectory::new(&runtime.folder, name, &files).map_err(destination)?;
+    let mut publication = ReportDirectory::in_runtime(&runtime, name).map_err(destination)?;
     let mut input = json!({"minimum":ReadCut {
         instance_id: status.instance_id.clone(), run_id: client.run_id.clone(), published_commit: minimum,
     },"views":request.views});
@@ -146,8 +155,8 @@ pub(crate) async fn export_report_pair(
                 return Err(incomplete());
             }
         }
-        let mut first_rows = publication.rows(0).map_err(destination)?;
-        let mut second_rows = publication.rows(1).map_err(destination)?;
+        let mut first_rows = publication.file(&files[0]).map_err(destination)?;
+        let mut second_rows = publication.file(&files[1]).map_err(destination)?;
         let (first, second) = tokio::try_join!(
             download(
                 &client,
@@ -166,7 +175,7 @@ pub(crate) async fn export_report_pair(
                 consent
             ),
         )?;
-        Ok((opened.cut, [first, second], [first_rows, second_rows]))
+        Ok((opened.cut, [first, second]))
     };
     let downloaded = tokio::time::timeout(STREAM_TIME, receive)
         .await
@@ -175,7 +184,7 @@ pub(crate) async fn export_report_pair(
         release(&client, first_path.as_deref()),
         release(&client, second_path.as_deref())
     );
-    let (cut, [first, second], [first_rows, second_rows]) = downloaded??;
+    let (cut, [first, second]) = downloaded??;
     let [first_name, second_name] = files;
     let report = ReportCompletion {
         kind: "complete",
@@ -192,17 +201,16 @@ pub(crate) async fn export_report_pair(
             },
         ],
     };
-    let first_manifest = write_json(publication.manifest(0), &report.reports[0].completion)?;
-    let second_manifest = write_json(publication.manifest(1), &report.reports[1].completion)?;
-    let shared = write_json(publication.completion(), &report)?;
+    for member in &report.reports {
+        write_json(
+            publication.file(&format!("{}.manifest.json", member.file)),
+            &member.completion,
+        )?;
+    }
+    write_json(publication.file("complete.json"), &report)?;
     runtime.verify().map_err(destination)?;
     check_runtime_path(runtime_path, &runtime)?;
-    publication
-        .publish(
-            [(first_rows, first_manifest), (second_rows, second_manifest)],
-            shared,
-        )
-        .map_err(destination)?;
+    publication.publish().map_err(destination)?;
     Ok(report)
 }
 
@@ -226,10 +234,9 @@ async fn download(
     live::verify(body, output, snapshot, max_bytes).await
 }
 
-fn write_json(file: std::io::Result<File>, document: &impl Serialize) -> Result<File> {
+fn write_json(file: std::io::Result<File>, document: &impl Serialize) -> Result<()> {
     let mut file = file.map_err(destination)?;
     serde_json::to_writer(&mut file, document)
         .map_err(|error| destination(std::io::Error::other(error)))?;
-    file.write_all(b"\n").map_err(destination)?;
-    Ok(file)
+    file.write_all(b"\n").map_err(destination)
 }

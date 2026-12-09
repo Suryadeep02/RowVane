@@ -474,3 +474,264 @@ async fn report_pair_accepts_a_source_proof_and_requires_encrypted_export_consen
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+async fn verify_bundle(root: &Path, name: &str, request: Option<&str>) -> std::process::Output {
+    let bundle = format!("runtime/exports/{name}");
+    let mut args = vec!["verify-report-pair", "--input", &bundle];
+    if let Some(request) = request {
+        args.extend_from_slice(&["--expect-request", request]);
+    }
+    run_cli(root, &args).await
+}
+
+#[tokio::test]
+async fn offline_report_pair_rejects_a_valid_newer_member_and_checks_the_expected_request() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    prepare_batch(&roots);
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    prepare_views(address, &auth).await;
+    submit_receipt(run_client(root, "register-client", false).await);
+    fs::write(
+        root.join("batch.json"),
+        json!({"mutations":[insert("1")]}).to_string(),
+    )
+    .unwrap();
+    submit_receipt(run_submit(root, true).await);
+    write_request(root, "1");
+    let first = submit_receipt(pair(root, "first", &[]).await);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let restarted = submit_receipt(pair(root, "restarted", &[]).await);
+    assert_eq!(restarted["published_commit"], first["published_commit"]);
+    assert_eq!(restarted["instance_id"], first["instance_id"]);
+    assert_ne!(restarted["run_id"], first["run_id"]);
+    fs::write(
+        root.join("batch.json"),
+        json!({"mutations":[insert("2")]}).to_string(),
+    )
+    .unwrap();
+    submit_receipt(run_submit(root, true).await);
+    let second = submit_receipt(pair(root, "second", &[]).await);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let exports = root.join("runtime/exports");
+    assert_ne!(first["published_commit"], second["published_commit"]);
+    let report = submit_receipt(verify_bundle(root, "first", Some("reports.json")).await);
+    assert_eq!(report, first);
+    let second_report = submit_receipt(verify_bundle(root, "second", None).await);
+    assert_eq!(second_report, second);
+    let transferred = root.join("transferred");
+    fs::create_dir(&transferred).unwrap();
+    for entry in fs::read_dir(exports.join("first")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), transferred.join(entry.file_name())).unwrap();
+    }
+    assert_eq!(
+        submit_receipt(run_cli(root, &["verify-report-pair", "--input", "transferred"]).await),
+        first
+    );
+
+    let rows = format!("{TOTAL}.ndjson");
+    let manifest = format!("{rows}.manifest.json");
+    let first_rows = exports.join("first").join(&rows);
+    let first_manifest = exports.join("first").join(&manifest);
+    let original = (
+        fs::read(&first_rows).unwrap(),
+        fs::read(&first_manifest).unwrap(),
+    );
+    fs::copy(exports.join("restarted").join(&rows), &first_rows).unwrap();
+    fs::copy(exports.join("restarted").join(&manifest), &first_manifest).unwrap();
+    refused(
+        verify_bundle(root, "first", None).await,
+        "REPORT_BUNDLE_MISMATCH",
+    );
+    fs::copy(exports.join("second").join(&rows), &first_rows).unwrap();
+    fs::copy(exports.join("second").join(&manifest), &first_manifest).unwrap();
+    let input = format!("runtime/exports/first/{rows}");
+    let individual = submit_receipt(run_cli(root, &["verify-results", "--input", &input]).await);
+    assert_eq!(individual["published_commit"], second["published_commit"]);
+    refused(
+        verify_bundle(root, "first", None).await,
+        "REPORT_BUNDLE_MISMATCH",
+    );
+    fs::write(&first_rows, &original.0).unwrap();
+    fs::write(&first_manifest, &original.1).unwrap();
+
+    let complete = exports.join("first/complete.json");
+    let shared = fs::read(&complete).unwrap();
+    let mut edited: Value = serde_json::from_slice(&shared).unwrap();
+    edited["reports"][1]["completion"]["sha256"] = json!("a".repeat(64));
+    fs::write(&complete, edited.to_string()).unwrap();
+    refused(
+        verify_bundle(root, "first", None).await,
+        "REPORT_BUNDLE_MISMATCH",
+    );
+    fs::write(&complete, &shared).unwrap();
+
+    write_request(root, "2");
+    refused(
+        verify_bundle(root, "first", Some("reports.json")).await,
+        "REPORT_BUNDLE_MISMATCH",
+    );
+    write_request(root, "1");
+    assert_eq!(
+        submit_receipt(verify_bundle(root, "first", Some("reports.json")).await),
+        first
+    );
+    assert_eq!(fs::read(first_rows).unwrap(), original.0);
+    assert_eq!(fs::read(first_manifest).unwrap(), original.1);
+    assert_eq!(fs::read(complete).unwrap(), shared);
+}
+
+#[tokio::test]
+async fn offline_report_pair_converts_both_verified_members_and_publishes_once() {
+    use sha2::{Digest, Sha256};
+
+    let roots = Roots::new();
+    let root = &roots.0;
+    prepare_batch(&roots);
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    prepare_views(address, &auth).await;
+    submit_receipt(run_client(root, "register-client", false).await);
+    fs::write(
+        root.join("batch.json"),
+        json!({"mutations":[insert("61"),insert("62")]}).to_string(),
+    )
+    .unwrap();
+    submit_receipt(run_submit(root, true).await);
+    write_request(root, "1");
+    let source = submit_receipt(pair(root, "source", &[]).await);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let convert = async |name| {
+        run_cli(
+            root,
+            &[
+                "convert-report-pair",
+                "--input",
+                "runtime/exports/source",
+                "--name",
+                name,
+                "--expect-request",
+                "reports.json",
+            ],
+        )
+        .await
+    };
+    let report = submit_receipt(convert("csv").await);
+    assert_eq!(report["format"], "rowvane-report-pair-csv-v1");
+    assert_eq!(report["published_commit"], source["published_commit"]);
+    assert_eq!(report["instance_id"], source["instance_id"]);
+    assert_eq!(report["run_id"], source["run_id"]);
+    let exports = root.join("runtime/exports");
+    let destination = exports.join("csv");
+    assert_eq!(
+        destination.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 3);
+    for (index, id) in [ROWS, TOTAL].into_iter().enumerate() {
+        let input = format!("runtime/exports/source/{id}.ndjson");
+        let reference = format!("{id}.single.csv");
+        let standalone = submit_receipt(
+            run_cli(
+                root,
+                &["convert-results", "--input", &input, "--output", &reference],
+            )
+            .await,
+        );
+        let name = format!("{id}.csv");
+        let bytes = fs::read(destination.join(&name)).unwrap();
+        assert_eq!(bytes, fs::read(root.join(reference)).unwrap());
+        let member = &report["reports"][index];
+        assert_eq!(member["file"], name);
+        assert_eq!(member["source"], source["reports"][index]["completion"]);
+        assert_eq!(member["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(member["bytes"], bytes.len().to_string());
+        assert_eq!(
+            member["multiplicity_column"],
+            standalone["multiplicity_column"]
+        );
+        assert_eq!(
+            destination
+                .join(name)
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let completion = destination.join("complete.json");
+    let bytes = fs::read(&completion).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), report);
+    refused(convert("csv").await, "EXPORT_DESTINATION");
+    assert_eq!(fs::read(completion).unwrap(), bytes);
+
+    let marker = exports.join("source/complete.json");
+    let mut corrupted: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    corrupted["reports"][1]["completion"]["sha256"] = json!("0".repeat(64));
+    fs::write(&marker, corrupted.to_string()).unwrap();
+    refused(convert("failed").await, "REPORT_BUNDLE_MISMATCH");
+    assert!(!exports.join("failed").exists());
+    assert_no_spools(root);
+}
+
+#[tokio::test]
+async fn offline_report_pair_requires_exact_regular_unlinked_members() {
+    use std::os::unix::fs::symlink;
+
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    prepare_views(address, &auth).await;
+    write_request(root, "1");
+    let original = submit_receipt(pair(root, "sealed", &[]).await);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let directory = root.join("runtime/exports/sealed");
+    let extra = directory.join("extra.txt");
+    fs::write(&extra, b"extra").unwrap();
+    refused(
+        verify_bundle(root, "sealed", None).await,
+        "REPORT_BUNDLE_INPUT",
+    );
+    fs::remove_file(extra).unwrap();
+    let leaf = directory.join(format!("{ROWS}.ndjson"));
+    let moved = root.join("outside.ndjson");
+    fs::rename(&leaf, &moved).unwrap();
+    symlink(&moved, &leaf).unwrap();
+    refused(
+        verify_bundle(root, "sealed", None).await,
+        "REPORT_BUNDLE_INPUT",
+    );
+    fs::remove_file(&leaf).unwrap();
+    fs::hard_link(&moved, &leaf).unwrap();
+    refused(
+        verify_bundle(root, "sealed", None).await,
+        "REPORT_BUNDLE_INPUT",
+    );
+    fs::remove_file(&leaf).unwrap();
+    fs::rename(&moved, &leaf).unwrap();
+
+    let marker = directory.join("complete.json");
+    let bytes = fs::read(&marker).unwrap();
+    let mut duplicated: Value = serde_json::from_slice(&bytes).unwrap();
+    duplicated["reports"][1] = duplicated["reports"][0].clone();
+    fs::write(&marker, duplicated.to_string()).unwrap();
+    refused(
+        verify_bundle(root, "sealed", None).await,
+        "REPORT_BUNDLE_INPUT",
+    );
+    fs::write(&marker, &bytes).unwrap();
+    assert_eq!(
+        submit_receipt(verify_bundle(root, "sealed", None).await),
+        original
+    );
+}

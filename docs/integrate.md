@@ -413,7 +413,22 @@ rowvane-daemon export-live-report-pair --runtime-dir ./runtime \
 
 The two views open together at one published commit. A write can arrive while the files download and both reports still show the pinned commit. To require a known app write or ordered-source position, add `--after-write write-proof.json` or `--after source-proof.json`. Use `--confirm-plaintext yes` when exporting unencrypted rows from an encrypted workspace.
 
-Choose a new directory name under `runtime/exports`. RowVane publishes it after both files verify. The directory contains `<view_id>.ndjson` and its `.manifest.json` for each view, plus `complete.json` with the shared workspace and commit. You can run `verify-results --input` on either NDJSON file. If a view generation changed, inspect its saved query and update the request before retrying. The existing snapshot limits apply to both reports together. A process kill during export can leave an owner-only `.rowvane-export-*.partial` directory containing unfinished plaintext files.
+Choose a new directory name under `runtime/exports`. RowVane publishes it after both files verify. The directory contains `<view_id>.ndjson` and its `.manifest.json` for each view, plus `complete.json` with the shared workspace and commit. If a view generation changed, inspect its saved query and update the request before retrying. The existing snapshot limits apply to both reports together. A process kill during export can leave an owner-only `.rowvane-export-*.partial` directory containing unfinished plaintext files.
+
+### Verify or convert an archived report pair
+
+Keep the five files together when copying the report directory. Verify both reports against their shared commit before loading them into another tool. Pass `--expect-request` if the job still has the original request with both saved view IDs and generations.
+
+```sh
+rowvane-daemon verify-report-pair --input ./runtime/exports/order-reports \
+  --expect-request reports.json
+rowvane-daemon convert-report-pair --input ./runtime/exports/order-reports \
+  --expect-request reports.json --name order-csv
+```
+
+Both commands run offline. Verification checks both NDJSON files, both sidecar manifests and the common completion document. It checks the exact source bytes and expects both members to share the workspace, run and commit. A newer report with its own valid sidecar cannot be substituted for one of the members. Use regular files with their original names in the archive directory.
+
+Conversion writes two CSVs and a `complete.json` beside the selected archive, in a new owner-only directory. The completion records the original report receipts and the byte digest of each CSV. The rows use the same [type, NULL and multiplicity encoding as a single export](operate.md#convert-a-verified-export-to-csv). A failed conversion leaves any existing directory intact.
 
 ### Inspect a source table
 

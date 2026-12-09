@@ -1,4 +1,4 @@
-use super::{incomplete, pair::Pair, spool::ResultFile};
+use super::{Completion, incomplete, pair::Pair, spool::ResultFile};
 use rowvane_core::{Column, Error, Result, Value};
 use serde_json::{Value as Json, json};
 use std::{
@@ -8,28 +8,10 @@ use std::{
 };
 
 pub(crate) fn convert(input: &Path, output: &Path) -> Result<Json> {
-    let mut pair = Pair::open(input)?;
+    let pair = Pair::open(input)?;
     let publication = ResultFile::new(output).map_err(destination)?;
     let mut writer = BufWriter::new(publication.data_file().map_err(destination)?);
-    let multiplicity = csv_column_name(&pair.header().columns, "rowvane_multiplicity");
-    for column in &pair.header().columns {
-        csv_field(&mut writer, column.name.as_str()).map_err(destination)?;
-        writer.write_all(b",").map_err(destination)?;
-    }
-    csv_field(&mut writer, &multiplicity).map_err(destination)?;
-    writer.write_all(b"\r\n").map_err(destination)?;
-
-    while let Some(row) = pair.next()? {
-        for value in &row.values {
-            csv_field(&mut writer, &csv_value(value)?).map_err(destination)?;
-            writer.write_all(b",").map_err(destination)?;
-        }
-        writer
-            .write_all(row.multiplicity.as_bytes())
-            .map_err(destination)?;
-        writer.write_all(b"\r\n").map_err(destination)?;
-    }
-    let verified = pair.finish()?;
+    let (verified, multiplicity) = write_csv(pair, &mut writer)?;
     let data = writer
         .into_inner()
         .map_err(|error| destination(error.into_error()))?;
@@ -41,6 +23,28 @@ pub(crate) fn convert(input: &Path, output: &Path) -> Result<Json> {
         "total_multiplicity":verified.total_multiplicity,
         "multiplicity_column":multiplicity,
     }))
+}
+
+pub(super) fn write_csv(mut pair: Pair, writer: &mut impl Write) -> Result<(Completion, String)> {
+    let multiplicity = csv_column_name(&pair.header().columns, "rowvane_multiplicity");
+    for column in &pair.header().columns {
+        csv_field(writer, column.name.as_str()).map_err(destination)?;
+        writer.write_all(b",").map_err(destination)?;
+    }
+    csv_field(writer, &multiplicity).map_err(destination)?;
+    writer.write_all(b"\r\n").map_err(destination)?;
+
+    while let Some(row) = pair.next()? {
+        for value in &row.values {
+            csv_field(writer, &csv_value(value)?).map_err(destination)?;
+            writer.write_all(b",").map_err(destination)?;
+        }
+        writer
+            .write_all(row.multiplicity.as_bytes())
+            .map_err(destination)?;
+        writer.write_all(b"\r\n").map_err(destination)?;
+    }
+    Ok((pair.finish()?, multiplicity))
 }
 
 pub(super) fn csv_column_name(columns: &[Column], base: &str) -> String {
