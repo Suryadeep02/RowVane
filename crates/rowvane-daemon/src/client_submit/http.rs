@@ -209,6 +209,17 @@ impl Client {
         .map(|_| ())
     }
 
+    pub(crate) async fn open_report_snapshots(&self, request: &Value) -> Result<Value> {
+        self.exchange(
+            Method::POST,
+            crate::snapshot_export::REPORT_SNAPSHOTS_ROUTE,
+            serde_json::to_vec(request).map_err(|_| protocol())?,
+            crate::api::LARGE_REPLY_BYTES,
+            JsonReply::Large,
+        )
+        .await
+    }
+
     pub(crate) async fn get_ndjson(
         &self,
         route: &str,

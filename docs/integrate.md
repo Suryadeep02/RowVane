@@ -392,6 +392,29 @@ The optional `check-write-proof` command reports the cut where the receipt is st
 
 Use a new output filename under `runtime/exports`. Use `--confirm-plaintext yes` to save unencrypted rows from an encrypted workspace. For ordered source feeds, use [`--after` or `--wait-for`](#wait-for-several-source-partitions) in place of `--after-write`.
 
+### Export two reports together
+
+Use `export-live-report-pair` when two reports must describe the same published commit, for example a sheet with order details and a separate sheet with order totals. Use `list-views` to get the two saved view IDs and their current generations. Save them as `reports.json`.
+
+```json
+{
+  "format_version": "1",
+  "views": [
+    {"view_id": "554ecd7b-100a-4c05-b0f9-dcd485809eb9", "generation": "1"},
+    {"view_id": "6425637e-2a37-4bcd-8ab9-9addffbc03ad", "generation": "2"}
+  ]
+}
+```
+
+```sh
+rowvane-daemon export-live-report-pair --runtime-dir ./runtime \
+  --request reports.json --name order-reports
+```
+
+The two views open together at one published commit. A write can arrive while the files download and both reports still show the pinned commit. To require a known app write or ordered-source position, add `--after-write write-proof.json` or `--after source-proof.json`. Use `--confirm-plaintext yes` when exporting unencrypted rows from an encrypted workspace.
+
+Choose a new directory name under `runtime/exports`. RowVane publishes it after both files verify. The directory contains `<view_id>.ndjson` and its `.manifest.json` for each view, plus `complete.json` with the shared workspace and commit. You can run `verify-results --input` on either NDJSON file. If a view generation changed, inspect its saved query and update the request before retrying. The existing snapshot limits apply to both reports together. A process kill during export can leave an owner-only `.rowvane-export-*.partial` directory containing unfinished plaintext files.
+
 ### Inspect a source table
 
 When status lists `table_inspection`, send an authenticated `POST /api/v1/tables/{table_id}/inspect`. Get the table ID from the catalog and the instance, run and published commit from status. Use the regular session bearer. The operation reads a single published cut and requires no write epoch.
@@ -452,6 +475,8 @@ When status advertises `write_receipt_export`, an authenticated snapshot-open re
 ```
 
 To check a proof before opening a snapshot, send the proof object by itself to authenticated `POST /api/v1/write-proofs/check`. Success returns the checked instance, run and published commit with `state: "retained"` and the validated `proof`. Both routes return HTTP 409 `WRITE_PROOF_MISMATCH` when the proof no longer matches. When the snapshot opens successfully, check the response's view generation and release the handle after use.
+
+When status advertises `report_pair_export`, an authenticated `POST /api/v1/report-snapshots` opens two distinct view generations together. Send `views` with the two IDs and generations, and `minimum` with the current `instance_id`, `run_id`, and the lowest acceptable `published_commit`. Add `after_write` to check the exact direct receipt at that cut. The response contains the shared cut and two initial snapshot pages in request order. Export and release each handle through the ordinary snapshot routes.
 
 ### Preview an unsaved query
 

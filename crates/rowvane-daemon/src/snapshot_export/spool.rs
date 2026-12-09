@@ -13,6 +13,9 @@ use std::{
     path::{Component, Path},
 };
 
+mod report_directory;
+pub(super) use report_directory::ReportDirectory;
+
 const DIRECTORY_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const ROWS: &CStr = c"rows";
@@ -44,18 +47,11 @@ impl Publication {
 
     pub(super) fn in_runtime(runtime: &File, name: &OsStr) -> io::Result<Self> {
         Self::check_runtime_name(name)?;
-        // SAFETY: the descriptor and fixed child name are live.
-        let created =
-            from_zero(unsafe { libc::mkdirat(runtime.as_raw_fd(), EXPORTS.as_ptr(), 0o700) });
-        if let Err(error) = created
-            && error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(error);
-        }
-        let parent = open_at(runtime, EXPORTS, DIRECTORY_FLAGS, 0)?;
-        Self::check_parent(runtime, &parent)?;
-        runtime.sync_all()?;
-        Self::stage(parent, Some(runtime.try_clone()?), name)
+        Self::stage(
+            runtime_export_parent(runtime)?,
+            Some(runtime.try_clone()?),
+            name,
+        )
     }
 
     pub(super) fn check_runtime_destination(runtime: &File, name: &OsStr) -> io::Result<()> {
@@ -177,6 +173,20 @@ impl Publication {
         self.complete = true;
         self.parent.sync_all()
     }
+}
+
+fn runtime_export_parent(runtime: &File) -> io::Result<File> {
+    // SAFETY: the descriptor and fixed child name are live.
+    let created = from_zero(unsafe { libc::mkdirat(runtime.as_raw_fd(), EXPORTS.as_ptr(), 0o700) });
+    if let Err(error) = created
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error);
+    }
+    let parent = open_at(runtime, EXPORTS, DIRECTORY_FLAGS, 0)?;
+    Publication::check_parent(runtime, &parent)?;
+    runtime.sync_all()?;
+    Ok(parent)
 }
 
 fn export_names(name: &OsStr) -> io::Result<(CString, CString)> {

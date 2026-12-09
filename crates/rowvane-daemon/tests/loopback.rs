@@ -13,6 +13,8 @@ mod prepare_csv_snapshot;
 mod prepare_view;
 #[path = "loopback/query_preview.rs"]
 mod query_preview;
+#[path = "loopback/report_pair.rs"]
+mod report_pair;
 #[path = "loopback/result_snapshot_csv.rs"]
 mod result_snapshot_csv;
 #[path = "loopback/source_batch_check.rs"]

@@ -89,6 +89,7 @@ pub(crate) enum Route {
     Snapshot(Id),
     ViewSummary { view: Id, preview: usize },
     OpenSnapshot(Id),
+    OpenReportSnapshots,
     SnapshotPage { handle: Id, cursor: Id },
     ReleaseSnapshot(Id),
     Gateway(GatewayRoute),
@@ -157,6 +158,9 @@ impl Route {
             (&Method::POST, "/api/v1/transactions/fingerprint") => Self::RequestFingerprint,
             (&Method::POST, "/api/v1/admin/checkpoints") => Self::Checkpoint,
             (&Method::POST, "/api/v1/diagnostics/export") => Self::Diagnostics,
+            (&Method::POST, crate::snapshot_export::REPORT_SNAPSHOTS_ROUTE) => {
+                Self::OpenReportSnapshots
+            }
             (&Method::POST, path) if path.starts_with("/api/v1/tables/") => {
                 let id = path
                     .strip_prefix("/api/v1/tables/")?
@@ -294,6 +298,7 @@ impl Route {
                 | Self::Plan(_)
                 | Self::Snapshot(_)
                 | Self::OpenSnapshot(_)
+                | Self::OpenReportSnapshots
                 | Self::SnapshotPage { .. }
         )
     }
@@ -301,7 +306,10 @@ impl Route {
     fn snapshot_lease(&self) -> bool {
         matches!(
             self,
-            Self::OpenSnapshot(_) | Self::SnapshotPage { .. } | Self::ReleaseSnapshot(_)
+            Self::OpenSnapshot(_)
+                | Self::OpenReportSnapshots
+                | Self::SnapshotPage { .. }
+                | Self::ReleaseSnapshot(_)
         )
     }
 }
@@ -837,6 +845,62 @@ impl EngineAccess {
                 drop(state);
                 encode_reply(page)
             }
+            Route::OpenReportSnapshots => {
+                let state = root.state.clone();
+                let lineage = root.source_lineage.clone();
+                drop(published);
+                let input: OpenReportSnapshots = decode(&command.body)?;
+                crate::snapshot_export::check_report_views(&input.views)?;
+                if input.minimum.instance_id != instance
+                    || input.minimum.run_id.as_str() != events.run_id()
+                    || input.minimum.published_commit.get() > current_commit
+                {
+                    return Err(Error::new(
+                        "WORKSPACE_CHANGED",
+                        "the live workspace changed before opening the reports",
+                    ));
+                }
+                if let Some(proof) = input.after_write {
+                    proof.verify(&instance, &lineage, &state)?;
+                }
+                let [first, second] = &input.views;
+                let first_snapshot = state.database().snapshot_ref(first.view_id.as_str())?;
+                let second_snapshot = state.database().snapshot_ref(second.view_id.as_str())?;
+                for (view, snapshot) in [(first, &first_snapshot), (second, &second_snapshot)] {
+                    crate::view_cli::check_expected_generation(
+                        Some(view.generation),
+                        DecimalU64::new(snapshot.generation),
+                    )?;
+                }
+                snapshots.open_pair(
+                    &instance,
+                    events.run_id(),
+                    [first_snapshot, second_snapshot],
+                    Instant::now(),
+                    |snapshots| {
+                        #[derive(Serialize)]
+                        struct ReportSnapshots<'a> {
+                            instance_id: &'a Id,
+                            run_id: &'a str,
+                            published_commit: DecimalU64,
+                            snapshots: [crate::snapshot_leases::SnapshotPage<'a>; 2],
+                        }
+                        let reply = encode_reply(ReportSnapshots {
+                            instance_id: &instance,
+                            run_id: events.run_id(),
+                            published_commit: DecimalU64::new(current_commit),
+                            snapshots,
+                        });
+                        match reply {
+                            Reply::Encoded(_) => Ok(reply),
+                            _ => Err(Error::new(
+                                "RESPONSE_LIMIT",
+                                "the two snapshot pages exceed the reply limit",
+                            )),
+                        }
+                    },
+                )?
+            }
             Route::SnapshotPage { handle, cursor } => {
                 drop(published);
                 let page = snapshots.page(handle, cursor, Instant::now())?;
@@ -1199,6 +1263,15 @@ struct SqlInput {
 #[serde(deny_unknown_fields)]
 struct OpenSnapshot {
     page_size: DecimalU64,
+    #[serde(default, deserialize_with = "snapshot_write_proof")]
+    after_write: Option<crate::write_proof::WriteProof>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenReportSnapshots {
+    minimum: ReadCut,
+    views: [crate::snapshot_export::ReportView; 2],
     #[serde(default, deserialize_with = "snapshot_write_proof")]
     after_write: Option<crate::write_proof::WriteProof>,
 }
@@ -1591,6 +1664,7 @@ impl PublishedRead {
                     "source_progress",
                     "source_progress_check",
                     crate::write_proof::CAPABILITY,
+                    crate::snapshot_export::REPORT_PAIR_CAPABILITY,
                     source_enrollment::CAPABILITY,
                     "left_join",
                     "counted_aggregates",
@@ -2086,6 +2160,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "WRITE_PROOF_MISMATCH" => (
             StatusCode::CONFLICT,
             "the exact write receipt is no longer retained on this workspace branch",
+            false,
+        ),
+        "VIEW_GENERATION_CHANGED" => (
+            StatusCode::CONFLICT,
+            "the saved view generation differs from the requested generation",
             false,
         ),
         "WRITE_PROOF_INPUT" => (

@@ -626,6 +626,15 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   [[ $(field published_commit after-write.json) == "$(field receipt.commit write-proof.json)" ]]
   "$daemon" verify-results --input released-runtime/exports/after-write.ndjson \
     --expect-generation 1 --min-commit "$(field receipt.commit write-proof.json)" > checked-exact-write.json
+  printf '%s\n' '{"format_version":"1","views":[{"view_id":"554ecd7b-100a-4c05-b0f9-dcd485809eb9","generation":"1"},{"view_id":"f145b140-c968-4567-a533-4de4409051b4","generation":"1"}]}' > report-pair.json
+  "$daemon" export-live-report-pair --runtime-dir released-runtime --request report-pair.json \
+    --after-write write-proof.json --name report-bundle > paired-export.json
+  [[ $(field published_commit released-runtime/exports/report-bundle/complete.json) == "$(field receipt.commit write-proof.json)" ]]
+  for report_view in 554ecd7b-100a-4c05-b0f9-dcd485809eb9 f145b140-c968-4567-a533-4de4409051b4; do
+    "$daemon" verify-results --input "released-runtime/exports/report-bundle/$report_view.ndjson" --expect-view "$report_view" \
+      --expect-generation 1 --min-commit "$(field published_commit paired-export.json)" > "$report_view.verified.json"
+    [[ $(field published_commit "$report_view.verified.json") == "$(field published_commit paired-export.json)" ]]
+  done
   "$daemon" retire-client --runtime-dir released-runtime --client-dir managed-client > managed-client/retirement.json
   [[ $(field receipt.active managed-client/retirement.json) == false ]]
   if "$daemon" export-live-results --runtime-dir released-runtime --view-name 'Watched orders' \
@@ -651,6 +660,7 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   printf '%s\n' 'Installed recovery draft, receipt check, typed fingerprint and released review listing passed.'
   printf '%s\n' 'Installed native slot activation, checked delivery, retirement and generation reuse passed.'
   printf '%s\n' 'Installed write proof guarded a verified export and refused a retired producer receipt.'
+  printf '%s\n' 'Installed report pair verified both saved views at one published commit.'
   exit 0
 fi
 

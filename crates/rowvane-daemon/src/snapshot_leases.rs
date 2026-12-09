@@ -231,6 +231,39 @@ impl SnapshotLeases {
         Ok(self.leases[&handle].page_document(handle.clone(), 0, end))
     }
 
+    pub(crate) fn open_pair<T>(
+        &mut self,
+        instance_id: &Id,
+        run_id: &str,
+        snapshots: [SnapshotRef<'_>; 2],
+        now: Instant,
+        encode: impl FnOnce([SnapshotPage<'_>; 2]) -> Result<T>,
+    ) -> Result<T> {
+        let [first, second] = snapshots;
+        let first = self.open(instance_id, run_id, first, 1, now)?.handle;
+        let second = match self.open(instance_id, run_id, second, 1, now) {
+            Ok(page) => page.handle,
+            Err(error) => {
+                self.release(&first, now)?;
+                return Err(error);
+            }
+        };
+        let initial = |handle: &Id| {
+            let lease = &self.leases[handle];
+            let end = lease
+                .next
+                .as_ref()
+                .map_or(lease.result.rows().len(), |next| next.offset);
+            lease.page_document(handle.clone(), 0, end)
+        };
+        let result = encode([initial(&first), initial(&second)]);
+        if result.is_err() {
+            self.release(&first, now)?;
+            self.release(&second, now)?;
+        }
+        result
+    }
+
     pub(crate) fn page(
         &mut self,
         handle: &Id,

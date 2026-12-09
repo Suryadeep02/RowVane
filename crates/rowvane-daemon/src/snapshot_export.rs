@@ -15,6 +15,7 @@ mod convert;
 mod csv_snapshot;
 mod live;
 mod pair;
+mod report_pair;
 mod spool;
 mod verification;
 
@@ -22,6 +23,10 @@ pub(crate) use compare::{ComparisonChange, ComparisonFormat, KeyedComparison, co
 pub(crate) use convert::convert;
 pub(crate) use csv_snapshot::{SnapshotDestination, convert_snapshot};
 pub(crate) use live::{ExportGuard, export_live, wait_for_export};
+pub(crate) use report_pair::{
+    MAX_REPORT_PAIR_REQUEST_BYTES, REPORT_PAIR_CAPABILITY, REPORT_SNAPSHOTS_ROUTE, ReportView,
+    check_report_views, export_report_pair,
+};
 pub(crate) use spool::ResultFile;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;

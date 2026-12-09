@@ -62,6 +62,7 @@ rowvane-daemon inspect-workspace-reapplication --runtime-dir PATH --review N
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
 rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
+rowvane-daemon export-live-report-pair --runtime-dir PATH --request FILE --name NEW_DIR [--after PROOF | --after-write PROOF] [--confirm-plaintext yes]
 rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS [--output NEW_PATH]
 rowvane-daemon check-source-progress --runtime-dir PATH --requirements FILE
 rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--expect-instance ID] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
@@ -148,6 +149,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--after-write",
             "--wait-for",
             "--timeout",
+            "--confirm-plaintext",
+        ],
+        "export-live-report-pair" => &[
+            "--runtime-dir",
+            "--request",
+            "--name",
+            "--after",
+            "--after-write",
             "--confirm-plaintext",
         ],
         "wait-source" => &["--runtime-dir", "--requirements", "--timeout", "--output"],
@@ -958,6 +967,28 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 .await
         })?;
         output(serde_json::to_value(manifest)?)?;
+        return Ok(());
+    }
+    if command == "export-live-report-pair" {
+        let after = flags.get("--after").map(Path::new);
+        let after_write = flags.get("--after-write").map(Path::new);
+        if after.is_some() && after_write.is_some() {
+            return Err("use one of --after PROOF or --after-write PROOF".into());
+        }
+        let source = after.map(source_handoff::SourceProof::read).transpose()?;
+        let write = after_write.map(WriteProof::read).transpose()?;
+        let guard = source
+            .as_ref()
+            .map(snapshot_export::ExportGuard::Source)
+            .or_else(|| write.as_ref().map(snapshot_export::ExportGuard::Write));
+        let report = server_runtime()?.block_on(snapshot_export::export_report_pair(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+            get("--name")?,
+            plaintext_consent(flags.get("--confirm-plaintext"))?,
+            guard,
+        ))?;
+        output(serde_json::to_value(report)?)?;
         return Ok(());
     }
     if command == "prepare-write-proof" {

@@ -23,20 +23,30 @@ use std::{
     time::Duration,
 };
 
-const STREAM_TIME: Duration = Duration::from_secs(45);
+pub(super) const STREAM_TIME: Duration = Duration::from_secs(45);
 
+#[derive(Clone, Copy)]
 pub(crate) enum ExportGuard<'a> {
     Source(&'a SourceProof),
     Write(&'a WriteProof),
 }
 
 #[derive(Deserialize)]
-struct Status {
+pub(super) struct Status {
     api_major: u16,
-    instance_id: Id,
-    published_commit: DecimalU64,
-    capabilities: Vec<String>,
+    pub(super) instance_id: Id,
+    pub(super) published_commit: DecimalU64,
+    pub(super) capabilities: Vec<String>,
     limits: Limits,
+}
+
+impl Status {
+    pub(super) fn max_bytes(&self) -> usize {
+        self.limits
+            .snapshot_export_bytes
+            .get()
+            .min(MAX_EXPORT_BYTES as u64) as usize
+    }
 }
 
 #[derive(Deserialize)]
@@ -45,9 +55,9 @@ struct Limits {
 }
 
 #[derive(Deserialize)]
-struct Snapshot {
+pub(super) struct Snapshot {
     #[serde(flatten)]
-    cut: ExportCut,
+    pub(super) cut: ExportCut,
     columns: Vec<Column>,
     total_rows: DecimalU64,
     total_multiplicity: String,
@@ -110,7 +120,7 @@ pub(crate) async fn wait_for_export(
     .await
 }
 
-fn check_export_status(status: &Status, consent: bool) -> Result<bool> {
+pub(super) fn check_export_status(status: &Status, consent: bool) -> Result<bool> {
     let supports = |name| {
         status
             .capabilities
@@ -133,6 +143,30 @@ fn check_export_status(status: &Status, consent: bool) -> Result<bool> {
     Ok(encrypted)
 }
 
+pub(super) async fn checked_minimum(
+    client: &Client,
+    status: &Status,
+    guard: Option<ExportGuard<'_>>,
+) -> Result<DecimalU64> {
+    match guard {
+        Some(ExportGuard::Source(proof)) => {
+            proof
+                .verify(client, &status.instance_id, status.published_commit)
+                .await
+        }
+        Some(ExportGuard::Write(proof)) => {
+            write_proof::require_support(&status.capabilities)?;
+            if proof.instance_id != status.instance_id
+                || proof.published_commit > status.published_commit
+            {
+                return Err(write_proof::mismatch());
+            }
+            Ok(status.published_commit)
+        }
+        None => Ok(status.published_commit),
+    }
+}
+
 pub(crate) async fn export_live(
     runtime_path: &Path,
     selector: &Selector,
@@ -145,28 +179,8 @@ pub(crate) async fn export_live(
     let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
     let encrypted = check_export_status(&status, consent)?;
-    let max_bytes = status
-        .limits
-        .snapshot_export_bytes
-        .get()
-        .min(MAX_EXPORT_BYTES as u64) as usize;
-    let minimum = match guard {
-        Some(ExportGuard::Source(proof)) => {
-            proof
-                .verify(&client, &status.instance_id, status.published_commit)
-                .await?
-        }
-        Some(ExportGuard::Write(proof)) => {
-            write_proof::require_support(&status.capabilities)?;
-            if proof.instance_id != status.instance_id
-                || proof.published_commit > status.published_commit
-            {
-                return Err(write_proof::mismatch());
-            }
-            status.published_commit
-        }
-        None => status.published_commit,
-    };
+    let max_bytes = status.max_bytes();
+    let minimum = checked_minimum(&client, &status, guard).await?;
     let view = selector
         .resolve(&client, &status.instance_id, minimum, expected_generation)
         .await?;
@@ -234,7 +248,7 @@ pub(crate) async fn export_live(
     Ok(completion)
 }
 
-async fn verify(
+pub(super) async fn verify(
     mut body: impl Body<Data = Bytes> + Unpin,
     mut output: impl Write,
     snapshot: Snapshot,
@@ -309,7 +323,7 @@ async fn verify(
     completion.ok_or_else(incomplete)
 }
 
-fn destination(error: io::Error) -> Error {
+pub(super) fn destination(error: io::Error) -> Error {
     Error::new("EXPORT_DESTINATION", error.to_string())
 }
 
