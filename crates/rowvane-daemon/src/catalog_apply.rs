@@ -9,7 +9,7 @@ use rowvane_core::{
     durable::{
         AddColumnRequest, CatalogDefinition, CatalogOperation, DecimalU64, Id, MAX_SOURCES,
         SchemaMigrationReceipt, SourceDefinition, SourceMode, SourceRetention, TableDefinition,
-        ViewDefinition,
+        ViewDefinition, ViewLifecycleRequest,
     },
     sql,
 };
@@ -583,6 +583,106 @@ pub(crate) async fn add_column(
         || reply.commit_id != reply.receipt.commit
         || reply.commit_id.get() == 0
         || reply.commit_id > reply.published_commit
+        || (!reply.replayed_receipt && reply.commit_id <= status.published_commit)
+    {
+        return Err(unknown());
+    }
+    Ok(reply)
+}
+
+pub(crate) enum ViewChange {
+    Build,
+    Replace,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ViewChangeReport {
+    instance_id: Id,
+    run_id: Id,
+    published_commit: DecimalU64,
+    commit_id: DecimalU64,
+    outcome: String,
+    replayed_receipt: bool,
+    operation_id: Id,
+    view_id: Id,
+    generation: DecimalU64,
+}
+
+pub(crate) async fn change_view(
+    runtime_path: &Path,
+    request_path: &Path,
+    change: ViewChange,
+) -> Result<ViewChangeReport> {
+    let bytes = input_bytes(request_path, BODY_LIMIT)?;
+    let request = match change {
+        ViewChange::Build => ViewLifecycleRequest::Build(decode(&bytes)?),
+        ViewChange::Replace => ViewLifecycleRequest::Replace(decode(&bytes)?),
+    };
+    let (mut client, status) = connect(runtime_path).await?;
+    if status.lifecycle != "ready"
+        || !status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "view_lifecycle")
+    {
+        return Err(Error::new(
+            "VIEW_CHANGE_UNAVAILABLE",
+            "building or replacing a view needs a write-ready daemon with view lifecycle enabled",
+        ));
+    }
+    client.write_epoch = status.authority_epoch;
+    let unknown = || {
+        Error::new(
+            "VIEW_CHANGE_OUTCOME_UNKNOWN",
+            "view change outcome is unknown; reconnect and rerun the exact request file",
+        )
+    };
+    let (result, operation, view, expected_commit, generation) = match request {
+        ViewLifecycleRequest::Build(body) => {
+            let result = client
+                .checked_catalog_change("/api/v1/catalog/view-builds", &body)
+                .await;
+            (
+                result,
+                body.operation_id,
+                body.view_id,
+                body.expected_commit,
+                Some(1),
+            )
+        }
+        ViewLifecycleRequest::Replace(body) => {
+            let result = client
+                .checked_catalog_change("/api/v1/catalog/view-replacements", &body)
+                .await;
+            (
+                result,
+                body.operation_id,
+                body.view_id,
+                body.expected_commit,
+                body.expected_generation.get().checked_add(1),
+            )
+        }
+    };
+    let reply: ViewChangeReport = result.map_err(|error| {
+        if matches!(
+            error.code.as_str(),
+            "CLIENT_NETWORK" | "CLIENT_PROTOCOL" | "OUTCOME_UNKNOWN"
+        ) {
+            unknown()
+        } else {
+            error
+        }
+    })?;
+    if reply.instance_id != status.instance_id
+        || reply.published_commit < status.published_commit
+        || reply.outcome != "committed"
+        || reply.operation_id != operation
+        || reply.view_id != view
+        || Some(reply.generation.get()) != generation
+        || reply.commit_id.get() == 0
+        || reply.commit_id > reply.published_commit
+        || expected_commit
+            .is_some_and(|commit| commit.get().checked_add(1) != Some(reply.commit_id.get()))
         || (!reply.replayed_receipt && reply.commit_id <= status.published_commit)
     {
         return Err(unknown());

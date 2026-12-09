@@ -61,6 +61,8 @@ rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-pl
 rowvane-daemon compare-catalog --before FILE --after FILE
 rowvane-daemon table-schema --runtime-dir PATH --table ID
 rowvane-daemon add-column --runtime-dir PATH --request FILE
+rowvane-daemon build-view --runtime-dir PATH --request FILE
+rowvane-daemon replace-view --runtime-dir PATH --request FILE
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
@@ -118,7 +120,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "compare-results" => &["--before", "--after", "--output"],
         "compare-catalog" => &["--before", "--after"],
         "table-schema" => &["--runtime-dir", "--table"],
-        "add-column" => &["--runtime-dir", "--request"],
+        "add-column" | "build-view" | "replace-view" => &["--runtime-dir", "--request"],
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
@@ -283,6 +285,20 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let receipt = server_runtime()?.block_on(catalog_apply::add_column(
             Path::new(get("--runtime-dir")?),
             Path::new(get("--request")?),
+        ))?;
+        output(serde_json::to_value(receipt)?)?;
+        return Ok(());
+    }
+    if matches!(command, "build-view" | "replace-view") {
+        let change = if command == "build-view" {
+            catalog_apply::ViewChange::Build
+        } else {
+            catalog_apply::ViewChange::Replace
+        };
+        let receipt = server_runtime()?.block_on(catalog_apply::change_view(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--request")?),
+            change,
         ))?;
         output(serde_json::to_value(receipt)?)?;
         return Ok(());

@@ -75,6 +75,43 @@ rowvane-daemon apply-catalog --runtime-dir ./runtime --manifest catalog.json
 
 `apply-catalog` creates tables before their initial views and prints the number of applied and unchanged definitions. Use it before loading data. Each definition commits separately. If setup is interrupted, run the same file again to continue. Definitions already applied with the same IDs and effective schema stay at their existing commits. A migrated table or a view built or replaced through the view lifecycle is reported as a conflict. Use the [write commands](#write-explicit-row-changes) to load data once setup succeeds.
 
+### Build or replace a report on loaded tables
+
+Use `build-view` to create a saved report after rows have arrived. Save the request as `build-view.json` and use a new operation UUID and view UUID.
+
+```json
+{
+  "operation_id": "4857adf6-01cd-416f-b897-8394266a60be",
+  "view_id": "69b58bb0-267c-4370-bd45-83622b1ac019",
+  "name": "Inventory total",
+  "sql": "SELECT SUM(quantity) AS total_quantity FROM inventory",
+  "expected_commit": null
+}
+```
+
+```sh
+rowvane-daemon build-view --runtime-dir ./runtime --request build-view.json
+rowvane-daemon list-views --runtime-dir ./runtime
+```
+
+Use `replace-view` to change the query while keeping the view ID and name. Save a new request as `replace-view.json` with a new operation UUID and the view's current generation.
+
+```json
+{
+  "operation_id": "f458f4c2-c16c-4f16-b8ad-f7999cd5985b",
+  "view_id": "69b58bb0-267c-4370-bd45-83622b1ac019",
+  "expected_generation": "1",
+  "sql": "SELECT COUNT(*) AS stocked_items FROM inventory WHERE quantity > 0",
+  "expected_commit": null
+}
+```
+
+```sh
+rowvane-daemon replace-view --runtime-dir ./runtime --request replace-view.json
+```
+
+Set `expected_commit` to a commit string to require that exact cut, or use `null` to accept the current cut. A successful replacement advances the generation. A reader that already pinned the former result can finish reading it. If the reply is lost, rerun the same request file unchanged to recover the retained receipt.
+
 ### Add a column to an existing table
 
 Read the table's current schema version before adding a column. The command returns the column order and primary key at the reported commit. The example uses the inventory table from the manifest above.

@@ -4776,6 +4776,185 @@ async fn native_table_migration_recovers_an_exact_receipt_and_keeps_the_old_pin(
 }
 
 #[tokio::test]
+async fn native_view_lifecycle_replays_a_replacement_and_keeps_its_old_generation() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("0e5c4ec9-b70e-43b4-aa4f-{number:012x}");
+    let (table, key, amount, view, producer) = (id(1), id(2), id(3), id(4), id(5));
+    let cell = |value| json!({"type":"int64","value":value});
+    fs::write(
+        roots.0.join("catalog.json"),
+        json!({
+            "format_version":"1","tables":[{"table_id":table,"definition":{
+                "name":"items","primary_key_column_id":key,"columns":[
+                    {"column_id":key,"name":"id","type":"int64","nullable":false},
+                    {"column_id":amount,"name":"amount","type":"int64","nullable":false},
+                ],
+            }}],"views":[],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        roots.0.join("build.json"),
+        json!({
+            "operation_id":id(6),"view_id":view,"name":"Daily total",
+            "expected_commit":"3","sql":"SELECT id, amount FROM items",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let replace_file = roots.0.join("replace.json");
+    let replacement = json!({
+        "operation_id":id(7),"view_id":view,"expected_generation":"1",
+        "expected_commit":"4","sql":"SELECT SUM(amount) AS total FROM items",
+    });
+    let replacement_text = replacement.to_string();
+    fs::write(&replace_file, &replacement_text).unwrap();
+    let build = || {
+        run_cli(
+            &roots.0,
+            &[
+                "build-view",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "build.json",
+            ],
+        )
+    };
+    let replace = || {
+        run_cli(
+            &roots.0,
+            &[
+                "replace-view",
+                "--runtime-dir",
+                "runtime",
+                "--request",
+                "replace.json",
+            ],
+        )
+    };
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    submit_receipt(run_catalog_apply(&roots.0).await);
+    catalog_fixture_post(
+        address,
+        &auth,
+        "producers",
+        json!({"producer_id":producer,"definition":{"label":"loaded view fixture"}}),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "transactions",
+        json!({
+            "producer_id":producer,"sequence":"1","expected_commit":"2","mutations":[
+                {"table_id":table,"op":"insert","row":[cell("1"),cell("5")]},
+                {"table_id":table,"op":"insert","row":[cell("2"),cell("7")]},
+            ],
+        }),
+    )
+    .await;
+    let first_generation = submit_receipt(build().await);
+    assert_eq!(first_generation["view_id"], view);
+    assert_eq!(first_generation["operation_id"], id(6));
+    assert_eq!(first_generation["generation"], "1");
+    assert_eq!(first_generation["commit_id"], "4");
+    assert_eq!(first_generation["replayed_receipt"], false);
+    let pin = catalog_fixture_post(
+        address,
+        &auth,
+        &format!("views/{view}/snapshot-handles"),
+        json!({"page_size":"1"}),
+    )
+    .await;
+    assert_eq!(pin["rows"][0]["values"], json!([cell("1"), cell("5")]));
+    let session_path = roots.0.join("runtime/session.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/catalog/view-replacements ",
+        true,
+    ));
+    let lost = replace().await;
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("VIEW_CHANGE_OUTCOME_UNKNOWN"));
+    let committed = relay.await.unwrap().unwrap();
+    assert_eq!(committed["commit_id"], "5");
+    assert_eq!(committed["generation"], "2");
+    assert_eq!(committed["replayed_receipt"], false);
+    assert_eq!(fs::read_to_string(&replace_file).unwrap(), replacement_text);
+    let (code, old) = exchange(
+        address,
+        &format!(
+            "GET /api/v1/snapshot-handles/{}/pages/{} HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n",
+            pin["handle"].as_str().unwrap(),
+            pin["next_cursor"].as_str().unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "{old}");
+    assert_eq!(old["published_commit"], "4");
+    assert_eq!(old["generation"], "1");
+    assert_eq!(old["rows"][0]["values"], json!([cell("2"), cell("7")]));
+    catalog_fixture_post(
+        address,
+        &auth,
+        "transactions",
+        json!({
+            "producer_id":producer,"sequence":"2","expected_commit":"5","mutations":[
+                {"table_id":table,"op":"upsert","row":[cell("1"),cell("8")]},
+            ],
+        }),
+    )
+    .await;
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let recovered = submit_receipt(replace().await);
+    let rebuilt = submit_receipt(build().await);
+    for (replayed, original) in [(&recovered, &committed), (&rebuilt, &first_generation)] {
+        assert_eq!(replayed["replayed_receipt"], true);
+        assert_eq!(replayed["published_commit"], "6");
+        for field in ["commit_id", "view_id", "operation_id", "generation"] {
+            assert_eq!(replayed[field], original[field]);
+        }
+    }
+    for (mut request, code) in [
+        (replacement.clone(), "IDEMPOTENCY_CONFLICT"),
+        (replacement, "VIEW_GENERATION_STALE"),
+    ] {
+        request["sql"] = json!("SELECT COUNT(*) AS total FROM items");
+        if code == "VIEW_GENERATION_STALE" {
+            request["operation_id"] = json!(id(8));
+            request["expected_commit"] = json!("6");
+        }
+        fs::write(&replace_file, request.to_string()).unwrap();
+        let refused = replace().await;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(code));
+    }
+    let report =
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let (_, new) = exchange(address, &report).await;
+    assert_eq!(new["generation"], "2");
+    assert_eq!(new["published_commit"], "6");
+    assert_eq!(
+        new["rows"][0]["values"],
+        json!([{"type":"int128","value":"15"}])
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn live_file_import_recovers_a_lost_receipt_in_both_live_and_stopped_modes() {
     use serde_json::json;
     use sha2::{Digest, Sha256};
