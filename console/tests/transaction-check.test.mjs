@@ -39,6 +39,39 @@ test("direct transaction checks refuse contradictory results and preserve an exa
   }
 });
 
+test("report impact is scoped to the selected generation and the exact proposed transaction", async () => {
+  const selected = { view_id: "83df1ce6-b35f-4052-905b-37f9529f5829", generation: "2" };
+  const impact = { ...selected, changed_distinct_rows: "2", added_multiplicity: "9007199254740993", removed_multiplicity: "1" };
+  const client = new LocalClient(token, async (path, options) => {
+    assert.equal(path, "/api/v1/transactions/check");
+    assert.deepEqual(JSON.parse(options.body), { expected: cut, request, report_impact: selected });
+    return Response.json({ ...preview, report_impact: impact });
+  });
+  assert.deepEqual(await client.checkTransaction(request, cut, undefined, selected), { ...preview, report_impact: impact });
+
+  const observe = (document) => new LocalClient(token, async () => Response.json(document));
+  const replay = { ...preview, state: "already_committed", receipt_commit: "6" };
+  const original = { ...request, expected_commit: "5" };
+  assert.deepEqual(await observe(replay).checkTransaction(original, cut, undefined, selected), replay);
+  await assert.rejects(observe({ ...replay, report_impact: impact }).checkTransaction(original, cut, undefined, selected), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(observe({ ...preview, report_impact: impact }).checkTransaction(request, cut), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(observe(preview).checkTransaction(request, cut, undefined, selected), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(observe(preview).checkTransaction(request, cut, undefined, { ...selected, generation: "0" }), { code: "PROTOCOL_ERROR" });
+
+  for (const changed of [
+    { view_id: table }, { generation: "3" }, { added_multiplicity: "01" },
+    { added_multiplicity: (1n << 128n).toString() }, { removed_multiplicity: 1 },
+    { changed_distinct_rows: "0" }, { changed_distinct_rows: "3", added_multiplicity: "1" },
+    { column_values: ["unexpected data"] },
+  ]) {
+    await assert.rejects(observe({ ...preview, report_impact: { ...impact, ...changed } })
+      .checkTransaction(request, cut, undefined, selected), { code: "PROTOCOL_ERROR" });
+  }
+  const none = { ...selected, changed_distinct_rows: "0", added_multiplicity: "0", removed_multiplicity: "0" };
+  assert.equal((await observe({ ...preview, report_impact: none }).checkTransaction(request, cut, undefined, selected))
+    .report_impact.changed_distinct_rows, "0");
+});
+
 test("transaction checks and fingerprints refuse oversized streamed metadata", async () => {
   const reply = { ...preview, request_encoding: "1", payload: "x".repeat(256 * 1_024) };
   const response = () => new Response(new ReadableStream({

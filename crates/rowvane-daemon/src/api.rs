@@ -1749,6 +1749,7 @@ impl PublishedRead {
                         "checked_source_submission",
                         transaction_check::CAPABILITY,
                         transaction_check::SLOT_CAPABILITY,
+                        transaction_check::REPORT_CAPABILITY,
                         "source_watermarks",
                         "source_key_inspection",
                         "tumbling_windows",

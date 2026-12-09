@@ -429,6 +429,41 @@ For a direct HTTP integration, check the `transaction_check` capability and send
 
 Use `inspect-client --runtime-dir ./runtime --client-dir ./rowvane-client` to see the saved sequence, the daemon lifecycle, and any matching retained receipt. A `synchronized` client matches the current producer cursor. A `pending_unconfirmed` result means the outcome is still unknown. To resolve it, run `submit` with the same client directory and omit `--request`. It checks the retained receipt or retries the original batch. Keep the client directory between invocations. Pending payloads in it are plaintext and require private local storage. A direct HTTP writer that bypasses the CLI must persist its producer, sequence and exact request until it resolves the outcome.
 
+### Check a saved report before writing
+
+Use this when a correction could change a total or replace one report row with another. Get the saved view ID and generation from the current catalog or `describe-view`. Run the check with the same transaction file you plan to submit.
+
+```sh
+rowvane-daemon check-transaction --runtime-dir ./runtime --client-dir ./rowvane-client \
+  --request batch.json --report-view "$VIEW_ID" --report-generation "$VIEW_GENERATION"
+```
+
+The result includes `report_impact` with the view ID, generation and these decimal string fields.
+
+| Field | Meaning |
+| --- | --- |
+| `changed_distinct_rows` | Number of distinct result tuples whose multiplicity would change. |
+| `added_multiplicity` | Sum of the increases in tuple multiplicity. |
+| `removed_multiplicity` | Sum of the decreases in tuple multiplicity. |
+
+If a correction changes one aggregate total, the old result tuple is removed and the new one is added. The impact is two distinct rows changed, one added and one removed. A change from two identical result rows to one shows one distinct row changed and one removed. All three counts are zero when the selected report would stay the same.
+
+For HTTP, check for `transaction_report_impact` in `/api/v1/status` and add `"report_impact":{"view_id":"<uuid>","generation":"1"}` alongside `expected` and `request` in the preflight body. A successful `would_commit` check adds an object like this to the response.
+
+```json
+{
+  "report_impact": {
+    "view_id": "15b7f101-281d-43a5-a857-651d00000023",
+    "generation": "1",
+    "changed_distinct_rows": "2",
+    "added_multiplicity": "1",
+    "removed_multiplicity": "1"
+  }
+}
+```
+
+To require the write to apply at the checked cut, set `expected_commit` in the transaction before checking, then submit that request. An exact `already_committed` response returns the retained receipt commit. If a report was replaced, refresh its generation before checking again. Large proposals use the normal transaction check budget.
+
 ### Reuse a producer slot
 
 Managed producer slots suit apps that periodically replace a local writer. Use `list-producer-slots` to see allocated slots and remaining capacity for new producers. An unallocated slot starts at generation 1. To start a managed client, choose a slot and generation and use a new private directory.

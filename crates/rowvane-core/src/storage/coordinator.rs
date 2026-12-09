@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Error, Identifier, Result,
-    database::Snapshot,
+    database::{ReportImpact, ReportImpactCheck, ReportImpactTarget, Snapshot},
     durable::*,
     journal::{Frame, JournalWriter, MAX_FRAME_BYTES, WriterStatus},
     limits::Limits,
@@ -29,6 +29,7 @@ pub struct TransactionCheck {
     pub already_committed: bool,
     pub request_sha256: String,
     pub receipt: StableReceipt,
+    pub report_impact: Option<ReportImpact>,
 }
 
 impl Default for StoreOptions {
@@ -54,7 +55,7 @@ impl StoreOptions {
         sequence: u64,
         request: Request,
     ) -> Result<TransactionCheck> {
-        self.check_transaction_origin(state, producer, None, sequence, request)
+        self.check_transaction_origin(state, producer, None, sequence, request, None)
     }
 
     pub fn check_transaction_in_slot(
@@ -65,7 +66,22 @@ impl StoreOptions {
         request: Request,
     ) -> Result<TransactionCheck> {
         let producer = state.slot_producer(key)?;
-        self.check_transaction_origin(state, producer, Some(key), sequence, request)
+        self.check_transaction_origin(state, producer, Some(key), sequence, request, None)
+    }
+
+    pub fn check_transaction_for(
+        &self,
+        state: &DurableState,
+        origin: &GroupOrigin,
+        sequence: u64,
+        request: Request,
+        report: Option<ReportImpactTarget<'_>>,
+    ) -> Result<TransactionCheck> {
+        let (producer, slot) = match origin {
+            GroupOrigin::Producer(producer) => (producer, None),
+            GroupOrigin::Slot(key) => (state.slot_producer(*key)?, Some(*key)),
+        };
+        self.check_transaction_origin(state, producer, slot, sequence, request, report)
     }
 
     fn check_transaction_origin(
@@ -75,6 +91,7 @@ impl StoreOptions {
         slot: Option<ProducerSlotKey>,
         sequence: u64,
         request: Request,
+        report: Option<ReportImpactTarget<'_>>,
     ) -> Result<TransactionCheck> {
         if self.disk_state || state.database().uses_cold_rows() {
             return Err(Error::new(
@@ -98,7 +115,19 @@ impl StoreOptions {
                 "direct transaction check receipt is unavailable",
             )
         };
-        match state.prepare_submit_check(producer, slot, sequence, request, staged_limit)? {
+        let mut report_summary = ReportImpact::default();
+        let report_check = report.map(|target| ReportImpactCheck {
+            target,
+            summary: &mut report_summary,
+        });
+        match state.prepare_submit_check(
+            producer,
+            slot,
+            sequence,
+            request,
+            staged_limit,
+            report_check,
+        )? {
             DurablePreparation::Pending(candidate) => {
                 let payload = self.frame_payload(&candidate, staged_limit)?;
                 if self.workspace_key.is_some() {
@@ -111,6 +140,7 @@ impl StoreOptions {
                     already_committed: false,
                     request_sha256: batch.request_sha256.clone(),
                     receipt: batch.receipt.clone(),
+                    report_impact: report.map(|_| report_summary),
                 })
             }
             DurablePreparation::Existing(DurableReceipt::Data(receipt)) => {
@@ -123,6 +153,7 @@ impl StoreOptions {
                     already_committed: true,
                     request_sha256,
                     receipt,
+                    report_impact: None,
                 })
             }
             _ => Err(invariant()),

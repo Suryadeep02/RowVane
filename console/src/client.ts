@@ -211,6 +211,14 @@ export type Transaction = TransactionBatch & {
   sequence: string;
 };
 
+export type ReportImpactTarget = Pick<CatalogView, "view_id" | "generation">;
+
+export type ReportImpact = ReportImpactTarget & {
+  changed_distinct_rows: string;
+  added_multiplicity: string;
+  removed_multiplicity: string;
+};
+
 export type TransactionCheck = Cut & {
   producer_id: string;
   sequence: string;
@@ -219,6 +227,7 @@ export type TransactionCheck = Cut & {
   operation_count: string;
   changed_key_count: string;
   receipt_commit: string | null;
+  report_impact?: ReportImpact;
 };
 
 export type GatewayIdentity = {
@@ -345,6 +354,7 @@ export class ApiFailure extends Error {
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX_U64 = (1n << 64n) - 1n;
+const MAX_U128 = (1n << 128n) - 1n;
 export const MAX_TRANSACTION_BYTES = 1_048_576;
 const TRANSACTION_METADATA_BYTES = 65_536;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
@@ -1742,13 +1752,15 @@ export class LocalClient {
     return this.#fingerprint(JSON.stringify(input), input.producer_id, input.sequence, expected, signal);
   }
 
-  async checkTransaction(input: Transaction, expected: Cut, signal?: AbortSignal): Promise<TransactionCheck> {
+  async checkTransaction(input: Transaction, expected: Cut, signal?: AbortSignal, report?: ReportImpactTarget): Promise<TransactionCheck> {
     if (!id(input.producer_id) || !integer(input.sequence, 1n, MAX_U64) ||
         (input.expected_commit !== null && !integer(input.expected_commit, 0n, MAX_U64))) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
+    if (report && (!id(report.view_id) || !integer(report.generation, 1n, MAX_U64))) throw new ApiFailure("PROTOCOL_ERROR");
     const { instance_id, run_id, published_commit } = expected;
-    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request: input });
+    const target = report && { view_id: report.view_id, generation: report.generation };
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request: input, report_impact: target });
     if (new TextEncoder().encode(body).length > MAX_TRANSACTION_BYTES) throw new ApiFailure("TRANSACTION_CHECK_LIMIT");
     const reply = await this.#fetch("/transactions/check", signal, body);
     const value = cut(await this.#readJson(reply, signal, TRANSACTION_METADATA_BYTES), expected);
@@ -1764,8 +1776,23 @@ export class LocalClient {
         (input.expected_commit !== null && BigInt(receipt_commit) !== BigInt(input.expected_commit) + 1n)) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
+    let report_impact: ReportImpact | undefined;
+    if (target && state === "would_commit") {
+      const impact = object(value.report_impact);
+      const { view_id, generation, changed_distinct_rows, added_multiplicity, removed_multiplicity } = impact;
+      if (Object.keys(impact).length !== 5 || view_id !== target.view_id || generation !== target.generation ||
+          !integer(changed_distinct_rows, 0n, MAX_U64) || !integer(added_multiplicity, 0n, MAX_U128) ||
+          !integer(removed_multiplicity, 0n, MAX_U128)) throw new ApiFailure("PROTOCOL_ERROR");
+      const total = BigInt(added_multiplicity) + BigInt(removed_multiplicity);
+      if (BigInt(changed_distinct_rows) > total || (changed_distinct_rows === "0") !== (total === 0n)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      report_impact = { view_id, generation, changed_distinct_rows, added_multiplicity, removed_multiplicity };
+    } else if (value.report_impact !== undefined) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
     return { instance_id, run_id, published_commit, producer_id, sequence, request_sha256, state,
-      operation_count, changed_key_count, receipt_commit };
+      operation_count, changed_key_count, receipt_commit, ...(report_impact && { report_impact }) };
   }
 
   async fingerprintRequestFile(savedJson: string, producer: string, sequence: string, expected: Cut, signal?: AbortSignal) {

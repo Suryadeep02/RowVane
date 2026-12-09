@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { CatalogTable, Cut, LocalClient, Mutation, SchemaVersions, TransactionBatch, TransactionCheck } from "./client.ts";
+import type { CatalogTable, CatalogView, Cut, LocalClient, Mutation, SchemaVersions, TransactionBatch, TransactionCheck } from "./client.ts";
 import { ComposeFieldError, composeMutation } from "./compose.ts";
 import { downloadJson } from "./download-json.ts";
 import { revenueSample } from "./sample.ts";
+import { TransactionReportImpact, TransactionReportPicker } from "./transaction-report-impact.tsx";
 
 type CheckScope = { client: LocalClient; cut: Cut; producer: string; authority?: string; encrypted: boolean };
 
@@ -14,6 +15,7 @@ function checkFailure(problem: unknown): string {
       case "TRANSACTION_CHECK_LIMIT": return "This batch exceeds the check budget. Try a smaller batch.";
       case "TRANSACTION_CHECK_BUSY": case "VIEW_BUILDING": return "The engine is busy. Check the batch when it is ready.";
       case "SCHEMA_VERSION_STALE": return "Refresh the table schema and review the batch again.";
+      case "VIEW_GENERATION_STALE": return "Refresh the saved report and check the batch again.";
       case "SOURCE_OWNS_TABLE": return "Use source ingestion for this table.";
       case "DUPLICATE_KEY": return "An insert repeats a primary key. Review the existing row and the batch.";
       case "UNAUTHORIZED": return "Reconnect with the current session capability.";
@@ -23,8 +25,9 @@ function checkFailure(problem: unknown): string {
   return "The transaction check was interrupted.";
 }
 
-export function MutationComposer({ tables, commit, sequence, confirmedSequence, sample, sampleViewRegistered, canSubmit, busy, submit, checkScope }: {
+export function MutationComposer({ tables, reports = [], commit, sequence, confirmedSequence, sample, sampleViewRegistered, canSubmit, busy, submit, checkScope }: {
   tables: CatalogTable[];
+  reports?: CatalogView[];
   commit: string;
   sequence?: string;
   confirmedSequence?: string;
@@ -47,6 +50,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const [samplePreview, setSamplePreview] = useState(false);
   const [error, setError] = useState<Error>();
   const [checking, setChecking] = useState(false);
+  const [reportId, setReportId] = useState("");
   const [review, setReview] = useState<{ report: TransactionCheck; request: TransactionBatch }>();
   const [checkError, setCheckError] = useState("");
   const checkInFlight = useRef<AbortController | undefined>(undefined);
@@ -60,6 +64,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
   const staleSchema = batch.some((operation) => draftVersions[operation.table_id] !== schemaVersion(operation.table_id));
   const blocked = !canSubmit || busy || staleSchema || (samplePreview && !sampleViewRegistered) || (useGuard && previewCommit !== commit);
   const checked = review?.report;
+  const selectedReport = checkScope && reports.find((report) => report.view_id === reportId);
 
   useLayoutEffect(() => {
     setChecking(false);
@@ -70,7 +75,8 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
       checkInFlight.current = undefined;
     };
   }, [batch, draftVersions, staleSchema, useGuard, previewCommit, sequence, checkScope?.client, checkScope?.producer,
-    checkScope?.cut.instance_id, checkScope?.cut.run_id, checkScope?.cut.published_commit, checkScope?.authority]);
+    checkScope?.cut.instance_id, checkScope?.cut.run_id, checkScope?.cut.published_commit, checkScope?.authority,
+    selectedReport?.view_id, selectedReport?.generation]);
 
   function versionGuards() {
     const versions = Object.fromEntries(Object.entries(draftVersions).filter(([, version]) => version !== "1"));
@@ -87,7 +93,7 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
     try {
       const request = { expected_commit: useGuard ? previewCommit : null, mutations: batch, schema_versions: versionGuards() };
       const result = await checkScope.client.checkTransaction({ producer_id: checkScope.producer, sequence, ...request },
-      checkScope.cut, operation.signal);
+        checkScope.cut, operation.signal, selectedReport);
       if (checkInFlight.current === operation) setReview({ report: result, request });
     } catch (problem) {
       if (checkInFlight.current === operation) setCheckError(checkFailure(problem));
@@ -251,11 +257,13 @@ export function MutationComposer({ tables, commit, sequence, confirmedSequence, 
             <button type="button" disabled={busy} onClick={() => setPreviewCommit(commit)}>Use current commit {commit}</button>
           )}
           {sequence && <p>Producer sequence <span className="numeric">{sequence}</span></p>}
+          {checkScope && <TransactionReportPicker reports={reports} selected={selectedReport} onSelect={setReportId} disabled={busy} />}
           {checking && <p role="status">Checking the batch against the engine…</p>}
           {checkError && <p role="alert" className="error">{checkError}</p>}
           {checked && <p role="status">{checked.state === "already_committed"
             ? `This batch committed at ${checked.receipt_commit}.`
             : `Check passed at commit ${checked.published_commit}. ${checked.operation_count} ${checked.operation_count === "1" ? "operation" : "operations"} would change ${checked.changed_key_count} ${checked.changed_key_count === "1" ? "key" : "keys"}.`}</p>}
+          <TransactionReportImpact report={selectedReport} impact={checked?.report_impact} />
           <div className="editor-actions">
             {checkScope && <button type="button" disabled={blocked || checking || !sequence} onClick={() => void checkBatch()}>Check batch</button>}
             {checked?.state === "would_commit" && <button type="button" disabled={blocked || checking}

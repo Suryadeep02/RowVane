@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    database::{Batch, BeforeImages},
+    database::{Batch, BeforeImages, ReportImpactCheck},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,6 +31,7 @@ struct SubmitScope<'a> {
     retained: u64,
     load: Option<LoadBefore<'a>>,
     check_bytes: Option<u64>,
+    report: Option<ReportImpactCheck<'a>>,
 }
 impl Write for Counter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -88,6 +89,7 @@ impl DurableState {
         sequence: u64,
         request: Request,
         max_staged_bytes: u64,
+        report: Option<ReportImpactCheck<'_>>,
     ) -> Result<DurablePreparation> {
         self.prepare_submit_bounded(
             id,
@@ -96,6 +98,7 @@ impl DurableState {
             request,
             SubmitScope {
                 check_bytes: Some(max_staged_bytes),
+                report,
                 ..SubmitScope::default()
             },
         )
@@ -176,6 +179,7 @@ impl DurableState {
             retained,
             load,
             check_bytes,
+            report,
         } = scope;
         let mut limits = if recovery {
             self.limits.recovery()
@@ -315,6 +319,12 @@ impl DurableState {
                 &Self::remaining_limits(&budget, limits),
                 recovery,
                 &before,
+            )?
+        } else if let Some(report) = report {
+            self.database.prepare_report_impact(
+                &batch,
+                &Self::remaining_limits(&budget, limits),
+                report,
             )?
         } else {
             self.database.prepare_policy(

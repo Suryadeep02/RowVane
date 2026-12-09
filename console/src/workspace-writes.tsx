@@ -173,6 +173,8 @@ export function WorkspaceWrites({
 
   const { writer, busy, error } = view;
   const tables = catalogTables(catalog);
+  const reports = status.capabilities.includes("transaction_report_impact") &&
+    catalog?.instance_id === observedCut.instance_id && catalog.run_id === observedCut.run_id ? catalogViews(catalog) : [];
   const sample = matchesRevenueSample(tables);
   const sampleViewRegistered = catalogViews(catalog).some((entry) =>
     entry.view_id === revenueSample.view.view_id && entry.name === revenueSample.view.name && entry.sql === revenueSample.view.sql);
@@ -254,7 +256,7 @@ export function WorkspaceWrites({
         selected={selected} viewOperation={viewOperation} onViewChanged={onViewChanged}
         authorizeRegistration={authorizeRegistration}
         onRegistered={onChanged} />
-      <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
+      <MutationComposer tables={tables} reports={reports} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
         confirmedSequence={writer?.metadata.high_water_sequence}
         canSubmit={ready && !pending && !catalogPending && !columnBusy} busy={otherWork || !!pending || !!catalogPending || columnBusy}
@@ -264,12 +266,12 @@ export function WorkspaceWrites({
         submit={(batch, expected, versions) =>
           action("Submitting batch", (writer) => writer.submit(batch, expected, versions))} />
       {status.authority_epoch === undefined && status.capabilities.includes("transaction_check") && <PreparedTransactionFile
-        client={client} cut={observedCut} authority={status.authority_epoch} writer={writer}
+        client={client} cut={observedCut} authority={status.authority_epoch} writer={writer} reports={reports}
         ready={ready && !pending && !catalogPending && !columnBusy}
         busy={!!busy || registering}
         canAttach={attachedClient.current === client && status.lifecycle === "ready" && !!pending &&
           writer?.state === "pending_unconfirmed" && !writer.canRetry && !catalogPending && !columnBusy}
-        review={(contents, signal) => readPrepared((writer) => writer.checkRequestFile(contents, signal))}
+        review={(contents, signal, report) => readPrepared((writer) => writer.checkRequestFile(contents, signal, report))}
         attach={(contents, signal) => readPrepared((writer) => writer.attachPendingFile(contents, signal))}
         submit={(proof, scope) => action("Submitting batch", (writer) => writer.submitCheckedFile(proof, scope))} />}
       </div>

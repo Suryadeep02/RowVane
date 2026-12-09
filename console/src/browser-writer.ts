@@ -1,5 +1,5 @@
 import { ApiFailure } from "./client.ts";
-import type { Cut, LocalClient, Mutation, SchemaVersions, Transaction, TransactionCheck } from "./client.ts";
+import type { Cut, LocalClient, Mutation, ReportImpactTarget, SchemaVersions, Transaction, TransactionCheck } from "./client.ts";
 import { reconcileProducer } from "./write-resolution.ts";
 import type { Receipt, WriterMetadata } from "./write-resolution.ts";
 import { claimWriter, findWriter, readWriter, saveWriter } from "./writer-storage.ts";
@@ -133,7 +133,7 @@ export class BrowserWriter {
     });
   }
 
-  checkRequestFile(contents: string, stop?: AbortSignal) {
+  checkRequestFile(contents: string, stop?: AbortSignal, target?: ReportImpactTarget) {
     return this.#run(async (observation) => {
       const signal = stop ? AbortSignal.any([observation, stop]) : observation;
       signal.throwIfAborted();
@@ -145,7 +145,7 @@ export class BrowserWriter {
       signal.throwIfAborted();
       if (!sameCut(current, raw)) throw new ApiFailure("STALE_PREVIEW");
       const input: Transaction = { producer_id, sequence, ...raw.request };
-      const report = await this.#client.checkTransaction(input, current, signal);
+      const report = await this.#client.checkTransaction(input, current, signal, target);
       signal.throwIfAborted();
       if (report.state !== "would_commit") throw new ApiFailure("STALE_PREVIEW");
       if (report.request_sha256 !== raw.request_sha256) throw new ApiFailure("REQUEST_FILE_MISMATCH");

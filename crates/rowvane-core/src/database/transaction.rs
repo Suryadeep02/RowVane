@@ -5,6 +5,12 @@ use crate::{bag::Delta, operators::WorkBudget};
 use std::io::{self, Write};
 
 struct RequestBytes(usize);
+
+enum PrepareObservation<'a> {
+    Trace(&'a mut TraceBuilder),
+    Report(ReportImpactCheck<'a>),
+}
+
 impl Write for RequestBytes {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let next = self
@@ -33,6 +39,22 @@ impl Database {
         recovery: bool,
     ) -> Result<PreparedBatch> {
         self.prepare_internal(batch, limits, recovery, None, None, None)
+    }
+
+    pub(crate) fn prepare_report_impact(
+        &self,
+        batch: &Batch,
+        limits: &Limits,
+        report: ReportImpactCheck<'_>,
+    ) -> Result<PreparedBatch> {
+        self.prepare_internal(
+            batch,
+            limits,
+            false,
+            Some(PrepareObservation::Report(report)),
+            None,
+            None,
+        )
     }
 
     pub(crate) fn prepare_cold_policy(
@@ -85,8 +107,14 @@ impl Database {
 
     pub fn prepare_recorded(&self, batch: &Batch) -> Result<(PreparedBatch, RecordedTrace)> {
         let mut trace = TraceBuilder::new(self.commit);
-        let candidate =
-            self.prepare_internal(batch, &self.limits, false, Some(&mut trace), None, None)?;
+        let candidate = self.prepare_internal(
+            batch,
+            &self.limits,
+            false,
+            Some(PrepareObservation::Trace(&mut trace)),
+            None,
+            None,
+        )?;
         Ok((candidate, trace.finish()))
     }
 
@@ -95,11 +123,24 @@ impl Database {
         batch: &Batch,
         limits: &Limits,
         recovery: bool,
-        mut trace: Option<&mut TraceBuilder>,
+        observation: Option<PrepareObservation<'_>>,
         advance: Option<SourceAdvance<'_>>,
         disk_before: Option<&BeforeImages>,
     ) -> Result<PreparedBatch> {
         self.check_expected_commit(batch.expected_commit)?;
+        let (mut trace, mut report) = match observation {
+            Some(PrepareObservation::Trace(trace)) => (Some(trace), None),
+            Some(PrepareObservation::Report(report)) => (None, Some(report)),
+            None => (None, None),
+        };
+        if let Some(check) = &report
+            && self.snapshot_ref(check.target.view_id)?.generation != check.target.generation
+        {
+            return Err(Error::new(
+                "VIEW_GENERATION_STALE",
+                "the selected report generation changed",
+            ));
+        }
         if advance.is_some() && self.cold_rows.is_some() {
             return Err(Error::new(
                 "COLD_SOURCE_CONTROL",
@@ -304,7 +345,7 @@ impl Database {
                 // Only earlier consumers hold indexes for the new base cut.
                 let mut reusable = next.reusable_arrangements(&view.plan, Some(view_id));
                 let candidate = next.views.get_mut(view_id).expect("cloned candidate view");
-                candidate.maintain(
+                let output = candidate.maintain(
                     view_id,
                     &deltas,
                     clock,
@@ -316,6 +357,11 @@ impl Database {
                             .map_or_else(|| old.apply(delta, budget), Ok)
                     },
                 )?;
+                if let Some(check) = &mut report
+                    && check.target.view_id == view_id
+                {
+                    *check.summary = ReportImpact::from_delta(&output, &mut budget)?;
+                }
             }
         }
         match advance {

@@ -54,6 +54,7 @@ async fn native_managed_clients_recover_activation_submit_and_retirement_and_reu
     let (address, auth, stop, task) = start_client_server(&roots).await;
     let table = id(1);
     let key = id(2);
+    let report = id(3);
     catalog_fixture_post(
         address,
         &auth,
@@ -62,6 +63,15 @@ async fn native_managed_clients_recover_activation_submit_and_retirement_and_reu
             "table_id":table,"definition":{"name":"items","primary_key_column_id":key,"columns":[
                 {"column_id":key,"name":"id","type":"int64","nullable":false},
             ]},
+        }),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":report, "name":"item_count", "sql":"SELECT COUNT(*) AS total FROM items",
         }),
     )
     .await;
@@ -115,6 +125,32 @@ async fn native_managed_clients_recover_activation_submit_and_retirement_and_reu
     assert_eq!(checked["state"], "would_commit");
     assert_eq!(checked["key"], registered["key"]);
     assert_eq!(checked["producer_id"], producer);
+    let impact = submit_receipt(
+        client(
+            root,
+            "client",
+            "check-transaction",
+            &[
+                "--request",
+                "batch.json",
+                "--report-view",
+                &report,
+                "--report-generation",
+                "1",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(impact["key"], registered["key"]);
+    assert_eq!(impact["published_commit"], checked["published_commit"]);
+    assert_eq!(impact["request_sha256"], checked["request_sha256"]);
+    assert_eq!(
+        impact["report_impact"],
+        json!({
+            "view_id":report, "generation":"1", "changed_distinct_rows":"2",
+            "added_multiplicity":"1", "removed_multiplicity":"1",
+        })
+    );
     let submitted = lose_reply(
         root,
         address,

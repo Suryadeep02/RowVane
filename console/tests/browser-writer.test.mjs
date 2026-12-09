@@ -148,6 +148,27 @@ test("a checked native file uses the ordinary receipt recovery without storing i
   await reopened.close();
 });
 
+test("a prepared file can preview one report without adding selectors to the submitted transaction", async () => {
+  const { open, state, client, file, batch, digest } = preparedFileFixture();
+  const report = { view_id: "336159f7-1385-4505-8883-59b691c91cfc", generation: "2" };
+  const check = client.checkTransaction;
+  client.checkTransaction = async (input, expected, signal, selected) => {
+    assert.equal(signal.aborted, false);
+    assert.deepEqual(selected, report);
+    return { ...await check(input, expected), report_impact: {
+      ...selected, changed_distinct_rows: "2", added_multiplicity: "1", removed_multiplicity: "1",
+    } };
+  };
+  const writer = await open(true);
+  const proof = await writer.checkRequestFile(file, undefined, report);
+  assert.equal(proof.request_sha256, digest);
+  assert.equal(proof.report_impact.changed_distinct_rows, "2");
+  assert.equal(state.sends.length, 0);
+  await assert.rejects(writer.submitCheckedFile(proof), { code: "UNAVAILABLE" });
+  assert.deepEqual(JSON.parse(state.sends[0]), { producer_id: state.producer, sequence: "1", ...batch });
+  await writer.close();
+});
+
 test("a prepared file with an advanced cut or changed fingerprint cannot become a pending write", async () => {
   const { open, storage, state, client, file } = preparedFileFixture();
   const writer = await open(true);

@@ -5,7 +5,9 @@ use super::{
 use crate::{
     api::{
         ReadCut,
-        transaction_check::{CAPABILITY, CheckState, Observation, SLOT_CAPABILITY},
+        transaction_check::{
+            CAPABILITY, CheckState, Observation, REPORT_CAPABILITY, ReportSelector, SLOT_CAPABILITY,
+        },
     },
     gateway::GatewayDirectory,
     snapshot_export::ResultFile,
@@ -204,6 +206,7 @@ pub(crate) async fn check_transaction(
     runtime: &Path,
     directory: &Path,
     file: &Path,
+    report: Option<&ReportSelector>,
 ) -> Result<CheckReport> {
     let observed = ReadOnlyClient::open(runtime, directory).await?;
     let state = &observed.state;
@@ -241,6 +244,18 @@ pub(crate) async fn check_transaction(
             "the running daemon cannot check direct transactions",
         ));
     }
+    if report.is_some()
+        && !observed
+            .status
+            .capabilities
+            .iter()
+            .any(|name| name == REPORT_CAPABILITY)
+    {
+        return Err(Error::new(
+            "TRANSACTION_CHECK_UNSUPPORTED",
+            "the running daemon cannot check transaction impact on saved reports",
+        ));
+    }
     let producer = observed.producer().await?.ok_or_else(reconcile)?;
     if !state.matches_confirmed(&producer) {
         return Err(reconcile());
@@ -251,7 +266,10 @@ pub(crate) async fn check_transaction(
         published_commit: producer.cut.published_commit,
     };
     let candidate = prepare(state, file, &observed.client.run_id)?;
-    let proposal = super::transaction_check_wire(&expected, candidate.wire(state));
+    let mut proposal = super::transaction_check_wire(&expected, candidate.wire(state));
+    if let Some(report) = report {
+        proposal["report_impact"] = json!(report);
+    }
     if proposal.to_string().len() > BODY_LIMIT {
         return Err(Error::new(
             "TRANSACTION_CHECK_LIMIT",
@@ -272,6 +290,7 @@ pub(crate) async fn check_transaction(
         || check.receipt_commit.is_some()
         || check.operation_count != DecimalU64::new(candidate.request.operations.len() as u64)
         || check.changed_key_count > check.operation_count
+        || !check.matches_report(report)
     {
         return Err(http::protocol());
     }

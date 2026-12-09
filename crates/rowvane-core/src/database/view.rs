@@ -21,7 +21,7 @@ impl View {
         budget: &mut WorkBudget,
         mut trace: Option<&mut TraceBuilder>,
         mut update: impl FnMut(usize, &Arrangement, &Delta, &mut WorkBudget) -> Result<Arrangement>,
-    ) -> Result<()> {
+    ) -> Result<Delta> {
         let empty = Delta::default();
         let dl = deltas.get(&self.plan.inputs[0].id).unwrap_or(&empty);
         let input = if let Some(join) = &self.plan.join {
@@ -115,7 +115,7 @@ impl View {
         input: &Delta,
         budget: &mut WorkBudget,
         mut trace: Option<&mut TraceBuilder>,
-    ) -> Result<()> {
+    ) -> Result<Delta> {
         let output = if let Some(state) = &self.aggregate {
             let filtered = filter(input, &self.plan, budget)?;
             if let Some(trace) = trace.as_deref_mut() {
@@ -141,6 +141,6 @@ impl View {
         let (result, copied) = self.result.apply_counted(&output, budget)?;
         budget.result_rows_copied += copied;
         self.result = result;
-        Ok(())
+        Ok(output)
     }
 }

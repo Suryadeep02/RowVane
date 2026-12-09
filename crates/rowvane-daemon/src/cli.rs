@@ -1,6 +1,9 @@
 use crate::{
     Server,
-    api::{CHECKPOINT_UNKNOWN, catalog_dependencies, schema_migration_check},
+    api::{
+        CHECKPOINT_UNKNOWN, catalog_dependencies, schema_migration_check,
+        transaction_check::ReportSelector,
+    },
     catalog_apply, catalog_compare, client_submit, demo, doctor,
     gateway::{
         ComparisonPackage, backup_workspace, check_reconciliation_decisions, gateway_retention,
@@ -111,7 +114,7 @@ rowvane-daemon source-clock --runtime-dir PATH --request FILE
 rowvane-daemon inspect-import --runtime-dir PATH --source ID --partition N
 rowvane-daemon fingerprint-request --request FILE
 rowvane-daemon prepare-transaction --runtime-dir PATH --input FILE --output NEW_PATH
-rowvane-daemon check-transaction --runtime-dir PATH --client-dir PATH --request FILE
+rowvane-daemon check-transaction --runtime-dir PATH --client-dir PATH --request FILE [--report-view UUID --report-generation N]
 rowvane-daemon inspect-client --runtime-dir PATH --client-dir PATH
 rowvane-daemon prepare-write-proof --runtime-dir PATH --client-dir PATH --output NEW_PATH
 rowvane-daemon check-write-proof --runtime-dir PATH --proof FILE
@@ -348,7 +351,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
         "fingerprint-request" => &["--request"],
         "prepare-transaction" => &["--runtime-dir", "--input", "--output"],
-        "check-transaction" => &["--runtime-dir", "--client-dir", "--request"],
+        "check-transaction" => &[
+            "--runtime-dir",
+            "--client-dir",
+            "--request",
+            "--report-view",
+            "--report-generation",
+        ],
         "inspect-client" => &["--runtime-dir", "--client-dir"],
         "retention-report" => &[
             "--data-dir",
@@ -427,10 +436,26 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     if command == "check-transaction" {
+        let report = match (flags.get("--report-view"), flags.get("--report-generation")) {
+            (None, None) => None,
+            (Some(view), Some(generation)) => {
+                let view_id = Id::new(view.to_str().ok_or("--report-view requires a UUID")?)?;
+                let generation = unsigned_decimal(generation, "--report-generation")?;
+                if generation.get() == 0 {
+                    return Err("--report-generation requires a positive integer".into());
+                }
+                Some(ReportSelector {
+                    view_id,
+                    generation,
+                })
+            }
+            _ => return Err("--report-view and --report-generation must be used together".into()),
+        };
         let report = server_runtime()?.block_on(client_submit::check_transaction(
             Path::new(get("--runtime-dir")?),
             Path::new(get("--client-dir")?),
             Path::new(get("--request")?),
+            report.as_ref(),
         ))?;
         output(serde_json::to_value(report)?)?;
         return Ok(());

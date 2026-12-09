@@ -20,7 +20,11 @@ async fn get(address: SocketAddr, auth: &str, path: &str) -> Value {
 }
 
 async fn check(address: SocketAddr, auth: &str, cut: &Value, request: &Value) -> (u16, Value) {
-    let body = json!({"expected":cut,"request":request}).to_string();
+    check_body(address, auth, json!({"expected":cut,"request":request})).await
+}
+
+async fn check_body(address: SocketAddr, auth: &str, body: Value) -> (u16, Value) {
+    let body = body.to_string();
     exchange(address, &format!(
         "POST /api/v1/transactions/check HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -193,6 +197,200 @@ async fn direct_transaction_check_matches_commit_and_retained_replay_without_mut
 }
 
 #[tokio::test]
+async fn direct_transaction_report_impact_matches_actual_aggregate_replacement() {
+    let roots = Roots::new();
+    prepare_batch(&roots);
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let (table, key, note, view) = (id(20), id(21), id(22), id(23));
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/tables",
+        json!({
+            "table_id":table, "definition":{"name":"items","primary_key_column_id":key,"columns":[
+                {"column_id":key,"name":"id","type":"int64","nullable":false},
+                {"column_id":note,"name":"note","type":"text","nullable":true},
+            ]},
+        }),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"note_count","sql":"SELECT COUNT(note) AS written FROM items",
+        }),
+    )
+    .await;
+    let producer =
+        submit_receipt(run_client(root, "register-client", false).await)["producer_id"].clone();
+    let producer_route = format!("producers/{}/status", producer.as_str().unwrap());
+    fs::write(
+        root.join("batch.json"),
+        json!({
+            "mutations":[{"op":"insert","table_id":table,"row":[
+                {"type":"int64","value":"1"},{"type":"text","value":null},
+            ]}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        submit_receipt(run_submit(root, true).await)["sequence"],
+        "1"
+    );
+    let before = get(address, &auth, "status").await;
+    let before_producer = get(address, &auth, &producer_route).await;
+    let report_route = format!("views/{view}/snapshot");
+    let original = get(address, &auth, &report_route).await;
+    assert_eq!(original["rows"][0]["values"][0]["value"], "0");
+    let batch = json!({"expected_commit":before["published_commit"],
+        "mutations":[{"op":"upsert","table_id":table,"row":[
+            {"type":"int64","value":"1"},{"type":"text","value":"private corrected note"},
+        ]}],
+    });
+    let mut proposal = batch.clone();
+    proposal["producer_id"] = producer;
+    proposal["sequence"] = json!("2");
+    let mut checked = json!({"expected":cut(&before),"request":proposal,"report_impact":{
+        "view_id":view,"generation":original["generation"],
+    }});
+    let before_engine = persisted_bytes(&root.join("data"));
+    let (status, preview) = check_body(address, &auth, checked.clone()).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["state"], "would_commit");
+    assert_eq!(cut(&preview), cut(&before));
+    assert!(
+        before["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("transaction_report_impact"))
+    );
+    assert_eq!(
+        preview["report_impact"],
+        json!({
+            "view_id":view,"generation":original["generation"],"changed_distinct_rows":"2",
+            "added_multiplicity":"1","removed_multiplicity":"1",
+        })
+    );
+    assert!(!preview.to_string().contains("private corrected note"));
+    assert_eq!(
+        get(address, &auth, &report_route).await["rows"],
+        original["rows"]
+    );
+    assert_eq!(
+        get(address, &auth, "status").await["event_cursor"],
+        before["event_cursor"]
+    );
+    assert_eq!(
+        get(address, &auth, &producer_route).await["high_water_sequence"],
+        before_producer["high_water_sequence"]
+    );
+    assert_eq!(persisted_bytes(&root.join("data")), before_engine);
+
+    fs::write(root.join("batch.json"), batch.to_string()).unwrap();
+    let cli_args = [
+        "check-transaction",
+        "--runtime-dir",
+        "runtime",
+        "--client-dir",
+        "client",
+        "--request",
+        "batch.json",
+    ];
+    let generation = original["generation"].as_str().unwrap();
+    for extra in [
+        vec!["--report-view", &view],
+        vec!["--report-generation", generation],
+    ] {
+        let incomplete = run_cli(root, &[cli_args.as_slice(), &extra].concat()).await;
+        assert!(!incomplete.status.success());
+        assert!(
+            String::from_utf8_lossy(&incomplete.stderr)
+                .contains("--report-view and --report-generation must be used together")
+        );
+    }
+    let client_files = persisted_bytes(&root.join("client"));
+    let cli = submit_receipt(
+        run_cli(
+            root,
+            &[
+                cli_args.as_slice(),
+                &["--report-view", &view, "--report-generation", generation],
+            ]
+            .concat(),
+        )
+        .await,
+    );
+    assert_eq!(cut(&cli), cut(&preview));
+    assert_eq!(cli["report_impact"], preview["report_impact"]);
+    assert_eq!(cli["request_sha256"], preview["request_sha256"]);
+    assert_eq!(persisted_bytes(&root.join("client")), client_files);
+
+    let (status, ordinary) = check(address, &auth, &cut(&before), &proposal).await;
+    assert_eq!(status, 200, "{ordinary}");
+    assert!(ordinary.get("report_impact").is_none());
+    assert_eq!(ordinary["request_sha256"], preview["request_sha256"]);
+    let committed = catalog_fixture_post(address, &auth, "transactions", proposal).await;
+    let after = get(address, &auth, &report_route).await;
+    assert_eq!(
+        after["rows"].as_array().unwrap().len(),
+        original["rows"].as_array().unwrap().len()
+    );
+    assert_eq!(after["rows"][0]["values"][0]["value"], "1");
+    let replacement = catalog_fixture_post(address, &auth, "catalog/view-replacements", json!({
+        "operation_id":id(24), "view_id":view, "expected_generation":original["generation"],
+        "expected_commit":committed["receipt"]["commit"], "sql":"SELECT COUNT(*) AS items FROM items",
+    })).await;
+    assert_eq!(replacement["generation"], "2");
+    let current = get(address, &auth, "status").await;
+    let after_replace = persisted_bytes(&root.join("data"));
+    let (status, old_cut) = check_body(address, &auth, checked.clone()).await;
+    assert_eq!(status, 409);
+    assert_eq!(old_cut["error"]["code"], "TRANSACTION_CHECK_CUT_CHANGED");
+    checked["expected"] = cut(&current);
+    let (status, replay) = check_body(address, &auth, checked.clone()).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["state"], "already_committed");
+    assert_eq!(replay["receipt_commit"], committed["receipt"]["commit"]);
+    assert_eq!(replay["request_sha256"], preview["request_sha256"]);
+    assert!(replay.get("report_impact").is_none());
+
+    checked["request"] =
+        json!({"producer_id":checked["request"]["producer_id"], "sequence":"3", "mutations":[]});
+    let (status, stale) = check_body(address, &auth, checked.clone()).await;
+    assert_eq!(status, 409);
+    assert_eq!(stale["error"]["code"], "VIEW_GENERATION_STALE");
+    checked["report_impact"]["view_id"] = json!(id(25));
+    let (status, missing) = check_body(address, &auth, checked.clone()).await;
+    assert_eq!(status, 404);
+    assert_eq!(missing["error"]["code"], "UNKNOWN_VIEW");
+    checked["report_impact"]["view_id"] = json!(view);
+    for invalid_generation in [json!("0"), json!("02"), json!(2)] {
+        checked["report_impact"]["generation"] = invalid_generation;
+        let (status, invalid) = check_body(address, &auth, checked.clone()).await;
+        assert_eq!(status, 400);
+        assert_eq!(invalid["error"]["code"], "INVALID_BODY");
+    }
+    checked["report_impact"]["generation"] = json!("2");
+    let (status, no_change) = check_body(address, &auth, checked).await;
+    assert_eq!(status, 200, "{no_change}");
+    assert_eq!(
+        no_change["report_impact"],
+        json!({
+            "view_id":view, "generation":"2", "changed_distinct_rows":"0",
+            "added_multiplicity":"0", "removed_multiplicity":"0",
+        })
+    );
+    assert_eq!(cut(&no_change), cut(&current));
+    assert_eq!(persisted_bytes(&root.join("data")), after_replace);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn disk_transaction_check_refuses_without_opening_rows_or_initializing_client_files() {
     let options = StoreOptions {
         disk_state: true,
@@ -227,9 +425,20 @@ async fn disk_transaction_check_refuses_without_opening_rows_or_initializing_cli
             .unwrap()
             .contains(&json!("transaction_check"))
     );
+    assert!(
+        !before["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("transaction_report_impact"))
+    );
     let files = persisted_bytes(&root.join("data"));
     let request = json!({"producer_id":registered["producer_id"],"sequence":"1","mutations":[]});
     let (status, refusal) = check(address, &auth, &cut(&before), &request).await;
+    assert_eq!(status, 400, "{refusal}");
+    assert_eq!(refusal["error"]["code"], "TRANSACTION_CHECK_UNSUPPORTED");
+    let (status, refusal) = check_body(address, &auth, json!({
+        "expected":cut(&before), "request":request, "report_impact":{"view_id":id(99),"generation":"1"},
+    })).await;
     assert_eq!(status, 400, "{refusal}");
     assert_eq!(refusal["error"]["code"], "TRANSACTION_CHECK_UNSUPPORTED");
     let command = run_client(root, "check-transaction", true).await;

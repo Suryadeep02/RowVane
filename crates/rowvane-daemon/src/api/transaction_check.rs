@@ -4,6 +4,7 @@ use super::{
 };
 use rowvane_core::{
     Error, Result,
+    database::ReportImpactTarget,
     durable::{DecimalU64, Id, ProducerSlotKey},
 };
 use serde::{Deserialize, Serialize};
@@ -11,12 +12,21 @@ use std::sync::Arc;
 
 pub(crate) const CAPABILITY: &str = "transaction_check";
 pub(crate) const SLOT_CAPABILITY: &str = "producer_slot_transaction_check";
+pub(crate) const REPORT_CAPABILITY: &str = "transaction_report_impact";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckRequest {
     expected: ReadCut,
     request: CheckInput,
+    report_impact: Option<ReportSelector>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReportSelector {
+    pub(crate) view_id: Id,
+    pub(crate) generation: DecimalU64,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +54,38 @@ pub(crate) struct Observation {
     pub(crate) operation_count: DecimalU64,
     pub(crate) changed_key_count: DecimalU64,
     pub(crate) receipt_commit: Option<DecimalU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) report_impact: Option<ReportObservation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReportObservation {
+    pub(crate) view_id: Id,
+    pub(crate) generation: DecimalU64,
+    pub(crate) changed_distinct_rows: DecimalU64,
+    pub(crate) added_multiplicity: String,
+    pub(crate) removed_multiplicity: String,
+}
+
+impl Observation {
+    pub(crate) fn matches_report(&self, requested: Option<&ReportSelector>) -> bool {
+        let Some(requested) = requested else {
+            return self.report_impact.is_none();
+        };
+        let Some(report) = &self.report_impact else {
+            return false;
+        };
+        let counts = crate::bag_prefix::count(&report.added_multiplicity)
+            .zip(crate::bag_prefix::count(&report.removed_multiplicity));
+        report.view_id == requested.view_id
+            && report.generation == requested.generation
+            && counts.is_some_and(|(added, removed)| {
+                let changed = u128::from(report.changed_distinct_rows.get());
+                let total = added.saturating_add(removed);
+                changed <= total && (changed == 0) == (total == 0)
+            })
+    }
 }
 
 impl EngineAccess {
@@ -54,7 +96,20 @@ impl EngineAccess {
                 "another bounded evaluation is running",
             )
         })?;
-        let CheckRequest { expected, request } = decode(&command.body)?;
+        let CheckRequest {
+            expected,
+            request,
+            report_impact,
+        } = decode(&command.body)?;
+        if report_impact
+            .as_ref()
+            .is_some_and(|report| report.generation.get() == 0)
+        {
+            return Err(Error::new(
+                "INVALID_BODY",
+                "report generation must be positive",
+            ));
+        }
         let (origin, sequence, request) = match request {
             CheckInput::Direct(input) => {
                 let (producer, sequence, request) = input.into_parts();
@@ -74,25 +129,28 @@ impl EngineAccess {
             }
             (Arc::clone(&root.state), root.options.clone())
         };
-        let observation = match origin {
-            GroupOrigin::Producer(producer) => options
-                .check_transaction(&state, &producer, sequence.get(), request)
-                .map(|checked| (producer, None, checked)),
-            GroupOrigin::Slot(key) => state.slot_producer(key).and_then(|producer| {
-                options
-                    .check_transaction_in_slot(&state, key, sequence.get(), request)
-                    .map(|checked| (producer.clone(), Some(key), checked))
-            }),
-        }
-        .map_err(|error| match error.code.as_str() {
-            "BATCH_LIMIT" | "WORK_LIMIT" | "MEMORY_LIMIT" | "GROUP_LIMIT" | "DELTA_LIMIT" => {
-                Error::new(
-                    "TRANSACTION_CHECK_LIMIT",
-                    "transaction exceeded the check budget",
-                )
-            }
-            _ => error,
+        let report = report_impact.as_ref().map(|report| ReportImpactTarget {
+            view_id: report.view_id.as_str(),
+            generation: report.generation.get(),
         });
+        let observation = options
+            .check_transaction_for(&state, &origin, sequence.get(), request, report)
+            .and_then(|checked| {
+                let (producer, key) = match origin {
+                    GroupOrigin::Producer(producer) => (producer, None),
+                    GroupOrigin::Slot(key) => (state.slot_producer(key)?.clone(), Some(key)),
+                };
+                Ok((producer, key, checked))
+            })
+            .map_err(|error| match error.code.as_str() {
+                "BATCH_LIMIT" | "WORK_LIMIT" | "MEMORY_LIMIT" | "GROUP_LIMIT" | "DELTA_LIMIT" => {
+                    Error::new(
+                        "TRANSACTION_CHECK_LIMIT",
+                        "transaction exceeded the check budget",
+                    )
+                }
+                _ => error,
+            });
         drop(state);
 
         let published = self.published.read().expect("published read root");
@@ -103,6 +161,15 @@ impl EngineAccess {
         }
         let (producer_id, key, observation) = observation?;
         let receipt = observation.receipt;
+        let report_impact = report_impact
+            .zip(observation.report_impact)
+            .map(|(report, impact)| ReportObservation {
+                view_id: report.view_id,
+                generation: report.generation,
+                changed_distinct_rows: DecimalU64::new(impact.changed_distinct_rows),
+                added_multiplicity: impact.added_multiplicity.to_string(),
+                removed_multiplicity: impact.removed_multiplicity.to_string(),
+            });
         Ok(encode_reply(published_reply(
             &expected.instance_id,
             expected.published_commit.get(),
@@ -121,6 +188,7 @@ impl EngineAccess {
                 operation_count: receipt.operation_count,
                 changed_key_count: receipt.changed_key_count,
                 receipt_commit: observation.already_committed.then_some(receipt.commit),
+                report_impact,
             },
         )))
     }
