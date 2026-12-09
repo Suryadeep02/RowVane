@@ -50,7 +50,7 @@ function sqlProblem(error: unknown, sql: string): QueryProblem {
   return { message, editSql };
 }
 
-export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, selected, viewOperation, onViewChanged }: {
+export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, tumblingWindows, windowSourceCut, selected, viewOperation, onViewChanged }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -66,6 +66,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   countedAggregates: boolean;
   fixedDecimal: boolean;
   tumblingWindows: boolean;
+  windowSourceCut?: Cut;
   selected?: CatalogView;
   viewOperation: ViewOperationSession;
   onViewChanged: (cut: Cut, viewId: string, signal: AbortSignal) => Promise<boolean>;
@@ -286,6 +287,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
         Use revenue query
       </button>}
       <ReportBuilder tables={tables} disabled={!!pending || !!operation || validating || registering || otherWrite}
+        windows={tumblingWindows && windowSourceCut ? { client, cut: windowSourceCut } : undefined}
         onDraft={(draft) => { loadDraft(draft); draftInput.current?.focus(); }} />
       {(leftJoin || fixedDecimal) && <details>
         <summary>Revenue templates</summary>

@@ -52,6 +52,8 @@ For a loaded table, validate your SQL and choose **Build view from loaded data**
 
 In the **Query editor**, open **Draft a report** and choose a table. Show selected columns, count rows, or sum one numeric column. For a count or sum per category, choose that column under **Group by**.
 
+To count events by time, choose **Count rows per time window**. The table needs a registered source and a required UTC timestamp column. Enter the width, allowed lateness and retention in whole seconds. For example, width `60`, lateness `5` and retention `3600` count events by UTC minute. The source watermark closes each minute to corrections five seconds after its end and removes it from the report an hour after its end. [Advance a source watermark](integrate.md#advance-a-source-watermark)
+
 Choose **Use SQL draft** to put the query in the editor. Give the view a name, validate the SQL, then register it on empty tables or build it over loaded data.
 
 ## See what changed

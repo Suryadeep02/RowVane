@@ -3,7 +3,8 @@ async (page) => {
   page.setDefaultTimeout(8_000);
   const button = (name) => page.getByRole("button", { name, exact: true });
   const writeHeading = page.getByRole("heading", { name: "Batch composer", exact: true });
-  const editor = page.locator(".table-creation");
+  const createTable = page.locator("summary").filter({ hasText: /^Create a table$/ });
+  const editor = page.locator(".table-creation").filter({ has: createTable });
   const report = page.locator(".report-builder");
   const draft = page.getByLabel("SQL draft");
   const column = (index) => editor.getByRole("group", { name: "Column " + index, exact: true });
@@ -12,7 +13,7 @@ async (page) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await button("Enable writes in this tab").click();
   await page.getByText("Confirmed sequence 0.", { exact: true }).waitFor();
-  await editor.locator("summary").press("Enter");
+  await createTable.press("Enter");
   await editor.getByLabel("Table name").fill('Warehouse "Stock"');
   await column(1).getByLabel("Name", { exact: true }).fill("Item ID");
   for (const [index, name, type] of [[2, 'On "Hand"', "int64"], [3, "total", "text"], [4, "active", "bool"]]) {
@@ -23,7 +24,7 @@ async (page) => {
   await column(3).getByLabel("Allow NULL", { exact: true }).check();
   await button("Create table").press("Enter");
   await editor.getByText("Table created at commit 2.", { exact: true }).waitFor();
-  await editor.locator("summary").press("Enter");
+  await createTable.press("Enter");
   await report.locator("summary").press("Enter");
   if (!await report.evaluate((panel) => panel.scrollWidth <= panel.clientWidth + 1))
     throw new Error("The report builder overflows at 390 px.");

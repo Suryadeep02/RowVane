@@ -213,6 +213,7 @@ export function WorkspaceWrites({
         countedAggregates={status.capabilities.includes("counted_aggregates")}
         fixedDecimal={status.capabilities.includes("fixed_decimal")}
         tumblingWindows={status.capabilities.includes("tumbling_windows")}
+        windowSourceCut={status.capabilities.includes("source_inventory") ? catalog : undefined}
         selected={selected} viewOperation={viewOperation} onViewChanged={onViewChanged}
         authorizeRegistration={authorizeRegistration}
         onRegistered={onChanged} />
