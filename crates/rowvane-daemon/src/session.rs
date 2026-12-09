@@ -66,6 +66,76 @@ pub(crate) fn read_private_child(
     open_private_child(parent, name, false)
 }
 
+#[allow(clippy::unnecessary_cast)] // POSIX dev_t and ino_t widths vary by target.
+pub(crate) fn entry_identity(directory: &File, name: &CStr) -> io::Result<(u64, u64)> {
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: descriptor and name remain live. On success fstatat initializes metadata.
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful call filled in the stat record.
+    let metadata = unsafe { metadata.assume_init() };
+    Ok((metadata.st_dev as u64, metadata.st_ino as u64))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn rename_directory_noreplace(
+    directory: &File,
+    source: &CStr,
+    target: &CStr,
+) -> io::Result<()> {
+    let fd = directory.as_raw_fd();
+    // SAFETY: the descriptor and both NUL-terminated names remain live throughout the call.
+    let result =
+        unsafe { libc::renameatx_np(fd, source.as_ptr(), fd, target.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn rename_directory_noreplace(
+    directory: &File,
+    source: &CStr,
+    target: &CStr,
+) -> io::Result<()> {
+    let fd = directory.as_raw_fd();
+    // SAFETY: the descriptor and both NUL-terminated names remain live throughout the call.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            fd,
+            source.as_ptr(),
+            fd,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn rename_directory_noreplace(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic directory publication is unavailable",
+    ))
+}
+
 fn open_private_child(
     parent: &GatewayDirectory,
     name: &CStr,

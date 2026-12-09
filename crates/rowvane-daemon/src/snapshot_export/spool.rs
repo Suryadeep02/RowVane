@@ -1,4 +1,4 @@
-use crate::session;
+use crate::session::{self, entry_identity};
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::{File, OpenOptions},
@@ -387,24 +387,6 @@ fn from_zero(result: libc::c_int) -> io::Result<()> {
 fn identity(file: &File) -> io::Result<(u64, u64)> {
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
-}
-
-#[allow(clippy::unnecessary_cast)] // POSIX dev_t and ino_t widths vary by target.
-fn entry_identity(directory: &File, name: &CStr) -> io::Result<(u64, u64)> {
-    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: metadata points to uninitialized writable storage; the directory
-    // and C string are live, and success initializes the returned stat record.
-    from_zero(unsafe {
-        libc::fstatat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            metadata.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    })?;
-    // SAFETY: the successful call filled in the stat record.
-    let metadata = unsafe { metadata.assume_init() };
-    Ok((metadata.st_dev as u64, metadata.st_ino as u64))
 }
 
 fn require_absent(directory: &File, name: &CStr) -> io::Result<()> {

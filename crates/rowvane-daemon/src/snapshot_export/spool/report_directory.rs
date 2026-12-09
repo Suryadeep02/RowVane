@@ -81,7 +81,7 @@ impl ReportDirectory {
                 "report directory changed before publication",
             ));
         }
-        rename_noreplace(parent, &self.stage_name, &self.destination)?;
+        session::rename_directory_noreplace(parent, &self.stage_name, &self.destination)?;
         self.published = true;
         if entry_identity(parent, &self.destination)? != stage_id {
             return Err(io::Error::other(
@@ -102,44 +102,6 @@ impl Drop for ReportDirectory {
         }
         clean_stage(&self.parent.folder, &self.stage, &self.stage_name);
     }
-}
-
-#[cfg(target_os = "macos")]
-fn rename_noreplace(directory: &File, source: &CStr, target: &CStr) -> io::Result<()> {
-    let fd = directory.as_raw_fd();
-    // SAFETY: the descriptor and both NUL-terminated names remain live throughout the call.
-    from_zero(unsafe {
-        libc::renameatx_np(fd, source.as_ptr(), fd, target.as_ptr(), libc::RENAME_EXCL)
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn rename_noreplace(directory: &File, source: &CStr, target: &CStr) -> io::Result<()> {
-    let fd = directory.as_raw_fd();
-    // SAFETY: the descriptor and both NUL-terminated names remain live throughout the call.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            fd,
-            source.as_ptr(),
-            fd,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_noreplace(_: &File, _: &CStr, _: &CStr) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "atomic report directory publication is unavailable",
-    ))
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

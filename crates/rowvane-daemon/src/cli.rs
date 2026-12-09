@@ -9,7 +9,7 @@ use crate::{
         verify_workspace_backup,
     },
     ingest, live_workspace, session, snapshot_export, source_cli, source_handoff, table_cli,
-    view_cli, watch_view,
+    view_cli, watch_view, workspace_init,
     write_proof::{self, WriteProof},
 };
 use rowvane_core::{
@@ -36,6 +36,7 @@ use std::{
 
 const USAGE: &str =
     "rowvane-daemon init|status|checkpoint|compact-history|inspect-log|export-diagnostics --data-dir PATH
+rowvane-daemon init-workspace --workspace-dir NEW_PATH [--bind IP:PORT] [--gateway yes] [--console-dir PATH] [--catalog-manifest FILE]
 rowvane-daemon retention-report --data-dir PATH [--gateway-dir PATH] [--package PATH] [--workspace-package PATH] [--output PATH]
 rowvane-daemon rotate-key|rewrap-key --config PATH --new-key-file NEW_PATH
 rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH
@@ -134,6 +135,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     let allowed: &[&str] = match command {
+        "init-workspace" => &[
+            "--workspace-dir",
+            "--bind",
+            "--gateway",
+            "--console-dir",
+            "--catalog-manifest",
+        ],
         "demo-init" => &["--data-dir", "--sample"],
         "demo-trace" => &["--sample"],
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
@@ -1081,6 +1089,34 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             action,
         ))?;
         output(receipt)?;
+        return Ok(());
+    }
+    if command == "init-workspace" {
+        let bind = flags
+            .get("--bind")
+            .map(|value| {
+                value
+                    .to_str()
+                    .ok_or("bind must be numeric IP:port")?
+                    .parse::<SocketAddr>()
+                    .map_err(|_| "bind must be numeric IP:port")
+            })
+            .transpose()?
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
+        let gateway = match flags.get("--gateway").and_then(|value| value.to_str()) {
+            Some("yes") => true,
+            Some("no") => false,
+            None if !flags.contains_key("--gateway") => false,
+            _ => return Err("use --gateway yes to create a delivery gateway directory".into()),
+        };
+        let initialized = workspace_init::initialize(
+            Path::new(get("--workspace-dir")?),
+            bind,
+            gateway,
+            flags.get("--console-dir").map(Path::new),
+            flags.get("--catalog-manifest").map(Path::new),
+        )?;
+        output(serde_json::to_value(initialized)?)?;
         return Ok(());
     }
     if command == "doctor" && flags.len() == 1 && flags.contains_key("--runtime-dir") {

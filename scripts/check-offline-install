@@ -45,6 +45,58 @@ print(json.dumps(value, separators=(",", ":")))
   fi
 }
 
+check_initialized_workspace() {
+  local workspace="$PWD/created workspace" config runtime ready_first ready_second
+  local table=5c24100d-e4d0-46bc-b350-fd5b74449fc1 key=5c24100d-e4d0-46bc-b350-fd5b74449fc2
+  local view=5c24100d-e4d0-46bc-b350-fd5b74449fc3
+  config="$workspace/config.json"
+  runtime="$workspace/runtime"
+  ready_first="$PWD/created-first.json"
+  ready_second="$PWD/created-second.json"
+  /bin/mkdir -m 700 created-client first-cwd second-cwd
+  printf '{"format_version":"1","tables":[{"table_id":"%s","definition":{"name":"items","primary_key_column_id":"%s","columns":[{"column_id":"%s","name":"id","type":"int64","nullable":false}]}}],"views":[{"view_id":"%s","name":"Items","sql":"SELECT id FROM items"}]}\n' \
+    "$table" "$key" "$key" "$view" > created-catalog.json
+  "$daemon" init-workspace --workspace-dir "$workspace" --gateway yes --console-dir "$assets" \
+    --catalog-manifest created-catalog.json > created.json
+  [[ $(field config_path created.json) == "$(cd "$workspace" && pwd -P)/config.json" ]]
+  [[ $(field published_commit created.json) == 2 && $(field catalog.tables created.json) == 1 ]]
+  [[ $(field catalog.sources created.json) == 0 && $(field catalog.views created.json) == 1 ]]
+  [[ ! -e "$runtime/session.json" && ! -e "$runtime/session.lock" && ! -e "$workspace/gateway/delivery.sqlite3" ]]
+  /bin/cp "$config" created-config-before.json
+  if "$daemon" init-workspace --workspace-dir "$workspace" > created-existing.json 2> created-existing.err; then
+    fail 'An initialized workspace was replaced.'
+  fi
+  [[ ! -s created-existing.json ]]
+  /usr/bin/grep -Fq WORKSPACE_DESTINATION created-existing.err
+  /usr/bin/cmp "$config" created-config-before.json
+  (cd first-cwd && "$daemon" doctor --config "$config") > created-doctor.json
+  [[ $(field ok created-doctor.json) == true ]]
+  (cd first-cwd && exec "$daemon" serve --config "$config") > created-listen.json &
+  server=$!
+  "$daemon" status --runtime-dir "$runtime" --wait-ready 10 > "$ready_first"
+  [[ $(field instance_id "$ready_first") == "$(field instance_id created.json)" ]]
+  "$daemon" list-views --runtime-dir "$runtime" > created-views.json
+  [[ $(field views.0.view_id created-views.json) == "$view" ]]
+  printf '{"mutations":[{"op":"insert","table_id":"%s","row":[{"type":"int64","value":"47"}]}]}\n' "$table" > created-batch.json
+  "$daemon" submit --runtime-dir "$runtime" --client-dir created-client --request created-batch.json > created-receipt.json
+  "$daemon" export-live-results --runtime-dir "$runtime" --view "$view" --name created.ndjson > created-results.json
+  [[ $(field total_rows created-results.json) == 1 ]]
+  /usr/bin/grep -Fq '"value":"47"' "$runtime/exports/created.ndjson"
+  kill -TERM "$server"
+  wait "$server"
+  server=
+  (cd second-cwd && exec "$daemon" serve --config "$config") > created-restart.json &
+  server=$!
+  "$daemon" status --runtime-dir "$runtime" --wait-ready 10 > "$ready_second"
+  [[ $(field run_id "$ready_second") != "$(field run_id "$ready_first")" ]]
+  [[ $(field instance_id "$ready_second") == "$(field instance_id "$ready_first")" ]]
+  [[ $(field published_commit "$ready_second") == "$(field receipt.commit created-receipt.json)" ]]
+  kill -TERM "$server"
+  wait "$server"
+  server=
+  printf '%s\n' 'Installed workspace initialization loaded a catalog offline and kept its report row and instance across two startup directories.'
+}
+
 serve_and_check() {
   local engine=$1 runtime=$2 gateway=$3 expected=$4 address bearer
   /bin/mkdir -m 700 "$runtime"
@@ -575,6 +627,7 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   trap 'for process in "$watcher" "$server"; do
     if [[ -n "$process" ]]; then kill -TERM "$process" 2>/dev/null || true; wait "$process" || true; fi
   done' EXIT
+  check_initialized_workspace
   /bin/mkdir -m 700 gateway
   "$daemon" demo-init --sample revenue --data-dir engine > sample.json
   serve_and_check engine runtime gateway false

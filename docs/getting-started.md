@@ -27,6 +27,20 @@ target/debug/rowvane-daemon serve --data-dir "$sample_dir/data" \
 
 Open the address printed by the daemon. In a local editor, open `runtime/session.json` inside the sample directory and paste its `bearer_token` into **Session capability**. The capability is private and changes each time the daemon starts.
 
+## Start a workspace for your app
+
+Use the built or installed daemon to create a new workspace. The command creates the engine, runtime and a reusable configuration. Add `--gateway yes` for browser delivery and `--console-dir` with the path to your built console when you want the browser workspace.
+
+```sh
+rowvane-daemon init-workspace --workspace-dir ./orders
+rowvane-daemon doctor --config ./orders/config.json
+rowvane-daemon serve --config ./orders/config.json
+```
+
+Choose a new directory in a parent controlled by your account or a sticky temporary directory such as `/tmp`. On qualified ARM64 Linux use a writable ext4 location. The configuration can be passed to `serve` from a different working directory. When the daemon starts it prints a loopback address and writes the session in `orders/runtime`. Use that runtime directory in your integration commands. [Connect to a running daemon](integrate.md#connect-to-a-running-daemon)
+
+To create a fresh workspace with an existing catalog, pass a portable `export-catalog` file as `--catalog-manifest catalog.json`. RowVane installs all table, source and view definitions before publishing the directory. The workspace has its own identity, empty tables and new source positions. [Copy a catalog to a fresh workspace](integrate.md#copy-a-catalog-to-a-fresh-workspace)
+
 ## Correct an order
 
 1. Open **Workspace** and select **Enable writes in this tab**.

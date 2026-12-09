@@ -13,6 +13,7 @@ use rowvane_core::{
         ViewLifecycleRequest,
     },
     sql,
+    storage::{CommitOutcome, EngineStore},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,7 +44,42 @@ pub(crate) struct Manifest {
     pub(crate) views: Vec<ViewInput>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct InstalledCatalog {
+    tables: usize,
+    sources: usize,
+    views: usize,
+}
+
 impl Manifest {
+    pub(crate) fn install_fresh(self, store: &mut EngineStore) -> Result<InstalledCatalog> {
+        if store.published_commit() != 0 {
+            return Err(Error::new(
+                "CATALOG_INITIALIZATION",
+                "initialize the catalog in a fresh workspace",
+            ));
+        }
+        let installed = InstalledCatalog {
+            tables: self.tables.len(),
+            sources: self.sources.len(),
+            views: self.views.len(),
+        };
+        for table in self.tables {
+            confirm_initialization(store.create_table(table.table_id, table.definition))?;
+        }
+        for source in self.sources {
+            confirm_initialization(store.register_source(source.source_id, source.definition))?;
+        }
+        for view in self.views {
+            confirm_initialization(store.register_view(view.view_id, view.name, view.sql))?;
+        }
+        let expected = installed.tables + installed.sources + installed.views;
+        if store.published_commit() != expected as u64 {
+            return Err(incomplete_initialization());
+        }
+        Ok(installed)
+    }
+
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let bytes = input_bytes(path, BODY_LIMIT).map_err(|_| invalid_manifest())?;
         Self::from_bytes(&bytes)
@@ -98,6 +134,21 @@ impl Manifest {
         }
         Ok(manifest)
     }
+}
+
+fn confirm_initialization(outcome: CommitOutcome) -> Result<()> {
+    match outcome {
+        CommitOutcome::Committed(_) => Ok(()),
+        CommitOutcome::Rejected(error) => Err(error),
+        CommitOutcome::Unknown(_) => Err(incomplete_initialization()),
+    }
+}
+
+fn incomplete_initialization() -> Error {
+    Error::new(
+        "CATALOG_INITIALIZATION",
+        "the catalog could not be committed in the staged workspace",
+    )
 }
 
 fn invalid_manifest() -> Error {
