@@ -15,7 +15,9 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 mod report;
 mod watermarks;
-pub(crate) use report::{MAX_REPORT_BYTES, check, check_inventory};
+pub(crate) use report::{
+    BackupSourceProgress, MAX_REPORT_BYTES, check, check_backup_inventory, check_inventory,
+};
 
 const OFFSET_VERSION: &str = "1";
 const WATERMARK_VERSION: &str = "2";
@@ -171,7 +173,7 @@ fn inventory_path(has_watermarks: bool) -> &'static str {
     }
 }
 
-fn read_requirements(input: &Path) -> Result<Requirements> {
+pub(crate) fn read_requirements(input: &Path) -> Result<Requirements> {
     let bytes = input_bytes(input, MAX_INPUT_BYTES).map_err(|_| source_input())?;
     parse_requirements(&bytes)
 }
@@ -298,6 +300,40 @@ fn inspect(
     run: &Id,
     previous: Option<&SourceProof>,
 ) -> Result<SourceProof> {
+    let positions = inspect_offsets(requirements, &inventory, previous)?;
+    let (instance, commit) = inventory.cut();
+    let watermarks = requirements
+        .watermarks
+        .as_deref()
+        .map(|entries| {
+            watermarks::inspect(
+                entries,
+                &inventory,
+                Some(run),
+                previous.and_then(|old| {
+                    old.watermarks
+                        .as_deref()
+                        .map(|clocks| (clocks, old.published_commit))
+                }),
+            )
+        })
+        .transpose()?;
+    Ok(SourceProof {
+        format_version: requirements.format_version.clone(),
+        instance_id: instance.clone(),
+        lineage: requirements.lineage.clone(),
+        run_id: run.clone(),
+        published_commit: commit,
+        positions,
+        watermarks,
+    })
+}
+
+fn inspect_offsets(
+    requirements: &Requirements,
+    inventory: &SourceInventory,
+    previous: Option<&SourceProof>,
+) -> Result<Vec<Progress>> {
     let (instance, commit) = inventory.cut();
     if instance != &requirements.instance_id
         || previous.is_some_and(|old| commit < old.published_commit)
@@ -355,31 +391,7 @@ fn inspect(
             partition_ended: current.partition_ended,
         });
     }
-    let watermarks = requirements
-        .watermarks
-        .as_deref()
-        .map(|entries| {
-            watermarks::inspect(
-                entries,
-                &inventory,
-                run,
-                previous.and_then(|old| {
-                    old.watermarks
-                        .as_deref()
-                        .map(|clocks| (clocks, old.published_commit))
-                }),
-            )
-        })
-        .transpose()?;
-    Ok(SourceProof {
-        format_version: requirements.format_version.clone(),
-        instance_id: instance.clone(),
-        lineage: requirements.lineage.clone(),
-        run_id: run.clone(),
-        published_commit: commit,
-        positions,
-        watermarks,
-    })
+    Ok(positions)
 }
 
 impl SourceProof {

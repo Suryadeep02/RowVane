@@ -9,11 +9,11 @@ use rowvane_core::{
     durable::{
         AddColumnRequest, CatalogDefinition, CatalogOperation, DecimalU64, DurableState, Id,
         MAX_SOURCES, SchemaMigrationReceipt, SourceClock, SourceDefinition, SourceEnrollment,
-        SourceEnrollmentState, SourceMode, SourceRetention, TableDefinition, ViewDefinition,
-        ViewLifecycleRequest,
+        SourceEnrollmentState, SourceInventoryEntry, SourceMode, SourceRetention, TableDefinition,
+        ViewDefinition, ViewLifecycleRequest,
     },
     sql,
-    storage::{CommitOutcome, EngineStore},
+    storage::{CommitOutcome, EngineStore, ReconciledWriteAuthority, RestoreStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -226,6 +226,23 @@ pub(crate) enum SourceLineage {
 }
 
 impl SourceLineage {
+    pub(crate) fn from_storage(
+        restore: Option<&RestoreStatus>,
+        authority: Option<&ReconciledWriteAuthority>,
+    ) -> Self {
+        if let Some(restored) = restore {
+            Self::Guarded {
+                backup_index_sha256: restored.backup_index_sha256.clone(),
+            }
+        } else if let Some(authority) = authority {
+            Self::Released {
+                authority_epoch: authority.epoch.clone(),
+            }
+        } else {
+            Self::Original
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         match self {
             Self::Guarded {
@@ -308,26 +325,48 @@ impl SourceInventory {
         clocks: bool,
     ) -> Result<Self> {
         let sources = state.source_inventory()?;
-        let observed = clocks
-            .then(|| {
-                sources
-                    .iter()
-                    .map(|source| {
-                        Ok(PublishedClock {
-                            source_id: source.source_id.clone(),
-                            clock: state.source_clock(source.source_id)?,
-                        })
-                    })
-                    .collect::<Result<_>>()
-            })
-            .transpose()?;
-        Ok(Self {
-            instance_id: instance.clone(),
+        let inventory = Self {
             run_id: Some(run.clone()),
-            published_commit: DecimalU64::new(state.commit()),
+            ..Self::from_offsets(instance, DecimalU64::new(state.commit()), lineage, &sources)
+        };
+        if clocks {
+            inventory.with_clocks(|source_id| state.source_clock(source_id))
+        } else {
+            Ok(inventory)
+        }
+    }
+
+    pub(crate) fn with_clocks(
+        mut self,
+        mut observe: impl FnMut(&Id) -> Result<SourceClock>,
+    ) -> Result<Self> {
+        self.clocks = Some(
+            self.sources
+                .iter()
+                .map(|source| {
+                    Ok(PublishedClock {
+                        source_id: source.source_id.clone(),
+                        clock: observe(&source.source_id)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        );
+        Ok(self)
+    }
+
+    pub(crate) fn from_offsets(
+        instance: &Id,
+        commit: DecimalU64,
+        lineage: &SourceLineage,
+        sources: &[SourceInventoryEntry<'_>],
+    ) -> Self {
+        Self {
+            instance_id: instance.clone(),
+            run_id: None,
+            published_commit: commit,
             lineage: Some(lineage.clone()),
             sources: sources
-                .into_iter()
+                .iter()
                 .map(|source| PublishedSource {
                     source_id: source.source_id.clone(),
                     table_id: source.table_id.clone(),
@@ -337,7 +376,7 @@ impl SourceInventory {
                     schema_version: Some(source.schema_version),
                     partitions: source
                         .partitions
-                        .into_iter()
+                        .iter()
                         .map(|partition| PublishedPartition {
                             partition: partition.partition as usize,
                             high_water: Some(partition.high_water),
@@ -346,8 +385,8 @@ impl SourceInventory {
                         .collect(),
                 })
                 .collect(),
-            clocks: observed,
-        })
+            clocks: None,
+        }
     }
 
     pub(crate) fn cut(&self) -> (&Id, DecimalU64) {
@@ -427,13 +466,17 @@ impl SourceInventory {
     }
 
     pub(crate) fn check_clocks(&self, run: &Id) -> Result<()> {
+        self.check_clock_scope(Some(run))
+    }
+
+    pub(crate) fn check_clock_scope(&self, run: Option<&Id>) -> Result<()> {
         let clocks = self.clocks.as_ref().ok_or_else(|| {
             Error::new(
                 "SOURCE_WAIT_CLOCK_UNAVAILABLE",
                 "the daemon's published source inventory does not include watermark evidence",
             )
         })?;
-        if self.run_id.as_ref() != Some(run)
+        if self.run_id.as_ref() != run
             || (!self.sources.is_empty() && self.published_commit.get() == 0)
             || clocks.len() != self.sources.len()
             || self.sources.iter().zip(clocks).any(|(source, record)| {

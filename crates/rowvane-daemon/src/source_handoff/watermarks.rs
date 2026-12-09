@@ -69,10 +69,10 @@ fn valid_sources<'a>(entries: impl Iterator<Item = (&'a Id, DecimalU64)>) -> boo
 pub(super) fn inspect(
     wanted: &[Requirement],
     inventory: &SourceInventory,
-    checked_run: &Id,
+    checked_run: Option<&Id>,
     prior: Option<(&[Progress], DecimalU64)>,
 ) -> Result<Vec<Progress>> {
-    inventory.check_clocks(checked_run)?;
+    inventory.check_clock_scope(checked_run)?;
     let (_, current_commit) = inventory.cut();
     let mut checked = Vec::with_capacity(wanted.len());
     for (index, desired) in wanted.iter().enumerate() {
@@ -199,7 +199,7 @@ mod tests {
             "min_watermark":{"type":"timestamp_utc","value":i64::MIN.to_string()},
         }))
         .unwrap();
-        let checked = inspect(&[required], &valid, &run, None).unwrap();
+        let checked = inspect(&[required], &valid, Some(&run), None).unwrap();
         assert!(!checked[0].reached());
         assert!(checked[0].state() == ProgressState::EndedBelowThreshold);
         assert_eq!(checked[0].ended_error().unwrap().code, "SOURCE_WAIT_ENDED");

@@ -4,7 +4,7 @@ use crate::{
         CHECKPOINT_UNKNOWN, catalog_dependencies, schema_migration_check,
         transaction_check::ReportSelector,
     },
-    catalog_apply, catalog_compare, client_submit, demo, doctor,
+    backup_inventory, catalog_apply, catalog_compare, client_submit, demo, doctor,
     gateway::{
         ComparisonPackage, backup_workspace, check_reconciliation_decisions, gateway_retention,
         inspect_reconciliation, inspect_reconciliation_decisions, prepare_reconciliation_decisions,
@@ -55,8 +55,10 @@ rowvane-daemon watch-workspace --runtime-dir PATH [--wait-readable SECONDS] [--e
 rowvane-daemon checkpoint --runtime-dir PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
+rowvane-daemon inspect-backup --package PATH [--config PATH] [--requirements FILE]
 rowvane-daemon backup-workspace --data-dir PATH --gateway-dir PATH --package PATH
 rowvane-daemon verify-workspace-backup --package PATH
+rowvane-daemon inspect-workspace-backup --package PATH [--config PATH] [--requirements FILE]
 rowvane-daemon restore-workspace --package PATH --workspace-dir NEW_PATH [--prepare-startup yes [--console-dir PATH]]
 rowvane-daemon inspect-workspace-recovery --workspace-dir PATH [--comparison-package PATH] [--comparison-key-file PATH]
 rowvane-daemon prepare-workspace-decisions --workspace-dir PATH [--comparison-package PATH] [--comparison-key-file PATH] [--output NEW_PATH]
@@ -349,6 +351,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "inspect-workspace-reapplication" => &["--runtime-dir", "--review"],
         "check-gateway-receipt" => &["--runtime-dir", "--receipt"],
         "verify-backup" | "verify-workspace-backup" => &["--package", "--config"],
+        "inspect-backup" | "inspect-workspace-backup" => {
+            &["--package", "--config", "--requirements"]
+        }
         "fingerprint-request" => &["--request"],
         "prepare-transaction" => &["--runtime-dir", "--input", "--output"],
         "check-transaction" => &[
@@ -1543,6 +1548,24 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             &options,
             backup_limits,
         )?))?,
+        "inspect-backup" | "inspect-workspace-backup" => {
+            let package = Path::new(get("--package")?);
+            let requirements = flags
+                .get("--requirements")
+                .map(|path| source_handoff::read_requirements(Path::new(path)))
+                .transpose()?;
+            let inventory = if command == "inspect-backup" {
+                backup_inventory::engine(package, &options, backup_limits, requirements.as_ref())?
+            } else {
+                backup_inventory::workspace(
+                    package,
+                    &options,
+                    &backup_limits,
+                    requirements.as_ref(),
+                )?
+            };
+            output(inventory)?;
+        }
         "backup-workspace" => output(serde_json::to_value(backup_workspace(
             data_dir()?,
             Path::new(get("--gateway-dir")?),

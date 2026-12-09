@@ -320,6 +320,22 @@ The prepared configuration starts on an assigned loopback port and uses a new pr
 
 For a manual startup, omit `--prepare-startup yes` and use the restored engine and gateway with a separate private runtime directory.
 
+### Choose a backup before restoring
+
+Inspect a package to see its instance, commit, saved report generations and source partition offsets. Use `--config PATH` if the package needs a recovery key. The checks run from the package on disk, before creating a restored workspace.
+
+```sh
+rowvane-daemon inspect-backup --package ./engine-backup
+rowvane-daemon inspect-workspace-backup --package ./backup
+rowvane-daemon inspect-workspace-backup --package ./backup --requirements ./report-requirements.json
+```
+
+The output includes the engine index fingerprint and, for a paired backup, the workspace completion fingerprint. Compare these together with the instance and commit when choosing a recovery point. The inventory contains report names and generations and source positions. It supports up to 256 saved reports and 1 MiB of JSON. Use `verify-backup` or `verify-workspace-backup` to check a package whose inventory exceeds the output limit.
+
+Use a version 1 [source offset requirements file](integrate.md#wait-for-several-source-partitions) or a version 2 file that also checks [event-time progress](integrate.md#wait-for-event-time-progress). The result is `ready` when the backup covers every minimum, `waiting` when an active source is behind, or `blocked` when ended input falls below a minimum. The check compares the saved instance, write lineage and source epochs and reads watermarks from that same backup cut.
+
+### Reconcile a restored workspace
+
 Before enabling writes, stop the restored daemon. Inspect the submissions retained at the restored cut and prepare a private decision draft.
 
 ```sh

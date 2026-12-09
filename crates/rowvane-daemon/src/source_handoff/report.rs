@@ -1,5 +1,6 @@
 use super::{
-    Progress, ProgressState, Requirements, inspect, inventory_path, read_requirements, watermarks,
+    Progress, ProgressState, Requirements, inspect, inspect_offsets, inventory_path,
+    read_requirements, watermarks,
 };
 use crate::{
     catalog_apply::{SourceInventory, SourceLineage},
@@ -36,11 +37,78 @@ struct ReportedOffset {
     partition_ended: bool,
 }
 
+impl From<Progress> for ReportedOffset {
+    fn from(progress: Progress) -> Self {
+        Self {
+            state: progress.state(),
+            partition_ended: progress.partition_ended,
+            progress,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct BackupSourceProgress {
+    requirements_version: String,
+    status: &'static str,
+    positions: Vec<ReportedOffset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watermarks: Option<Vec<ReportedWatermark>>,
+}
+
+pub(crate) fn check_backup_inventory(
+    requirements: &Requirements,
+    inventory: &SourceInventory,
+) -> Result<BackupSourceProgress> {
+    let positions: Vec<_> = inspect_offsets(requirements, inventory, None)?
+        .into_iter()
+        .map(ReportedOffset::from)
+        .collect();
+    let watermarks = requirements
+        .watermarks
+        .as_deref()
+        .map(|desired| {
+            watermarks::inspect(desired, inventory, None, None).map(|clocks| {
+                clocks
+                    .into_iter()
+                    .map(ReportedWatermark::from)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .transpose()?;
+    let mut states = positions
+        .iter()
+        .map(|position| position.state)
+        .chain(watermarks.iter().flatten().map(|clock| clock.state));
+    let status = if states.clone().all(|state| state == ProgressState::Reached) {
+        "ready"
+    } else if states.any(|state| state == ProgressState::EndedBelowThreshold) {
+        "blocked"
+    } else {
+        "waiting"
+    };
+    Ok(BackupSourceProgress {
+        requirements_version: requirements.format_version.clone(),
+        status,
+        positions,
+        watermarks,
+    })
+}
+
 #[derive(Serialize)]
 struct ReportedWatermark {
     #[serde(flatten)]
     progress: watermarks::Progress,
     state: ProgressState,
+}
+
+impl From<watermarks::Progress> for ReportedWatermark {
+    fn from(progress: watermarks::Progress) -> Self {
+        Self {
+            state: progress.state(),
+            progress,
+        }
+    }
 }
 
 pub(crate) async fn check(runtime_path: &Path, input: &Path) -> Result<SourceProgressReport> {
@@ -83,21 +151,11 @@ pub(crate) fn check_inventory(
         positions: progress
             .positions
             .into_iter()
-            .map(|item| ReportedOffset {
-                state: item.state(),
-                partition_ended: item.partition_ended,
-                progress: item,
-            })
+            .map(ReportedOffset::from)
             .collect(),
-        watermarks: progress.watermarks.map(|items| {
-            items
-                .into_iter()
-                .map(|item| ReportedWatermark {
-                    state: item.state(),
-                    progress: item,
-                })
-                .collect()
-        }),
+        watermarks: progress
+            .watermarks
+            .map(|items| items.into_iter().map(ReportedWatermark::from).collect()),
     };
     let limit = || {
         Error::new(

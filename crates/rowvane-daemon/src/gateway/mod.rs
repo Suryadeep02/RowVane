@@ -11,7 +11,9 @@ mod workspace_restore;
 pub(crate) use cold::{gateway_retention, preflight as preflight_directory};
 pub(crate) use ledger::{MIN_SQLITE_VERSION, Receipt, submission_fingerprint};
 pub(crate) use runtime::{Gateway, GatewayRoute, GatewayStatus};
-pub(crate) use workspace_backup::{backup_workspace, verify_workspace_backup};
+pub(crate) use workspace_backup::{
+    backup_workspace, inspect_workspace_backup, verify_workspace_backup,
+};
 pub(crate) use workspace_decisions::{
     MAX_DECISIONS, check_reconciliation_decisions, inspect_reconciliation_decisions,
     prepare_reconciliation_decisions, record_reconciliation_decisions,

@@ -343,6 +343,17 @@ impl<F: StorageFs> ColdSource<F> {
     pub fn snapshot_ref<'a>(&'a self, id: &'a str) -> Result<crate::database::SnapshotRef<'a>> {
         self.state.database().snapshot_ref(id)
     }
+    pub fn catalog_reports(&self) -> impl Iterator<Item = (&Id, &crate::Identifier, u64)> {
+        self.state
+            .catalog_views()
+            .map(|(view_id, view, generation)| (view_id, &view.name, generation))
+    }
+    pub fn source_inventory(&self) -> Result<Vec<crate::durable::SourceInventoryEntry<'_>>> {
+        self.state.source_inventory()
+    }
+    pub fn source_clock(&self, id: &Id) -> Result<crate::durable::SourceClock> {
+        self.state.source_clock(id)
+    }
     pub fn producer_status(&self, id: &Id) -> Result<ProducerStatus> {
         self.state.producer_status(id)
     }

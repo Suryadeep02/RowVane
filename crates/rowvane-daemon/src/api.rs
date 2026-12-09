@@ -1670,17 +1670,10 @@ impl PublishedRead {
             authority_epoch: store
                 .write_authority()
                 .map(|authority| authority.epoch.clone()),
-            source_lineage: if let Some(restored) = store.restore_status() {
-                SourceLineage::Guarded {
-                    backup_index_sha256: restored.backup_index_sha256.clone(),
-                }
-            } else if let Some(authority) = store.write_authority() {
-                SourceLineage::Released {
-                    authority_epoch: authority.epoch.clone(),
-                }
-            } else {
-                SourceLineage::Original
-            },
+            source_lineage: SourceLineage::from_storage(
+                store.restore_status(),
+                store.write_authority(),
+            ),
             gateway: gateway.map(|gateway| gateway.status(lifecycle)),
         }
     }

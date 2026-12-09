@@ -96,8 +96,12 @@ impl WorkspaceBackup {
         }
     }
 
-    pub(super) fn fingerprint(&self) -> Result<String> {
+    pub(crate) fn fingerprint(&self) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(encode(self)?)))
+    }
+
+    pub(crate) fn engine_index_sha256(&self) -> &str {
+        &self.engine.index_sha256
     }
 
     pub(super) fn supported_format(&self) -> bool {
@@ -225,6 +229,16 @@ pub(crate) fn verify_workspace_backup(
         .map(|(backup, _, _)| backup)
 }
 
+pub(crate) fn inspect_workspace_backup<T>(
+    package: &Path,
+    recovery: &StoreOptions,
+    limits: &BackupLimits,
+    inspect: impl FnOnce(&ColdSource, &WorkspaceBackup) -> Result<T>,
+) -> Result<T> {
+    checked_workspace_backup(package, recovery, limits, &[], None, inspect)
+        .map(|(_, verified)| verified.inspection)
+}
+
 pub(super) fn verify_workspace_backup_protected(
     package: &Path,
     recovery: &StoreOptions,
@@ -232,6 +246,19 @@ pub(super) fn verify_workspace_backup_protected(
     protected: &[&Path],
     compare: Option<&EngineBackup>,
 ) -> Result<(WorkspaceBackup, ClientReceipts, Option<String>)> {
+    let (manifest, verified) =
+        checked_workspace_backup(package, recovery, limits, protected, compare, |_, _| Ok(()))?;
+    Ok((manifest, verified.receipts, verified.content_sha256))
+}
+
+fn checked_workspace_backup<T>(
+    package: &Path,
+    recovery: &StoreOptions,
+    limits: &BackupLimits,
+    protected: &[&Path],
+    compare: Option<&EngineBackup>,
+    inspect: impl FnOnce(&ColdSource, &WorkspaceBackup) -> Result<T>,
+) -> Result<(WorkspaceBackup, VerifiedComponents<T>)> {
     let package = GatewayDirectory::open(package).map_err(io)?;
     owner_directory(&package)?;
     let manifest = read_completion(&package, c"COMPLETE", limits)?;
@@ -261,30 +288,33 @@ pub(super) fn verify_workspace_backup_protected(
         limits,
         protected,
         compare_content,
+        inspect,
     )?;
     package.verify().map_err(io)?;
-    Ok((manifest, components.receipts, components.content_sha256))
+    Ok((manifest, components))
 }
 
-struct VerifiedComponents {
+struct VerifiedComponents<T> {
     directories: [GatewayDirectory; 2],
     receipts: ClientReceipts,
     content_sha256: Option<String>,
+    inspection: T,
 }
 
-fn verify_components(
+fn verify_components<T>(
     package: &GatewayDirectory,
     manifest: &WorkspaceBackup,
     recovery: &StoreOptions,
     limits: &BackupLimits,
     protected: &[&Path],
     compare_content: bool,
-) -> Result<VerifiedComponents> {
+    inspect: impl FnOnce(&ColdSource, &WorkspaceBackup) -> Result<T>,
+) -> Result<VerifiedComponents<T>> {
     manifest.verify_authentication(recovery)?;
     let gateway = GatewayDirectory::open(&package.path.join("gateway")).map_err(io)?;
     let engine = GatewayDirectory::open(&package.path.join("engine")).map_err(io)?;
     let engine_limits = remaining_limits(limits, &manifest.gateway)?;
-    let (receipts, content_sha256) =
+    let (receipts, content_sha256, inspection) =
         inspect_backup_with_options(&engine.path, recovery, engine_limits, |source, report| {
             let (captured, receipts) = inspect_capture_with_receipts(
                 source,
@@ -301,6 +331,7 @@ fn verify_components(
                 compare_content
                     .then(|| source.content_sha256())
                     .transpose()?,
+                inspect(source, manifest)?,
             ))
         })?;
     engine.verify().map_err(io)?;
@@ -309,6 +340,7 @@ fn verify_components(
         directories: [engine, gateway],
         receipts,
         content_sha256,
+        inspection,
     })
 }
 
@@ -361,7 +393,15 @@ fn publish(
         return Err(corrupt());
     }
     observe(WorkspaceBackupPoint::CompletionVerified);
-    let components = verify_components(package, manifest, recovery, limits, protected, false)?;
+    let components = verify_components(
+        package,
+        manifest,
+        recovery,
+        limits,
+        protected,
+        false,
+        |_, _| Ok(()),
+    )?;
     package.folder.sync_all().map_err(io)?;
     parent.verify().map_err(io)?;
     package.verify().map_err(io)?;

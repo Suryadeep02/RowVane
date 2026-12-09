@@ -129,6 +129,50 @@ fn encrypted_workspace_backup_verifies_engine_and_gateway_with_one_key() {
         backup
     );
     assert!(verify_workspace_backup(&package, &StoreOptions::default(), &limits).is_err());
+    let standalone = root.0.join("encrypted-engine");
+    let engine = ColdSource::open_with_options(&data, &options)
+        .unwrap()
+        .backup_to(&standalone, limits.clone())
+        .unwrap();
+    let paired = crate::backup_inventory::workspace(&package, &options, &limits, None).unwrap();
+    let isolated =
+        crate::backup_inventory::engine(&standalone, &options, limits.clone(), None).unwrap();
+    assert_eq!(paired["commit"], captured_cut.to_string());
+    assert_eq!(
+        paired["reports"],
+        json!([{
+            "view_id":id(903),"name":"items_count","generation":"1",
+        }])
+    );
+    assert_eq!(paired["reports"], isolated["reports"]);
+    assert_eq!(isolated["engine_index_sha256"], engine.index_sha256);
+    for inventory in [&paired, &isolated] {
+        assert_eq!(inventory["sources"], json!([]));
+        assert!(!inventory.to_string().contains("987654321"));
+        assert!(inventory.get("authentication").is_none());
+        assert!(inventory.get("gateway").is_none());
+    }
+    let wrong = StoreOptions {
+        workspace_key: Some(std::sync::Arc::new(WorkspaceKey::generate().unwrap())),
+        ..options.clone()
+    };
+    for (key, code) in [
+        (&StoreOptions::default(), "KEY_REQUIRED"),
+        (&wrong, "KEY_AUTHENTICATION"),
+    ] {
+        assert_eq!(
+            crate::backup_inventory::engine(&standalone, key, limits.clone(), None)
+                .unwrap_err()
+                .code,
+            code
+        );
+        assert_eq!(
+            crate::backup_inventory::workspace(&package, key, &limits, None)
+                .unwrap_err()
+                .code,
+            code
+        );
+    }
     let output = root.0.join("restored-workspace");
     let key_path = root.0.join("wrapped.key");
     let instance = u128::from_str_radix(&id(900).as_str().replace('-', ""), 16).unwrap();
