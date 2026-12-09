@@ -5914,6 +5914,179 @@ async fn native_table_discovery_prepares_import_by_exact_migrated_name() {
 }
 
 #[tokio::test]
+async fn spreadsheet_csv_snapshot_resumes_after_a_multiline_batch() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let roots = Roots::new();
+    let id = |number| format!("ea42387c-a42c-43fe-b3a7-{number:012x}");
+    let (table, key, note, source, view) = (id(1), id(2), id(3), id(4), id(5));
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":table,"definition":{"name":"addresses","primary_key_column_id":key,"columns":[
+            {"column_id":key,"name":"id","type":"int64","nullable":false},
+            {"column_id":note,"name":"notes","type":"text","nullable":true},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":view,"name":"Address notes","sql":"SELECT id, notes FROM addresses",
+        }),
+    )
+    .await;
+    let root = &roots.0;
+    let csv = root.join("addresses.csv");
+    let two = concat!(
+        "\u{feff}\"id\",notes\r\n",
+        "1,\"North, \"\"office\"\"\r\nFloor 5\nSuite A\"\r\n",
+        "2,\"\"\r\n",
+    );
+    let data = two.to_owned() + "3,null";
+    fs::write(&csv, &data).unwrap();
+    let source_id = source.as_str();
+    let prepare = || async {
+        run_cli(
+            root,
+            &[
+                "prepare-import",
+                "--runtime-dir",
+                "runtime",
+                "--table-name",
+                "addresses",
+                "--source",
+                source_id,
+                "--format",
+                "csv_snapshot",
+                "--mode",
+                "versioned",
+                "--input",
+                "addresses.csv",
+                "--batch-rows",
+                "2",
+            ],
+        )
+        .await
+    };
+    let ingest = || async {
+        run_cli(
+            root,
+            &[
+                "ingest-live-file",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                "addresses.json",
+                "--input",
+                "addresses.csv",
+            ],
+        )
+        .await
+    };
+    let prepared = prepare().await;
+    let bytes = prepared.stdout.clone();
+    let manifest = submit_receipt(prepared);
+    assert_eq!(manifest["format_version"], "1");
+    assert_eq!(
+        manifest["file_sha256"],
+        format!("{:x}", Sha256::digest(&data))
+    );
+    assert_eq!(manifest["transaction_rows"], json!([2, 1]));
+    for (bad, error) in [
+        (two.to_owned() + "3,\"unfinished\r\n", "line 6"),
+        (two.to_owned() + "3,outside\rquote", "line 6"),
+        (
+            two.to_owned() + "3,\"" + &"x".repeat(1024 * 1024) + "\"\r\n",
+            "byte limit",
+        ),
+    ] {
+        fs::write(&csv, bad).unwrap();
+        let result = prepare().await;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(stderr.contains(error), "{stderr}");
+    }
+    assert!(!root.join("runtime/imports").exists());
+    let read_sources = format!("GET /api/v1/sources HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let initial = exchange(address, &read_sources).await.1;
+    assert_eq!(initial["published_commit"], "2");
+    assert_eq!(initial["sources"], json!([]));
+    let progress = root.join(format!("runtime/imports/{source}-0/progress.json"));
+    let malformed = two.to_owned() + "3,\"unfinished\r\n";
+    fs::write(&csv, &malformed).unwrap();
+    let mut manual = manifest;
+    manual["file_sha256"] = json!(format!("{:x}", Sha256::digest(&malformed)));
+    fs::write(root.join("addresses.json"), manual.to_string()).unwrap();
+    let refused = ingest().await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("line 6"));
+    assert!(!progress.exists());
+    let after_refusal = exchange(address, &read_sources).await.1;
+    assert_eq!(
+        after_refusal["published_commit"],
+        initial["published_commit"]
+    );
+    assert_eq!(after_refusal["sources"], initial["sources"]);
+    fs::write(&csv, &data).unwrap();
+    fs::write(root.join("addresses.json"), bytes).unwrap();
+
+    let session_path = root.join("runtime/session.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    session["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(session_path, session.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/source-batches ",
+        true,
+    ));
+    let lost = ingest().await;
+    assert!(!lost.status.success() && lost.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("OUTCOME_UNKNOWN"));
+    let committed = relay.await.unwrap().unwrap();
+    assert_eq!(committed["receipt"]["offset"], "1");
+    assert_eq!(
+        committed["receipt"]["outcomes"].as_array().unwrap().len(),
+        2
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(progress).unwrap()).unwrap();
+    assert_eq!(saved["pending"]["next_byte"], two.len());
+    assert_eq!(saved["pending"]["next_line"], 6);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let recovered = submit_receipt(ingest().await);
+    assert_eq!(recovered["high_water"], "2");
+    assert_eq!(recovered["published_commit"], "5");
+    assert_eq!(submit_receipt(ingest().await), recovered);
+    let request =
+        format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    let rows = exchange(address, &request).await.1["rows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let notes: Vec<_> = rows
+        .iter()
+        .map(|row| row["values"][1]["value"].clone())
+        .collect();
+    assert_eq!(
+        notes,
+        vec![
+            json!("North, \"office\"\r\nFloor 5\nSuite A"),
+            json!(""),
+            Value::Null
+        ]
+    );
+    assert!(rows.iter().all(|row| row["multiplicity"] == "1"));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn ordinary_csv_snapshot_import_recovers_a_lost_first_batch() {
     use serde_json::json;
     use sha2::{Digest, Sha256};

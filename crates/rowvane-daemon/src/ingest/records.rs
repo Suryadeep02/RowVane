@@ -1,4 +1,4 @@
-use super::Encoding;
+use super::{Encoding, MAX_TRANSACTION_BYTES};
 use crate::api::decode;
 use rowvane_core::{
     DataType, Error, Result, Row, Schema, Value,
@@ -28,6 +28,7 @@ impl<'a> Records<'a> {
             } else {
                 &[]
             };
+            let raw = records.next()?.unwrap_or_default();
             let expected = prefix.iter().copied().chain(
                 records
                     .schema
@@ -35,11 +36,13 @@ impl<'a> Records<'a> {
                     .iter()
                     .map(|column| column.name.as_str()),
             );
-            let mut header_reader = bytes.split_inclusive(|byte| *byte == b'\n');
-            let raw = header_reader.next().unwrap_or_default();
-            let fields = std::str::from_utf8(strip_line_ending(raw))
-                .ok()
-                .and_then(|text| csv_fields(text, prefix.len() + records.schema.columns().len()));
+            let fields = std::str::from_utf8(raw).ok().and_then(|text| {
+                csv_fields(
+                    text,
+                    prefix.len() + records.schema.columns().len(),
+                    format == Encoding::CsvSnapshot,
+                )
+            });
             if fields.is_none_or(|fields| !fields.iter().map(|(v, _)| v.as_str()).eq(expected)) {
                 return Err(invalid(
                     1,
@@ -47,7 +50,6 @@ impl<'a> Records<'a> {
                     "CSV header differs from the typed column mapping",
                 ));
             }
-            records.next();
         }
         Ok(records)
     }
@@ -60,18 +62,36 @@ impl<'a> Records<'a> {
         self.schema.primary_key()
     }
 
-    pub(super) fn next(&mut self) -> Option<&'a [u8]> {
+    pub(super) fn next(&mut self) -> Result<Option<&'a [u8]>> {
         if self.done() {
-            return None;
+            return Ok(None);
         }
         let tail = &self.bytes[self.byte..];
+        if self.format == Encoding::CsvSnapshot {
+            let header = self.byte == 0;
+            let record = if header {
+                tail.strip_prefix(b"\xef\xbb\xbf").unwrap_or(tail)
+            } else {
+                tail
+            };
+            let limit = if header {
+                record.len()
+            } else {
+                MAX_TRANSACTION_BYTES
+            };
+            let (length, lines) = snapshot_record_end(record, limit)
+                .map_err(|reason| invalid(self.line, self.byte, reason))?;
+            self.byte += tail.len() - record.len() + length;
+            self.line += lines;
+            return Ok(Some(strip_line_ending(&record[..length])));
+        }
         let len = tail
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(tail.len(), |end| end + 1);
         self.byte += len;
         self.line += 1;
-        Some(strip_line_ending(&tail[..len]))
+        Ok(Some(strip_line_ending(&tail[..len])))
     }
 
     pub(super) fn event(&self, bytes: &[u8], mode: SourceMode) -> Result<SourceEvent> {
@@ -80,8 +100,8 @@ impl<'a> Records<'a> {
             Encoding::Csv => self.csv_event(bytes, mode).ok_or_else(invalid_event)?,
             Encoding::CsvSnapshot => {
                 let text = std::str::from_utf8(bytes).map_err(|_| invalid_event())?;
-                let fields =
-                    csv_fields(text, self.schema.columns().len()).ok_or_else(invalid_event)?;
+                let fields = csv_fields(text, self.schema.columns().len(), true)
+                    .ok_or_else(invalid_event)?;
                 let row = self.csv_row(&fields).ok_or_else(invalid_event)?;
                 SourceEvent {
                     revision: Some(DecimalU64::new(1)),
@@ -110,7 +130,7 @@ impl<'a> Records<'a> {
 
     fn csv_event(&self, bytes: &[u8], mode: SourceMode) -> Option<SourceEvent> {
         let text = std::str::from_utf8(bytes).ok()?;
-        let fields = csv_fields(text, self.schema.columns().len() + 2)?;
+        let fields = csv_fields(text, self.schema.columns().len() + 2, false)?;
         let [operation, revision, values @ ..] = fields.as_slice() else {
             return None;
         };
@@ -162,8 +182,49 @@ fn strip_line_ending(bytes: &[u8]) -> &[u8] {
     }
 }
 
-fn csv_fields(mut text: &str, columns: usize) -> Option<Vec<(String, bool)>> {
-    if text.contains('\r') {
+fn snapshot_record_end(
+    bytes: &[u8],
+    limit: usize,
+) -> std::result::Result<(usize, usize), &'static str> {
+    let bounded = &bytes[..bytes.len().min(limit)];
+    let (mut index, mut lines) = (0, 0);
+    let mut quoted = false;
+    let mut field_start = true;
+    while index < bounded.len() {
+        match bounded[index] {
+            b'\n' => {
+                lines += 1;
+                if !quoted {
+                    return Ok((index + 1, lines));
+                }
+            }
+            b'"' if quoted => {
+                if bounded.get(index + 1) == Some(&b'"') {
+                    index += 1;
+                } else {
+                    quoted = false;
+                }
+            }
+            b'"' if field_start => {
+                quoted = true;
+                field_start = false;
+            }
+            b',' if !quoted => field_start = true,
+            _ => field_start = false,
+        }
+        index += 1;
+    }
+    if bytes.len() > limit {
+        return Err("CSV record exceeds the transaction byte limit");
+    }
+    if quoted {
+        return Err("unterminated quoted CSV field");
+    }
+    Ok((bounded.len(), lines + 1))
+}
+
+fn csv_fields(mut text: &str, columns: usize, multiline: bool) -> Option<Vec<(String, bool)>> {
+    if !multiline && text.contains('\r') {
         return None;
     }
     let mut fields = Vec::with_capacity(columns);
@@ -188,7 +249,7 @@ fn csv_fields(mut text: &str, columns: usize) -> Option<Vec<(String, bool)>> {
         } else {
             let end = text.find(',').unwrap_or(text.len());
             let (value, tail) = text.split_at(end);
-            if value.contains('"') {
+            if value.contains(['"', '\r', '\n']) {
                 return None;
             }
             fields.push((value.to_owned(), false));

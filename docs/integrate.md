@@ -445,7 +445,9 @@ The file limit is 16 MiB. Each transaction can contain up to 1,000 records and 1
 
 ### Load an initial snapshot CSV
 
-To start a new versioned source from an ordinary CSV, use an empty table that has no registered source. Put the target column names in the first line and in table order. You can load up to 100,000 rows with unique primary keys. For example, an inventory file with two columns can start with `sku,quantity` and a row such as `12,4`.
+To start a new versioned source from an ordinary CSV, use an empty table that has no registered source. Put the target column names in the first CSV row and in table order. You can load up to 100,000 rows with unique primary keys. For example, an inventory file with two columns can start with `sku,quantity` and a row such as `12,4`.
+
+Snapshot CSVs accept a UTF-8 byte order mark and either LF or CRLF line endings. Quote a field that contains a comma or a line break, and double any quote inside it. RowVane preserves the line breaks inside quoted text and counts each complete row toward the batch size.
 
 ```sh
 rowvane-daemon prepare-import --runtime-dir ./runtime \

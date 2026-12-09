@@ -69,7 +69,7 @@ impl<'a> Transactions<'a> {
                 let byte = self.records.byte;
                 let text = self
                     .records
-                    .next()
+                    .next()?
                     .ok_or_else(|| records::invalid(line, byte, "incomplete transaction"))?;
                 if self.records.byte - start_byte > MAX_TRANSACTION_BYTES {
                     return Err(records::invalid(
