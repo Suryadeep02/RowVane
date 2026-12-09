@@ -1,14 +1,18 @@
 """Exercise an explicitly mapped table in a disposable PostgreSQL database."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import tempfile
+import time
 import unittest
 from uuid import uuid4
 
 from testkit.test_postgres_outbox import PSQL, ROOT, postgres_query, sql
+import postgres_outbox
 from postgres_outbox import drain
 from revenue_integration import daemon_command, request, wait_for_session
 
@@ -85,6 +89,36 @@ class MappedPostgresCaptureTest(unittest.TestCase):
             {"id": 19, "position": 2, "image": None},
         ])
 
+    def test_outbox_inspection_rechecks_trigger_after_the_ddl_lock(self):
+        self.install()
+        command = [PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--file=-"]
+        with (ThreadPoolExecutor(max_workers=1) as readers,
+              subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as ddl):
+            try:
+                ddl.stdin.write('BEGIN;\nALTER TABLE "Warehouse Read"."Stock Items" '
+                                "DISABLE TRIGGER rowvane_orders_capture;\nSELECT 'locked';\n")
+                ddl.stdin.flush()
+                self.assertTrue(select.select([ddl.stdout], [], [], 5)[0], "DDL did not acquire its lock")
+                self.assertEqual(ddl.stdout.readline().strip(), "locked")
+                inspection = readers.submit(postgres_outbox.read_outbox, self.pg, inspection=True, mapped=True)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if self.pg("""SELECT to_json(EXISTS (SELECT FROM pg_locks
+                        WHERE relation = '"Warehouse Read"."Stock Items"'::regclass
+                          AND mode = 'ShareUpdateExclusiveLock' AND NOT granted))"""):
+                        break
+                    time.sleep(.025)
+                else:
+                    self.fail("inspection did not wait on the DDL lock")
+                ddl.stdin.write("COMMIT;\n")
+                ddl.stdin.close()
+                self.assertEqual(ddl.wait(timeout=5), 0)
+                with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+                    inspection.result(timeout=5)
+            finally:
+                if ddl.poll() is None:
+                    ddl.kill()
+                    ddl.wait(timeout=5)
     def test_lost_receipt_and_schema_drift_never_advance_the_postgres_cursor(self):
         self.install()
         self.correct_inventory()
@@ -94,14 +128,27 @@ class MappedPostgresCaptureTest(unittest.TestCase):
             runtime = root / "runtime"
             runtime.mkdir(mode=0o700)
             daemon_command(daemon, "init", "--data-dir", root / "data")
-            process = subprocess.Popen([
-                daemon, "serve", "--data-dir", root / "data", "--runtime-dir", runtime, "--bind", "127.0.0.1:0",
-            ], stdout=subprocess.DEVNULL)
+            process = None
+
+            def restart(max_batch_ops=None):
+                nonlocal process
+                if process is not None:
+                    process.terminate()
+                    process.wait(timeout=10)
+                config = root / "daemon.json"
+                config.write_text(json.dumps({
+                    "data_dir": str(root / "data"), "runtime_dir": str(runtime), "bind": "127.0.0.1:0",
+                    "limits": {} if max_batch_ops is None else {"max_batch_ops": max_batch_ops},
+                }), encoding="utf-8")
+                process = subprocess.Popen([daemon, "serve", "--config", config], stdout=subprocess.DEVNULL)
+                return wait_for_session(runtime, process)
+
             try:
-                self.check_drift(wait_for_session(runtime, process))
+                self.check_drift(restart(), restart)
             finally:
-                process.terminate()
-                process.wait(timeout=10)
+                if process is not None:
+                    process.terminate()
+                    process.wait(timeout=10)
 
     def test_legacy_shaped_mapping_still_requires_mapped_delivery(self):
         aliases = ("id", "customer_id", "amount_minor")
@@ -128,7 +175,7 @@ class MappedPostgresCaptureTest(unittest.TestCase):
             drain(self.pg, send, table)
         self.assertEqual(self.pg("SELECT to_json(count(*)) FROM rowvane_orders.consumer"), 0)
 
-    def check_drift(self, session):
+    def check_drift(self, session, restart):
         table, view = str(uuid4()), str(uuid4())
         columns = [
             {"column_id": str(uuid4()), "name": name, "type": "int64", "nullable": nullable}
@@ -153,9 +200,67 @@ class MappedPostgresCaptureTest(unittest.TestCase):
         }})
         send("POST", "/catalog/views", {"view_id": view, "name": "inventory_report",
                                         "sql": "SELECT sku, on_hand, unit_cost FROM inventory"})
+
+        def inspect(alter_digest=False, move_catalog=False):
+            catalog_reads = 0
+
+            def read_only(method, path, payload=None):
+                nonlocal catalog_reads
+                self.assertEqual(method, "GET")
+                self.assertIsNone(payload)
+                reply = send(method, path, payload)
+                if path == "/catalog":
+                    catalog_reads += 1
+                    if move_catalog and catalog_reads == 1:
+                        send("POST", "/producers", {"producer_id": str(uuid4()), "definition": {"label": "concurrent commit"}})
+                if alter_digest and "/partitions/" in path:
+                    reply["latest_request_sha256"] = "0" * 64
+                return reply
+
+            report = postgres_outbox.inspect_outbox(self.pg, read_only, table, mapped=True)
+            if move_catalog:
+                self.assertEqual(catalog_reads, 2)
+            return report
+
+        before = send("GET", "/status")["published_commit"]
+        unbound = inspect()
+        self.assertEqual((unbound["state"], unbound["outbox_head"], unbound["pending_positions"]), ("unbound", "2", "2"))
+        self.assertIsNone(unbound["confirmed_position"])
+        self.assertIsNone(unbound["rowvane_offset"])
+        self.assertEqual(self.pg("SELECT to_json(count(*)) FROM rowvane_orders.consumer"), 0)
+        self.assertEqual(send("GET", "/status")["published_commit"], before)
+        moved = inspect(move_catalog=True)
+        self.assertEqual(moved["rowvane_commit"], str(int(before) + 1))
+        before = moved["rowvane_commit"]
+
+        def stop_before_source(method, path, payload=None):
+            if (method, path) == ("POST", "/sources"):
+                raise ConnectionError("source registration was not sent")
+            return send(method, path, payload)
+
+        with self.assertRaisesRegex(ConnectionError, "source registration was not sent"):
+            drain(self.pg, stop_before_source, table, mapped=True)
+        awaiting = inspect()
+        self.assertEqual((awaiting["state"], awaiting["confirmed_position"]), ("awaiting_source", "0"))
+        self.assertIsNone(awaiting["rowvane_offset"])
+        self.assertEqual(send("GET", "/status")["published_commit"], before)
+
         with self.assertRaisesRegex(ConnectionError, "durable bootstrap reply"):
             drain(self.pg, send, table, prune_confirmed=True, mapped=True)
         self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"), 0)
+        session = restart(1)
+        self.assertEqual(int(send("GET", "/status")["limits"]["max_batch_ops"]), 1)
+        before = send("GET", "/status")["published_commit"]
+        pending = inspect()
+        self.assertEqual((pending["state"], pending["confirmed_position"], pending["rowvane_offset"]), ("one_ahead", "0", "1"))
+        self.assertTrue(pending["receipt_verified"])
+        self.assertEqual(pending["rowvane_ahead_by"], "1")
+        self.assertEqual(pending["pending_positions"], "2")
+        self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"), 0)
+        self.assertEqual(send("GET", "/status")["published_commit"], before)
+        with self.assertRaisesRegex(RuntimeError, "receipt"):
+            inspect(alter_digest=True)
+        session = restart()
 
         with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
             drain(self.pg, send, table, prune_confirmed=True, mapped=True)
@@ -167,6 +272,17 @@ class MappedPostgresCaptureTest(unittest.TestCase):
         self.assertEqual(drain(self.pg, send, table, prune_confirmed=True, mapped=True)["confirmed_position"], "2")
         self.assertEqual(deliveries[0][:2], deliveries[2][:2])
         self.assertEqual(self.pg("SELECT to_json(count(*)) FROM rowvane_orders.change_log"), 2)
+        caught_up = inspect()
+        self.assertEqual((caught_up["state"], caught_up["confirmed_position"], caught_up["rowvane_offset"]), ("caught_up", "2", "2"))
+        self.assertTrue(caught_up["receipt_verified"])
+        unrelated = str(uuid4())
+        sql(PSQL, f"UPDATE rowvane_orders.consumer SET instance_id = '{unrelated}'")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "workspace or position"):
+                inspect()
+            self.assertEqual(self.pg("SELECT to_json(instance_id) FROM rowvane_orders.consumer"), unrelated)
+        finally:
+            sql(PSQL, f"UPDATE rowvane_orders.consumer SET instance_id = '{caught_up['instance_id']}'")
         rows = send("GET", f"/views/{view}/snapshot")["rows"]
         self.assertEqual([[value["value"] for value in row["values"]] for row in rows], [["-3", "8", "400"]])
 
@@ -179,6 +295,8 @@ class MappedPostgresCaptureTest(unittest.TestCase):
         initial_trigger = self.pg(lookup_trigger)
         sql(PSQL, trigger.format("UPDATE"))
         self.assertEqual(self.pg(lookup_trigger), initial_trigger)
+        with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+            inspect()
         with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
             drain(self.pg, send, table, mapped=True)
         self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"), 2)

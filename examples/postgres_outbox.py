@@ -1,6 +1,7 @@
 """Follow the live PostgreSQL outbox installed by postgres_outbox.sql."""
 
 import argparse
+from hashlib import sha256
 import http.client
 import json
 import os
@@ -14,6 +15,7 @@ from revenue_integration import request
 
 
 ORDERS_COLUMNS = (("id", "int64", False), ("customer_id", "int64", False), ("amount_minor", "int64", True))
+PIN_MAPPED_PROJECTION = "DO $check$ BEGIN PERFORM rowvane_orders.checked_projection(); END $check$;"
 
 
 def postgres_query(psql, statement):
@@ -35,9 +37,17 @@ def postgres_query(psql, statement):
         raise RuntimeError("PostgreSQL returned an invalid or missing outbox record") from None
 
 
-def read_outbox(pg):
-    return pg("""
+def read_outbox(pg, *, inspection=False, mapped=False):
+    fields = ""
+    consumer = "CROSS JOIN rowvane_orders.consumer c"
+    if inspection:
+        fields += "'mapped', to_regclass('rowvane_orders.capture_mapping') IS NOT NULL,"
+        if mapped:
+            fields += "'projection', rowvane_orders.checked_projection(),"
+        consumer = "LEFT JOIN rowvane_orders.consumer c ON c.singleton"
+    statement = f"""
         SELECT jsonb_build_object(
+            {fields}
             'feed_id', f.feed_id, 'position', f.position, 'cursor', to_jsonb(c),
             'previous', (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM (
                 SELECT id, image FROM rowvane_orders.change_log
@@ -47,12 +57,18 @@ def read_outbox(pg):
                 SELECT id, image FROM rowvane_orders.change_log
                 WHERE position = c.confirmed_position + 1 ORDER BY id LIMIT 1001
             ) r)
-        ) FROM rowvane_orders.feed f CROSS JOIN rowvane_orders.consumer c
-    """)
+        ) FROM rowvane_orders.feed f {consumer}
+    """
+    if inspection:
+        # Take the outbox snapshot after acquiring the mapped table's DDL lock.
+        pin = PIN_MAPPED_PROJECTION if mapped else ""
+        statement = f"BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; {pin} {statement}; COMMIT;"
+    return pg(statement)
 
 
 def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
-    if not changes or len(changes) > min(1000, int(limits["max_batch_ops"])):
+    max_events = 1000 if limits is None else min(1000, int(limits["max_batch_ops"]))
+    if not changes or len(changes) > max_events:
         raise RuntimeError("PostgreSQL outbox position is missing or exceeds the supported transaction size")
 
     def int64(value):
@@ -77,7 +93,7 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
         events.append({"revision": str(position), "change": change})
 
     payload = {"source_id": source_id, "epoch": "1", "partition": 0, "offset": str(offset), "events": events}
-    if len(json.dumps(payload)) > limits["request_bytes"]:
+    if limits is not None and len(json.dumps(payload)) > limits["request_bytes"]:
         raise RuntimeError("PostgreSQL outbox transaction exceeds the daemon request limit")
     return payload
 
@@ -93,7 +109,10 @@ def cursor_position(outbox, source_id, instance_id, table_id):
 
 
 def mapped_columns(pg):
-    projection = pg("SELECT rowvane_orders.checked_projection();")
+    return projection_columns(pg("SELECT rowvane_orders.checked_projection();"))
+
+
+def projection_columns(projection):
     if not isinstance(projection, list) or not 1 <= len(projection) <= 8:
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
     if any(not isinstance(column, dict) or set(column) != {"name", "type", "nullable"}
@@ -105,6 +124,106 @@ def mapped_columns(pg):
     return tuple((column["name"], column["type"], column["nullable"]) for column in projection)
 
 
+def check_table_projection(catalog, table_id, expected, mapped):
+    definition = next((entry["definition"] for entry in catalog["operations"]
+                       if entry["operation"] == "create_table" and entry["catalog_id"] == table_id), {})
+    columns = tuple((column["name"], column["type"], column["nullable"]) for column in definition.get("columns", []))
+    if (columns != expected or definition["primary_key_column_id"] != definition["columns"][0]["column_id"]
+            or any(item["table_id"] == table_id for item in catalog["tables"])):
+        if mapped:
+            raise RuntimeError("Choose the original RowVane table matching the ordered PostgreSQL capture projection")
+        raise RuntimeError("Choose the original RowVane orders table with id, customer_id and amount_minor")
+
+
+def inspect_outbox(pg, send, table_id, *, mapped=False):
+    table_id = str(UUID(table_id))
+    status = send("GET", "/status")
+    if not {"ordered_sources", "source_inventory"}.issubset(status["capabilities"]):
+        raise RuntimeError("Outbox inspection requires a RowVane daemon with ordered source inventory")
+    instance_id = str(UUID(status["instance_id"]))
+    run_id = str(UUID(status["run_id"]))
+    commit = int(status["published_commit"])
+
+    def checked_get(path):
+        nonlocal commit
+        document = send("GET", path)
+        observed = int(document["published_commit"])
+        if document["instance_id"] != instance_id or document["run_id"] != run_id or observed < commit:
+            raise RuntimeError("RowVane changed workspace or published cut during outbox inspection")
+        commit = observed
+        return document
+
+    outbox = read_outbox(pg, inspection=True, mapped=mapped)
+    if outbox["mapped"] is not mapped:
+        raise RuntimeError("This PostgreSQL feed has an explicit table mapping; start the adapter with --mapped")
+    columns = projection_columns(outbox["projection"]) if mapped else ORDERS_COLUMNS
+    source_id = str(UUID(outbox["feed_id"]))
+    head = outbox["position"]
+    if type(head) is not int or head < 0:
+        raise RuntimeError("PostgreSQL returned an invalid outbox head")
+
+    confirmed = cursor_position(outbox, source_id, instance_id, table_id)[0] if outbox["cursor"] is not None else None
+    for _ in range(4):
+        catalog = checked_get("/catalog")
+        inventory = checked_get("/sources")
+        if catalog["published_commit"] != inventory["published_commit"]:
+            continue
+        check_table_projection(catalog, table_id, columns, mapped)
+        related = [source for source in inventory["sources"]
+                   if source["source_id"] == source_id or source["table_id"] == table_id]
+        remote = None
+        if related:
+            expected = {"source_id": source_id, "table_id": table_id, "mode": "versioned", "retention": "keep_rows",
+                        "schema_version": "1", "epoch": "1"}
+            if (confirmed is None or len(related) != 1 or any(related[0].get(key) != value for key, value in expected.items())
+                    or len(related[0]["partitions"]) != 1):
+                raise RuntimeError("RowVane source registration does not match the PostgreSQL outbox binding")
+            remote = checked_get(f"/sources/{source_id}/partitions/0")
+            if remote["published_commit"] != inventory["published_commit"]:
+                continue
+        elif confirmed:
+            raise RuntimeError("The confirmed PostgreSQL outbox cursor has no corresponding RowVane source")
+        break
+    else:
+        raise RuntimeError("RowVane metadata moved during outbox inspection; rerun the same command")
+
+    high_water = None
+    verified = None
+    if remote is not None:
+        high_water = int(remote["high_water"])
+        if (remote["epoch"] != "1" or remote["partition"] != 0 or remote["partition_ended"]
+                or remote.get("schema_version") is not None or str(high_water) != remote["high_water"]
+                or not confirmed <= high_water <= min(confirmed + 1, head)):
+            raise RuntimeError("The observed RowVane source position does not match the PostgreSQL outbox cursor")
+        if high_water:
+            changes = outbox["previous"] if high_water == confirmed else outbox["next"]
+            payload = batch(source_id, high_water, high_water, changes, None, columns)
+            # The versioned BIGINT batch contains only ASCII labels, UUIDs and decimal strings.
+            digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+            receipt = remote.get("latest_receipt") or {}
+            if (remote.get("latest_request_sha256") != digest or receipt.get("offset") != str(high_water)
+                    or receipt.get("outcomes") != ["applied"] * len(payload["events"])
+                    or not 0 < int(receipt.get("commit", "0")) <= commit):
+                raise RuntimeError("The retained RowVane receipt does not match the PostgreSQL outbox batch")
+            verified = True
+
+    if confirmed is None:
+        state = "unbound"
+    elif high_water is None:
+        state = "awaiting_source"
+    elif high_water == confirmed + 1:
+        state = "one_ahead"
+    elif head == confirmed and high_water == confirmed:
+        state = "caught_up"
+    else:
+        state = "pending"
+    return {"state": state, "feed_id": source_id, "table_id": table_id, "instance_id": instance_id,
+            "outbox_head": str(head), "confirmed_position": None if confirmed is None else str(confirmed),
+            "rowvane_offset": None if high_water is None else str(high_water), "rowvane_commit": str(commit),
+            "rowvane_ahead_by": None if high_water is None else str(high_water - confirmed),
+            "pending_positions": str(head - (confirmed or 0)), "receipt_verified": verified}
+
+
 def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False, mapped=False):
     table_id = str(UUID(table_id))
     status = send("GET", "/status")
@@ -113,15 +232,8 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False,
             or status.get("authority_epoch") is not None):
         raise RuntimeError("Live PostgreSQL requires a ready ordered-source workspace with original write authority")
     catalog = send("GET", "/catalog")
-    definition = next((entry["definition"] for entry in catalog["operations"]
-                       if entry["operation"] == "create_table" and entry["catalog_id"] == table_id), {})
-    columns = tuple((column["name"], column["type"], column["nullable"]) for column in definition.get("columns", []))
     expected = mapped_columns(pg) if mapped else ORDERS_COLUMNS
-    if (columns != expected or definition["primary_key_column_id"] != definition["columns"][0]["column_id"]
-            or any(item["table_id"] == table_id for item in catalog["tables"])):
-        if mapped:
-            raise RuntimeError("Choose the original RowVane table matching the ordered PostgreSQL capture projection")
-        raise RuntimeError("Choose the original RowVane orders table with id, customer_id and amount_minor")
+    check_table_projection(catalog, table_id, expected, mapped)
 
     def checked(statement):
         if mapped:
@@ -130,7 +242,7 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False,
             body = statement.rstrip().removesuffix(";")
             statement = f"""
                 BEGIN ISOLATION LEVEL READ COMMITTED;
-                DO $check$ BEGIN PERFORM rowvane_orders.checked_projection(); END $check$;
+                {PIN_MAPPED_PROJECTION}
                 {body};
                 COMMIT;
             """
@@ -231,9 +343,13 @@ def main():
     parser.add_argument("--mapped", action="store_true", help="Follow an explicitly mapped PostgreSQL table")
     parser.add_argument("--psql", default="psql", help="Path to psql. Connection settings come from libpq.")
     parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
+    parser.add_argument("--inspect", action="store_true", help="Read the outbox and RowVane positions once")
     parser.add_argument("--prune-confirmed", action="store_true",
                         help="Remove up to 1000 older confirmed rows after verifying the latest receipt")
     options = parser.parse_args()
+    if options.inspect and options.prune_confirmed:
+        parser.error("choose inspection or history pruning")
+    one_shot = options.once or options.inspect
 
     def pg(statement):
         return postgres_query(options.psql, statement)
@@ -253,19 +369,22 @@ def main():
                     error = document.get("error", {})
                     code = error.get("code", "UNKNOWN_ERROR")
                     message = f"RowVane {method} {path} returned {status} ({code})"
-                    if not options.once and error.get("retryable") is True:
+                    if not one_shot and error.get("retryable") is True:
                         # Reopen from both durable positions before deciding whether to send again.
                         raise ConnectionError(message)
                     raise RuntimeError(message)
                 return document
 
+            if options.inspect:
+                emit(inspect_outbox(pg, send, options.table_id, mapped=options.mapped))
+                return
             result = drain(pg, send, options.table_id, progress=emit if not options.once else lambda _: None,
                            prune_confirmed=options.prune_confirmed, mapped=options.mapped)
             if options.once:
                 emit(result)
                 return
         except (ConnectionError, TimeoutError, FileNotFoundError, http.client.HTTPException):
-            if options.once:
+            if one_shot:
                 raise
         time.sleep(1)
 

@@ -292,6 +292,15 @@ By default, the adapter keeps the full captured history. Add `--prune-confirmed`
 
 Treat the outbox and its saved cursor as delivery state. If a RowVane restore puts the engine behind that cursor, start a new feed with a fresh bootstrap for the restored setup.
 
+#### Check outbox delivery
+
+```sh
+python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \
+  --table-id ROWVANE_TABLE_ID --inspect
+```
+
+Add `--mapped` for an explicitly mapped table. Inspection reads the PostgreSQL outbox head and saved cursor, then checks the RowVane source at a single published cut. A `one_ahead` result means RowVane committed one batch the PostgreSQL cursor has yet to confirm, and its retained receipt matches the captured batch. Rerun the normal adapter to resolve that delivery. `pending_positions` counts transactions after the saved PostgreSQL cursor, including a committed batch that still needs confirmation. The two systems are observed independently.
+
 ### Replay PostgreSQL changes from a recording
 
 Start a fresh workspace using [the revenue sample startup commands](getting-started.md#build-and-start-the-sample). Keep its `orders` table empty for the replay. In the console, enable writes, set the view name to `orders_capture`, and validate and register `SELECT id, customer_id, amount_minor FROM orders`.

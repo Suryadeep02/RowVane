@@ -121,6 +121,13 @@ class LivePostgresTest(unittest.TestCase):
             return document
 
         pg = lambda statement: postgres_query(PSQL, statement)
+        adapter = [sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--runtime-dir", runtime,
+                   "--table-id", TABLE, "--psql", PSQL]
+
+        def inspect():
+            result = subprocess.run(adapter + ["--inspect"], capture_output=True, text=True, check=True, timeout=20)
+            return json.loads(result.stdout)
+
         view = str(uuid4())
         view_route = f"/views/{view}/snapshot"
         send("POST", "/catalog/views", {"view_id": view, "name": "orders_outbox",
@@ -137,6 +144,9 @@ class LivePostgresTest(unittest.TestCase):
         sql(PSQL, "BEGIN; INSERT INTO public.orders VALUES (999, 1, 1); ROLLBACK; "
                   "BEGIN; INSERT INTO public.orders VALUES (101, 1, 3000); "
                   "INSERT INTO public.orders VALUES (102, 2, 8000); COMMIT;")
+        unbound = inspect()
+        self.assertEqual((unbound["state"], unbound["outbox_head"]), ("unbound", "1"))
+        self.assertEqual(pg("SELECT to_json(count(*)) FROM rowvane_orders.consumer"), 0)
         result = drain(pg, inspect_send, TABLE)
         source_route = f"/sources/{result['source_id']}/partitions/0"
         self.assertEqual(observed, [("1", False, 2)])
@@ -154,6 +164,10 @@ class LivePostgresTest(unittest.TestCase):
         self.assertEqual(child.returncode, 73, child.stderr)
         self.assertEqual(send("GET", source_route)["high_water"], "2")
         self.assertEqual(str(pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer")), "1")
+        ahead = inspect()
+        self.assertEqual((ahead["state"], ahead["confirmed_position"], ahead["rowvane_offset"]), ("one_ahead", "1", "2"))
+        self.assertTrue(ahead["receipt_verified"])
+        self.assertEqual(pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"), 1)
 
         observed.clear()
         result = drain(pg, inspect_send, TABLE)
@@ -168,8 +182,6 @@ class LivePostgresTest(unittest.TestCase):
         self.assertNotEqual(sql(PSQL, "TRUNCATE public.orders", check=False).returncode, 0)
         self.assertNotEqual(sql(PSQL, "UPDATE public.orders SET id = 201 WHERE id = 101", check=False).returncode, 0)
         self.check_write_order(pg, send)
-        adapter = [sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--runtime-dir", runtime,
-                   "--table-id", TABLE, "--psql", PSQL]
         once = subprocess.run(adapter + ["--once"], capture_output=True, text=True, check=True, timeout=20)
         result = json.loads(once.stdout)
         self.assertEqual(result["confirmed_position"], "4")
