@@ -1,6 +1,7 @@
 """Exercise an explicitly mapped table in a disposable PostgreSQL database."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -49,14 +50,18 @@ class MappedPostgresCaptureTest(unittest.TestCase):
             INSERT INTO "Warehouse Read"."Stock Items" VALUES (19, 5, NULL, 'spare'), (-3, 2, 400, NULL);
         """)
 
-    def install(self, mapping=MAPPING):
+    def install(self, mapping=MAPPING, *, error=None):
         install = subprocess.run([
             PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1",
             "--set=attach_existing=on", f"--set=capture_mapping={json.dumps(mapping)}",
             "--file=-",
         ], input=(ROOT / "examples/postgres_outbox.sql").read_text(),
             text=True, capture_output=True, timeout=20)
-        self.assertEqual(install.returncode, 0, install.stderr)
+        if error is None:
+            self.assertEqual(install.returncode, 0, install.stderr)
+        else:
+            self.assertNotEqual(install.returncode, 0)
+            self.assertIn(error, install.stderr)
 
     def pg(self, statement):
         return postgres_query(PSQL, statement)
@@ -119,9 +124,15 @@ class MappedPostgresCaptureTest(unittest.TestCase):
                 if ddl.poll() is None:
                     ddl.kill()
                     ddl.wait(timeout=5)
+
     def test_lost_receipt_and_schema_drift_never_advance_the_postgres_cursor(self):
         self.install()
         self.correct_inventory()
+        with self.fresh_daemon() as restart:
+            self.check_drift(restart(), restart)
+
+    @contextmanager
+    def fresh_daemon(self):
         daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
         with tempfile.TemporaryDirectory(prefix="rowvane-mapped-capture-") as directory:
             root = Path(directory)
@@ -144,11 +155,99 @@ class MappedPostgresCaptureTest(unittest.TestCase):
                 return wait_for_session(runtime, process)
 
             try:
-                self.check_drift(restart(), restart)
+                yield restart
             finally:
                 if process is not None:
                     process.terminate()
                     process.wait(timeout=10)
+
+    def test_mapped_integer_and_boolean_values_survive_corrections_and_lost_reply(self):
+        sql(PSQL, """
+            ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "SKU" TYPE integer,
+                ALTER COLUMN "On Hand" TYPE smallint, ADD COLUMN "Active" boolean;
+            UPDATE "Warehouse Read"."Stock Items" SET "Active" = false WHERE "SKU" = 19;
+        """)
+        self.install({**MAPPING, "columns": [*MAPPING["columns"][:2], {"source": "Active", "target": "active"}]})
+        with self.fresh_daemon() as restart:
+            self.check_scalar_delivery(restart())
+
+    def test_mapping_refuses_integer_domains_and_boolean_keys(self):
+        sql(PSQL, """
+            CREATE DOMAIN "Warehouse Read".cents AS bigint;
+            ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Unit Cost" TYPE "Warehouse Read".cents;
+        """)
+        self.install(error="requires nongenerated SMALLINT, INTEGER, BIGINT or BOOLEAN columns")
+        sql(PSQL, """
+            ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "SKU" TYPE boolean USING ("SKU" > 0);
+        """)
+        self.install({**MAPPING, "columns": MAPPING["columns"][:2]},
+                     error="requires a nondeferrable SMALLINT, INTEGER or BIGINT primary key")
+        self.assertTrue(self.pg("SELECT to_json(to_regnamespace('rowvane_orders') IS NULL)"))
+
+    def check_scalar_delivery(self, session):
+        table, view = str(uuid4()), str(uuid4())
+        columns = [
+            {"column_id": str(uuid4()), "name": name, "type": kind, "nullable": nullable}
+            for name, kind, nullable in [("sku", "int64", False), ("on_hand", "int64", False), ("active", "bool", True)]
+        ]
+
+        def send(method, path, payload=None):
+            status, result = request(session, method, path, payload)
+            self.assertEqual(status, 200, (method, path, result))
+            return result
+
+        def rows():
+            return [tuple((value["type"], value["value"]) for value in row["values"])
+                    for row in send("GET", f"/views/{view}/snapshot")["rows"]]
+
+        send("POST", "/catalog/tables", {"table_id": table, "definition": {
+            "name": "inventory", "primary_key_column_id": columns[0]["column_id"], "columns": columns,
+        }})
+        send("POST", "/catalog/views", {"view_id": view, "name": "inventory_report",
+                                        "sql": "SELECT sku, on_hand, active FROM inventory"})
+        self.assertEqual(drain(self.pg, send, table, mapped=True)["confirmed_position"], "1")
+        self.assertEqual(rows(), [
+            (("int64", "-3"), ("int64", "2"), ("bool", None)),
+            (("int64", "19"), ("int64", "5"), ("bool", False)),
+        ])
+        sql(PSQL, """
+            BEGIN;
+            UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = -32768, "Active" = true WHERE "SKU" = -3;
+            UPDATE "Warehouse Read"."Stock Items" SET "Active" = NULL WHERE "SKU" = 19;
+            COMMIT;
+        """)
+
+        def lose_reply(method, path, payload=None):
+            result = send(method, path, payload)
+            if path == "/source-batches" and not result["replayed_receipt"]:
+                self.assertEqual(result["receipt"]["offset"], "2")
+                raise ConnectionError("lost boolean correction reply")
+            return result
+
+        with self.assertRaisesRegex(ConnectionError, "lost boolean correction reply"):
+            drain(self.pg, lose_reply, table, mapped=True)
+        inspection = postgres_outbox.inspect_outbox(self.pg, send, table, mapped=True)
+        self.assertEqual((inspection["state"], inspection["confirmed_position"], inspection["rowvane_offset"]),
+                         ("one_ahead", "1", "2"))
+        self.assertTrue(inspection["receipt_verified"])
+        self.assertEqual(drain(self.pg, send, table, mapped=True)["confirmed_position"], "2")
+        self.assertEqual(rows(), [
+            (("int64", "-3"), ("int64", "-32768"), ("bool", True)),
+            (("int64", "19"), ("int64", "5"), ("bool", None)),
+        ])
+
+        sql(PSQL, """
+            BEGIN;
+            DELETE FROM "Warehouse Read"."Stock Items" WHERE "SKU" = -3;
+            UPDATE "Warehouse Read"."Stock Items" SET "Active" = false WHERE "SKU" = 19;
+            COMMIT;
+        """)
+        self.assertEqual(drain(self.pg, send, table, mapped=True)["confirmed_position"], "3")
+        self.assertEqual(rows(), [(("int64", "19"), ("int64", "5"), ("bool", False))])
+        sql(PSQL, 'ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "SKU" TYPE bigint')
+        with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+            drain(self.pg, send, table, mapped=True)
+        self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"), 3)
 
     def test_legacy_shaped_mapping_still_requires_mapped_delivery(self):
         aliases = ("id", "customer_id", "amount_minor")

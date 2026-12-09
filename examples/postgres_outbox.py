@@ -71,7 +71,11 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
     if not changes or len(changes) > max_events:
         raise RuntimeError("PostgreSQL outbox position is missing or exceeds the supported transaction size")
 
-    def int64(value):
+    def scalar(value, kind):
+        if kind == "bool":
+            if value is not None and type(value) is not bool:
+                raise RuntimeError("PostgreSQL outbox row contains an invalid BOOLEAN")
+            return {"type": "bool", "value": value}
         if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
             raise RuntimeError("PostgreSQL outbox row contains an invalid BIGINT")
         return {"type": "int64", "value": str(value) if value is not None else None}
@@ -84,12 +88,12 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
         if key is None:
             raise RuntimeError("PostgreSQL outbox row has an empty primary key")
         if row is None:
-            change = {"op": "delete", "key": int64(key)}
+            change = {"op": "delete", "key": scalar(key, "int64")}
         else:
             if (set(row) != names or row[primary] != key
                     or any(row[name] is None and not nullable for name, _, nullable in columns)):
                 raise RuntimeError("PostgreSQL outbox row does not match the configured projection")
-            change = {"op": "upsert", "row": [int64(row[name]) for name, _, _ in columns]}
+            change = {"op": "upsert", "row": [scalar(row[name], kind) for name, kind, _ in columns]}
         events.append({"revision": str(position), "change": change})
 
     payload = {"source_id": source_id, "epoch": "1", "partition": 0, "offset": str(offset), "events": events}
@@ -117,10 +121,11 @@ def projection_columns(projection):
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
     if any(not isinstance(column, dict) or set(column) != {"name", "type", "nullable"}
            or not isinstance(column["name"], str) or not column["name"]
-           or column["type"] != "int64" or type(column["nullable"]) is not bool for column in projection):
+           or column["type"] not in ("int64", "bool") or type(column["nullable"]) is not bool for column in projection):
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
-    if projection[0]["nullable"] or len({column["name"] for column in projection}) != len(projection):
-        raise RuntimeError("PostgreSQL capture requires a primary key first and unique column names")
+    if (projection[0]["type"] != "int64" or projection[0]["nullable"]
+            or len({column["name"] for column in projection}) != len(projection)):
+        raise RuntimeError("PostgreSQL capture requires an integer primary key first and unique column names")
     return tuple((column["name"], column["type"], column["nullable"]) for column in projection)
 
 
@@ -198,7 +203,7 @@ def inspect_outbox(pg, send, table_id, *, mapped=False):
         if high_water:
             changes = outbox["previous"] if high_water == confirmed else outbox["next"]
             payload = batch(source_id, high_water, high_water, changes, None, columns)
-            # The versioned BIGINT batch contains only ASCII labels, UUIDs and decimal strings.
+            # Versioned integer and boolean batches use only ASCII JSON.
             digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
             receipt = remote.get("latest_receipt") or {}
             if (remote.get("latest_request_sha256") != digest or receipt.get("offset") != str(high_water)

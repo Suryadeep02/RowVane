@@ -273,11 +273,11 @@ The installer accepts up to 100,000 existing keys. Leave room for future inserts
 
 #### Map a different PostgreSQL table
 
-Use a fresh outbox installation to follow an existing table such as `warehouse.stock`. Use the installer and watcher from the same checkout. Choose up to eight BIGINT columns, starting with its nondeferrable primary key. The projection can skip other columns and rename fields in RowVane. Use target names of up to 63 lowercase ASCII letters, digits or underscores, starting with a letter or underscore. Create an empty RowVane table with the projected column names, order, nullability and primary key. This example uses `sku`, `on_hand` and `unit_cost`.
+Use a fresh outbox installation to follow an existing table such as `warehouse.stock`. Choose up to eight columns and put the nondeferrable integer primary key first. PostgreSQL `SMALLINT`, `INTEGER` and `BIGINT` map to RowVane `INT64`. A non-key `BOOLEAN` maps to `BOOL`. The projection can skip columns and rename fields. Use target names of up to 63 lowercase ASCII letters, digits or underscores, starting with a letter or underscore. Create an empty RowVane table with the projected column names, order, types, nullability and primary key.
 
 ```sh
 psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
-  --set=capture_mapping='{"schema":"warehouse","table":"stock","key":"sku_id","columns":[{"source":"sku_id","target":"sku"},{"source":"quantity","target":"on_hand"},{"source":"unit_cost","target":"unit_cost"}]}' \
+  --set=capture_mapping='{"schema":"warehouse","table":"stock","key":"sku_id","columns":[{"source":"sku_id","target":"sku"},{"source":"quantity","target":"on_hand"},{"source":"active","target":"active"}]}' \
   --file=examples/postgres_outbox.sql
 
 python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \

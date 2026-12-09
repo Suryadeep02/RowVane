@@ -141,9 +141,10 @@ BEGIN
 
     SELECT c.oid INTO primary_key_id FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = relation_id
     WHERE c.conrelid = relation_id AND c.contype = 'p' AND NOT c.condeferrable AND c.convalidated
-      AND c.conkey = ARRAY[a.attnum] AND a.attname::text = mapping->>'key' AND a.attnotnull;
+      AND c.conkey = ARRAY[a.attnum] AND a.attname::text = mapping->>'key' AND a.attnotnull
+      AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype);
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'RowVane mapped capture requires the specified nondeferrable primary key';
+        RAISE EXCEPTION 'RowVane mapped capture requires a nondeferrable SMALLINT, INTEGER or BIGINT primary key';
     END IF;
 
     SELECT jsonb_agg(jsonb_build_object('source', a.attname, 'target', col.entry->>'target',
@@ -151,9 +152,10 @@ BEGIN
     INTO attributes
     FROM jsonb_array_elements(mapping->'columns') WITH ORDINALITY AS col(entry, position)
     JOIN pg_attribute a ON a.attrelid = relation_id AND a.attname::text = col.entry->>'source'
-      AND a.attnum > 0 AND NOT a.attisdropped AND a.atttypid = 'bigint'::regtype AND a.attgenerated = '';
+      AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
+      AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype, 'boolean'::regtype);
     IF jsonb_array_length(attributes) IS DISTINCT FROM jsonb_array_length(mapping->'columns') THEN
-        RAISE EXCEPTION 'RowVane mapped capture requires every projected source column to be a nongenerated BIGINT';
+        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT or BOOLEAN columns';
     END IF;
     RETURN jsonb_build_object('primary_key_id', primary_key_id, 'attributes', attributes);
 END;
@@ -257,7 +259,8 @@ BEGIN
         RAISE EXCEPTION 'RowVane mapped source projection or triggers changed';
     END IF;
     RETURN (
-        SELECT jsonb_agg(jsonb_build_object('name', entry->>'target', 'type', 'int64',
+        SELECT jsonb_agg(jsonb_build_object('name', entry->>'target',
+                    'type', CASE WHEN (entry->>'type_id')::oid = 'boolean'::regtype THEN 'bool' ELSE 'int64' END,
                     'nullable', entry->'nullable') ORDER BY position)
         FROM jsonb_array_elements(mapped.identity->'attributes') WITH ORDINALITY AS col(entry, position)
     );
