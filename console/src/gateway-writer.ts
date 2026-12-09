@@ -1,9 +1,9 @@
-import { ApiFailure, gatewayIdentity } from "./client.ts";
+import { ApiFailure, gatewayIdentity, gatewaySubmissionBody, hasAvailableReview } from "./client.ts";
 import type { Cut, GatewayClientStatus, GatewayDelivery, GatewayIdentity, LocalClient, Mutation, ReviewedReapplication, SchemaVersions, Status } from "./client.ts";
 import { claimExclusiveWriter } from "./writer-storage.ts";
 
 type GatewayApi = Pick<LocalClient, "status" | "registerGatewayClient" | "gatewayClient" | "gatewayClients" | "gatewaySlots" |
-  "activateGatewayClient" | "fingerprint" | "submitGateway" | "reapplyGateway" | "gatewaySubmission">;
+  "activateGatewayClient" | "fingerprint" | "submitGateway" | "reapplyGateway" | "gatewaySubmission" | "gatewayReviewInventory">;
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 type SlotIdentity = { slot: string; generation: string };
 export type GatewayChoice = "new" | { slot: string; generation?: string } | { reuse: SlotIdentity };
@@ -309,12 +309,20 @@ export class GatewayWriter {
         throw new ApiFailure("REAPPLICATION_MISMATCH");
       }
       const pending = { ...client, sequence, submission_id: crypto.randomUUID(), sha256: preview.request_sha256 };
+      gatewaySubmissionBody(pending, { expected_commit: expectedCommit, mutations: rows, schema_versions: guardedVersions }, review?.review);
+      let checked: Cut = preview;
+      if (review) {
+        const inventory = await this.#client.gatewayReviewInventory(preview, signal);
+        if (expectedCommit !== null && inventory.published_commit !== expectedCommit) throw new ApiFailure("STALE_PREVIEW");
+        if (!hasAvailableReview(inventory.reapplications, review)) throw new ApiFailure("REAPPLICATION_UNAVAILABLE");
+        checked = inventory;
+      }
       signal.throwIfAborted();
-      this.#save({ ...this.#metadata, pending, published_commit: preview.published_commit });
+      this.#save({ ...this.#metadata, pending, published_commit: checked.published_commit });
       this.#delivery = undefined;
       const result = review
-        ? await this.#client.reapplyGateway(review.review, pending, expectedCommit, rows, preview, signal, guardedVersions)
-        : await this.#client.submitGateway(pending, expectedCommit, rows, preview, signal, guardedVersions);
+        ? await this.#client.reapplyGateway(review.review, pending, expectedCommit, rows, checked, signal, guardedVersions)
+        : await this.#client.submitGateway(pending, expectedCommit, rows, checked, signal, guardedVersions);
       signal.throwIfAborted();
       this.#apply(result);
     });

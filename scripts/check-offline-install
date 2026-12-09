@@ -587,6 +587,12 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   [[ $(field authority_epoch released-runtime/reviews.json) == "$(field authority_epoch recovery-release.json)" ]]
   [[ $(field run_id released-runtime/reviews.json) == "$(field run_id released-runtime/status.json)" ]]
   /usr/bin/grep -Fq '"reapplications":[]' released-runtime/reviews.json
+  if "$daemon" inspect-workspace-reapplication --runtime-dir released-runtime --review 1 \
+    > released-runtime/review.json 2> released-runtime/review.err; then
+    fail 'A nonexistent review returned a delivery outcome.'
+  fi
+  [[ ! -s released-runtime/review.json ]]
+  /usr/bin/grep -Fq REAPPLICATION_NOT_FOUND released-runtime/review.err
   kill -TERM "$server"
   wait "$server"
   server=

@@ -2,10 +2,10 @@ use super::{
     GatewayDirectory, WorkspaceRestore,
     cold::{ClientReceipts, GatewayCapture, client_observations},
     ledger::{
-        Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger, Receipt,
-        Submission,
+        Assignment, Client, ClientKey, Delivery, DeliveryState, EnginePosition, Ledger,
+        ReapplicationDelivery, Receipt, Submission,
     },
-    workspace_decisions::ReviewedReapplication,
+    workspace_decisions::{MAX_DECISIONS, ReviewedReapplication},
     workspace_release::open_active_gateway,
 };
 use crate::api::decode;
@@ -34,13 +34,23 @@ pub(crate) enum GatewayRoute {
     Fence(u32),
     Acknowledge(u32),
     ReapplicationChoices,
+    ReapplicationInspection(u32),
     Reapply(u32),
 }
 
 impl GatewayRoute {
     pub(crate) fn parse(method: &Method, path: &str) -> Option<Self> {
-        if method == Method::GET && path == "/api/v1/workspace/reapplications" {
-            return Some(Self::ReapplicationChoices);
+        if method == Method::GET {
+            if path == "/api/v1/workspace/reapplications" {
+                return Some(Self::ReapplicationChoices);
+            }
+            if let Some(number) = path.strip_prefix("/api/v1/workspace/reapplications/") {
+                let review: u32 = number.parse().ok()?;
+                if (1..=MAX_DECISIONS as u32).contains(&review) && review.to_string() == number {
+                    return Some(Self::ReapplicationInspection(review));
+                }
+                return None;
+            }
         }
         if method == Method::GET && path == "/api/v1/client-slots" {
             return Some(Self::SlotInventory);
@@ -348,6 +358,7 @@ impl Gateway {
                     .collect();
                 Ok(json!({"reapplications": choices?}))
             }
+            GatewayRoute::ReapplicationInspection(review) => self.inspect_reapplication(review),
             GatewayRoute::Reapply(slot) => {
                 let input: ReapplicationInput = decode(body)?;
                 let (key, request) = input.submission.into_parts(slot);
@@ -409,6 +420,35 @@ impl Gateway {
         let receipt = deliver_assigned(store, &assignment)?;
         self.ledger.record_terminal(&assignment, receipt)?;
         Ok(true)
+    }
+
+    fn inspect_reapplication(&self, review: u32) -> Result<Value> {
+        let choice = self
+            .reapplications
+            .iter()
+            .find(|choice| choice.review == review)
+            .ok_or_else(|| {
+                Error::new(
+                    "REAPPLICATION_NOT_FOUND",
+                    "the requested review is unavailable",
+                )
+            })?;
+        let epoch = self.ledger.authority_epoch().ok_or_else(engine_mismatch)?;
+        let (state, replacement, delivery) = match self.ledger.reapplication_delivery(choice)? {
+            ReapplicationDelivery::NotSubmitted => ("not_submitted", None, None),
+            ReapplicationDelivery::Retained(delivery) => (
+                "delivery_retained",
+                Some(submission_document(&delivery.submission)),
+                Some(delivery_document(delivery)),
+            ),
+            ReapplicationDelivery::Superseded(submission) => {
+                ("superseded", Some(submission_document(&submission)), None)
+            }
+        };
+        Ok(
+            json!({"review":review,"submission_id":choice.submission_id,"new_request_sha256":choice.new_request_sha256,
+            "authority_epoch":epoch,"state":state,"replacement":replacement,"delivery":delivery}),
+        )
     }
 }
 
@@ -629,10 +669,16 @@ fn delivery_document(delivery: Delivery) -> Value {
         }
         DeliveryState::Terminal => "engine_rejected",
     };
-    let key = delivery.submission;
+    let mut result = submission_document(&delivery.submission);
+    result["state"] = json!(state);
+    result["engine_sequence"] = json!(delivery.engine_sequence.map(DecimalU64::new));
+    result["receipt"] = json!(delivery.receipt);
+    result
+}
+
+fn submission_document(key: &Submission) -> Value {
     json!({"slot":key.client.slot.to_string(),"generation":key.client.generation.to_string(),
-        "sequence":key.sequence.to_string(),"submission_id":key.id,"sha256":key.sha256,
-        "state":state,"engine_sequence":delivery.engine_sequence.map(|sequence| sequence.to_string()),"receipt":delivery.receipt})
+        "sequence":key.sequence.to_string(),"submission_id":key.id,"sha256":key.sha256})
 }
 
 #[cfg(test)]

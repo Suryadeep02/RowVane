@@ -108,9 +108,15 @@ pub(super) struct EnginePosition {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Receipt {
+pub(crate) enum Receipt {
     Committed(StableReceipt),
     Rejected { code: String },
+}
+
+pub(super) enum ReapplicationDelivery {
+    NotSubmitted,
+    Retained(Delivery),
+    Superseded(Submission),
 }
 
 pub(super) struct Ledger {
@@ -883,17 +889,36 @@ impl Ledger {
         Ok(reapplication(&self.connection, review)?.is_some())
     }
 
+    pub(super) fn reapplication_delivery(
+        &self,
+        choice: &ReviewedReapplication,
+    ) -> Result<ReapplicationDelivery> {
+        let Some(bound) = reapplication(&self.connection, choice.review)? else {
+            return Ok(ReapplicationDelivery::NotSubmitted);
+        };
+        if !bound.matches(choice) {
+            return Err(format_error());
+        }
+        let retained = retained_reapplication(
+            &self.connection,
+            &bound.submission,
+            self.encryption.as_ref(),
+        )?;
+        Ok(match retained {
+            Some(delivery) => ReapplicationDelivery::Retained(delivery),
+            None => ReapplicationDelivery::Superseded(bound.submission),
+        })
+    }
+
     pub(super) fn verify_reviewed_reapplications(
         &self,
         choices: &[ReviewedReapplication],
     ) -> Result<()> {
         for (number, bound) in reapplications(&self.connection)? {
-            if !choices.iter().any(|choice| {
-                choice.review == number
-                    && choice.review_sha256 == bound.review_sha256
-                    && choice.new_request_sha256 == bound.submission.sha256
-                    && choice.submission_id != bound.submission.id
-            }) {
+            if !choices
+                .iter()
+                .any(|choice| choice.review == number && bound.matches(choice))
+            {
                 return Err(format_error());
             }
         }
@@ -1364,6 +1389,14 @@ struct BoundReapplication {
     review_sha256: String,
 }
 
+impl BoundReapplication {
+    fn matches(&self, choice: &ReviewedReapplication) -> bool {
+        choice.review_sha256 == self.review_sha256
+            && choice.new_request_sha256 == self.submission.sha256
+            && choice.submission_id != self.submission.id
+    }
+}
+
 fn reapplication(connection: &Connection, review: u32) -> Result<Option<BoundReapplication>> {
     let value = connection
         .query_row(
@@ -1429,24 +1462,33 @@ fn reapplications(connection: &Connection) -> Result<Vec<(u32, BoundReapplicatio
 
 fn verify_reapplications(connection: &Connection, encryption: Option<&LedgerCipher>) -> Result<()> {
     for (_, bound) in reapplications(connection)? {
-        let submission = bound.submission;
-        let slot = slot_record(connection, submission.client.slot, FORMAT, encryption)
-            .map_err(|_| format_error())?
-            .client;
-        if slot.key.generation < submission.client.generation
-            || (slot.key.generation == submission.client.generation
-                && slot.high_water < submission.sequence)
-        {
-            return Err(format_error());
-        }
-        if slot.key == submission.client && slot.high_water == submission.sequence {
-            let delivery = latest_for(connection, &slot)?.ok_or_else(format_error)?;
-            if delivery.submission != submission || delivery.state == DeliveryState::Fenced {
-                return Err(format_error());
-            }
-        }
+        retained_reapplication(connection, &bound.submission, encryption)?;
     }
     Ok(())
+}
+
+fn retained_reapplication(
+    connection: &Connection,
+    submission: &Submission,
+    encryption: Option<&LedgerCipher>,
+) -> Result<Option<Delivery>> {
+    let slot = slot_record(connection, submission.client.slot, FORMAT, encryption)
+        .map_err(|_| format_error())?
+        .client;
+    if slot.key.generation < submission.client.generation
+        || (slot.key.generation == submission.client.generation
+            && slot.high_water < submission.sequence)
+    {
+        return Err(format_error());
+    }
+    if slot.key != submission.client || slot.high_water != submission.sequence {
+        return Ok(None);
+    }
+    let delivery = latest_for(connection, &slot)?.ok_or_else(format_error)?;
+    if &delivery.submission != submission || delivery.state == DeliveryState::Fenced {
+        return Err(format_error());
+    }
+    Ok(Some(delivery))
 }
 
 fn reapplication_conflict() -> Error {

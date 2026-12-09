@@ -4,14 +4,14 @@ use crate::{
         Client, check_runtime_path, is_digest, open_private_directory, read_session,
         read_session_if_present, same_live_session,
     },
-    gateway::MAX_DECISIONS,
+    gateway::{MAX_DECISIONS, Receipt},
 };
 use rowvane_core::{
     Error, Result,
     durable::{DecimalU64, Id},
 };
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{collections::BTreeSet, ffi::OsStr, path::Path, time::Duration};
 use tokio::time::{Instant, sleep, timeout_at};
 
 #[derive(Deserialize, Serialize)]
@@ -101,9 +101,7 @@ pub(crate) async fn read(runtime_path: &Path, require_ready: bool) -> Result<Sta
 }
 
 #[derive(Deserialize, Serialize)]
-struct ReviewInventory {
-    #[serde(flatten)]
-    cut: ReadCut,
+pub(crate) struct ReviewInventory {
     reapplications: Vec<ReviewedRequest>,
 }
 
@@ -116,14 +114,110 @@ struct ReviewedRequest {
     submitted: bool,
 }
 
-#[derive(Serialize)]
-pub(crate) struct WorkspaceReapplications {
-    authority_epoch: Id,
+#[derive(Deserialize, Serialize)]
+struct RemoteReview<T> {
     #[serde(flatten)]
-    inventory: ReviewInventory,
+    cut: ReadCut,
+    #[serde(skip_serializing)]
+    authority_epoch: Option<Id>,
+    #[serde(flatten)]
+    report: T,
 }
 
-pub(crate) async fn list_reapplications(runtime_path: &Path) -> Result<WorkspaceReapplications> {
+#[derive(Serialize)]
+pub(crate) struct WorkspaceReview<T> {
+    authority_epoch: Id,
+    #[serde(flatten)]
+    observation: RemoteReview<T>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ReviewDetails {
+    review: usize,
+    submission_id: Id,
+    new_request_sha256: String,
+    state: ReviewState,
+    replacement: Option<ReplacementKey>,
+    delivery: Option<RetainedDelivery>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReviewState {
+    NotSubmitted,
+    DeliveryRetained,
+    Superseded,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct ReplacementKey {
+    slot: DecimalU64,
+    generation: DecimalU64,
+    sequence: DecimalU64,
+    submission_id: Id,
+    sha256: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RetainedDelivery {
+    #[serde(flatten)]
+    identity: ReplacementKey,
+    state: DeliveryStatus,
+    engine_sequence: Option<DecimalU64>,
+    receipt: Option<Receipt>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DeliveryStatus {
+    Accepted,
+    Assigned,
+    EngineCommitted,
+    EngineRejected,
+    Acknowledged,
+}
+
+pub(crate) async fn list_reapplications(
+    runtime_path: &Path,
+) -> Result<WorkspaceReview<ReviewInventory>> {
+    let checked: WorkspaceReview<ReviewInventory> =
+        read_reapplication(runtime_path, "/api/v1/workspace/reapplications", false).await?;
+    checked.observation.report.validate()?;
+    Ok(checked)
+}
+
+pub(crate) async fn inspect_reapplication(
+    runtime_path: &Path,
+    number: &OsStr,
+) -> Result<WorkspaceReview<ReviewDetails>> {
+    let number = number
+        .to_str()
+        .and_then(|number| {
+            number.parse::<usize>().ok().filter(|review| {
+                (1..=MAX_DECISIONS).contains(review) && review.to_string() == number
+            })
+        })
+        .ok_or_else(|| {
+            Error::new(
+                "REAPPLICATION_REVIEW_NUMBER",
+                "provide a review number between 1 and 32",
+            )
+        })?;
+    let route = format!("/api/v1/workspace/reapplications/{number}");
+    let checked: WorkspaceReview<ReviewDetails> =
+        read_reapplication(runtime_path, &route, true).await?;
+    checked
+        .observation
+        .report
+        .validate(number, checked.observation.cut.published_commit)?;
+    Ok(checked)
+}
+
+async fn read_reapplication<T: DeserializeOwned>(
+    runtime_path: &Path,
+    route: &str,
+    require_reply_epoch: bool,
+) -> Result<WorkspaceReview<T>> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     let status = checked_status(&client).await?;
@@ -146,42 +240,115 @@ pub(crate) async fn list_reapplications(runtime_path: &Path) -> Result<Workspace
                 "use a running released workspace with a healthy delivery gateway",
             )
         })?;
-    let inventory: ReviewInventory = client
-        .checked_get("/api/v1/workspace/reapplications")
-        .await?;
-    inventory.validate(&status.instance_id, &status.run_id, status.published_commit)?;
+    if require_reply_epoch
+        && !status
+            .capabilities
+            .iter()
+            .any(|capability| capability == "reviewed_reapplication_outcomes")
+    {
+        return Err(Error::new(
+            "WORKSPACE_REAPPLICATION_INSPECTION_UNSUPPORTED",
+            "use a daemon that supports reviewed delivery inspection",
+        ));
+    }
+    let observation: RemoteReview<T> = client.checked_get(route).await?;
+    if observation.cut.instance_id != status.instance_id
+        || observation.cut.run_id != status.run_id
+        || observation.cut.published_commit < status.published_commit
+        || (require_reply_epoch && observation.authority_epoch.as_ref() != Some(&authority_epoch))
+    {
+        return Err(invalid_review_reply());
+    }
     if !same_live_session(runtime_path, &runtime, &client)? {
         return Err(Error::new(
             "WORKSPACE_CHANGED",
-            "the live session changed while listing reviewed requests",
+            "the live session changed while reading reviewed requests",
         ));
     }
-    Ok(WorkspaceReapplications {
+    Ok(WorkspaceReview {
         authority_epoch,
-        inventory,
+        observation,
     })
 }
 
 impl ReviewInventory {
-    fn validate(&self, instance: &Id, run: &Id, minimum_commit: DecimalU64) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         let mut seen = BTreeSet::new();
-        if &self.cut.instance_id != instance
-            || &self.cut.run_id != run
-            || self.cut.published_commit < minimum_commit
-            || self.reapplications.len() > MAX_DECISIONS
+        if self.reapplications.len() > MAX_DECISIONS
             || !self.reapplications.iter().all(|entry| {
                 (1..=MAX_DECISIONS).contains(&entry.review)
                     && seen.insert(entry.review)
                     && is_digest(&entry.new_request_sha256)
             })
         {
-            return Err(Error::new(
-                "CLIENT_PROTOCOL",
-                "invalid reviewed reapplication inventory",
-            ));
+            return Err(invalid_review_reply());
         }
         Ok(())
     }
+}
+
+impl ReviewDetails {
+    fn validate(&self, review: usize, commit: DecimalU64) -> Result<()> {
+        if self.review != review || !is_digest(&self.new_request_sha256) {
+            return Err(invalid_review_reply());
+        }
+        let valid_replacement = |key: &ReplacementKey| {
+            key.submission_id != self.submission_id
+                && key.sha256 == self.new_request_sha256
+                && (1..=u32::MAX as u64).contains(&key.slot.get())
+                && key.generation.get() != 0
+                && key.sequence.get() != 0
+        };
+        match (&self.state, &self.replacement, &self.delivery) {
+            (ReviewState::NotSubmitted, None, None) => Ok(()),
+            (ReviewState::Superseded, Some(key), None) if valid_replacement(key) => Ok(()),
+            (ReviewState::DeliveryRetained, Some(key), Some(delivery))
+                if valid_replacement(key)
+                    && key == &delivery.identity
+                    && delivery.valid(commit) =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid_review_reply()),
+        }
+    }
+}
+
+impl RetainedDelivery {
+    fn valid(&self, commit: DecimalU64) -> bool {
+        let assigned = self
+            .engine_sequence
+            .is_some_and(|sequence| sequence.get() != 0);
+        match (&self.state, &self.receipt) {
+            (DeliveryStatus::Accepted, None) => self.engine_sequence.is_none(),
+            (DeliveryStatus::Assigned, None) => assigned,
+            (
+                DeliveryStatus::EngineCommitted | DeliveryStatus::Acknowledged,
+                Some(Receipt::Committed(receipt)),
+            ) => {
+                assigned
+                    && receipt.commit.get() != 0
+                    && receipt.commit <= commit
+                    && receipt.changed_key_count <= receipt.operation_count
+            }
+            (
+                DeliveryStatus::EngineRejected | DeliveryStatus::Acknowledged,
+                Some(Receipt::Rejected { code }),
+            ) => {
+                assigned
+                    && !code.is_empty()
+                    && code.len() <= 64
+                    && code.bytes().all(|byte| {
+                        byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+fn invalid_review_reply() -> Error {
+    Error::new("CLIENT_PROTOCOL", "invalid reviewed reapplication response")
 }
 
 pub(crate) async fn wait_ready(runtime_path: &Path, wait: Duration) -> Result<Status> {

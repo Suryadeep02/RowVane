@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure, catalogTables, catalogViews } from "./client.ts";
-import type { GatewayClientSlot, GatewayClientStatus, GatewayDelivery, LocalClient, ReviewedReapplication, Status } from "./client.ts";
+import type { GatewayClientSlot, GatewayClientStatus, GatewayDelivery, LocalClient, ReviewedReapplication, Status, TransactionBatch } from "./client.ts";
 import { GatewayWriter, hasGatewayHistory } from "./gateway-writer.ts";
 import type { GatewayChoice } from "./gateway-writer.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
+import { ReviewOutcomes } from "./review-outcomes.tsx";
+import { ReviewedRequestFile } from "./reviewed-request-file.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
 import { TableEditor } from "./table-editor.tsx";
 import { ColumnEditor } from "./column-editor.tsx";
@@ -181,6 +183,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
     void run("Checking delivery gateway", () => open(), true);
   }, [client, view.busy, registering]);
 
+  const acknowledged = view.writer?.delivery?.state === "acknowledged" ? view.writer.delivery.sequence : undefined;
   useEffect(() => {
     if (!session.capabilities.includes("reviewed_reapplication")) return;
     const pending = new AbortController();
@@ -190,7 +193,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       if (!pending.signal.aborted) setView((current) => ({ ...current, error: writerMessage(problem) }));
     });
     return () => pending.abort();
-  }, [client, session]);
+  }, [client, session, acknowledged]);
 
   const { writer, busy, error } = view;
   const pending = writer?.pending;
@@ -216,8 +219,29 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
     entry.view_id === revenueSample.view.view_id && entry.name === revenueSample.view.name && entry.sql === revenueSample.view.sql);
   const statusText = description(delivery, pending?.sequence);
   const availableReviews = reviews.filter((review) => !review.submitted);
-  const reviewUnavailable = selectedReview !== "" &&
-    !availableReviews.some((review) => String(review.review) === selectedReview);
+  const currentReview = availableReviews.find((review) => String(review.review) === selectedReview);
+  const reviewUnavailable = selectedReview !== "" && !currentReview;
+  const batchReady = ready && !catalogPending && !reviewUnavailable && !columnBusy;
+
+  function submitBatch(request: TransactionBatch) {
+    setPaused(false);
+    return run("Submitting batch", async () => {
+      if (selectedReview && !currentReview) throw new ApiFailure("REAPPLICATION_MISMATCH");
+      try {
+        await writer?.submit(request.mutations, request.expected_commit, currentReview, request.schema_versions);
+      } catch (problem) {
+        if (problem instanceof ApiFailure && (problem.code === "REAPPLICATION_CONFLICT" || problem.code === "REAPPLICATION_UNAVAILABLE")) {
+          const observed = await client.gatewayReapplications(session).catch(() => undefined);
+          if (alive.current && observed) setReviews(observed);
+        }
+        throw problem;
+      }
+      if (currentReview && alive.current) {
+        setSelectedReview("");
+        setReviews((current) => current.map((item) => item.review === currentReview.review ? { ...item, submitted: true } : item));
+      }
+    });
+  }
 
   return <><div hidden={hidden}>
     <section className="panel editor writer-panel" aria-label="Browser writer">
@@ -316,7 +340,9 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       windowSourceCut={status.capabilities.includes("source_inventory") ? catalog : undefined}
       selected={selected} viewOperation={viewOperation} onViewChanged={onViewChanged}
       authorizeRegistration={authorizeRegistration} onRegistered={onChanged} />
-    {(availableReviews.length > 0 || selectedReview) && <section className="panel">
+    {status.capabilities.includes("reviewed_reapplication_outcomes") && reviews.length > 0 &&
+      <ReviewOutcomes client={client} session={session} cut={cut} reviews={reviews} />}
+    {(availableReviews.length > 0 || selectedReview) && <section className="panel editor review-intent">
       <label htmlFor="reviewed-reapplication">Submission intent</label>
       <select id="reviewed-reapplication" value={selectedReview} disabled={!ready || !!busy}
         onChange={(event) => setSelectedReview(event.target.value)}>
@@ -327,30 +353,14 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
         </option>)}
       </select>
     </section>}
+    {currentReview && <ReviewedRequestFile client={client} session={session} cut={cut} review={currentReview}
+      key={`${session.run_id}:${currentReview.review}:${currentReview.new_request_sha256}:${writer?.client?.slot}:${writer?.client?.generation}`}
+      slot={writer?.client} sequence={writer?.nextSequence} ready={batchReady && !busy && !registering && !pending} submit={submitBatch} />}
     <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
       sequence={ready ? writer?.nextSequence : undefined}
       confirmedSequence={delivery?.state === "acknowledged" && delivery.receipt?.outcome === "committed" ? delivery.sequence : undefined}
-      canSubmit={ready && !catalogPending && !reviewUnavailable && !columnBusy} busy={!!busy || registering || !!pending || !!catalogPending || columnBusy}
-      submit={(batch, expected, versions) => {
-        setPaused(false);
-        return run("Submitting batch", async () => {
-          const review = availableReviews.find((review) => String(review.review) === selectedReview);
-          if (selectedReview && !review) throw new ApiFailure("REAPPLICATION_MISMATCH");
-          try {
-            await writer?.submit(batch, expected, review, versions);
-          } catch (problem) {
-            if (problem instanceof ApiFailure && problem.code === "REAPPLICATION_CONFLICT") {
-              const observed = await client.gatewayReapplications(session).catch(() => undefined);
-              if (alive.current && observed) setReviews(observed);
-            }
-            throw problem;
-          }
-          if (review && alive.current) {
-            setSelectedReview("");
-            setReviews((current) => current.map((item) => item.review === review.review ? { ...item, submitted: true } : item));
-          }
-        });
-      }} />
+      canSubmit={batchReady} busy={!!busy || registering || !!pending || !!catalogPending || columnBusy}
+      submit={(mutations, expected_commit, schema_versions) => submitBatch({ mutations, expected_commit, schema_versions })} />
     </div>
     {sourceActions?.({
       ready: ready && status.lifecycle === "ready" && !pending && !viewOperation.pending && !tableCreation.pending && !columnBusy,

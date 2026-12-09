@@ -1593,6 +1593,7 @@ impl PublishedRead {
                     capabilities.push("client_slots");
                     if self.authority_epoch.is_some() {
                         capabilities.push("reviewed_reapplication");
+                        capabilities.push("reviewed_reapplication_outcomes");
                     }
                 }
                 let mut document = json!({
@@ -1991,7 +1992,8 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         | "UNKNOWN_SOURCE"
         | "SOURCE_PARTITION"
         | "CLIENT_NOT_FOUND"
-        | "SUBMISSION_NOT_FOUND" => (
+        | "SUBMISSION_NOT_FOUND"
+        | "REAPPLICATION_NOT_FOUND" => (
             StatusCode::NOT_FOUND,
             "the requested object was not found",
             false,

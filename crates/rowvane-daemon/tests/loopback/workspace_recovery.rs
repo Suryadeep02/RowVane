@@ -89,6 +89,20 @@ async fn reviewed(root: &Path) -> Output {
     .await
 }
 
+async fn inspect_review(root: &Path, review: &str) -> Output {
+    run_cli(
+        root,
+        &[
+            "inspect-workspace-reapplication",
+            "--runtime-dir",
+            "runtime",
+            "--review",
+            review,
+        ],
+    )
+    .await
+}
+
 fn guarded_state(workspace: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut files = persisted_bytes(workspace);
     let gateway = workspace.join("gateway");
@@ -365,6 +379,23 @@ async fn paired_recovery_checks_reviewed_decisions_and_reapplies_the_exact_reque
             "review":1, "submitted":false, "submission_id":original_id, "new_request_sha256":replacement_digest,
         }])
     );
+    let inspect_path =
+        format!("GET /api/v1/workspace/reapplications/1 HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    assert_eq!(exchange(address, &inspect_path).await.0, 401);
+    let inspection = submit_receipt(inspect_review(root, "1").await);
+    assert_eq!(inspection["authority_epoch"], authority);
+    assert_eq!(inspection["instance_id"], available["instance_id"]);
+    assert_eq!(inspection["run_id"], available["run_id"]);
+    assert_eq!(inspection["submission_id"], original_id);
+    assert_eq!(inspection["state"], "not_submitted");
+    assert!(inspection["replacement"].is_null() && inspection["delivery"].is_null());
+    for invalid in ["0", "01", "33", "invalid"] {
+        refusal(
+            inspect_review(root, invalid).await,
+            "REAPPLICATION_REVIEW_NUMBER",
+        );
+    }
+    refusal(inspect_review(root, "2").await, "REAPPLICATION_NOT_FOUND");
     let new =
         catalog_fixture_post(address, &auth, "clients", register(8, "Recovered browser")).await;
     let slot = new["slot"].as_str().unwrap();
@@ -406,6 +437,17 @@ async fn paired_recovery_checks_reviewed_decisions_and_reapplies_the_exact_reque
     let indexed = submit_receipt(reviewed(root).await);
     assert_eq!(indexed["reapplications"][0]["submitted"], true);
     assert_eq!(indexed["published_commit"], accepted_cut);
+    let outcome = submit_receipt(inspect_review(root, "1").await);
+    assert_eq!(outcome["state"], "delivery_retained");
+    assert_eq!(outcome["delivery"], committed["latest"]);
+    assert_eq!(
+        outcome["replacement"],
+        json!({
+            "slot":slot,"generation":new["generation"],"sequence":"1",
+            "submission_id":reapply["submission"]["submission_id"],"sha256":replacement_digest,
+        })
+    );
+    assert!(!outcome.to_string().contains("reviewed replacement"));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 
@@ -418,6 +460,10 @@ async fn paired_recovery_checks_reviewed_decisions_and_reapplies_the_exact_reque
     assert_ne!(restarted["run_id"], indexed["run_id"]);
     assert_eq!(restarted["published_commit"], accepted_cut);
     assert_eq!(restarted["reapplications"], indexed["reapplications"]);
+    let recovered = submit_receipt(inspect_review(root, "1").await);
+    assert_eq!(recovered["delivery"], outcome["delivery"]);
+    assert_eq!(recovered["replacement"], outcome["replacement"]);
+    assert_eq!(recovered["run_id"], restarted["run_id"]);
     let snapshot =
         format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
     let (code, snapshot) = exchange(address, &snapshot).await;
@@ -428,6 +474,31 @@ async fn paired_recovery_checks_reviewed_decisions_and_reapplies_the_exact_reque
             .to_string()
             .contains("reviewed replacement")
     );
+    let mut identity = recovered["replacement"].clone();
+    identity.as_object_mut().unwrap().remove("slot");
+    let acknowledge = catalog_fixture_post(
+        address,
+        &auth,
+        &format!("clients/{slot}/acknowledgements"),
+        identity,
+    )
+    .await;
+    assert_eq!(acknowledge["state"], "acknowledged");
+    let acknowledged = submit_receipt(inspect_review(root, "1").await);
+    assert_eq!(acknowledged["delivery"]["state"], "acknowledged");
+    assert_eq!(
+        acknowledged["delivery"]["receipt"],
+        committed["latest"]["receipt"]
+    );
+    write_json(root, "next.json", &json!({"mutations":[]}));
+    let later_digest = fingerprint("next.json").await;
+    catalog_fixture_post(address, &auth, &format!("clients/{slot}/submissions"), json!({
+        "generation":new["generation"],"sequence":"2","submission_id":id(10),"sha256":later_digest,"mutations":[],
+    })).await;
+    let superseded = submit_receipt(inspect_review(root, "1").await);
+    assert_eq!(superseded["state"], "superseded");
+    assert_eq!(superseded["replacement"], outcome["replacement"]);
+    assert!(superseded["delivery"].is_null());
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

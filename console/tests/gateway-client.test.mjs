@@ -57,3 +57,33 @@ test("gateway responses reject changed identities, regressed commits and impossi
   const badInventory = new LocalClient(token, async () => Response.json({ ...cut, clients: [client, client] }));
   await assert.rejects(badInventory.gatewayClients(cut), { code: "PROTOCOL_ERROR" });
 });
+
+test("review inspection binds the archived and replacement identities to the released authority", async () => {
+  const epoch = "9fafe5fe-5532-4e89-8a72-6cfad012644f";
+  const session = { ...cut, authority_epoch: epoch };
+  const review = { review: 2, submission_id: operation, new_request_sha256: key.sha256, submitted: true };
+  const document = { ...session, review: 2, submission_id: operation, new_request_sha256: key.sha256,
+    state: "delivery_retained", replacement: key, delivery: committed };
+  const fetch = (response) => new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/workspace/reapplications/2");
+    assert.equal(init.method, "GET");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    return Response.json(response);
+  });
+  assert.deepEqual(await fetch(document).inspectGatewayReapplication(review, session), document);
+  const superseded = { ...document, state: "superseded", delivery: null };
+  assert.deepEqual(await fetch(superseded).inspectGatewayReapplication(review, session), superseded);
+  const waiting = { ...document, state: "not_submitted", replacement: null, delivery: null };
+  assert.deepEqual(await fetch(waiting).inspectGatewayReapplication({ ...review, submitted: false }, session), waiting);
+  await assert.rejects(fetch(waiting).inspectGatewayReapplication(review, session), { code: "PROTOCOL_ERROR" });
+  for (const bad of [
+    { authority_epoch: operation }, { review: 1 }, { submission_id: key.submission_id },
+    { new_request_sha256: "c".repeat(64) }, { published_commit: "6" },
+    { replacement: { ...key, submission_id: operation } },
+    { delivery: { ...committed, sequence: "2" } },
+    { delivery: { ...accepted, state: "not_accepted_fenced" } },
+    { state: "superseded" }, { state: "delivery_retained", delivery: null },
+  ]) {
+    await assert.rejects(fetch({ ...document, ...bad }).inspectGatewayReapplication(review, session), { code: "PROTOCOL_ERROR" });
+  }
+});

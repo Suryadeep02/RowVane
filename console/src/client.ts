@@ -160,12 +160,15 @@ export type Mutation =
   | { op: "insert" | "upsert"; table_id: string; row: Cell[] }
   | { op: "delete"; table_id: string; key: Cell };
 
-export type Transaction = {
-  producer_id: string;
-  sequence: string;
+export type TransactionBatch = {
   expected_commit: string | null;
   mutations: Mutation[];
   schema_versions?: SchemaVersions;
+};
+
+export type Transaction = TransactionBatch & {
+  producer_id: string;
+  sequence: string;
 };
 
 export type GatewayIdentity = {
@@ -194,6 +197,21 @@ export type GatewayClientStatus = {
 
 export type GatewayClientSlot = GatewayClientStatus & { active: boolean; retirement_operation_id: string | null };
 export type ReviewedReapplication = { review: number; submission_id: string; new_request_sha256: string; submitted: boolean };
+export type ReapplicationInspection = Cut & {
+  authority_epoch: string;
+  review: number;
+  submission_id: string;
+  new_request_sha256: string;
+} & (
+  | { state: "not_submitted"; replacement: null; delivery: null }
+  | { state: "delivery_retained"; replacement: GatewayIdentity; delivery: GatewayDelivery }
+  | { state: "superseded"; replacement: GatewayIdentity; delivery: null }
+);
+
+export function hasAvailableReview(reviews: ReviewedReapplication[], expected: ReviewedReapplication): boolean {
+  return !expected.submitted && reviews.some((entry) => !entry.submitted && entry.review === expected.review &&
+    entry.submission_id === expected.submission_id && entry.new_request_sha256 === expected.new_request_sha256);
+}
 
 export type MaterializedResult = Cut & {
   view_id: string;
@@ -277,6 +295,7 @@ export class ApiFailure extends Error {
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const MAX_U64 = (1n << 64n) - 1n;
+export const MAX_TRANSACTION_BYTES = 1_048_576;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
 const SOURCE_INVENTORY_BYTES = 128 * 1024;
@@ -1192,6 +1211,10 @@ export class LocalClient {
   }
 
   async gatewayReapplications(expected: Cut, signal?: AbortSignal): Promise<ReviewedReapplication[]> {
+    return (await this.gatewayReviewInventory(expected, signal)).reapplications;
+  }
+
+  async gatewayReviewInventory(expected: Cut, signal?: AbortSignal): Promise<Cut & { reapplications: ReviewedReapplication[] }> {
     const value = cut(await this.#request("/workspace/reapplications", signal), expected);
     if (!Array.isArray(value.reapplications) || value.reapplications.length > 32) throw new ApiFailure("PROTOCOL_ERROR");
     const reviews = value.reapplications.map((raw) => {
@@ -1201,7 +1224,36 @@ export class LocalClient {
       return { review, submission_id, new_request_sha256, submitted };
     });
     if (new Set(reviews.map((choice) => choice.review)).size !== reviews.length) throw new ApiFailure("PROTOCOL_ERROR");
-    return reviews;
+    return { ...value as Cut, reapplications: reviews };
+  }
+
+  async inspectGatewayReapplication(review: ReviewedReapplication, expected: Cut & Pick<Status, "authority_epoch">,
+    signal?: AbortSignal): Promise<ReapplicationInspection> {
+    if (!reviewNumber(review.review) || !id(review.submission_id) || !digest(review.new_request_sha256) ||
+        !id(expected.authority_epoch)) throw new ApiFailure("PROTOCOL_ERROR");
+    const value = cut(await this.#request(`/workspace/reapplications/${review.review}`, signal), expected);
+    const { published_commit, authority_epoch, run_id, instance_id, state } = value as ReapplicationInspection;
+    if (authority_epoch !== expected.authority_epoch || value.review !== review.review ||
+        value.submission_id !== review.submission_id || value.new_request_sha256 !== review.new_request_sha256) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const identity = { instance_id, run_id, published_commit, authority_epoch, review: review.review,
+      submission_id: review.submission_id, new_request_sha256: review.new_request_sha256 };
+    if (state === "not_submitted" && !review.submitted && value.replacement === null && value.delivery === null) {
+      return { ...identity, state, replacement: null, delivery: null };
+    }
+    const replacement = gatewayIdentity(value.replacement);
+    if (replacement.sha256 !== review.new_request_sha256 || replacement.submission_id === review.submission_id) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    if (state === "superseded" && value.delivery === null) return { ...identity, state, replacement, delivery: null };
+    if (state === "delivery_retained") {
+      const delivery = gatewayDelivery(value.delivery, published_commit, replacement);
+      if (delivery.state !== "not_found_at_read" && delivery.state !== "not_accepted_fenced") {
+        return { ...identity, state, replacement, delivery };
+      }
+    }
+    throw new ApiFailure("PROTOCOL_ERROR");
   }
 
   async retireGatewayClient(client: GatewayClientStatus, operationId: string, expected: Cut, signal?: AbortSignal): Promise<void> {
@@ -1240,9 +1292,8 @@ export class LocalClient {
 
   async submitGateway(key: GatewayIdentity, expectedCommit: string | null, mutations: Mutation[],
     expected: Cut, signal?: AbortSignal, schemaVersions?: SchemaVersions): Promise<GatewayDelivery> {
-    const { slot, ...identity } = gatewayIdentity(key);
-    const value = cut(await this.#request(`/clients/${slot}/submissions`, signal,
-      JSON.stringify({ ...identity, expected_commit: expectedCommit, mutations, schema_versions: schemaVersions })), expected);
+    const { slot, body } = gatewaySubmissionBody(key, { expected_commit: expectedCommit, mutations, schema_versions: schemaVersions });
+    const value = cut(await this.#request(`/clients/${slot}/submissions`, signal, body), expected);
     const delivery = gatewayDelivery(value, String(value.published_commit), key);
     if (delivery.state === "not_found_at_read") throw new ApiFailure("PROTOCOL_ERROR");
     return delivery;
@@ -1250,10 +1301,8 @@ export class LocalClient {
 
   async reapplyGateway(review: number, key: GatewayIdentity, expectedCommit: string | null, mutations: Mutation[],
     expected: Cut, signal?: AbortSignal, schemaVersions?: SchemaVersions): Promise<GatewayDelivery> {
-    if (!reviewNumber(review)) throw new ApiFailure("PROTOCOL_ERROR");
-    const { slot, ...identity } = gatewayIdentity(key);
-    const value = cut(await this.#request(`/clients/${slot}/reapply`, signal,
-      JSON.stringify({ review, submission: { ...identity, expected_commit: expectedCommit, mutations, schema_versions: schemaVersions } })), expected);
+    const { slot, body } = gatewaySubmissionBody(key, { expected_commit: expectedCommit, mutations, schema_versions: schemaVersions }, review);
+    const value = cut(await this.#request(`/clients/${slot}/reapply`, signal, body), expected);
     const delivery = gatewayDelivery(value, String(value.published_commit), key);
     if (delivery.state === "not_found_at_read") throw new ApiFailure("PROTOCOL_ERROR");
     return delivery;
@@ -1425,10 +1474,41 @@ export class LocalClient {
   }
 
   async fingerprint(input: Transaction, expected: Cut, signal?: AbortSignal) {
-    const value = cut(await this.#request("/transactions/fingerprint", signal, JSON.stringify(input)), expected);
+    return this.#fingerprint(JSON.stringify(input), input.producer_id, input.sequence, expected, signal);
+  }
+
+  async fingerprintRequestFile(savedJson: string, producer: string, sequence: string, expected: Cut, signal?: AbortSignal) {
+    if (!id(producer) || !integer(sequence, 1n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+    if (savedJson.length > MAX_TRANSACTION_BYTES) throw new ApiFailure("REQUEST_FILE_LIMIT");
+    let input: Record<string, unknown>;
+    try {
+      input = object(JSON.parse(savedJson));
+    } catch {
+      throw new ApiFailure("REQUEST_FILE_INPUT");
+    }
+    const { mutations, expected_commit = null, schema_versions } = input;
+    if (!Array.isArray(mutations) ||
+        (expected_commit !== null && !integer(expected_commit, 0n, MAX_U64)) ||
+        Object.keys(input).some((field) => !["mutations", "expected_commit", "schema_versions"].includes(field))) {
+      throw new ApiFailure("REQUEST_FILE_INPUT");
+    }
+    // The file is a JSON object with a mutations field. Keep the original fields
+    // so the server checks duplicates and parses the exact typed request.
+    const fields = savedJson.slice(savedJson.indexOf("{") + 1);
+    const body = `{"producer_id":"${producer}","sequence":"${sequence}",${fields}`;
+    if (new TextEncoder().encode(body).length > MAX_TRANSACTION_BYTES) throw new ApiFailure("REQUEST_FILE_LIMIT");
+    const checked = await this.#fingerprint(body, producer, sequence, expected, signal);
+    return { ...checked, request: {
+      mutations: mutations as Mutation[], expected_commit,
+      ...(schema_versions === undefined ? {} : { schema_versions: schema_versions as SchemaVersions }),
+    } };
+  }
+
+  async #fingerprint(body: string, producer: string, sequence: string, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request("/transactions/fingerprint", signal, body), expected);
     if (
-      value.request_encoding !== "1" || value.producer_id !== input.producer_id ||
-      value.sequence !== input.sequence || !digest(value.request_sha256)
+      value.request_encoding !== "1" || value.producer_id !== producer ||
+      value.sequence !== sequence || !digest(value.request_sha256)
     ) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
@@ -1456,6 +1536,16 @@ export class LocalClient {
     }
     return response.body;
   }
+}
+
+export function gatewaySubmissionBody(key: GatewayIdentity, batch: TransactionBatch, review?: number) {
+  if (review !== undefined && !reviewNumber(review)) throw new ApiFailure("PROTOCOL_ERROR");
+  const { slot, ...identity } = gatewayIdentity(key);
+  const submission = { ...identity, expected_commit: batch.expected_commit, mutations: batch.mutations,
+    schema_versions: batch.schema_versions };
+  const body = JSON.stringify(review === undefined ? submission : { review, submission });
+  if (new TextEncoder().encode(body).length > MAX_TRANSACTION_BYTES) throw new ApiFailure("BODY_LIMIT");
+  return { slot, body };
 }
 
 function reviewNumber(value: unknown): value is number {

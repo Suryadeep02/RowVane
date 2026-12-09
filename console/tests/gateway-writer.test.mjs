@@ -134,6 +134,7 @@ test("reviewed reapplication checks the exact digest before creating a fresh bro
   const before = [...entries];
   await assert.rejects(writer.submit([change], "7", candidate), { code: "REAPPLICATION_MISMATCH" });
   assert.deepEqual([...entries], before);
+  client.gatewayReviewInventory = async () => ({ ...status, reapplications: [{ ...candidate, new_request_sha256: "c".repeat(64) }] });
   client.submitGateway = async () => assert.fail("reviewed request entered ordinary submission");
   client.reapplyGateway = async (review, key, expected, batch) => {
     assert.equal(review, 2);
@@ -146,6 +147,70 @@ test("reviewed reapplication checks the exact digest before creating a fresh bro
   };
   await writer.submit([change], "7", { ...candidate, new_request_sha256: "c".repeat(64) });
   assert.equal(writer.delivery.state, "accepted");
+  await writer.close();
+});
+
+test("an oversized reapplication is refused before saving a pending identity", async () => {
+  const { client, storage, locks, entries } = fixture(false);
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const review = {
+    review: 1, submission_id: "462cc7a1-60e7-403e-a641-77acf61ea615",
+    new_request_sha256: "c".repeat(64), submitted: false,
+  };
+  const rows = Array.from({ length: 70 }, (_, index) => ({
+    op: "insert", table_id: change.table_id, row: [
+      { type: "int64", value: String(index) }, { type: "text", value: "a".repeat(14_800) },
+    ],
+  }));
+  const envelope = { producer_id: gateway.producer_id, sequence: "1", expected_commit: "7", mutations: rows };
+  const missing = 1_048_550 - Buffer.byteLength(JSON.stringify(envelope));
+  for (const [index, mutation] of rows.entries()) {
+    mutation.row[1].value += "a".repeat(Math.floor(missing / rows.length) + Number(index < missing % rows.length));
+  }
+  assert.equal(Buffer.byteLength(JSON.stringify(envelope)), 1_048_550);
+  assert.ok(rows.every((mutation) => mutation.row[1].value.length <= 16_384));
+  client.gatewayReviewInventory = async () => ({ ...status, reapplications: [review] });
+  client.reapplyGateway = async () => { throw new ApiFailure("BODY_LIMIT"); };
+  const before = [...entries];
+  await assert.rejects(writer.submit(rows, "7", review), { code: "BODY_LIMIT" });
+  assert.equal(writer.pending, null);
+  assert.deepEqual([...entries], before);
+  await writer.close();
+});
+
+test("a review consumed by another client is refused before creating a browser submission", async () => {
+  const { client, storage, locks, entries } = fixture(false);
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const review = {
+    review: 1, submission_id: "462cc7a1-60e7-403e-a641-77acf61ea615",
+    new_request_sha256: "c".repeat(64), submitted: false,
+  };
+  let attempts = 0;
+  client.reapplyGateway = async () => { attempts++; throw new ApiFailure("REAPPLICATION_CONFLICT"); };
+  const before = [...entries];
+  for (const available of [[], [{ ...review, submitted: true }], [{ ...review, submission_id: gateway.producer_id }]]) {
+    client.gatewayReviewInventory = async () => ({ ...status, reapplications: available });
+    await assert.rejects(writer.submit([change], "7", review), { code: "REAPPLICATION_UNAVAILABLE" });
+    assert.equal(writer.pending, null);
+    assert.deepEqual([...entries], before);
+  }
+  assert.equal(attempts, 0);
+  await writer.close();
+});
+
+test("a newer observed review cut invalidates an exact commit guard before saving pending", async () => {
+  const { client, storage, locks, entries } = fixture(false);
+  const writer = await GatewayWriter.open(client, status, storage, locks, "new");
+  const review = {
+    review: 1, submission_id: "462cc7a1-60e7-403e-a641-77acf61ea615",
+    new_request_sha256: "c".repeat(64), submitted: false,
+  };
+  client.gatewayReviewInventory = async () => ({ ...status, published_commit: "8", reapplications: [review] });
+  client.reapplyGateway = async () => assert.fail("a stale reviewed batch was submitted");
+  const before = [...entries];
+  await assert.rejects(writer.submit([change], "7", review), { code: "STALE_PREVIEW" });
+  assert.equal(writer.pending, null);
+  assert.deepEqual([...entries], before);
   await writer.close();
 });
 

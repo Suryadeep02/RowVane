@@ -298,9 +298,15 @@ Replace `SHA256` with `receipt_sha256` from the decision receipt. Restart the re
 rowvane-daemon list-workspace-reapplications --runtime-dir ./restored-runtime
 ```
 
-The list includes the current write authority, the published commit, and each review's original submission ID and replacement fingerprint. `submitted: true` means the gateway accepted a replacement for that review. Check the replacement's delivery receipt for its engine outcome. Keep the restored workspace and decision receipt while you verify that applications reconnect under the new write authority.
+The list includes the current write authority, the published commit, and each review's original submission ID and replacement fingerprint. `submitted: true` means the gateway accepted a replacement for that review. For its exact replacement identity and any retained receipt, use the review number from the list.
 
-In the console, open **Submission intent** in the gateway editor and choose **Reapply** for the original submission ID. Use the console when its editor can reproduce the exact reviewed batch, including mutation order, text values, the expected-commit checkbox, and schema guards. The editor derives schema guards from the open catalog.
+```sh
+rowvane-daemon inspect-workspace-reapplication --runtime-dir ./restored-runtime --review 1
+```
+
+The command shows whether the review is awaiting a replacement, has a retained delivery, or has been superseded by a later sequence or slot generation. When a later delivery takes its place, the original replacement identity is still available. In the console, open **Review outcomes** to inspect the same information from a fresh browser. Keep the restored workspace and decision receipt while you verify that applications reconnect under the new write authority.
+
+In the console, open **Submission intent** in the gateway editor and choose **Reapply** for the original submission ID. Under **Reviewed request file**, choose the same replacement JSON used for fingerprinting, then click **Check request file**. Confirm the operation count and checked commit before choosing **Submit reviewed request**. The check preserves mutation order, text values, and explicit schema guards from the file. If the reply is lost, use the **Browser writer** panel to check the existing delivery and acknowledge its engine receipt.
 
 To apply an exact reviewed file from an integration, send an authenticated `POST /api/v1/clients/{slot}/reapply` with `X-RowVane-Write-Epoch` set to the released authority. Use the outer `review` number from the list. In `submission`, include the typed batch fields from the reviewed file, the fresh `submission_id`, the client slot's `generation`, its next `sequence`, and `sha256` set to the replacement fingerprint. Keep that submission identity and request if you need to retry or look up the receipt.
 
