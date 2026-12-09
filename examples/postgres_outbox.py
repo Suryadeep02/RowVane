@@ -77,8 +77,9 @@ def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
                 raise RuntimeError("PostgreSQL outbox row contains an invalid BOOLEAN")
             return {"type": "bool", "value": value}
         if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
-            raise RuntimeError("PostgreSQL outbox row contains an invalid BIGINT")
-        return {"type": "int64", "value": str(value) if value is not None else None}
+            sql_type = "TIMESTAMPTZ" if kind == "timestamp_utc" else "BIGINT"
+            raise RuntimeError(f"PostgreSQL outbox row contains an invalid {sql_type}")
+        return {"type": kind, "value": str(value) if value is not None else None}
 
     names = {name for name, _, _ in columns}
     primary = columns[0][0]
@@ -121,7 +122,8 @@ def projection_columns(projection):
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
     if any(not isinstance(column, dict) or set(column) != {"name", "type", "nullable"}
            or not isinstance(column["name"], str) or not column["name"]
-           or column["type"] not in ("int64", "bool") or type(column["nullable"]) is not bool for column in projection):
+           or column["type"] not in ("int64", "bool", "timestamp_utc")
+           or type(column["nullable"]) is not bool for column in projection):
         raise RuntimeError("PostgreSQL returned an invalid capture projection")
     if (projection[0]["type"] != "int64" or projection[0]["nullable"]
             or len({column["name"] for column in projection}) != len(projection)):
@@ -203,7 +205,7 @@ def inspect_outbox(pg, send, table_id, *, mapped=False):
         if high_water:
             changes = outbox["previous"] if high_water == confirmed else outbox["next"]
             payload = batch(source_id, high_water, high_water, changes, None, columns)
-            # Versioned integer and boolean batches use only ASCII JSON.
+            # Versioned capture batches use only ASCII JSON.
             digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
             receipt = remote.get("latest_receipt") or {}
             if (remote.get("latest_request_sha256") != digest or receipt.get("offset") != str(high_water)

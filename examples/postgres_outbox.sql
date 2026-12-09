@@ -147,23 +147,64 @@ BEGIN
         RAISE EXCEPTION 'RowVane mapped capture requires a nondeferrable SMALLINT, INTEGER or BIGINT primary key';
     END IF;
 
-    SELECT jsonb_agg(jsonb_build_object('source', a.attname, 'target', col.entry->>'target',
-        'attribute', a.attnum, 'type_id', a.atttypid, 'nullable', NOT a.attnotnull) ORDER BY col.position)
+    SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('source', a.attname, 'target', col.entry->>'target',
+        'attribute', a.attnum, 'type_id', a.atttypid, 'nullable', NOT a.attnotnull,
+        'type_modifier', CASE WHEN a.atttypid = 'timestamptz'::regtype THEN a.atttypmod END)) ORDER BY col.position)
     INTO attributes
     FROM jsonb_array_elements(mapping->'columns') WITH ORDINALITY AS col(entry, position)
     JOIN pg_attribute a ON a.attrelid = relation_id AND a.attname::text = col.entry->>'source'
       AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
-      AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype, 'boolean'::regtype);
+      AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype,
+                        'boolean'::regtype, 'timestamptz'::regtype);
     IF jsonb_array_length(attributes) IS DISTINCT FROM jsonb_array_length(mapping->'columns') THEN
-        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT or BOOLEAN columns';
+        RAISE EXCEPTION 'RowVane mapped capture requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN or TIMESTAMPTZ columns';
+    END IF;
+    IF current_setting('server_version_num')::integer < 140000 AND EXISTS (
+        SELECT FROM jsonb_array_elements(attributes) AS col(entry)
+        WHERE (entry->>'type_id')::oid = 'timestamptz'::regtype
+    ) THEN
+        RAISE EXCEPTION 'RowVane TIMESTAMPTZ capture requires PostgreSQL 14 or later for exact microseconds';
     END IF;
     RETURN jsonb_build_object('primary_key_id', primary_key_id, 'attributes', attributes);
 END;
 $$;
 
+CREATE FUNCTION rowvane_orders.timestamp_micros(instant timestamptz) RETURNS bigint
+LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    utc timestamp;
+    micros numeric;
+BEGIN
+    IF NOT isfinite(instant) THEN
+        RAISE EXCEPTION 'RowVane TIMESTAMPTZ capture requires a finite timestamp';
+    END IF;
+    utc := instant AT TIME ZONE 'UTC';
+    -- Keep subsecond precision even at the signed integer boundary.
+    micros := (utc::date - DATE '1970-01-01')::numeric * 86400000000
+        + EXTRACT(EPOCH FROM utc::time) * 1000000;
+    IF micros NOT BETWEEN -9223372036854775808 AND 9223372036854775807 THEN
+        RAISE EXCEPTION 'RowVane TIMESTAMPTZ capture requires signed 64-bit Unix microseconds';
+    END IF;
+    RETURN micros::bigint;
+END;
+$$;
+
+CREATE FUNCTION rowvane_orders.capture_projection(attributes jsonb, trigger_row boolean) RETURNS text
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+    SELECT string_agg(format('%L, %s', entry->>'target',
+        CASE WHEN (entry->>'type_id')::oid = 'timestamptz'::regtype
+            THEN format('rowvane_orders.timestamp_micros(%s)', reference)
+            ELSE reference END), ', ' ORDER BY position)
+    FROM jsonb_array_elements(attributes) WITH ORDINALITY AS col(entry, position)
+    CROSS JOIN LATERAL (
+        SELECT format('%s.%I', CASE WHEN trigger_row THEN '($1)' ELSE 'source' END, entry->>'source') AS reference
+    ) AS expression
+$$;
+
 DO $$
 DECLARE
     mapping jsonb := current_setting('rowvane.capture_mapping')::jsonb;
+    identity jsonb;
     named_relation text;
     pinned_relation oid;
     projection text;
@@ -210,16 +251,16 @@ BEGIN
     IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = pinned_relation AND NOT tgisinternal) THEN
         RAISE EXCEPTION 'RowVane mapped capture does not support pre-existing user triggers';
     END IF;
+    identity := rowvane_orders.capture_identity(pinned_relation, mapping);
     INSERT INTO rowvane_orders.capture_mapping (singleton, relation_id, specification, identity)
-    VALUES (true, pinned_relation, mapping, rowvane_orders.capture_identity(pinned_relation, mapping));
+    VALUES (true, pinned_relation, mapping, identity);
 
     EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM ONLY %s LIMIT 100001) AS candidates', named_relation)
     INTO source_rows;
     IF source_rows > 100000 THEN
         RAISE EXCEPTION 'RowVane mapped capture supports at most 100000 existing rows';
     END IF;
-    SELECT string_agg(format('%L, source.%I', entry->>'target', entry->>'source'), ', ' ORDER BY position)
-    INTO projection FROM jsonb_array_elements(mapping->'columns') WITH ORDINALITY AS col(entry, position);
+    projection := rowvane_orders.capture_projection(identity->'attributes', false);
     EXECUTE format($seed$
         WITH seeded AS (
             INSERT INTO rowvane_orders.change_log (position, id, image)
@@ -260,7 +301,10 @@ BEGIN
     END IF;
     RETURN (
         SELECT jsonb_agg(jsonb_build_object('name', entry->>'target',
-                    'type', CASE WHEN (entry->>'type_id')::oid = 'boolean'::regtype THEN 'bool' ELSE 'int64' END,
+                    'type', CASE (entry->>'type_id')::oid
+                        WHEN 'boolean'::regtype THEN 'bool'
+                        WHEN 'timestamptz'::regtype THEN 'timestamp_utc'
+                        ELSE 'int64' END,
                     'nullable', entry->'nullable') ORDER BY position)
         FROM jsonb_array_elements(mapped.identity->'attributes') WITH ORDINALITY AS col(entry, position)
     );
@@ -268,6 +312,8 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION rowvane_orders.capture_identity(oid, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rowvane_orders.timestamp_micros(timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rowvane_orders.capture_projection(jsonb, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rowvane_orders.trigger_identity(oid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION rowvane_orders.checked_projection(boolean) FROM PUBLIC;
 \else
@@ -346,8 +392,7 @@ BEGIN
     IF TG_OP = 'DELETE' THEN
         EXECUTE format('SELECT ($1).%I', key_name) INTO captured_id USING OLD;
     ELSE
-        SELECT string_agg(format('%L, ($1).%I', entry->>'target', entry->>'source'), ', ' ORDER BY position)
-        INTO projection FROM jsonb_array_elements(mapped.identity->'attributes') WITH ORDINALITY AS col(entry, position);
+        projection := rowvane_orders.capture_projection(mapped.identity->'attributes', true);
         EXECUTE format('SELECT ($1).%I, jsonb_build_object(%s)', key_name, projection)
         INTO captured_id, captured_image USING NEW;
         IF TG_OP = 'UPDATE' THEN

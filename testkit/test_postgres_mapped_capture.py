@@ -28,6 +28,9 @@ MAPPING = {
         {"source": "Unit Cost", "target": "unit_cost"},
     ],
 }
+TIMESTAMP_MAPPING = {**MAPPING, "columns": [
+    *MAPPING["columns"][:2], {"source": "Seen At", "target": "seen_at"},
+]}
 
 
 @unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
@@ -171,12 +174,130 @@ class MappedPostgresCaptureTest(unittest.TestCase):
         with self.fresh_daemon() as restart:
             self.check_scalar_delivery(restart())
 
+    def test_mapped_timestamps_recover_exact_microseconds_and_nulls(self):
+        sql(PSQL, """
+            ALTER TABLE "Warehouse Read"."Stock Items" ADD COLUMN "Seen At" timestamp with time zone;
+            SET TIME ZONE 'Asia/Kolkata';
+            UPDATE "Warehouse Read"."Stock Items" SET "Seen At" = TIMESTAMPTZ '1970-01-01 05:29:59.999999+05:30'
+            WHERE "SKU" = -3;
+        """)
+        self.install(TIMESTAMP_MAPPING)
+        self.assertEqual(self.pg("""
+            SELECT json_agg(image->'seen_at' ORDER BY id) FROM rowvane_orders.change_log
+        """), [-1, None])
+        with self.fresh_daemon() as restart:
+            session = restart()
+            table, view = str(uuid4()), str(uuid4())
+            columns = [
+                {"column_id": str(uuid4()), "name": name, "type": kind, "nullable": nullable}
+                for name, kind, nullable in [("sku", "int64", False), ("on_hand", "int64", False),
+                                             ("seen_at", "timestamp_utc", True)]
+            ]
+
+            def send(method, path, payload=None):
+                status, result = request(session, method, path, payload)
+                self.assertEqual(status, 200, (method, path, result))
+                return result
+
+            def stamps():
+                return [row["values"][1] for row in send("GET", f"/views/{view}/snapshot")["rows"]]
+
+            send("POST", "/catalog/tables", {"table_id": table, "definition": {
+                "name": "timestamp_inventory", "primary_key_column_id": columns[0]["column_id"],
+                "columns": columns,
+            }})
+            send("POST", "/catalog/views", {"view_id": view, "name": "inventory_events",
+                                            "sql": "SELECT sku, seen_at FROM timestamp_inventory"})
+            self.assertEqual(drain(self.pg, send, table, mapped=True)["confirmed_position"], "1")
+            self.assertEqual(stamps(), [{"type": "timestamp_utc", "value": "-1"},
+                                        {"type": "timestamp_utc", "value": None}])
+            sql(PSQL, """
+                BEGIN;
+                SET LOCAL TIME ZONE 'America/Los_Angeles';
+                UPDATE "Warehouse Read"."Stock Items" SET "Seen At" = TIMESTAMPTZ '1969-12-31 16:00:00.000001-08'
+                WHERE "SKU" = -3;
+                UPDATE "Warehouse Read"."Stock Items" SET "Seen At" = TIMESTAMPTZ '3000-01-01 00:00:00.000001+00'
+                WHERE "SKU" = 19;
+                COMMIT;
+            """)
+
+            def lose_reply(method, path, payload=None):
+                result = send(method, path, payload)
+                if path == "/source-batches" and not result["replayed_receipt"]:
+                    self.assertEqual(result["receipt"]["offset"], "2")
+                    raise ConnectionError("lost timestamp correction reply")
+                return result
+
+            with self.assertRaisesRegex(ConnectionError, "lost timestamp correction reply"):
+                drain(self.pg, lose_reply, table, mapped=True)
+            session = restart()
+
+            def read_only(method, path, payload=None):
+                self.assertEqual(method, "GET")
+                return send(method, path, payload)
+
+            inspection = postgres_outbox.inspect_outbox(self.pg, read_only, table, mapped=True)
+            self.assertTrue(inspection["receipt_verified"])
+            self.assertEqual((inspection["state"], inspection["confirmed_position"], inspection["rowvane_offset"]),
+                             ("one_ahead", "1", "2"))
+            cut = send("GET", "/status")["published_commit"]
+            self.assertEqual(drain(self.pg, send, table, mapped=True)["confirmed_position"], "2")
+            self.assertEqual(stamps(), [{"type": "timestamp_utc", "value": "1"},
+                                        {"type": "timestamp_utc", "value": "32503680000000001"}])
+            self.assertEqual(send("GET", "/status")["published_commit"], cut)
+            sql(PSQL, 'ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Seen At" TYPE timestamptz(0)')
+            self.assertEqual(self.pg('SELECT to_json(EXTRACT(EPOCH FROM "Seen At")) '
+                                     'FROM "Warehouse Read"."Stock Items" WHERE "SKU" = -3'), 0)
+            self.assertEqual(self.pg("SELECT to_json(position) FROM rowvane_orders.feed"), 2)
+            with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+                postgres_outbox.inspect_outbox(self.pg, read_only, table, mapped=True)
+            with self.assertRaisesRegex(RuntimeError, "PostgreSQL outbox query failed"):
+                drain(self.pg, send, table, mapped=True)
+            refused = sql(PSQL, 'UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 7', check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("source projection or triggers changed", refused.stderr)
+            self.assertEqual(self.pg("SELECT to_json(position) FROM rowvane_orders.feed"), 2)
+            self.assertEqual(send("GET", "/status")["published_commit"], cut)
+
+    def test_timestamp_mapping_refuses_ambiguous_and_unrepresentable_values(self):
+        sql(PSQL, 'ALTER TABLE "Warehouse Read"."Stock Items" ADD COLUMN "Seen At" timestamp')
+        self.install(TIMESTAMP_MAPPING, error="mapped capture requires nongenerated")
+        sql(PSQL, """
+            ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Seen At" TYPE timestamptz
+                USING "Seen At" AT TIME ZONE 'UTC';
+            UPDATE "Warehouse Read"."Stock Items" SET "Seen At" = '-infinity' WHERE "SKU" = -3;
+        """)
+        self.install(TIMESTAMP_MAPPING, error="requires a finite timestamp")
+        self.assertTrue(self.pg("SELECT to_json(to_regnamespace('rowvane_orders') IS NULL)"))
+        sql(PSQL, 'UPDATE "Warehouse Read"."Stock Items" SET "Seen At" = NULL')
+        self.install(TIMESTAMP_MAPPING)
+        boundary = "(DATE '1970-01-01' + 106751991)::timestamptz + INTERVAL '14454.775807 seconds'"
+        sql(PSQL, f"""
+            SET TIME ZONE 'UTC';
+            UPDATE "Warehouse Read"."Stock Items" SET "Seen At" = {boundary} WHERE "SKU" = -3;
+        """)
+        self.assertEqual(self.pg("SELECT image->'seen_at' FROM rowvane_orders.change_log WHERE position = 2"), 2**63 - 1)
+        for expression, error in [("TIMESTAMPTZ 'infinity'", "requires a finite timestamp"),
+                                  (f"{boundary} + INTERVAL '1 microsecond'", "signed 64-bit")]:
+            result = sql(PSQL, f"""
+                BEGIN;
+                SET LOCAL TIME ZONE 'UTC';
+                UPDATE "Warehouse Read"."Stock Items" SET "On Hand" = 7 WHERE "SKU" = 19;
+                UPDATE "Warehouse Read"."Stock Items" SET "Seen At" = {expression} WHERE "SKU" = -3;
+                COMMIT;
+            """, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            self.assertEqual(self.pg("SELECT to_json(position) FROM rowvane_orders.feed"), 2)
+            self.assertEqual(self.pg("SELECT to_json(max(position)) FROM rowvane_orders.change_log"), 2)
+            self.assertEqual(self.pg('SELECT to_json("On Hand") FROM "Warehouse Read"."Stock Items" WHERE "SKU" = 19'), 5)
+
     def test_mapping_refuses_integer_domains_and_boolean_keys(self):
         sql(PSQL, """
             CREATE DOMAIN "Warehouse Read".cents AS bigint;
             ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "Unit Cost" TYPE "Warehouse Read".cents;
         """)
-        self.install(error="requires nongenerated SMALLINT, INTEGER, BIGINT or BOOLEAN columns")
+        self.install(error="requires nongenerated SMALLINT, INTEGER, BIGINT, BOOLEAN or TIMESTAMPTZ columns")
         sql(PSQL, """
             ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "SKU" TYPE boolean USING ("SKU" > 0);
         """)

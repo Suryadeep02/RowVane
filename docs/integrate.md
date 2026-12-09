@@ -347,7 +347,9 @@ The installer accepts up to 100,000 existing keys. Leave room for future inserts
 
 #### Map a different PostgreSQL table
 
-Use a fresh outbox installation to follow an existing table such as `warehouse.stock`. Choose up to eight columns and put the nondeferrable integer primary key first. PostgreSQL `SMALLINT`, `INTEGER` and `BIGINT` map to RowVane `INT64`. A non-key `BOOLEAN` maps to `BOOL`. The projection can skip columns and rename fields. Use target names of up to 63 lowercase ASCII letters, digits or underscores, starting with a letter or underscore. Create an empty RowVane table with the projected column names, order, types, nullability and primary key.
+Use a fresh outbox installation to follow an existing table such as `warehouse.stock`. Choose up to eight columns and put the nondeferrable integer primary key first. PostgreSQL `SMALLINT`, `INTEGER` and `BIGINT` map to RowVane `INT64`. Non-key `BOOLEAN` and `TIMESTAMPTZ` columns map to `BOOL` and `TIMESTAMP_UTC`. The projection can skip columns and rename fields. Use target names of up to 63 lowercase ASCII letters, digits or underscores, starting with a letter or underscore. Create an empty RowVane table with the projected column names, order, types, nullability and primary key.
+
+Timestamp capture requires PostgreSQL 14 or later. The adapter captures the instant as exact Unix microseconds regardless of the session time zone. It rejects timestamps without a time zone, infinities, and instants outside the signed 64-bit microsecond range. Changing a mapped timestamp's precision invalidates its capture mapping. [PostgreSQL timestamp conversion](https://www.postgresql.org/docs/14/functions-datetime.html#FUNCTIONS-DATETIME-EXTRACT)
 
 ```sh
 psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
@@ -358,7 +360,7 @@ python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \
   --table-id ROWVANE_TABLE_ID --mapped --once
 ```
 
-The same starting-copy, transaction and table restrictions apply. Replace `WORKSPACE` and `ROWVANE_TABLE_ID` with your runtime location and the target UUID, then omit `--once` to follow new transactions. Keep the projected PostgreSQL columns and capture triggers in place. Incompatible changes stop capture or delivery before the saved cursor moves. After replacing a mapped column or changing the projection, install a fresh feed and bootstrap a fresh target.
+The same starting-copy, transaction and table restrictions apply. Replace `WORKSPACE` and `ROWVANE_TABLE_ID` with your runtime location and the target UUID, then omit `--once` to follow new transactions. Keep the projected PostgreSQL columns and capture triggers in place. Use ordinary row updates for corrections. For a schema change or table rewrite that bypasses row triggers, install a fresh feed and bootstrap a fresh target.
 
 #### Clean up confirmed outbox history
 
