@@ -7,6 +7,16 @@
 BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL search_path = pg_catalog, pg_temp;
 
+\if :{?capture_mapping}
+    \set mapped_capture on
+    \if :attach_existing
+        SET LOCAL rowvane.capture_mapping = :'capture_mapping';
+        SET LOCAL row_security = off;
+    \else
+        DO $$ BEGIN RAISE EXCEPTION 'capture_mapping requires attach_existing=on'; END $$;
+    \endif
+\else
+\set mapped_capture off
 \if :attach_existing
 -- PostgreSQL recursively locks a view's base relations even with ONLY.
 DO $$
@@ -75,6 +85,7 @@ CREATE TABLE public.orders (
     amount_minor bigint
 );
 \endif
+\endif
 
 CREATE SCHEMA rowvane_orders;
 
@@ -104,6 +115,159 @@ CREATE TABLE rowvane_orders.consumer (
     rowvane_offset bigint NOT NULL DEFAULT 0 CHECK (rowvane_offset = confirmed_position)
 );
 
+\if :mapped_capture
+CREATE TABLE rowvane_orders.capture_mapping (
+    singleton boolean PRIMARY KEY CHECK (singleton),
+    relation_id oid NOT NULL,
+    specification jsonb NOT NULL,
+    identity jsonb NOT NULL,
+    triggers jsonb NOT NULL DEFAULT '[]'
+);
+
+CREATE FUNCTION rowvane_orders.capture_identity(relation_id oid, mapping jsonb) RETURNS jsonb
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    primary_key_id oid;
+    attributes jsonb;
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_class WHERE oid = relation_id AND relkind = 'r' AND relpersistence = 'p'
+        AND NOT relispartition AND NOT relrowsecurity AND NOT relforcerowsecurity
+    ) OR EXISTS (
+        SELECT FROM pg_inherits WHERE inhparent = relation_id OR inhrelid = relation_id
+    ) THEN
+        RAISE EXCEPTION 'RowVane mapped capture requires an ordinary permanent table without inheritance or row-level security';
+    END IF;
+
+    SELECT c.oid INTO primary_key_id FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = relation_id
+    WHERE c.conrelid = relation_id AND c.contype = 'p' AND NOT c.condeferrable AND c.convalidated
+      AND c.conkey = ARRAY[a.attnum] AND a.attname::text = mapping->>'key' AND a.attnotnull;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'RowVane mapped capture requires the specified nondeferrable primary key';
+    END IF;
+
+    SELECT jsonb_agg(jsonb_build_object('source', a.attname, 'target', col.entry->>'target',
+        'attribute', a.attnum, 'type_id', a.atttypid, 'nullable', NOT a.attnotnull) ORDER BY col.position)
+    INTO attributes
+    FROM jsonb_array_elements(mapping->'columns') WITH ORDINALITY AS col(entry, position)
+    JOIN pg_attribute a ON a.attrelid = relation_id AND a.attname::text = col.entry->>'source'
+      AND a.attnum > 0 AND NOT a.attisdropped AND a.atttypid = 'bigint'::regtype AND a.attgenerated = '';
+    IF jsonb_array_length(attributes) IS DISTINCT FROM jsonb_array_length(mapping->'columns') THEN
+        RAISE EXCEPTION 'RowVane mapped capture requires every projected source column to be a nongenerated BIGINT';
+    END IF;
+    RETURN jsonb_build_object('primary_key_id', primary_key_id, 'attributes', attributes);
+END;
+$$;
+
+DO $$
+DECLARE
+    mapping jsonb := current_setting('rowvane.capture_mapping')::jsonb;
+    named_relation text;
+    pinned_relation oid;
+    projection text;
+    source_rows bigint;
+BEGIN
+    IF jsonb_typeof(mapping) IS DISTINCT FROM 'object'
+       OR mapping - ARRAY['schema', 'table', 'key', 'columns'] <> '{}'::jsonb
+       OR jsonb_typeof(mapping->'schema') IS DISTINCT FROM 'string'
+       OR jsonb_typeof(mapping->'table') IS DISTINCT FROM 'string'
+       OR jsonb_typeof(mapping->'key') IS DISTINCT FROM 'string'
+       OR jsonb_typeof(mapping->'columns') IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION 'RowVane capture_mapping requires schema, table, key, and columns';
+    END IF;
+    IF NOT octet_length(mapping->>'schema') BETWEEN 1 AND current_setting('max_identifier_length')::integer
+       OR NOT octet_length(mapping->>'table') BETWEEN 1 AND current_setting('max_identifier_length')::integer
+       OR NOT jsonb_array_length(mapping->'columns') BETWEEN 1 AND 8
+       OR mapping->'columns'->0->>'source' IS DISTINCT FROM mapping->>'key' THEN
+        RAISE EXCEPTION 'RowVane capture_mapping needs a valid source name and 1 to 8 columns with the key first';
+    END IF;
+    IF EXISTS (
+        SELECT FROM jsonb_array_elements(mapping->'columns') AS col(entry)
+        WHERE jsonb_typeof(entry) IS DISTINCT FROM 'object'
+           OR entry - ARRAY['source', 'target'] <> '{}'::jsonb
+           OR jsonb_typeof(entry->'source') IS DISTINCT FROM 'string'
+           OR jsonb_typeof(entry->'target') IS DISTINCT FROM 'string'
+           OR NOT octet_length(entry->>'source') BETWEEN 1 AND current_setting('max_identifier_length')::integer
+           OR (entry->>'target') COLLATE "C" !~ '^[a-z_][a-z0-9_]{0,62}$'
+    ) OR (
+        SELECT count(DISTINCT entry->>'source') <> count(*) OR count(DISTINCT entry->>'target') <> count(*)
+        FROM jsonb_array_elements(mapping->'columns') AS col(entry)
+    ) THEN
+        RAISE EXCEPTION 'RowVane capture_mapping needs unique source columns and unique lowercase target identifiers';
+    END IF;
+
+    named_relation := format('%I.%I', mapping->>'schema', mapping->>'table');
+    pinned_relation := to_regclass(named_relation);
+    IF NOT EXISTS (SELECT FROM pg_class WHERE oid = pinned_relation AND relkind = 'r') THEN
+        RAISE EXCEPTION 'RowVane mapped capture requires an ordinary permanent table';
+    END IF;
+    EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', named_relation);
+    IF to_regclass(named_relation)::oid IS DISTINCT FROM pinned_relation THEN
+        RAISE EXCEPTION 'RowVane mapped source changed while acquiring the install lock';
+    END IF;
+    IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = pinned_relation AND NOT tgisinternal) THEN
+        RAISE EXCEPTION 'RowVane mapped capture does not support pre-existing user triggers';
+    END IF;
+    INSERT INTO rowvane_orders.capture_mapping (singleton, relation_id, specification, identity)
+    VALUES (true, pinned_relation, mapping, rowvane_orders.capture_identity(pinned_relation, mapping));
+
+    EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM ONLY %s LIMIT 100001) AS candidates', named_relation)
+    INTO source_rows;
+    IF source_rows > 100000 THEN
+        RAISE EXCEPTION 'RowVane mapped capture supports at most 100000 existing rows';
+    END IF;
+    SELECT string_agg(format('%L, source.%I', entry->>'target', entry->>'source'), ', ' ORDER BY position)
+    INTO projection FROM jsonb_array_elements(mapping->'columns') WITH ORDINALITY AS col(entry, position);
+    EXECUTE format($seed$
+        WITH seeded AS (
+            INSERT INTO rowvane_orders.change_log (position, id, image)
+            SELECT (row_number() OVER (ORDER BY source.%1$I) - 1) / 1000 + 1, source.%1$I,
+                   jsonb_build_object(%2$s)
+            FROM ONLY %3$s AS source ORDER BY source.%1$I
+            RETURNING position
+        )
+        UPDATE rowvane_orders.feed SET position = COALESCE((SELECT max(position) FROM seeded), 0) WHERE singleton
+    $seed$, mapping->>'key', projection, named_relation);
+END;
+$$;
+
+CREATE FUNCTION rowvane_orders.trigger_identity(relation_id oid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $$
+    SELECT COALESCE(jsonb_agg(jsonb_build_array(oid, tgenabled, pg_get_triggerdef(oid)) ORDER BY oid), '[]'::jsonb)
+    FROM pg_trigger WHERE tgrelid = relation_id AND NOT tgisinternal
+$$;
+
+CREATE FUNCTION rowvane_orders.checked_projection(on_write boolean DEFAULT false) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    mapped rowvane_orders.capture_mapping;
+    named_relation text;
+BEGIN
+    SELECT * INTO STRICT mapped FROM rowvane_orders.capture_mapping WHERE singleton;
+    named_relation := format('%I.%I', mapped.specification->>'schema', mapped.specification->>'table');
+    IF to_regclass(named_relation)::oid IS DISTINCT FROM mapped.relation_id THEN
+        RAISE EXCEPTION 'RowVane mapped source relation identity changed';
+    END IF;
+    -- The watcher pins DDL without blocking ordinary writes. Source triggers already hold the DML lock.
+    EXECUTE format('LOCK TABLE ONLY %s IN %s MODE', named_relation,
+        CASE WHEN on_write THEN 'ACCESS SHARE' ELSE 'SHARE UPDATE EXCLUSIVE' END);
+    IF to_regclass(named_relation)::oid IS DISTINCT FROM mapped.relation_id
+       OR rowvane_orders.capture_identity(mapped.relation_id, mapped.specification) IS DISTINCT FROM mapped.identity
+       OR rowvane_orders.trigger_identity(mapped.relation_id) IS DISTINCT FROM mapped.triggers THEN
+        RAISE EXCEPTION 'RowVane mapped source projection or triggers changed';
+    END IF;
+    RETURN (
+        SELECT jsonb_agg(jsonb_build_object('name', entry->>'target', 'type', 'int64',
+                    'nullable', entry->'nullable') ORDER BY position)
+        FROM jsonb_array_elements(mapped.identity->'attributes') WITH ORDINALITY AS col(entry, position)
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION rowvane_orders.capture_identity(oid, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rowvane_orders.trigger_identity(oid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION rowvane_orders.checked_projection(boolean) FROM PUBLIC;
+\else
 \if :attach_existing
 WITH seeded AS (
     INSERT INTO rowvane_orders.change_log (position, id, image)
@@ -114,6 +278,106 @@ WITH seeded AS (
 )
 UPDATE rowvane_orders.feed SET position = COALESCE((SELECT max(position) FROM seeded), 0) WHERE singleton;
 \endif
+\endif
+
+CREATE FUNCTION rowvane_orders.record_change(captured_id bigint, captured_image jsonb) RETURNS void
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    capture_xid xid8 := pg_current_xact_id();
+    capture_position bigint;
+BEGIN
+    SELECT position INTO capture_position
+    FROM rowvane_orders.feed WHERE singleton AND last_xid = capture_xid;
+    IF NOT FOUND THEN
+        UPDATE rowvane_orders.feed SET position = position + 1, changed_keys = 0, last_xid = capture_xid
+        WHERE singleton RETURNING position INTO capture_position;
+    END IF;
+
+    INSERT INTO rowvane_orders.change_log (position, id, image)
+    VALUES (capture_position, captured_id, captured_image)
+    ON CONFLICT (position, id) DO NOTHING;
+    IF FOUND THEN
+        UPDATE rowvane_orders.feed SET changed_keys = changed_keys + 1
+        WHERE singleton AND changed_keys < 1000;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'RowVane captures at most 1000 distinct orders per PostgreSQL transaction';
+        END IF;
+    ELSE
+        UPDATE rowvane_orders.change_log SET image = captured_image
+        WHERE position = capture_position AND id = captured_id;
+    END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION rowvane_orders.record_change(bigint, jsonb) FROM PUBLIC;
+
+\if :mapped_capture
+CREATE FUNCTION rowvane_orders.lock_mapped_write() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'TRUNCATE' THEN
+        RAISE EXCEPTION 'RowVane mapped capture does not support TRUNCATE';
+    END IF;
+    PERFORM rowvane_orders.checked_projection(true);
+    LOCK TABLE rowvane_orders.feed IN EXCLUSIVE MODE;
+    RETURN NULL;
+END;
+$$;
+
+CREATE FUNCTION rowvane_orders.capture_mapped_row() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    mapped rowvane_orders.capture_mapping;
+    key_name text;
+    old_key bigint;
+    captured_id bigint;
+    captured_image jsonb;
+    projection text;
+BEGIN
+    SELECT * INTO STRICT mapped FROM rowvane_orders.capture_mapping WHERE singleton;
+    IF TG_RELID <> mapped.relation_id THEN
+        RAISE EXCEPTION 'RowVane mapped source relation identity changed';
+    END IF;
+    PERFORM rowvane_orders.checked_projection(true);
+    key_name := mapped.specification->>'key';
+    IF TG_OP = 'DELETE' THEN
+        EXECUTE format('SELECT ($1).%I', key_name) INTO captured_id USING OLD;
+    ELSE
+        SELECT string_agg(format('%L, ($1).%I', entry->>'target', entry->>'source'), ', ' ORDER BY position)
+        INTO projection FROM jsonb_array_elements(mapped.identity->'attributes') WITH ORDINALITY AS col(entry, position);
+        EXECUTE format('SELECT ($1).%I, jsonb_build_object(%s)', key_name, projection)
+        INTO captured_id, captured_image USING NEW;
+        IF TG_OP = 'UPDATE' THEN
+            EXECUTE format('SELECT ($1).%I', key_name) INTO old_key USING OLD;
+            IF captured_id <> old_key THEN
+                RAISE EXCEPTION 'RowVane mapped capture requires a stable primary key';
+            END IF;
+        END IF;
+    END IF;
+    PERFORM rowvane_orders.record_change(captured_id, captured_image);
+    RETURN NULL;
+END;
+$$;
+
+DO $$
+DECLARE
+    mapped rowvane_orders.capture_mapping;
+    named_relation text;
+BEGIN
+    SELECT * INTO STRICT mapped FROM rowvane_orders.capture_mapping WHERE singleton;
+    named_relation := format('%I.%I', mapped.specification->>'schema', mapped.specification->>'table');
+    EXECUTE format('CREATE TRIGGER rowvane_orders_write_lock BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE '
+        'ON %s FOR EACH STATEMENT EXECUTE FUNCTION rowvane_orders.lock_mapped_write()', named_relation);
+    EXECUTE format('CREATE TRIGGER rowvane_orders_capture AFTER INSERT OR UPDATE OR DELETE '
+        'ON %s FOR EACH ROW EXECUTE FUNCTION rowvane_orders.capture_mapped_row()', named_relation);
+    UPDATE rowvane_orders.capture_mapping SET triggers = rowvane_orders.trigger_identity(mapped.relation_id)
+    WHERE singleton;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION rowvane_orders.lock_mapped_write() FROM PUBLIC;
+REVOKE ALL ON FUNCTION rowvane_orders.capture_mapped_row() FROM PUBLIC;
+\else
 
 CREATE FUNCTION rowvane_orders.lock_orders_write() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -130,20 +394,11 @@ $$;
 CREATE FUNCTION rowvane_orders.capture_order() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    capture_xid xid8 := pg_current_xact_id();
-    capture_position bigint;
     captured_id bigint;
     captured_image jsonb;
 BEGIN
     IF TG_OP = 'UPDATE' AND NEW.id <> OLD.id THEN
         RAISE EXCEPTION 'RowVane orders capture requires a stable id';
-    END IF;
-
-    SELECT position INTO capture_position
-    FROM rowvane_orders.feed WHERE singleton AND last_xid = capture_xid;
-    IF NOT FOUND THEN
-        UPDATE rowvane_orders.feed SET position = position + 1, changed_keys = 0, last_xid = capture_xid
-        WHERE singleton RETURNING position INTO capture_position;
     END IF;
 
     IF TG_OP = 'DELETE' THEN
@@ -154,19 +409,7 @@ BEGIN
         captured_image := jsonb_build_object('id', NEW.id, 'customer_id', NEW.customer_id,
                                              'amount_minor', NEW.amount_minor);
     END IF;
-    INSERT INTO rowvane_orders.change_log (position, id, image)
-    VALUES (capture_position, captured_id, captured_image)
-    ON CONFLICT (position, id) DO NOTHING;
-    IF FOUND THEN
-        UPDATE rowvane_orders.feed SET changed_keys = changed_keys + 1
-        WHERE singleton AND changed_keys < 1000;
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'RowVane captures at most 1000 distinct orders per PostgreSQL transaction';
-        END IF;
-    ELSE
-        UPDATE rowvane_orders.change_log SET image = captured_image
-        WHERE position = capture_position AND id = captured_id;
-    END IF;
+    PERFORM rowvane_orders.record_change(captured_id, captured_image);
     RETURN NULL;
 END;
 $$;
@@ -179,5 +422,6 @@ ON public.orders FOR EACH ROW EXECUTE FUNCTION rowvane_orders.capture_order();
 
 REVOKE ALL ON FUNCTION rowvane_orders.lock_orders_write() FROM PUBLIC;
 REVOKE ALL ON FUNCTION rowvane_orders.capture_order() FROM PUBLIC;
+\endif
 
 COMMIT;

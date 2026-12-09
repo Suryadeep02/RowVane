@@ -1,4 +1,4 @@
-"""Follow the live PostgreSQL orders outbox installed by postgres_outbox.sql."""
+"""Follow the live PostgreSQL outbox installed by postgres_outbox.sql."""
 
 import argparse
 import http.client
@@ -11,6 +11,9 @@ import time
 from uuid import UUID
 
 from revenue_integration import request
+
+
+ORDERS_COLUMNS = (("id", "int64", False), ("customer_id", "int64", False), ("amount_minor", "int64", True))
 
 
 def postgres_query(psql, statement):
@@ -48,7 +51,7 @@ def read_outbox(pg):
     """)
 
 
-def batch(source_id, position, offset, changes, limits):
+def batch(source_id, position, offset, changes, limits, columns=ORDERS_COLUMNS):
     if not changes or len(changes) > min(1000, int(limits["max_batch_ops"])):
         raise RuntimeError("PostgreSQL outbox position is missing or exceeds the supported transaction size")
 
@@ -57,6 +60,8 @@ def batch(source_id, position, offset, changes, limits):
             raise RuntimeError("PostgreSQL outbox row contains an invalid BIGINT")
         return {"type": "int64", "value": str(value) if value is not None else None}
 
+    names = {name for name, _, _ in columns}
+    primary = columns[0][0]
     events = []
     for record in changes:
         row, key = record["image"], record["id"]
@@ -65,10 +70,10 @@ def batch(source_id, position, offset, changes, limits):
         if row is None:
             change = {"op": "delete", "key": int64(key)}
         else:
-            if (set(row) != {"id", "customer_id", "amount_minor"} or row["id"] != key
-                    or row["customer_id"] is None):
-                raise RuntimeError("PostgreSQL outbox row does not match the orders schema")
-            change = {"op": "upsert", "row": [int64(row[name]) for name in ("id", "customer_id", "amount_minor")]}
+            if (set(row) != names or row[primary] != key
+                    or any(row[name] is None and not nullable for name, _, nullable in columns)):
+                raise RuntimeError("PostgreSQL outbox row does not match the configured projection")
+            change = {"op": "upsert", "row": [int64(row[name]) for name, _, _ in columns]}
         events.append({"revision": str(position), "change": change})
 
     payload = {"source_id": source_id, "epoch": "1", "partition": 0, "offset": str(offset), "events": events}
@@ -87,7 +92,20 @@ def cursor_position(outbox, source_id, instance_id, table_id):
     return position, offset
 
 
-def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False):
+def mapped_columns(pg):
+    projection = pg("SELECT rowvane_orders.checked_projection();")
+    if not isinstance(projection, list) or not 1 <= len(projection) <= 8:
+        raise RuntimeError("PostgreSQL returned an invalid capture projection")
+    if any(not isinstance(column, dict) or set(column) != {"name", "type", "nullable"}
+           or not isinstance(column["name"], str) or not column["name"]
+           or column["type"] != "int64" or type(column["nullable"]) is not bool for column in projection):
+        raise RuntimeError("PostgreSQL returned an invalid capture projection")
+    if projection[0]["nullable"] or len({column["name"] for column in projection}) != len(projection):
+        raise RuntimeError("PostgreSQL capture requires a primary key first and unique column names")
+    return tuple((column["name"], column["type"], column["nullable"]) for column in projection)
+
+
+def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False, mapped=False):
     table_id = str(UUID(table_id))
     status = send("GET", "/status")
     instance_id = str(UUID(status["instance_id"]))
@@ -97,20 +115,43 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False)
     catalog = send("GET", "/catalog")
     definition = next((entry["definition"] for entry in catalog["operations"]
                        if entry["operation"] == "create_table" and entry["catalog_id"] == table_id), {})
-    columns = [(column["name"], column["type"], column["nullable"]) for column in definition.get("columns", [])]
-    expected = [("id", "int64", False), ("customer_id", "int64", False), ("amount_minor", "int64", True)]
+    columns = tuple((column["name"], column["type"], column["nullable"]) for column in definition.get("columns", []))
+    expected = mapped_columns(pg) if mapped else ORDERS_COLUMNS
     if (columns != expected or definition["primary_key_column_id"] != definition["columns"][0]["column_id"]
             or any(item["table_id"] == table_id for item in catalog["tables"])):
+        if mapped:
+            raise RuntimeError("Choose the original RowVane table matching the ordered PostgreSQL capture projection")
         raise RuntimeError("Choose the original RowVane orders table with id, customer_id and amount_minor")
 
+    def checked(statement):
+        if mapped:
+            # The projection check keeps its source relation lock through this operation.
+            # No PostgreSQL transaction stays open while calling RowVane.
+            body = statement.rstrip().removesuffix(";")
+            statement = f"""
+                BEGIN ISOLATION LEVEL READ COMMITTED;
+                DO $check$ BEGIN PERFORM rowvane_orders.checked_projection(); END $check$;
+                {body};
+                COMMIT;
+            """
+        return pg(statement)
+
     # UUIDs above are canonical values, and every other dynamic SQL value is an integer or database UUID.
-    pg(f"""
-        INSERT INTO rowvane_orders.consumer (singleton, feed_id, instance_id, table_id)
-        SELECT true, feed_id, '{instance_id}', '{table_id}' FROM rowvane_orders.feed
-        ON CONFLICT (singleton) DO NOTHING;
-        SELECT to_json(true);
+    expected_mode = "true" if mapped else "false"
+    matched = checked(f"""
+        WITH installation AS MATERIALIZED (
+            SELECT (to_regclass('rowvane_orders.capture_mapping') IS NOT NULL) = {expected_mode} AS matches
+        ), registered AS (
+            INSERT INTO rowvane_orders.consumer (singleton, feed_id, instance_id, table_id)
+            SELECT true, feed_id, '{instance_id}', '{table_id}'
+            FROM rowvane_orders.feed CROSS JOIN installation WHERE installation.matches
+            ON CONFLICT (singleton) DO NOTHING
+        )
+        SELECT to_json(matches) FROM installation;
     """)
-    outbox = read_outbox(pg)
+    if matched is not True:
+        raise RuntimeError("This PostgreSQL feed has an explicit table mapping; start the adapter with --mapped")
+    outbox = read_outbox(checked)
     source_id = str(UUID(outbox["feed_id"]))
     position, offset = cursor_position(outbox, source_id, instance_id, table_id)
 
@@ -134,13 +175,13 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False)
             raise RuntimeError("RowVane did not confirm the expected PostgreSQL outbox batch")
 
     if offset and high_water == offset:
-        submit(batch(source_id, position, offset, outbox["previous"], status["limits"]), True)
+        submit(batch(source_id, position, offset, outbox["previous"], status["limits"], expected), True)
 
     while position < outbox["position"]:
         next_position, next_offset = position + 1, offset + 1
-        payload = batch(source_id, next_position, next_offset, outbox["next"], status["limits"])
+        payload = batch(source_id, next_position, next_offset, outbox["next"], status["limits"], expected)
         submit(payload, next_offset == high_water)
-        advanced = pg(f"""
+        advanced = checked(f"""
             WITH advanced AS (
                 UPDATE rowvane_orders.consumer c
                 SET confirmed_position = {next_position}, rowvane_offset = {next_offset}
@@ -154,14 +195,14 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False)
         if advanced is not True:
             raise RuntimeError("The PostgreSQL outbox cursor changed during delivery")
         progress({"source_id": source_id, "confirmed_position": str(next_position), "rowvane_offset": str(next_offset)})
-        outbox = read_outbox(pg)
+        outbox = read_outbox(checked)
         position, offset = cursor_position(outbox, source_id, instance_id, table_id)
         if (position, offset) != (next_position, next_offset):
             raise RuntimeError("The PostgreSQL outbox cursor changed after delivery")
 
     if prune_confirmed and position:
         # The current position is still needed to verify RowVane's retained receipt.
-        cleaned = pg(f"""
+        cleaned = checked(f"""
             WITH confirmed AS MATERIALIZED (
                 SELECT confirmed_position FROM rowvane_orders.consumer
                 WHERE singleton AND feed_id = '{source_id}' AND instance_id = '{instance_id}'
@@ -186,7 +227,8 @@ def drain(pg, send, table_id, progress=lambda _: None, *, prune_confirmed=False)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-dir", type=Path, required=True, help="RowVane directory containing session.json")
-    parser.add_argument("--table-id", required=True, help="Matching RowVane orders table UUID")
+    parser.add_argument("--table-id", required=True, help="Matching RowVane table UUID")
+    parser.add_argument("--mapped", action="store_true", help="Follow an explicitly mapped PostgreSQL table")
     parser.add_argument("--psql", default="psql", help="Path to psql. Connection settings come from libpq.")
     parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
     parser.add_argument("--prune-confirmed", action="store_true",
@@ -218,7 +260,7 @@ def main():
                 return document
 
             result = drain(pg, send, options.table_id, progress=emit if not options.once else lambda _: None,
-                           prune_confirmed=options.prune_confirmed)
+                           prune_confirmed=options.prune_confirmed, mapped=options.mapped)
             if options.once:
                 emit(result)
                 return

@@ -93,7 +93,7 @@ Read `GET /api/v1/sources/{source_id}/partitions/{partition}` after an uncertain
 
 ### Connect live PostgreSQL
 
-The live example captures changes to `public.orders` in a PostgreSQL outbox. The trigger writes the outbox in the same transaction as the orders. The adapter reads it through `psql` and advances its saved position after RowVane confirms the receipt.
+The live example captures changes to one PostgreSQL table in an outbox. The trigger writes the outbox in the same transaction as the source changes. The adapter reads it through `psql` and advances its saved position after RowVane confirms the receipt. The default walkthrough uses `public.orders`.
 
 Use a dedicated, empty PostgreSQL test database and a fresh RowVane sample workspace. Start RowVane using [the revenue sample commands](getting-started.md#build-and-start-the-sample), leave its `orders` table empty, and register `SELECT id, customer_id, amount_minor FROM orders` as a view in the console. Configure `psql` to connect to the database as its owner, using a libpq service or password file for credentials. [PostgreSQL password-file documentation](https://www.postgresql.org/docs/current/libpq-pgpass.html)
 
@@ -127,6 +127,21 @@ psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
 The installer holds an exclusive table lock while it prepares the starting rows and installs capture. Transactions waiting on the lock enter the feed after those rows. RowVane publishes the starting rows in batches of up to 1,000. Use the same adapter command with `--once` to finish those batches before using the report, then run the live watcher.
 
 The installer accepts up to 100,000 existing keys. Leave room for future inserts because RowVane retains source keys after deletes. Tables using inheritance, partitioning, row-level security, generated columns, or user-defined triggers require a different capture setup. [PostgreSQL table locks](https://www.postgresql.org/docs/current/sql-lock.html)
+
+#### Map a different PostgreSQL table
+
+Use a fresh outbox installation to follow an existing table such as `warehouse.stock`. Use the installer and watcher from the same checkout. Choose up to eight BIGINT columns, starting with its nondeferrable primary key. The projection can skip other columns and rename fields in RowVane. Use target names of up to 63 lowercase ASCII letters, digits or underscores, starting with a letter or underscore. Create an empty RowVane table with the projected column names, order, nullability and primary key. This example uses `sku`, `on_hand` and `unit_cost`.
+
+```sh
+psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
+  --set=capture_mapping='{"schema":"warehouse","table":"stock","key":"sku_id","columns":[{"source":"sku_id","target":"sku"},{"source":"quantity","target":"on_hand"},{"source":"unit_cost","target":"unit_cost"}]}' \
+  --file=examples/postgres_outbox.sql
+
+python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \
+  --table-id ROWVANE_TABLE_ID --mapped --once
+```
+
+The same starting-copy, transaction and table restrictions apply. Replace `WORKSPACE` and `ROWVANE_TABLE_ID` with your runtime location and the target UUID, then omit `--once` to follow new transactions. Keep the projected PostgreSQL columns and capture triggers in place. Incompatible changes stop capture or delivery before the saved cursor moves. After replacing a mapped column or changing the projection, install a fresh feed and bootstrap a fresh target.
 
 #### Clean up confirmed outbox history
 
