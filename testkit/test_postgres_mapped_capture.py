@@ -35,8 +35,7 @@ TIMESTAMP_MAPPING = {**MAPPING, "columns": [
 ]}
 
 
-@unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
-class MappedPostgresCaptureTest(unittest.TestCase):
+class MappedPostgresFixture:
     def setUp(self):
         self.assertTrue(postgres_query(PSQL, """
             SELECT to_json(to_regnamespace('rowvane_orders') IS NULL
@@ -55,10 +54,12 @@ class MappedPostgresCaptureTest(unittest.TestCase):
             INSERT INTO "Warehouse Read"."Stock Items" VALUES (19, 5, NULL, 'spare'), (-3, 2, 400, NULL);
         """)
 
-    def install(self, mapping=MAPPING, *, error=None):
+    def install(self, mapping=MAPPING, *, error=None, outbox_schema=None):
+        namespace = [] if outbox_schema is None else [f"--set=outbox_schema={outbox_schema}"]
         install = subprocess.run([
             PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1",
             "--set=attach_existing=on", f"--set=capture_mapping={json.dumps(mapping)}",
+            *namespace,
             "--file=-",
         ], input=(ROOT / "examples/postgres_outbox.sql").read_text(),
             text=True, capture_output=True, timeout=20)
@@ -82,6 +83,39 @@ class MappedPostgresCaptureTest(unittest.TestCase):
             ROLLBACK;
         """)
 
+    @contextmanager
+    def fresh_daemon(self, runtime=None):
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-mapped-capture-") as directory:
+            root = Path(directory)
+            runtime = runtime if runtime is not None else root / "runtime"
+            runtime.mkdir(mode=0o700)
+            daemon_command(daemon, "init", "--data-dir", root / "data")
+            process = None
+
+            def restart(max_batch_ops=None):
+                nonlocal process
+                if process is not None:
+                    process.terminate()
+                    process.wait(timeout=10)
+                config = root / "daemon.json"
+                config.write_text(json.dumps({
+                    "data_dir": str(root / "data"), "runtime_dir": str(runtime), "bind": "127.0.0.1:0",
+                    "limits": {} if max_batch_ops is None else {"max_batch_ops": max_batch_ops},
+                }), encoding="utf-8")
+                process = subprocess.Popen([daemon, "serve", "--config", config], stdout=subprocess.DEVNULL)
+                return wait_for_session(runtime, process)
+
+            try:
+                yield restart
+            finally:
+                if process is not None:
+                    process.terminate()
+                    process.wait(timeout=10)
+
+
+@unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
+class MappedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
     def test_named_table_is_seeded_and_followed_with_an_ordered_projection(self):
         self.install()
         self.assertTrue(postgres_query(PSQL, "SELECT to_json(to_regclass('public.orders') IS NULL)"))
@@ -144,36 +178,6 @@ class MappedPostgresCaptureTest(unittest.TestCase):
         self.correct_inventory()
         with self.fresh_daemon() as restart:
             self.check_drift(restart(), restart)
-
-    @contextmanager
-    def fresh_daemon(self, runtime=None):
-        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
-        with tempfile.TemporaryDirectory(prefix="rowvane-mapped-capture-") as directory:
-            root = Path(directory)
-            runtime = runtime if runtime is not None else root / "runtime"
-            runtime.mkdir(mode=0o700)
-            daemon_command(daemon, "init", "--data-dir", root / "data")
-            process = None
-
-            def restart(max_batch_ops=None):
-                nonlocal process
-                if process is not None:
-                    process.terminate()
-                    process.wait(timeout=10)
-                config = root / "daemon.json"
-                config.write_text(json.dumps({
-                    "data_dir": str(root / "data"), "runtime_dir": str(runtime), "bind": "127.0.0.1:0",
-                    "limits": {} if max_batch_ops is None else {"max_batch_ops": max_batch_ops},
-                }), encoding="utf-8")
-                process = subprocess.Popen([daemon, "serve", "--config", config], stdout=subprocess.DEVNULL)
-                return wait_for_session(runtime, process)
-
-            try:
-                yield restart
-            finally:
-                if process is not None:
-                    process.terminate()
-                    process.wait(timeout=10)
 
     def test_prepared_catalog_bootstraps_a_mapped_report(self):
         sql(PSQL, """

@@ -3,9 +3,21 @@
 \else
     \set attach_existing off
 \endif
+\if :{?outbox_schema}
+\else
+    \set outbox_schema rowvane_orders
+\endif
 
 BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL search_path = pg_catalog, pg_temp;
+SET LOCAL rowvane.outbox_schema = :'outbox_schema';
+DO $$
+BEGIN
+    IF current_setting('rowvane.outbox_schema') COLLATE "C" !~ '^[a-z_][a-z0-9_]{0,62}$' THEN
+        RAISE EXCEPTION 'outbox_schema must be a lowercase PostgreSQL identifier of at most 63 bytes';
+    END IF;
+END;
+$$;
 
 \if :{?capture_mapping}
     \set mapped_capture on
@@ -17,6 +29,13 @@ SET LOCAL search_path = pg_catalog, pg_temp;
     \endif
 \else
 \set mapped_capture off
+DO $$
+BEGIN
+    IF current_setting('rowvane.outbox_schema') <> 'rowvane_orders' THEN
+        RAISE EXCEPTION 'a custom outbox_schema requires capture_mapping';
+    END IF;
+END;
+$$;
 \if :attach_existing
 -- PostgreSQL recursively locks a view's base relations even with ONLY.
 DO $$
@@ -87,9 +106,9 @@ CREATE TABLE public.orders (
 \endif
 \endif
 
-CREATE SCHEMA rowvane_orders;
+CREATE SCHEMA :"outbox_schema";
 
-CREATE TABLE rowvane_orders.feed (
+CREATE TABLE :"outbox_schema".feed (
     singleton boolean PRIMARY KEY CHECK (singleton),
     feed_id uuid NOT NULL UNIQUE,
     position bigint NOT NULL DEFAULT 0 CHECK (position >= 0),
@@ -97,26 +116,29 @@ CREATE TABLE rowvane_orders.feed (
     last_xid xid8
 );
 
-INSERT INTO rowvane_orders.feed (singleton, feed_id) VALUES (true, gen_random_uuid());
+INSERT INTO :"outbox_schema".feed (singleton, feed_id) VALUES (true, gen_random_uuid());
 
-CREATE TABLE rowvane_orders.change_log (
+CREATE TABLE :"outbox_schema".change_log (
     position bigint NOT NULL CHECK (position > 0),
     id bigint NOT NULL,
     image jsonb,
     PRIMARY KEY (position, id)
 );
 
-CREATE TABLE rowvane_orders.consumer (
+CREATE TABLE :"outbox_schema".consumer (
     singleton boolean PRIMARY KEY CHECK (singleton),
-    feed_id uuid NOT NULL REFERENCES rowvane_orders.feed (feed_id),
+    feed_id uuid NOT NULL REFERENCES :"outbox_schema".feed (feed_id),
     instance_id uuid NOT NULL,
     table_id uuid NOT NULL,
     confirmed_position bigint NOT NULL DEFAULT 0 CHECK (confirmed_position >= 0),
     rowvane_offset bigint NOT NULL DEFAULT 0 CHECK (rowvane_offset = confirmed_position)
 );
 
+-- psql cannot interpolate inside function bodies. Qualify their references at
+-- install time with one validated identifier and keep the fixed search path.
 \if :mapped_capture
-CREATE TABLE rowvane_orders.capture_mapping (
+SELECT replace($rowvane_install$
+CREATE TABLE "__rowvane_outbox__".capture_mapping (
     singleton boolean PRIMARY KEY CHECK (singleton),
     relation_id oid NOT NULL,
     specification jsonb NOT NULL,
@@ -124,7 +146,7 @@ CREATE TABLE rowvane_orders.capture_mapping (
     triggers jsonb NOT NULL DEFAULT '[]'
 );
 
-CREATE FUNCTION rowvane_orders.fixed_decimal_type(type_modifier integer) RETURNS text
+CREATE FUNCTION "__rowvane_outbox__".fixed_decimal_type(type_modifier integer) RETURNS text
 LANGUAGE plpgsql STABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     fields text[] := regexp_match(format_type('numeric'::regtype, type_modifier), '^numeric[(]([0-9]+),([0-9]+)[)]$');
@@ -137,7 +159,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION rowvane_orders.capture_identity(relation_id oid, mapping jsonb) RETURNS jsonb
+CREATE FUNCTION "__rowvane_outbox__".capture_identity(relation_id oid, mapping jsonb) RETURNS jsonb
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     primary_key_id oid;
@@ -152,19 +174,28 @@ BEGIN
         RAISE EXCEPTION 'RowVane mapped capture requires an ordinary permanent table without inheritance or row-level security';
     END IF;
 
-    SELECT c.oid INTO primary_key_id FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = relation_id
+    SELECT c.oid INTO primary_key_id FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = relation_id
+    JOIN pg_index i ON i.indexrelid = c.conindid
     WHERE c.conrelid = relation_id AND c.contype = 'p' AND NOT c.condeferrable AND c.convalidated
       AND c.conkey = ARRAY[a.attnum] AND a.attname::text = mapping->>'key' AND a.attnotnull
-      AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype);
+      AND (a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
+        OR (a.atttypid = 'varchar'::regtype AND current_setting('server_encoding') = 'UTF8'
+          AND a.attcollation = 'pg_catalog."C"'::regcollation AND i.indcollation[0] = a.attcollation
+          AND EXISTS (
+              SELECT FROM pg_opclass op JOIN pg_am am ON am.oid = op.opcmethod
+              WHERE op.oid = i.indclass[0] AND op.opcnamespace = 'pg_catalog'::regnamespace
+                AND op.opcname = 'text_ops' AND op.opcintype = 'text'::regtype AND am.amname = 'btree'
+          )));
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'RowVane mapped capture requires a nondeferrable SMALLINT, INTEGER or BIGINT primary key';
+        RAISE EXCEPTION 'RowVane mapped capture requires a nondeferrable SMALLINT, INTEGER or BIGINT primary key, or a bounded VARCHAR primary key with COLLATE "C" on its column and built-in btree index in a UTF8 database';
     END IF;
 
     SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('source', a.attname, 'target', col.entry->>'target',
         'attribute', a.attnum, 'type_id', a.atttypid, 'nullable', NOT a.attnotnull,
         'type_modifier', CASE WHEN a.atttypid IN ('timestamptz'::regtype, 'numeric'::regtype, 'varchar'::regtype)
             THEN a.atttypmod END,
-        'decimal_type', CASE WHEN a.atttypid = 'numeric'::regtype THEN rowvane_orders.fixed_decimal_type(a.atttypmod) END))
+        'decimal_type', CASE WHEN a.atttypid = 'numeric'::regtype THEN "__rowvane_outbox__".fixed_decimal_type(a.atttypmod) END))
         ORDER BY col.position)
     INTO attributes
     FROM jsonb_array_elements(mapping->'columns') WITH ORDINALITY AS col(entry, position)
@@ -207,7 +238,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION rowvane_orders.timestamp_micros(instant timestamptz) RETURNS bigint
+CREATE FUNCTION "__rowvane_outbox__".timestamp_micros(instant timestamptz) RETURNS bigint
 LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     utc timestamp;
@@ -227,7 +258,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION rowvane_orders.fixed_decimal_text(amount numeric) RETURNS text
+CREATE FUNCTION "__rowvane_outbox__".fixed_decimal_text(amount numeric) RETURNS text
 LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     rendered text := amount::text;
@@ -239,12 +270,12 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION rowvane_orders.capture_projection(attributes jsonb, trigger_row boolean) RETURNS text
+CREATE FUNCTION "__rowvane_outbox__".capture_projection(attributes jsonb, trigger_row boolean) RETURNS text
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
     SELECT string_agg(format('%L, %s', entry->>'target',
         CASE (entry->>'type_id')::oid
-            WHEN 'timestamptz'::regtype THEN format('rowvane_orders.timestamp_micros(%s)', reference)
-            WHEN 'numeric'::regtype THEN format('rowvane_orders.fixed_decimal_text(%s)', reference)
+            WHEN 'timestamptz'::regtype THEN format('"__rowvane_outbox__".timestamp_micros(%s)', reference)
+            WHEN 'numeric'::regtype THEN format('"__rowvane_outbox__".fixed_decimal_text(%s)', reference)
             ELSE reference END), ', ' ORDER BY position)
     FROM jsonb_array_elements(attributes) WITH ORDINALITY AS col(entry, position)
     CROSS JOIN LATERAL (
@@ -302,8 +333,14 @@ BEGIN
     IF EXISTS (SELECT FROM pg_trigger WHERE tgrelid = pinned_relation AND NOT tgisinternal) THEN
         RAISE EXCEPTION 'RowVane mapped capture does not support pre-existing user triggers';
     END IF;
-    identity := rowvane_orders.capture_identity(pinned_relation, mapping);
-    INSERT INTO rowvane_orders.capture_mapping (singleton, relation_id, specification, identity)
+    identity := "__rowvane_outbox__".capture_identity(pinned_relation, mapping);
+    IF (identity->'attributes'->0->>'type_id')::oid = 'varchar'::regtype THEN
+        IF current_setting('rowvane.outbox_schema') = 'rowvane_orders' THEN
+            RAISE EXCEPTION 'VARCHAR primary keys require a custom outbox_schema';
+        END IF;
+        ALTER TABLE "__rowvane_outbox__".change_log ALTER COLUMN id TYPE text COLLATE "C" USING id::text;
+    END IF;
+    INSERT INTO "__rowvane_outbox__".capture_mapping (singleton, relation_id, specification, identity)
     VALUES (true, pinned_relation, mapping, identity);
 
     EXECUTE format('SELECT count(*) FROM (SELECT 1 FROM ONLY %s LIMIT 100001) AS candidates', named_relation)
@@ -311,33 +348,33 @@ BEGIN
     IF source_rows > 100000 THEN
         RAISE EXCEPTION 'RowVane mapped capture supports at most 100000 existing rows';
     END IF;
-    projection := rowvane_orders.capture_projection(identity->'attributes', false);
+    projection := "__rowvane_outbox__".capture_projection(identity->'attributes', false);
     EXECUTE format($seed$
         WITH seeded AS (
-            INSERT INTO rowvane_orders.change_log (position, id, image)
+            INSERT INTO "__rowvane_outbox__".change_log (position, id, image)
             SELECT (row_number() OVER (ORDER BY source.%1$I) - 1) / 1000 + 1, source.%1$I,
                    jsonb_build_object(%2$s)
             FROM ONLY %3$s AS source ORDER BY source.%1$I
             RETURNING position
         )
-        UPDATE rowvane_orders.feed SET position = COALESCE((SELECT max(position) FROM seeded), 0) WHERE singleton
+        UPDATE "__rowvane_outbox__".feed SET position = COALESCE((SELECT max(position) FROM seeded), 0) WHERE singleton
     $seed$, mapping->>'key', projection, named_relation);
 END;
 $$;
 
-CREATE FUNCTION rowvane_orders.trigger_identity(relation_id oid) RETURNS jsonb
+CREATE FUNCTION "__rowvane_outbox__".trigger_identity(relation_id oid) RETURNS jsonb
 LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp SET quote_all_identifiers = off AS $$
     SELECT COALESCE(jsonb_agg(jsonb_build_array(oid, tgenabled, pg_get_triggerdef(oid)) ORDER BY oid), '[]'::jsonb)
     FROM pg_trigger WHERE tgrelid = relation_id AND NOT tgisinternal
 $$;
 
-CREATE FUNCTION rowvane_orders.checked_projection(on_write boolean DEFAULT false) RETURNS jsonb
+CREATE FUNCTION "__rowvane_outbox__".checked_projection(on_write boolean DEFAULT false) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    mapped rowvane_orders.capture_mapping;
+    mapped "__rowvane_outbox__".capture_mapping;
     named_relation text;
 BEGIN
-    SELECT * INTO STRICT mapped FROM rowvane_orders.capture_mapping WHERE singleton;
+    SELECT * INTO STRICT mapped FROM "__rowvane_outbox__".capture_mapping WHERE singleton;
     named_relation := format('%I.%I', mapped.specification->>'schema', mapped.specification->>'table');
     IF to_regclass(named_relation)::oid IS DISTINCT FROM mapped.relation_id THEN
         RAISE EXCEPTION 'RowVane mapped source relation identity changed';
@@ -346,9 +383,27 @@ BEGIN
     EXECUTE format('LOCK TABLE ONLY %s IN %s MODE', named_relation,
         CASE WHEN on_write THEN 'ACCESS SHARE' ELSE 'SHARE UPDATE EXCLUSIVE' END);
     IF to_regclass(named_relation)::oid IS DISTINCT FROM mapped.relation_id
-       OR rowvane_orders.capture_identity(mapped.relation_id, mapped.specification) IS DISTINCT FROM mapped.identity
-       OR rowvane_orders.trigger_identity(mapped.relation_id) IS DISTINCT FROM mapped.triggers THEN
+       OR "__rowvane_outbox__".capture_identity(mapped.relation_id, mapped.specification) IS DISTINCT FROM mapped.identity
+       OR "__rowvane_outbox__".trigger_identity(mapped.relation_id) IS DISTINCT FROM mapped.triggers THEN
         RAISE EXCEPTION 'RowVane mapped source projection or triggers changed';
+    END IF;
+    IF (mapped.identity->'attributes'->0->>'type_id')::oid = 'varchar'::regtype THEN
+        -- The log's equality must match the source even during a concurrent schema change.
+        LOCK TABLE ONLY "__rowvane_outbox__".change_log IN ACCESS SHARE MODE;
+        IF NOT EXISTS (
+            SELECT FROM pg_attribute a
+            JOIN pg_index i ON i.indrelid = a.attrelid AND i.indisprimary
+            JOIN pg_opclass op ON op.oid = i.indclass[1]
+            JOIN pg_am am ON am.oid = op.opcmethod
+            WHERE a.attrelid = '"__rowvane_outbox__".change_log'::regclass
+              AND a.attname = 'id' AND a.atttypid = 'text'::regtype
+              AND a.attcollation = 'pg_catalog."C"'::regcollation
+              AND i.indnkeyatts = 2 AND i.indkey[1] = a.attnum AND i.indcollation[1] = a.attcollation
+              AND op.opcnamespace = 'pg_catalog'::regnamespace AND op.opcname = 'text_ops'
+              AND op.opcintype = 'text'::regtype AND am.amname = 'btree'
+        ) THEN
+            RAISE EXCEPTION 'RowVane text outbox key type or ordering changed';
+        END IF;
     END IF;
     RETURN (
         SELECT jsonb_agg(jsonb_build_object('name', entry->>'target',
@@ -364,137 +419,147 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION rowvane_orders.capture_identity(oid, jsonb) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rowvane_orders.fixed_decimal_type(integer) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rowvane_orders.fixed_decimal_text(numeric) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rowvane_orders.timestamp_micros(timestamptz) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rowvane_orders.capture_projection(jsonb, boolean) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rowvane_orders.trigger_identity(oid) FROM PUBLIC;
-REVOKE ALL ON FUNCTION rowvane_orders.checked_projection(boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".capture_identity(oid, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".fixed_decimal_type(integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".fixed_decimal_text(numeric) FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".timestamp_micros(timestamptz) FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".capture_projection(jsonb, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".trigger_identity(oid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".checked_projection(boolean) FROM PUBLIC;
+$rowvane_install$, '"__rowvane_outbox__".', format('%I.', :'outbox_schema'))
+\gexec
 \else
 \if :attach_existing
 WITH seeded AS (
-    INSERT INTO rowvane_orders.change_log (position, id, image)
+    INSERT INTO :"outbox_schema".change_log (position, id, image)
     SELECT (row_number() OVER (ORDER BY id) - 1) / 1000 + 1, id,
            jsonb_build_object('id', id, 'customer_id', customer_id, 'amount_minor', amount_minor)
     FROM ONLY public.orders ORDER BY id
     RETURNING position
 )
-UPDATE rowvane_orders.feed SET position = COALESCE((SELECT max(position) FROM seeded), 0) WHERE singleton;
+UPDATE :"outbox_schema".feed SET position = COALESCE((SELECT max(position) FROM seeded), 0) WHERE singleton;
 \endif
 \endif
 
-CREATE FUNCTION rowvane_orders.record_change(captured_id bigint, captured_image jsonb) RETURNS void
+SELECT replace($rowvane_install$
+CREATE FUNCTION "__rowvane_outbox__".record_change(
+    captured_id "__rowvane_outbox__".change_log.id%TYPE, captured_image jsonb
+) RETURNS void
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     capture_xid xid8 := pg_current_xact_id();
     capture_position bigint;
 BEGIN
     SELECT position INTO capture_position
-    FROM rowvane_orders.feed WHERE singleton AND last_xid = capture_xid;
+    FROM "__rowvane_outbox__".feed WHERE singleton AND last_xid = capture_xid;
     IF NOT FOUND THEN
-        UPDATE rowvane_orders.feed SET position = position + 1, changed_keys = 0, last_xid = capture_xid
+        UPDATE "__rowvane_outbox__".feed SET position = position + 1, changed_keys = 0, last_xid = capture_xid
         WHERE singleton RETURNING position INTO capture_position;
     END IF;
 
-    INSERT INTO rowvane_orders.change_log (position, id, image)
+    INSERT INTO "__rowvane_outbox__".change_log (position, id, image)
     VALUES (capture_position, captured_id, captured_image)
-    ON CONFLICT (position, id) DO NOTHING;
+    ON CONFLICT ON CONSTRAINT change_log_pkey DO NOTHING;
     IF FOUND THEN
-        UPDATE rowvane_orders.feed SET changed_keys = changed_keys + 1
+        UPDATE "__rowvane_outbox__".feed SET changed_keys = changed_keys + 1
         WHERE singleton AND changed_keys < 1000;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'RowVane captures at most 1000 distinct orders per PostgreSQL transaction';
         END IF;
     ELSE
-        UPDATE rowvane_orders.change_log SET image = captured_image
+        UPDATE "__rowvane_outbox__".change_log SET image = captured_image
         WHERE position = capture_position AND id = captured_id;
     END IF;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION rowvane_orders.record_change(bigint, jsonb) FROM PUBLIC;
-
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".record_change FROM PUBLIC;
+$rowvane_install$, '"__rowvane_outbox__".', format('%I.', :'outbox_schema'))
+\gexec
 \if :mapped_capture
-CREATE FUNCTION rowvane_orders.lock_mapped_write() RETURNS trigger
+SELECT replace($rowvane_install$
+CREATE FUNCTION "__rowvane_outbox__".lock_mapped_write() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF TG_OP = 'TRUNCATE' THEN
         RAISE EXCEPTION 'RowVane mapped capture does not support TRUNCATE';
     END IF;
-    PERFORM rowvane_orders.checked_projection(true);
-    LOCK TABLE rowvane_orders.feed IN EXCLUSIVE MODE;
+    PERFORM "__rowvane_outbox__".checked_projection(true);
+    LOCK TABLE "__rowvane_outbox__".feed IN EXCLUSIVE MODE;
     RETURN NULL;
 END;
 $$;
 
-CREATE FUNCTION rowvane_orders.capture_mapped_row() RETURNS trigger
+CREATE FUNCTION "__rowvane_outbox__".capture_mapped_row() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    mapped rowvane_orders.capture_mapping;
+    mapped "__rowvane_outbox__".capture_mapping;
     key_name text;
-    old_key bigint;
-    captured_id bigint;
+    old_key "__rowvane_outbox__".change_log.id%TYPE;
+    captured_id "__rowvane_outbox__".change_log.id%TYPE;
     captured_image jsonb;
     projection text;
 BEGIN
-    SELECT * INTO STRICT mapped FROM rowvane_orders.capture_mapping WHERE singleton;
+    SELECT * INTO STRICT mapped FROM "__rowvane_outbox__".capture_mapping WHERE singleton;
     IF TG_RELID <> mapped.relation_id THEN
         RAISE EXCEPTION 'RowVane mapped source relation identity changed';
     END IF;
-    PERFORM rowvane_orders.checked_projection(true);
+    PERFORM "__rowvane_outbox__".checked_projection(true);
     key_name := mapped.specification->>'key';
     IF TG_OP = 'DELETE' THEN
         EXECUTE format('SELECT ($1).%I', key_name) INTO captured_id USING OLD;
     ELSE
-        projection := rowvane_orders.capture_projection(mapped.identity->'attributes', true);
+        projection := "__rowvane_outbox__".capture_projection(mapped.identity->'attributes', true);
         EXECUTE format('SELECT ($1).%I, jsonb_build_object(%s)', key_name, projection)
         INTO captured_id, captured_image USING NEW;
         IF TG_OP = 'UPDATE' THEN
             EXECUTE format('SELECT ($1).%I', key_name) INTO old_key USING OLD;
-            IF captured_id <> old_key THEN
+            IF captured_id::text COLLATE "C" <> old_key::text COLLATE "C" THEN
                 RAISE EXCEPTION 'RowVane mapped capture requires a stable primary key';
             END IF;
         END IF;
     END IF;
-    PERFORM rowvane_orders.record_change(captured_id, captured_image);
+    PERFORM "__rowvane_outbox__".record_change(captured_id, captured_image);
     RETURN NULL;
 END;
 $$;
 
 DO $$
 DECLARE
-    mapped rowvane_orders.capture_mapping;
+    mapped "__rowvane_outbox__".capture_mapping;
     named_relation text;
 BEGIN
-    SELECT * INTO STRICT mapped FROM rowvane_orders.capture_mapping WHERE singleton;
+    SELECT * INTO STRICT mapped FROM "__rowvane_outbox__".capture_mapping WHERE singleton;
     named_relation := format('%I.%I', mapped.specification->>'schema', mapped.specification->>'table');
     EXECUTE format('CREATE TRIGGER rowvane_orders_write_lock BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE '
-        'ON %s FOR EACH STATEMENT EXECUTE FUNCTION rowvane_orders.lock_mapped_write()', named_relation);
+        'ON %s FOR EACH STATEMENT EXECUTE FUNCTION "__rowvane_outbox__".lock_mapped_write()', named_relation);
     EXECUTE format('CREATE TRIGGER rowvane_orders_capture AFTER INSERT OR UPDATE OR DELETE '
-        'ON %s FOR EACH ROW EXECUTE FUNCTION rowvane_orders.capture_mapped_row()', named_relation);
-    UPDATE rowvane_orders.capture_mapping SET triggers = rowvane_orders.trigger_identity(mapped.relation_id)
+        'ON %s FOR EACH ROW EXECUTE FUNCTION "__rowvane_outbox__".capture_mapped_row()', named_relation);
+    UPDATE "__rowvane_outbox__".capture_mapping SET triggers = "__rowvane_outbox__".trigger_identity(mapped.relation_id)
     WHERE singleton;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION rowvane_orders.lock_mapped_write() FROM PUBLIC;
-REVOKE ALL ON FUNCTION rowvane_orders.capture_mapped_row() FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".lock_mapped_write() FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".capture_mapped_row() FROM PUBLIC;
+$rowvane_install$, '"__rowvane_outbox__".', format('%I.', :'outbox_schema'))
+\gexec
 \else
 
-CREATE FUNCTION rowvane_orders.lock_orders_write() RETURNS trigger
+SELECT replace($rowvane_install$
+CREATE FUNCTION "__rowvane_outbox__".lock_orders_write() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF TG_OP = 'TRUNCATE' THEN
         RAISE EXCEPTION 'RowVane orders capture does not support TRUNCATE';
     END IF;
     -- Acquire the feed lock before touching any orders rows. It is held until commit or rollback.
-    LOCK TABLE rowvane_orders.feed IN EXCLUSIVE MODE;
+    LOCK TABLE "__rowvane_outbox__".feed IN EXCLUSIVE MODE;
     RETURN NULL;
 END;
 $$;
 
-CREATE FUNCTION rowvane_orders.capture_order() RETURNS trigger
+CREATE FUNCTION "__rowvane_outbox__".capture_order() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     captured_id bigint;
@@ -512,19 +577,21 @@ BEGIN
         captured_image := jsonb_build_object('id', NEW.id, 'customer_id', NEW.customer_id,
                                              'amount_minor', NEW.amount_minor);
     END IF;
-    PERFORM rowvane_orders.record_change(captured_id, captured_image);
+    PERFORM "__rowvane_outbox__".record_change(captured_id, captured_image);
     RETURN NULL;
 END;
 $$;
 
 CREATE TRIGGER rowvane_orders_write_lock BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE
-ON public.orders FOR EACH STATEMENT EXECUTE FUNCTION rowvane_orders.lock_orders_write();
+ON public.orders FOR EACH STATEMENT EXECUTE FUNCTION "__rowvane_outbox__".lock_orders_write();
 
 CREATE TRIGGER rowvane_orders_capture AFTER INSERT OR UPDATE OR DELETE
-ON public.orders FOR EACH ROW EXECUTE FUNCTION rowvane_orders.capture_order();
+ON public.orders FOR EACH ROW EXECUTE FUNCTION "__rowvane_outbox__".capture_order();
 
-REVOKE ALL ON FUNCTION rowvane_orders.lock_orders_write() FROM PUBLIC;
-REVOKE ALL ON FUNCTION rowvane_orders.capture_order() FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".lock_orders_write() FROM PUBLIC;
+REVOKE ALL ON FUNCTION "__rowvane_outbox__".capture_order() FROM PUBLIC;
+$rowvane_install$, '"__rowvane_outbox__".', format('%I.', :'outbox_schema'))
+\gexec
 \endif
 
 COMMIT;

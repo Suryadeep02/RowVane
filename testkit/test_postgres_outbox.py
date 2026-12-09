@@ -36,7 +36,8 @@ class WatchRetryTest(unittest.TestCase):
         unavailable = (503, {"error": {"code": "NOT_READY", "retryable": True}})
         ready = (200, {"lifecycle": "ready"})
 
-        def probe(_pg, send, _table_id, progress, *, prune_confirmed, mapped):
+        def probe(_pg, send, _table_id, progress, *, prune_confirmed, mapped, outbox_schema):
+            self.assertEqual(outbox_schema, "rowvane_orders")
             self.assertFalse(prune_confirmed)
             self.assertFalse(mapped)
             self.assertEqual(send("GET", "/status"), ready[1])

@@ -477,11 +477,83 @@ python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \
 
 The same starting-copy, transaction and table restrictions apply. Replace `WORKSPACE` with your workspace location and omit `--once` to follow new transactions. Keep the projected PostgreSQL columns and capture triggers in place. Use ordinary row updates for corrections. For a schema change or table rewrite that bypasses row triggers, install a fresh feed and bootstrap a fresh target.
 
+#### Follow multiple tables in one database
+
+Give each mapping its own outbox schema. For example, use `inventory_feed` for stock and `supplier_feed` for availability from suppliers. Each schema has a separate feed ID, change history and cursor. A source table can have one capture installation. Choose an unused schema name of up to 63 lowercase ASCII letters, digits or underscores, beginning with a letter or underscore. With no schema option, the installer and watcher use `rowvane_orders`.
+
+In this example, `warehouse.stock` and `warehouse.supplier_stock` have a `sku VARCHAR(16) COLLATE pg_catalog."C" PRIMARY KEY` and a non-null integer `quantity`. Use a UTF-8 PostgreSQL database. RowVane will join the two tables by their TEXT `sku` columns. If your tables have integer keys, use the same setup with your key column in each mapping.
+
+```sh
+psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
+  --set=outbox_schema=inventory_feed \
+  --set=capture_mapping='{"schema":"warehouse","table":"stock","key":"sku","columns":[{"source":"sku","target":"sku"},{"source":"quantity","target":"on_hand"}]}' \
+  --file=examples/postgres_outbox.sql
+
+psql -X --no-password --set=ON_ERROR_STOP=1 --set=attach_existing=on \
+  --set=outbox_schema=supplier_feed \
+  --set=capture_mapping='{"schema":"warehouse","table":"supplier_stock","key":"sku","columns":[{"source":"sku","target":"sku"},{"source":"quantity","target":"available"}]}' \
+  --file=examples/postgres_outbox.sql
+```
+
+A named mapping can have a nondeferrable, bounded `VARCHAR(n)` primary key with the built-in B-tree operator class and `pg_catalog."C"` on both the key column and its primary index. Declare `COLLATE pg_catalog."C"` on the column before creating a regular primary key. The key counts toward the same 32-character total for the projected `VARCHAR` columns. A 16-character SKU leaves up to 16 characters for labels. Text keys preserve case, spaces and Unicode exactly. For example, `SKU-1` and `sku-1` identify two distinct rows. Change the data for an existing key with `UPDATE` or represent a key change with `DELETE` followed by `INSERT`. [PostgreSQL collations](https://www.postgresql.org/docs/18/collation.html)
+
+Generate and save one manifest per feed. The manifest records the PostgreSQL feed ID and the RowVane table ID together, so identical column layouts cannot accidentally enroll the other feed. Use a new UUID for each empty target table. Keep the same IDs and saved files when retrying.
+
+```sh
+INVENTORY_TABLE_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+SUPPLIER_TABLE_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+python3 examples/postgres_outbox.py --mapped --outbox-schema inventory_feed \
+  --table-id "$INVENTORY_TABLE_ID" --prepare-catalog inventory > inventory-feed.json
+python3 examples/postgres_outbox.py --mapped --outbox-schema supplier_feed \
+  --table-id "$SUPPLIER_TABLE_ID" --prepare-catalog supplier_stock > supplier-feed.json
+
+rowvane-daemon check-catalog --runtime-dir WORKSPACE/runtime --manifest inventory-feed.json
+rowvane-daemon apply-catalog --runtime-dir WORKSPACE/runtime --manifest inventory-feed.json
+rowvane-daemon check-catalog --runtime-dir WORKSPACE/runtime --manifest supplier-feed.json
+rowvane-daemon apply-catalog --runtime-dir WORKSPACE/runtime --manifest supplier-feed.json
+```
+
+Apply both manifests before starting delivery. Pass each watcher's own schema and table ID on every run, including inspection and cleanup. Use `--once` to load the available data, then run the same command without `--once` in a separate terminal for each feed.
+
+```sh
+python3 examples/postgres_outbox.py --mapped --outbox-schema inventory_feed \
+  --runtime-dir WORKSPACE/runtime --table-id "$INVENTORY_TABLE_ID" --once
+python3 examples/postgres_outbox.py --mapped --outbox-schema supplier_feed \
+  --runtime-dir WORKSPACE/runtime --table-id "$SUPPLIER_TABLE_ID" --once
+```
+
+Register a live view in the console to see each SKU's quantities side by side.
+
+```sql
+SELECT i.sku, i.on_hand, s.available
+FROM inventory i
+LEFT JOIN supplier_stock s ON i.sku = s.sku
+```
+
+If one PostgreSQL transaction changes both captured tables, the watchers deliver the two feed positions independently. The view can briefly show one side's update before the other. For a scheduled export, record the required offset for each feed and wait for both at one RowVane cut. [Wait for several source partitions](#wait-for-several-source-partitions)
+
+##### Use a separate PostgreSQL watcher role
+
+Install the outbox as the table owner. If a service runs the watcher, grant its existing PostgreSQL role access to only the outbox it follows. For `inventory_feed`, run these grants as its owner and replace `inventory_watcher` with the service role.
+
+```sql
+GRANT USAGE ON SCHEMA inventory_feed TO inventory_watcher;
+GRANT SELECT ON inventory_feed.feed, inventory_feed.change_log, inventory_feed.consumer
+TO inventory_watcher;
+GRANT EXECUTE ON FUNCTION inventory_feed.checked_projection(boolean) TO inventory_watcher;
+GRANT INSERT (singleton, feed_id, instance_id, table_id),
+      UPDATE (confirmed_position, rowvane_offset) ON inventory_feed.consumer TO inventory_watcher;
+```
+
+The first three grants are enough for `--prepare-catalog` and `--inspect`. The final grant lets the watcher create and advance its cursor. The watcher can run without access to the source table or the other outbox schemas. Grant `DELETE ON inventory_feed.change_log` only to a role that performs cleanup. To use the role, set the PostgreSQL connection settings for the Python command, such as a libpq service with its own user. [PostgreSQL connection services](https://www.postgresql.org/docs/18/libpq-pgservice.html)
+
 #### Clean up confirmed outbox history
 
 By default, the adapter keeps the full captured history. Add `--prune-confirmed` to remove up to 1,000 older records each time the adapter catches up and confirms the latest receipt. The latest confirmed position and any pending positions stay available for retries. Repeat `--once --prune-confirmed` to clean up another batch of older records.
 
 Treat the outbox and its saved cursor as delivery state. If a RowVane restore puts the engine behind that cursor, start a new feed with a fresh bootstrap for the restored setup.
+
+For a named feed, include `--mapped --outbox-schema NAME`. Cleanup removes history from the selected schema only. Keep each feed's required position until its watcher confirms it.
 
 #### Check outbox delivery
 
@@ -491,6 +563,8 @@ python3 examples/postgres_outbox.py --runtime-dir WORKSPACE/runtime \
 ```
 
 Add `--mapped` for an explicitly mapped table. Inspection reads the PostgreSQL outbox head and saved cursor, then checks the RowVane source at a single published cut. A `one_ahead` result means RowVane committed one batch the PostgreSQL cursor has yet to confirm, and its retained receipt matches the captured batch. Rerun the normal adapter to resolve that delivery. `pending_positions` counts transactions after the saved PostgreSQL cursor, including a committed batch that still needs confirmation. The two systems are observed independently.
+
+For a named feed, add `--outbox-schema NAME`. A `prepared` result means the manifest registered the expected source at offset zero and the watcher has yet to create a cursor. An `unbound` result means the source still needs enrollment. If the source or table does not match, inspect the manifest and select the schema and table ID recorded for that feed.
 
 ### Replay PostgreSQL changes from a recording
 
