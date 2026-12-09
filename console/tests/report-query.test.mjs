@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { catalogTables } from "../src/client.ts";
-import { reportSql, windowReportTables } from "../src/report-query.ts";
+import { joinedReportSql, reportSql, windowReportTables } from "../src/report-query.ts";
 
 const columns = [
   { column_id: "sku", name: "Item ID", type: "int64", nullable: false },
@@ -50,6 +50,142 @@ test("sum requires a current numeric column and keeps the grouping name distinct
   for (const column of ["category", "available", "retired"]) {
     assert.equal(reportSql(table, { kind: "sum", column }), undefined);
   }
+});
+
+test("guided distinct reports and additional aggregates keep exact SQL and aliases", () => {
+  const source = ' FROM "Warehouse ""Stock"""';
+  assert.equal(reportSql(table, { kind: "rows", columns: ["category", "available"], distinct: true }),
+    'SELECT DISTINCT "total", "row_count"' + source);
+  assert.equal(reportSql(table, { kind: "rows", columns: ["category"], distinct: true },
+    [{ column: "available", operator: "eq", value: "true" }]), 'SELECT DISTINCT "total"' + source + ' WHERE "row_count" = TRUE');
+  for (const [kind, column, expression, name] of [
+    ["count_distinct", "category", 'COUNT(DISTINCT "total")', "distinct_count"],
+    ["min", "category", 'MIN("total")', "minimum"],
+    ["max", "available", 'MAX("row_count")', "maximum"],
+    ["avg", "qty", 'AVG("On ""Hand""")', "average"],
+  ]) {
+    assert.equal(reportSql(table, { kind, column }), `SELECT ${expression} AS "${name}"` + source);
+    assert.equal(reportSql(table, { kind, column: "removed" }), undefined);
+  }
+  assert.equal(reportSql(table, { kind: "avg", column: "category" }), undefined);
+  const aliasTable = { ...table, definition: { ...table.definition,
+    columns: [...columns, { column_id: "average", name: "average", type: "text", nullable: true }],
+  } };
+  assert.equal(reportSql(aliasTable, { kind: "avg", column: "qty", group: "average" }),
+    'SELECT "average", AVG("On ""Hand""") AS "average_value"' + source + ' GROUP BY "average"');
+});
+
+test("typed filters generate exact literals and precede grouping", () => {
+  const filters = [
+    { column: "sku", operator: "ge", value: "-9223372036854775808" },
+    { column: "category", operator: "eq", value: "O'Reilly; North" },
+    { column: "available", operator: "ne", value: "false" },
+    { column: "qty", operator: "is_not_null" },
+  ];
+  assert.equal(reportSql(table, { kind: "sum", column: "qty", group: "category" }, filters),
+    'SELECT "total", SUM("On ""Hand""") AS "total_value" FROM "Warehouse ""Stock""" '
+    + 'WHERE "Item ID" >= -9223372036854775808 AND "total" = \'O\'\'Reilly; North\' AND "row_count" <> FALSE AND "On ""Hand""" IS NOT NULL '
+    + 'GROUP BY "total"');
+  assert.equal(reportSql(table, { kind: "count" }, [{ column: "category", operator: "eq", value: "" }]),
+    'SELECT COUNT(*) AS "row_count" FROM "Warehouse ""Stock""" WHERE "total" = \'\'');
+  assert.equal(reportSql(table, { kind: "rows", columns: ["sku"] }, [{ column: "category", operator: "is_null" }]),
+    'SELECT "Item ID" FROM "Warehouse ""Stock""" WHERE "total" IS NULL');
+});
+
+test("filters refuse stale columns, incompatible operators and noncanonical values", () => {
+  const count = { kind: "count" };
+  const numeric = { column: "sku", operator: "eq", value: "0" };
+  for (const filter of [
+    { ...numeric, column: "retired" }, { ...numeric, operator: "not_supported" },
+    { ...numeric, value: "01" }, { ...numeric, value: "9223372036854775808" },
+    { ...numeric, value: "-9223372036854775809" }, { ...numeric, value: "1e3" },
+    { ...numeric, operator: "is_null" }, { column: "qty", operator: "eq", value: "1.20" },
+    { column: "available", operator: "gt", value: "true" }, { column: "available", operator: "eq", value: "yes" },
+    { column: "category", operator: "ne", value: "\0" }, { column: "category", operator: "eq", value: "\ud800" },
+    { column: "category", operator: "eq", value: "’".repeat(6000) },
+  ]) {
+    assert.equal(reportSql(table, count, [filter]), undefined, JSON.stringify(filter).slice(0, 80));
+  }
+  assert.equal(reportSql(table, count, Array(5).fill(numeric)), undefined);
+});
+
+test("the full draft limit counts escaped literals and every combined condition", () => {
+  const count = { kind: "count" };
+  const quoteFilter = { column: "category", operator: "eq", value: "'".repeat(12_000) };
+  const valid = reportSql(table, count, [quoteFilter]);
+  assert.ok(valid);
+  assert.equal((valid.match(/'/g) ?? []).length, 24_002);
+  assert.equal(reportSql(table, count, [quoteFilter, quoteFilter]), undefined);
+  assert.equal(reportSql(table, count, [{ ...quoteFilter, value: "'".repeat(16_384) }]), undefined);
+});
+
+const details = {
+  operation: "create_table",
+  catalog_id: "details",
+  definition: { name: 'Details "2026"', primary_key_column_id: "details_sku", columns: [
+    { column_id: "details_sku", name: "Item ID", type: "int64", nullable: false },
+    { column_id: "details_name", name: "right_Item ID", type: "text", nullable: false },
+    { column_id: "details_qty", name: "right count", type: "decimal(9,2)", nullable: true },
+  ] },
+};
+const relationship = { join: "left", leftKey: "sku", rightKey: "details_sku" };
+
+test("joined rows preserve table order and alias colliding selected column names", () => {
+  const query = { kind: "rows", columns: [
+    { side: "right", id: "details_name" }, { side: "right", id: "details_sku" },
+    { side: "left", id: "category" }, { side: "left", id: "sku" },
+  ] };
+  assert.equal(joinedReportSql(table, details, relationship, query),
+    'SELECT left_table."Item ID" AS "left_Item ID", left_table."total" AS "total", '
+    + 'right_table."Item ID" AS "right_Item ID_", right_table."right_Item ID" AS "right_Item ID" '
+    + 'FROM "Warehouse ""Stock""" AS left_table LEFT JOIN "Details ""2026""" AS right_table '
+    + 'ON left_table."Item ID" = right_table."Item ID"');
+  assert.match(joinedReportSql(table, details, { ...relationship, join: "inner" }, query), / INNER JOIN /);
+});
+
+test("joined counts group by either table with an unambiguous output name", () => {
+  const clause = 'FROM "Warehouse ""Stock""" AS left_table LEFT JOIN "Details ""2026""" AS right_table '
+    + 'ON left_table."Item ID" = right_table."Item ID"';
+  assert.equal(joinedReportSql(table, details, relationship, { kind: "count" }), 'SELECT COUNT(*) AS "row_count" ' + clause);
+  assert.equal(joinedReportSql(table, details, relationship, { kind: "count", group: { side: "left", id: "available" } }),
+    'SELECT left_table."row_count" AS "row_count", COUNT(*) AS "row_count_value" ' + clause + ' GROUP BY left_table."row_count"');
+  assert.equal(joinedReportSql(table, details, relationship, { kind: "count", group: { side: "right", id: "details_name" } }),
+    'SELECT right_table."right_Item ID" AS "right_Item ID", COUNT(*) AS "row_count" ' + clause + ' GROUP BY right_table."right_Item ID"');
+});
+
+test("joined filters qualify the source column and honor the left join's nullable right side", () => {
+  const query = { kind: "count", group: { side: "left", id: "category" } };
+  const filters = [
+    { column: "left:sku", operator: "ge", value: "9007199254740993" },
+    { column: "right:details_sku", operator: "is_null" },
+  ];
+  assert.equal(joinedReportSql(table, details, relationship, query, filters),
+    'SELECT left_table."total" AS "total", COUNT(*) AS "row_count" FROM "Warehouse ""Stock""" AS left_table '
+    + 'LEFT JOIN "Details ""2026""" AS right_table ON left_table."Item ID" = right_table."Item ID" '
+    + 'WHERE left_table."Item ID" >= 9007199254740993 AND right_table."Item ID" IS NULL GROUP BY left_table."total"');
+  assert.equal(joinedReportSql(table, details, { ...relationship, join: "inner" }, query, filters), undefined);
+  assert.equal(joinedReportSql(table, details, relationship, query, [{ ...filters[0], column: "right:sku" }]), undefined);
+});
+
+test("join drafts reject invalid relationship keys, projections and oversized aliases", () => {
+  const query = { kind: "rows", columns: [{ side: "left", id: "sku" }, { side: "right", id: "details_sku" }] };
+  for (const selector of [
+    { ...relationship, leftKey: "removed" }, { ...relationship, rightKey: "" },
+    { ...relationship, leftKey: "qty", rightKey: "details_qty" }, { ...relationship, join: "cross" },
+  ]) {
+    assert.equal(joinedReportSql(table, details, selector, query), undefined);
+  }
+  assert.equal(joinedReportSql(table, table, relationship, query), undefined);
+  const removed = { side: "right", id: "removed" };
+  const duplicate = query.columns[0];
+  for (const columns of [[], [removed], [duplicate, duplicate]]) {
+    assert.equal(joinedReportSql(table, details, relationship, { kind: "rows", columns }), undefined);
+  }
+  assert.equal(joinedReportSql(table, details, relationship, { kind: "count", group: removed }), undefined);
+  const wide = { ...details, definition: { ...details.definition,
+    columns: [{ ...details.definition.columns[0], name: "欄".repeat(5_000) }, ...details.definition.columns.slice(1)],
+  } };
+  assert.equal(joinedReportSql(table, wide, relationship, query), undefined);
 });
 
 test("report drafts use effective columns after an additive schema migration", () => {

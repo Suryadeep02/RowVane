@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { BuildPreview, CatalogTable, CatalogView, Cut, LocalClient, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
+import type { BuildPreview, CatalogTable, CatalogView, Cut, LocalClient, MaterializedResult, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
 import { ReportBuilder } from "./report-builder.tsx";
 import { revenueSample } from "./sample.ts";
 import revenueTemplates from "../../fixtures/revenue-templates.json" with { type: "json" };
@@ -74,7 +74,10 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   const { pending: operation, active, claim, remember } = viewOperation;
   const [sql, setSql] = useState("");
   const [name, setName] = useState("");
-  const [validated, setValidated] = useState<{ sql: string; plan: Record<string, unknown>; commit: string; buildPreview?: BuildPreview }>();
+  const [validated, setValidated] = useState<{
+    sql: string; plan: Record<string, unknown>; cut: Cut; buildPreview?: BuildPreview;
+    outputColumns?: MaterializedResult["columns"];
+  }>();
   const [notice, setNotice] = useState("");
   const [problem, setProblem] = useState<QueryProblem>();
   const [pending, setPending] = useState<ViewRegistration | null>(null);
@@ -83,15 +86,19 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   const [sampleId, setSampleId] = useState("");
   const [progress, setProgress] = useState<Status["view_build"]>(null);
   const waiting = useRef<AbortController | null>(null);
+  const validationRequest = useRef<AbortController | null>(null);
   const draftInput = useRef<HTMLTextAreaElement | null>(null);
   const draftRevision = useRef(0);
   const requestActive = useRef(false);
   const releasedMatch = released?.name === name.trim() && released.sql === sql ? released : null;
   const idle = !otherWrite && !registering && !validating && !pending && !active;
   const canOperate = canWrite && idle;
-  const freshDraft = validated?.sql === sql && validated.commit === cut.published_commit;
+  const checkedDraft = validated?.sql === sql && validated.cut.instance_id === cut.instance_id &&
+    validated.cut.run_id === cut.run_id ? validated : undefined;
+  const freshDraft = checkedDraft?.cut.published_commit === cut.published_commit;
 
   useEffect(() => () => waiting.current?.abort(), [client]);
+  useLayoutEffect(() => () => validationRequest.current?.abort(), [client, cut.instance_id, cut.run_id]);
   useEffect(() => {
     if (!operation || operation.confirmation || !registering) return;
     const controller = new AbortController();
@@ -139,15 +146,21 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
     setProblem(undefined);
     setNotice("");
     const revision = draftRevision.current;
+    const request = new AbortController();
+    validationRequest.current = request;
     try {
-      const preview = await client.validateSql(sql, cut);
-      if (revision !== draftRevision.current) return;
-      setValidated({ sql, plan: preview.plan, commit: preview.published_commit, buildPreview: preview.buildPreview });
+      const preview = await client.validateSql(sql, cut, request.signal);
+      if (request.signal.aborted || revision !== draftRevision.current) return;
+      setValidated({
+        sql, plan: preview.plan, buildPreview: preview.buildPreview, outputColumns: preview.outputColumns,
+        cut: { instance_id: preview.instance_id, run_id: preview.run_id, published_commit: preview.published_commit },
+      });
     } catch (error) {
-      if (revision !== draftRevision.current) return;
+      if (request.signal.aborted || revision !== draftRevision.current) return;
       setValidated(undefined);
       setProblem(sqlProblem(error, sql));
     } finally {
+      validationRequest.current = null;
       requestActive.current = false;
       setValidating(false);
     }
@@ -158,7 +171,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
     if (!operation && (!freshDraft || (kind === "build" ? !name.trim() : !selected))) return;
     let next = operation;
     if (!next) {
-      const identity = { operation_id: crypto.randomUUID(), sql, expected_commit: validated?.commit ?? null };
+      const identity = { operation_id: crypto.randomUUID(), sql, expected_commit: checkedDraft?.cut.published_commit ?? null };
       next = kind === "replace" && selected
         ? { kind: "replace", body: { ...identity, view_id: selected.view_id, expected_generation: selected.generation } }
         : { kind: "build", body: { ...identity, view_id: crypto.randomUUID(), name: name.trim() } };
@@ -224,7 +237,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   async function register() {
     if (!canWrite || otherWrite || active || operation || requestActive.current) return;
     const retrying = pending !== null || releasedMatch !== null;
-    if (!pending && (!name.trim() || validated?.sql !== sql)) return;
+    if (!pending && (!name.trim() || !checkedDraft)) return;
     const input = pending ?? releasedMatch ?? { view_id: sampleId || crypto.randomUUID(), name: name.trim(), sql };
     setPending(input);
     requestActive.current = true;
@@ -287,6 +300,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
         Use revenue query
       </button>}
       <ReportBuilder tables={tables} disabled={!!pending || !!operation || validating || registering || otherWrite}
+        leftJoin={leftJoin} countedAggregates={countedAggregates} fixedDecimal={fixedDecimal}
         windows={tumblingWindows && windowSourceCut ? { client, cut: windowSourceCut } : undefined}
         onDraft={(draft) => { loadDraft(draft); draftInput.current?.focus(); }} />
       {(leftJoin || fixedDecimal) && <details>
@@ -325,7 +339,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
           {validating ? "Validating…" : "Validate SQL"}
         </button>
         <button type="button" className="primary" onClick={() => void register()}
-          disabled={!canWrite || otherWrite || registering || validating || active || !!operation || (!pending && (!name.trim() || validated?.sql !== sql))}>
+          disabled={!canWrite || otherWrite || registering || validating || active || !!operation || (!pending && (!name.trim() || !checkedDraft))}>
           {registering ? "Registering…" : pending ? "Retry exact registration" :
             releasedMatch ? "Retry released registration" : "Register view"}
         </button>
@@ -378,13 +392,23 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
           }}>Release pending registration</button>
         </div>
       </div>}
-      {validated?.sql === sql && <details open>
-        <summary>Bound plan at commit {validated.commit}</summary>
-        {lifecycle && validated.buildPreview && <p>
-          Input rows {validated.buildPreview.inputs.map((input) => input.rows).join(" × ")}. Upper bound before filters {validated.buildPreview.candidate_rows_upper_bound}.
-          Build limits {validated.buildPreview.max_work} work units and {validated.buildPreview.max_staged_bytes} staging bytes.
+      {checkedDraft?.outputColumns && <div className="table-scroll" tabIndex={0}
+        role="region" aria-label="Validated output columns">
+        <table>
+          <caption>Output columns at commit {checkedDraft.cut.published_commit}</caption>
+          <thead><tr><th scope="col">Column</th><th scope="col">Type</th><th scope="col">Nullable</th></tr></thead>
+          <tbody>{checkedDraft.outputColumns.map((column) => <tr key={column.name}>
+            <th scope="row">{column.name}</th><td>{column.data_type}</td><td>{column.nullable ? "Yes" : "No"}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+      {checkedDraft && <details open>
+        <summary>Bound plan at commit {checkedDraft.cut.published_commit}</summary>
+        {lifecycle && checkedDraft.buildPreview && <p>
+          Input rows {checkedDraft.buildPreview.inputs.map((input) => input.rows).join(" × ")}. Upper bound before filters {checkedDraft.buildPreview.candidate_rows_upper_bound}.
+          Build limits {checkedDraft.buildPreview.max_work} work units and {checkedDraft.buildPreview.max_staged_bytes} staging bytes.
         </p>}
-        <pre>{JSON.stringify(validated.plan, null, 2)}</pre>
+        <pre>{JSON.stringify(checkedDraft.plan, null, 2)}</pre>
       </details>}
     </section>
   );

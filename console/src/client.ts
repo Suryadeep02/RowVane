@@ -453,7 +453,13 @@ async function boundedJson(response: Response, limit: number): Promise<unknown> 
 function materializedResult(value: Record<string, unknown>, maxRows: number): MaterializedResult {
   if (!integer(value.generation, 1n, MAX_U64) || !Array.isArray(value.columns) ||
       !Array.isArray(value.rows) || value.rows.length > maxRows) throw new ApiFailure("PROTOCOL_ERROR");
-  const columns = value.columns.map((raw) => {
+  const columns = resultColumns(value.columns);
+  for (const raw of value.rows) checkResultRow(raw, columns);
+  return value as MaterializedResult;
+}
+
+function resultColumns(columns: unknown[]): MaterializedResult["columns"] {
+  return columns.map((raw) => {
     const column = object(raw);
     if (typeof column.name !== "string" || typeof column.nullable !== "boolean" ||
         !(typeof column.data_type === "string" && (INPUT_TYPES.includes(column.data_type) ||
@@ -462,8 +468,6 @@ function materializedResult(value: Record<string, unknown>, maxRows: number): Ma
     }
     return { name: column.name, data_type: column.data_type as DataType, nullable: column.nullable };
   });
-  for (const raw of value.rows) checkResultRow(raw, columns);
-  return value as MaterializedResult;
 }
 
 export function checkResultRow(raw: unknown, columns: MaterializedResult["columns"]): MaterializedResult["rows"][number] {
@@ -932,6 +936,17 @@ export class LocalClient {
 
   async validateSql(sql: string, expected: Cut, signal?: AbortSignal) {
     const value = cut(await this.#request("/queries/validate", signal, JSON.stringify({ sql })), expected);
+    const plan = object(value.plan);
+    let outputColumns: MaterializedResult["columns"] | undefined;
+    if (plan.output_schema !== undefined) {
+      if (!Array.isArray(plan.output_schema) || !plan.output_schema.length ||
+          plan.output_schema.length > 2_000) throw new ApiFailure("PROTOCOL_ERROR");
+      outputColumns = resultColumns(plan.output_schema);
+      const names = outputColumns.map((column) => column.name);
+      if (new Set(names).size !== names.length || names.some((name) => !name || name.includes("\0") || !validText(name))) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+    }
     let buildPreview: BuildPreview | undefined;
     if (value.build_preview !== undefined) {
       const preview = object(value.build_preview);
@@ -941,7 +956,7 @@ export class LocalClient {
           !integer(preview.max_staged_bytes, 0n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
       buildPreview = preview as BuildPreview;
     }
-    return { ...value as Cut, plan: object(value.plan), buildPreview };
+    return { ...value as Cut, plan, buildPreview, outputColumns };
   }
 
   async createTable(input: TableCreation, expected: Cut, signal?: AbortSignal) {

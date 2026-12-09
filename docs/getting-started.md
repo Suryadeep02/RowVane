@@ -50,11 +50,24 @@ For a loaded table, validate your SQL and choose **Build view from loaded data**
 
 ## Draft a report from a table
 
-In the **Query editor**, open **Draft a report** and choose a table. Show selected columns, count rows, or sum one numeric column. For a count or sum per category, choose that column under **Group by**.
+In the **Query editor**, open **Draft a report** and choose a table. Show selected columns, count rows or distinct values, or calculate a sum, average, minimum or maximum. For one result per category, choose a column under **Group by**. In a row report, **Show each combination once** keeps one result for each combination of the selected column values.
+
+Choose **Add filter** to keep rows that match a condition. Select the column, condition and value. When you add several filters, a row must match them all. Use **Is NULL** or **Is not NULL** to check a missing value. Enter integer values as whole numbers, including the sign when needed. Line breaks in the text field use LF.
 
 To count events by time, choose **Count rows per time window**. The table needs a registered source and a required UTC timestamp column. Enter the width, allowed lateness and retention in whole seconds. For example, width `60`, lateness `5` and retention `3600` count events by UTC minute. The source watermark closes each minute to corrections five seconds after its end and removes it from the report an hour after its end. [Advance a source watermark](integrate.md#advance-a-source-watermark)
 
-Choose **Use SQL draft** to put the query in the editor. Give the view a name, validate the SQL, then register it on empty tables or build it over loaded data.
+Choose **Use SQL draft** to put the query in the editor. Give the view a name and select **Validate SQL** to see its output names, types and NULL rules at the checked commit. Register the view on empty tables or build it over loaded data.
+
+### Join two tables
+
+Choose **Join two tables** in the report calculation. Select two different tables and matching columns of the same type. For example, join an orders customer ID to the customers table ID.
+
+- Choose **Only matching rows** to see orders that have a matching customer.
+- Choose **All left-table rows** to keep all orders when orders is the left table. An unmatched order has NULL in the columns from customers.
+
+Choose the columns to show, or select **Count joined rows** and optionally group by a column from either table. Each match contributes a row. When two selected columns share a name, the draft gives them distinct names so you can tell the results apart.
+
+Filters apply to the joined rows. To find orders with no matching customer, keep all left-table rows and add an **Is NULL** filter on the right table's non-null customer ID.
 
 To advance a partition watermark, enable the browser writer in **Workspace**, then open **Sources** and choose **Advance a watermark**. Choose the source and partition, check the displayed data offset, and enter the new time in UTC microseconds. The effective watermark advances as the open partitions advance. If the reply is lost, keep the tab open, reconnect if needed, and choose **Retry exact watermark request**.
 

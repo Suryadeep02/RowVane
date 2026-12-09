@@ -165,6 +165,32 @@ test("SQL validation keeps server byte spans and registration identity", async (
   assert.equal((await client.registerView(input, cut)).commit_id, current.published_commit);
 });
 
+test("SQL validation exposes only checked output columns from the bound plan", async () => {
+  const output = [
+    { name: "Category \u2603", data_type: "text", nullable: true },
+    { name: "average", data_type: "decimal(38,6)", nullable: true },
+    { name: "distinct_count", data_type: "int128", nullable: false },
+  ];
+  const makeClient = (plan) => new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/queries/validate");
+    assert.equal(init.method, "POST");
+    return Response.json({ ...current, plan });
+  });
+  const query = "SELECT category, AVG(amount) AS average FROM orders GROUP BY category";
+  const checked = await makeClient({ output_schema: output }).validateSql(query, cut);
+  assert.deepEqual(checked.outputColumns, output);
+  assert.equal(checked.published_commit, current.published_commit);
+  assert.equal((await makeClient({}).validateSql(query, cut)).outputColumns, undefined);
+  for (const schema of [
+    [], {}, Array(2001).fill(output[0]), [null],
+    [output[0], { ...output[1], name: output[0].name }],
+    [{ ...output[0], name: "" }], [{ ...output[0], name: "name\0" }], [{ ...output[0], name: "欄".repeat(6000) }],
+    [{ ...output[0], nullable: "true" }], [{ ...output[0], data_type: "decimal(39,8)" }],
+  ]) {
+    await assert.rejects(makeClient({ output_schema: schema }).validateSql(query, cut), { code: "PROTOCOL_ERROR" });
+  }
+});
+
 test("view lifecycle uses stable request identity and exact generation counters", async () => {
   const base = { operation_id: key, view_id: view, expected_commit: cut.published_commit, sql: "SELECT id FROM orders" };
   const build = { ...base, name: "totals" };
