@@ -4,6 +4,7 @@ use super::{
     verification::{FOOTER_LIMIT, Verification, parse},
 };
 use crate::client_submit::{Client, open_private_directory, read_session};
+use crate::view_cli::Selector;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
 use rowvane_core::{
@@ -54,7 +55,7 @@ struct FirstRow {
 
 pub(crate) async fn export_live(
     runtime_path: &Path,
-    view: &Id,
+    selector: &Selector,
     name: &OsStr,
     consent: bool,
 ) -> Result<Completion> {
@@ -85,9 +86,15 @@ pub(crate) async fn export_live(
         .snapshot_export_bytes
         .get()
         .min(MAX_EXPORT_BYTES as u64) as usize;
+    let view = selector
+        .resolve(&client, &status.instance_id, status.published_commit)
+        .await?;
     let mut publication = Publication::in_runtime(&runtime.folder, name).map_err(destination)?;
     let snapshot = client
-        .open_snapshot(&format!("/api/v1/views/{}/snapshot-handles", view.as_str()))
+        .open_snapshot(&format!(
+            "/api/v1/views/{}/snapshot-handles",
+            view.id.as_str()
+        ))
         .await?;
     let handle: Id =
         serde_json::from_value(snapshot["handle"].clone()).map_err(|_| incomplete())?;
@@ -96,8 +103,9 @@ pub(crate) async fn export_live(
         let snapshot: Snapshot = serde_json::from_value(snapshot).map_err(|_| incomplete())?;
         if snapshot.cut.run_id.as_deref() != Some(client.run_id.as_str())
             || snapshot.cut.instance_id != status.instance_id
-            || snapshot.cut.view_id != *view
+            || snapshot.cut.view_id != view.id
             || snapshot.cut.published_commit < status.published_commit
+            || !view.includes(snapshot.cut.published_commit, snapshot.cut.generation)
         {
             return Err(incomplete());
         }

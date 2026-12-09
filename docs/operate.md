@@ -54,11 +54,12 @@ Extract the verified archive and run its `RowVane/rowvane-daemon` with `--consol
 
 ## Export a result while RowVane is running
 
-Use the same private runtime directory as the daemon and choose a new filename for each run. Get the view ID from the console or the authenticated catalog.
+Use the same private runtime directory as the daemon and choose a new filename for each run. Use `list-views` to find the exact name or pass `--view VIEW_ID`.
 
 ```sh
+rowvane-daemon list-views --runtime-dir ./runtime
 rowvane-daemon export-live-results --runtime-dir ./runtime \
-  --view VIEW_ID --name "revenue-$(date -u +%Y%m%dT%H%M%SZ).ndjson"
+  --view-name 'Daily revenue' --name "revenue-$(date -u +%Y%m%dT%H%M%SZ).ndjson"
 ```
 
 The command reads one published result while writes continue. It verifies the stream and writes the NDJSON data and a sibling `.manifest.json` file under `runtime/exports/`. Both files are owner-only. Existing files are kept, and the command prints the completion manifest on success.

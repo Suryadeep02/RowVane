@@ -1,4 +1,5 @@
 use crate::client_submit::{Client, open_private_directory, read_session};
+use crate::view_cli::Selector;
 use http_body_util::BodyExt;
 use rowvane_core::{
     Column, Error, Result, Row, canonical,
@@ -61,13 +62,13 @@ struct Event {
 
 pub(crate) async fn watch(
     runtime_path: &Path,
-    view: &Id,
+    selector: &Selector,
     preview: usize,
     limit: Option<u64>,
     consent: bool,
 ) -> Result<()> {
     tokio::select! {
-        result = follow(runtime_path, view, preview, limit, consent) => result,
+        result = follow(runtime_path, selector, preview, limit, consent) => result,
         () = wait_for_stdout_close() => Ok(()),
     }
 }
@@ -90,7 +91,7 @@ async fn wait_for_stdout_close() {
 
 async fn follow(
     runtime_path: &Path,
-    view: &Id,
+    selector: &Selector,
     preview: usize,
     limit: Option<u64>,
     consent: bool,
@@ -99,7 +100,7 @@ async fn follow(
     let mut instance = None;
     let mut previous = None;
     let mut written = 0;
-    let route = format!("/api/v1/views/{}/summary/{preview}", view.as_str());
+    let mut selection = None;
     loop {
         let connected = async {
             let client = Client::new(read_session(&runtime)?)?;
@@ -148,6 +149,21 @@ async fn follow(
             ));
         }
         instance.get_or_insert_with(|| status.instance_id.clone());
+        let view = match &selection {
+            Some(view) => view,
+            None => match selector
+                .resolve(&client, &status.instance_id, status.published_commit)
+                .await
+            {
+                Ok(view) => selection.insert(view),
+                Err(error) if retryable(&error) => {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        let route = format!("/api/v1/views/{}/summary/{preview}", view.id.as_str());
         let received = client.checked_get_large::<Frame>(&route).await;
         let frame = match received {
             Ok(frame) => frame,
@@ -157,13 +173,15 @@ async fn follow(
             }
             Err(error) => return Err(error),
         };
-        frame.check(&status, &client.run_id, view, preview)?;
+        frame.check(&status, &client.run_id, &view.id, preview)?;
         let position = (frame.published_commit, frame.generation);
-        if previous.is_some_and(|(commit, generation)| {
-            position.0 < commit
-                || position.1 < generation
-                || (position.0 == commit && position.1 != generation)
-        }) {
+        if !view.includes(position.0, position.1)
+            || previous.is_some_and(|(commit, generation)| {
+                position.0 < commit
+                    || position.1 < generation
+                    || (position.0 == commit && position.1 != generation)
+            })
+        {
             return Err(Error::new(
                 "WATCH_CUT_REGRESSION",
                 "the published view moved behind its last reported cut",

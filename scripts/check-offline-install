@@ -17,7 +17,7 @@ import sys
 with open(sys.argv[2], encoding="utf-8") as report:
     value = json.load(report)
 for name in sys.argv[1].split("."):
-    value = value[name]
+    value = value[int(name) if isinstance(value, list) else name]
 if type(value) is bool:
     print("true" if value else "false")
 elif type(value) in (str, int):
@@ -84,9 +84,17 @@ serve_and_check() {
     printf '%s\n' 'Installed CLI registration, guarded submit and retained receipt passed.'
 
     local view=554ecd7b-100a-4c05-b0f9-dcd485809eb9
-    printf '{"format_version":"1","tables":[],"views":[{"view_id":"%s","name":"watched_orders","sql":"SELECT id FROM orders"}]}\n' "$view" > "$runtime/watch-catalog.json"
+    local view_name='Watched orders'
+    printf '{"format_version":"1","tables":[],"views":[{"view_id":"%s","name":"%s","sql":"SELECT id FROM orders"}]}\n' "$view" "$view_name" > "$runtime/watch-catalog.json"
     "$daemon" apply-catalog --runtime-dir "$runtime" --manifest "$runtime/watch-catalog.json" > "$runtime/watch-applied.json"
-    "$daemon" watch-view --runtime-dir "$runtime" --view "$view" --preview 1 --count 2 > "$runtime/watch.ndjson" &
+    "$daemon" list-views --runtime-dir "$runtime" > "$runtime/view-inventory.json"
+    [[ $(field views.0.view_id "$runtime/view-inventory.json") == "$view" ]]
+    [[ $(field views.0.name "$runtime/view-inventory.json") == "$view_name" ]]
+    [[ $(field published_commit "$runtime/view-inventory.json") == "$(field published_commit "$runtime/watch-applied.json")" ]]
+    if /usr/bin/grep -Fq 'SELECT id FROM orders' "$runtime/view-inventory.json"; then
+      fail 'View discovery exposed saved SQL.'
+    fi
+    "$daemon" watch-view --runtime-dir "$runtime" --view-name "$view_name" --preview 1 --count 2 > "$runtime/watch.ndjson" &
     watcher=$!
     for ((attempt = 0; attempt < 100; attempt++)); do
       [[ $(/usr/bin/wc -l < "$runtime/watch.ndjson") -eq 1 ]] && break
@@ -111,9 +119,10 @@ serve_and_check() {
     watched_commit=$(field published_commit "$runtime/watch-after.json")
     receipt_commit=$(field receipt.commit client/watch-receipt.json)
     [[ "$watched_commit" == "$receipt_commit" ]]
+    [[ $(field view_id "$runtime/watch-after.json") == "$view" ]]
     [[ $(field total_rows "$runtime/watch-after.json") == 1 ]]
     /usr/bin/grep -Fq '"value":"117"' "$runtime/watch-after.json"
-    printf '%s\n' 'Installed watch-view followed a batch and stopped after two checked cuts.'
+    printf '%s\n' 'Installed view discovery and named watching followed a batch across two checked cuts.'
   fi
   kill -TERM "$server"
   wait "$server"

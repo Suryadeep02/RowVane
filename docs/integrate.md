@@ -208,10 +208,11 @@ Result rows include a `multiplicity` string. When a query can return duplicates,
 The offline bundle includes a native watcher. It prints one JSON line per observed commit with the view ID, generation, distinct row count and total multiplicity. Add `--preview` for up to 100 typed rows, or `--count` to stop after a fixed number of lines.
 
 ```sh
-rowvane-daemon watch-view --runtime-dir ./runtime --view VIEW_ID --preview 5
+rowvane-daemon list-views --runtime-dir ./runtime
+rowvane-daemon watch-view --runtime-dir ./runtime --view-name 'Daily revenue' --preview 5
 ```
 
-Use the view ID from the catalog. The watcher resubscribes after a restart of the same workspace and may skip intermediate commits when writes arrive close together. Previewing rows from an encrypted workspace requires `--confirm-plaintext yes`. Press Ctrl+C to stop.
+`list-views` prints the published commit and each view's ID, name and generation. Use the exact stored name or pass `--view VIEW_ID` instead. Quote names that contain spaces. The watcher follows the selected ID after a restart of the same workspace and may skip intermediate commits when writes arrive close together. Previewing rows from an encrypted workspace requires `--confirm-plaintext yes`. Press Ctrl+C to stop.
 
 The Python example below fetches a complete verified result for each refresh.
 

@@ -2521,8 +2521,8 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
                     "watch-view",
                     "--runtime-dir",
                     "runtime",
-                    "--view",
-                    &view,
+                    "--view-name",
+                    "kinds",
                     "--preview",
                     "2",
                     "--count",
@@ -2551,17 +2551,32 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
     relayed["address"] = json!(listener.local_addr().unwrap().to_string());
     fs::write(&session_path, relayed.to_string()).unwrap();
     let gap = tokio::spawn(async move {
-        for expected in [
-            "GET /api/v1/status ",
-            "GET /api/v1/views/",
-            "GET /api/v1/events?",
+        for (expected, refusal) in [
+            ("GET /api/v1/status ", None),
+            ("GET /api/v1/catalog ", Some((503, "QUEUE_FULL", false))),
+            ("GET /api/v1/status ", None),
+            ("GET /api/v1/catalog ", None),
+            ("GET /api/v1/views/", None),
+            (
+                "GET /api/v1/events?",
+                Some((409, "RESNAPSHOT_REQUIRED", false)),
+            ),
+            ("GET /api/v1/status ", None),
+            ("GET /api/v1/views/", None),
+            (
+                "GET /api/v1/events?",
+                Some((409, "RESNAPSHOT_REQUIRED", true)),
+            ),
         ] {
             let (stream, _) = listener.accept().await.unwrap();
             let (stream, first, forwarded) = relay_request(stream, address).await;
             assert!(first.starts_with(expected), "{first}");
-            if expected.ends_with('?') {
-                fs::write(&session_path, &live_session).unwrap();
-                relay_reply(stream, 409, r#"{"error":{"code":"RESNAPSHOT_REQUIRED"}}"#).await;
+            if let Some((code, error, restore_session)) = refusal {
+                if restore_session {
+                    fs::write(&session_path, &live_session).unwrap();
+                }
+                let body = json!({"error":{"code":error}}).to_string();
+                relay_reply(stream, code, &body).await;
             } else {
                 let (code, body) = exchange_text(address, &forwarded).await;
                 assert_eq!(code, 200);
@@ -2730,8 +2745,8 @@ async fn watch_view_cli_requires_plaintext_consent_only_for_encrypted_previews()
         "watch-view",
         "--runtime-dir",
         "runtime",
-        "--view",
-        &view,
+        "--view-name",
+        "items_view",
         "--count",
         "1",
     ];
@@ -3071,6 +3086,7 @@ async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
     let roots = Roots::new();
     let id = |number| format!("1c610c20-decc-4e6f-b9f4-{number:012x}");
     let (table, window_table, source, window_source, view) = (id(1), id(2), id(3), id(4), id(5));
+    let name = "--Rolling Report";
     let time = |value: &str| json!({"type":"timestamp_utc","value":value});
     let clock = |source: &str, sequence: &str, instant: &str| {
         json!({
@@ -3141,7 +3157,7 @@ async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
         roots.0.join("catalog.json"),
         json!({
             "format_version":"1","tables":[],"views":[{
-                "view_id":view,"name":"rolling_report",
+                "view_id":view,"name":name,
                 "sql":"SELECT id FROM observations WHERE ROLLING_LAST(seen_at, 10, 5)",
             }],
         })
@@ -3168,6 +3184,99 @@ async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
     let (_, initial) = exchange(address, &request(address, &auth)).await;
     assert_eq!(initial["published_commit"], "7");
     assert_eq!(initial["rows"], rows("1"));
+    let discovery =
+        submit_receipt(run_cli(&roots.0, &["list-views", "--runtime-dir", "runtime"]).await);
+    assert_eq!(
+        discovery,
+        json!({
+            "instance_id": initial["instance_id"], "run_id": initial["run_id"], "published_commit": "7",
+            "views": [{"view_id": view, "name": name, "generation": "1"}],
+        })
+    );
+    let root = &roots.0;
+    let watch = |flag, target| async move {
+        submit_receipt(
+            run_cli(
+                root,
+                &[
+                    "watch-view",
+                    "--runtime-dir",
+                    "runtime",
+                    flag,
+                    target,
+                    "--count",
+                    "1",
+                    "--preview",
+                    "1",
+                ],
+            )
+            .await,
+        )
+    };
+    assert_eq!(
+        watch("--view-name", name).await,
+        watch("--view", &view).await
+    );
+
+    let named_export = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "export-live-results",
+                "--runtime-dir",
+                "runtime",
+                "--view-name",
+                name,
+                "--name",
+                "named.ndjson",
+            ],
+        )
+        .await,
+    );
+    let id_export = submit_receipt(run_live_export(&roots.0, &view, "by-id.ndjson", false).await);
+    let exports = roots.0.join("runtime/exports");
+    assert_eq!(named_export, id_export);
+    assert_eq!(
+        fs::read(exports.join("named.ndjson")).unwrap(),
+        fs::read(exports.join("by-id.ndjson")).unwrap()
+    );
+    let not_found = run_cli(
+        &roots.0,
+        &[
+            "export-live-results",
+            "--runtime-dir",
+            "runtime",
+            "--view-name",
+            "rolling report",
+            "--name",
+            "missing.ndjson",
+        ],
+    )
+    .await;
+    assert!(!not_found.status.success());
+    assert!(String::from_utf8_lossy(&not_found.stderr).contains("VIEW_NAME_NOT_FOUND"));
+    assert_eq!(fs::read_dir(exports).unwrap().count(), 4);
+    let both = run_cli(
+        &roots.0,
+        &[
+            "watch-view",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            &view,
+            "--view-name",
+            name,
+            "--count",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!both.status.success());
+    assert!(
+        String::from_utf8_lossy(&both.stderr)
+            .contains("choose exactly one of --view or --view-name")
+    );
+
     let advanced = clock(&source, "2", "104").to_string();
     fs::write(&path, &advanced).unwrap();
     let session = roots.0.join("runtime/session.json");
@@ -3197,6 +3306,7 @@ async fn source_clock_cli_replays_a_rolling_correction_after_restart() {
     assert_eq!(replay["published_commit"], "8");
     assert_eq!(replay["receipt"]["commit"], "8");
     assert_eq!(replay["replayed_receipt"], true);
+    assert_eq!(watch("--view-name", name).await["rows"], rows("2"));
     let position = status().await;
     assert_eq!(position["control_sequence"], "0");
     assert_eq!(position["rolling_clock"]["sequence"], "2");

@@ -7,7 +7,7 @@ use crate::{
         inspect_reconciliation_decisions, record_reconciliation_decisions, release_workspace,
         restore_workspace, verify_workspace_backup,
     },
-    ingest, session, snapshot_export, source_cli, watch_view,
+    ingest, session, snapshot_export, source_cli, view_cli, watch_view,
 };
 use rowvane_core::{
     canonical,
@@ -50,8 +50,9 @@ rowvane-daemon record-workspace-decisions --workspace-dir PATH --decisions FILE 
 rowvane-daemon inspect-workspace-decisions --workspace-dir PATH
 rowvane-daemon release-workspace --workspace-dir PATH --receipt-sha256 SHA256
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
-rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--confirm-plaintext yes]
-rowvane-daemon watch-view --runtime-dir PATH --view ID [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
+rowvane-daemon list-views --runtime-dir PATH
+rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--confirm-plaintext yes]
+rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
 rowvane-daemon check-catalog --runtime-dir PATH --manifest FILE
@@ -96,10 +97,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "demo-trace" => &["--sample"],
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
         "register-client" => &["--runtime-dir", "--client-dir"],
-        "export-live-results" => &["--runtime-dir", "--view", "--name", "--confirm-plaintext"],
+        "export-live-results" => &[
+            "--runtime-dir",
+            "--view",
+            "--view-name",
+            "--name",
+            "--confirm-plaintext",
+        ],
         "watch-view" => &[
             "--runtime-dir",
             "--view",
+            "--view-name",
             "--preview",
             "--count",
             "--confirm-plaintext",
@@ -110,7 +118,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "check-catalog" | "apply-catalog" => &["--runtime-dir", "--manifest"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
-        "list-sources" => &["--runtime-dir"],
+        "list-sources" | "list-views" => &["--runtime-dir"],
         "source-control" | "source-clock" => &["--runtime-dir", "--request"],
         "inspect-import" | "source-status" => &["--runtime-dir", "--source", "--partition"],
         "serve" | "doctor" => &[
@@ -177,7 +185,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .next()
             .filter(|v| !v.is_empty())
             .ok_or("missing option value")?;
-        if value.to_str().is_some_and(|s| s.starts_with("--")) {
+        if flag != "--view-name" && value.to_str().is_some_and(|s| s.starts_with("--")) {
             return Err("missing option value".into());
         }
         if flags.insert(flag.to_owned(), value).is_some() {
@@ -275,8 +283,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(serde_json::to_value(report)?)?;
         return Ok(());
     }
+    if command == "list-views" {
+        let inventory =
+            server_runtime()?.block_on(view_cli::list(Path::new(get("--runtime-dir")?)))?;
+        output(serde_json::to_value(inventory)?)?;
+        return Ok(());
+    }
     if command == "watch-view" {
-        let view = Id::new(get("--view")?.to_str().ok_or("view ID must be UTF-8")?)?;
+        let view = view_selector(&flags)?;
         let preview = flags
             .get("--preview")
             .map(|raw| {
@@ -306,7 +320,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     if command == "export-live-results" {
-        let view = Id::new(get("--view")?.to_str().ok_or("view ID must be UTF-8")?)?;
+        let view = view_selector(&flags)?;
         let manifest = server_runtime()?.block_on(snapshot_export::export_live(
             Path::new(get("--runtime-dir")?),
             &view,
@@ -630,6 +644,19 @@ fn plaintext_consent(value: Option<&OsString>) -> Result<bool> {
         None => Ok(false),
         Some(value) if value == "yes" => Ok(true),
         Some(_) => Err("use --confirm-plaintext yes to consent to plaintext export".into()),
+    }
+}
+
+fn view_selector(flags: &BTreeMap<String, OsString>) -> Result<view_cli::Selector> {
+    match (flags.get("--view"), flags.get("--view-name")) {
+        (Some(id), None) => Ok(view_cli::Selector::Id(Id::new(
+            id.to_str().ok_or("view ID must be UTF-8")?,
+        )?)),
+        (None, Some(name)) => Ok(view_cli::Selector::Name(rowvane_core::Identifier::new(
+            name.to_str().ok_or("view name must be UTF-8")?,
+            true,
+        )?)),
+        _ => Err("choose exactly one of --view or --view-name".into()),
     }
 }
 
