@@ -60,6 +60,8 @@ To advance a partition watermark, enable the browser writer in **Workspace**, th
 
 ## See what changed
 
+Choose **Follow updates** in Workspace to refresh the selected report as new commits arrive. This is active for the current view while Workspace is open. A paged snapshot and its downloads keep their pinned commit. If the trace loses its position, open **Trace** and choose **Restart trace at current commit** before following again.
+
 Open **Trace** to follow the live commit list. Selecting a commit or pausing the display holds the visible timeline so you can inspect it. The engine can keep accepting writes. Resume the display to catch up.
 
 The sample also has a recorded operator trace. Run this in a second terminal from the repository root and open the file under **Open recorded revenue trace**. Pick S1 to see the old contribution removed and the corrected one added.

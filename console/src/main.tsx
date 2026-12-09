@@ -17,6 +17,7 @@ import { collectSnapshotExport, createSnapshotCsv } from "./snapshot-export.ts";
 import { comparePinnedSnapshot } from "./snapshot-comparison.ts";
 import type { SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
+import { FollowResult } from "./follow-result.tsx";
 import type { PendingWatermark, SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
 import type { PendingViewOperation, ViewOperationSession } from "./query-editor.tsx";
@@ -269,6 +270,25 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   }, []);
   const markTraceUncertain = useCallback(() => setTraceUncertain(true), []);
   const markTraceLive = useCallback(() => setTraceUncertain(false), []);
+  const acceptFollowSnapshot = useCallback((reply: Snapshot) => {
+    setInspection((current) => {
+      const before = current.snapshot;
+      if (!before || current.selected !== reply.view_id ||
+          before.view_id !== reply.view_id || before.instance_id !== reply.instance_id ||
+          before.run_id !== reply.run_id || before.generation !== reply.generation ||
+          BigInt(before.published_commit) >= BigInt(reply.published_commit)) return current;
+      return { ...current, snapshot: reply, wholeLimit: false };
+    });
+  }, []);
+  const followWholeLimit = useCallback((viewId: string, generation: string, expected: Cut) => {
+    setInspection((current) => {
+      const before = current.snapshot;
+      if (!before || current.selected !== viewId || before.view_id !== viewId || before.generation !== generation ||
+          before.instance_id !== expected.instance_id || before.run_id !== expected.run_id ||
+          BigInt(before.published_commit) >= BigInt(expected.published_commit)) return current;
+      return { ...current, wholeLimit: true };
+    });
+  }, []);
 
   const preferredView = useRef("");
   const refreshFlight = useRef<{ client: LocalClient; viewId: string; result: Promise<WorkspaceRefresh | null> } | null>(null);
@@ -491,6 +511,16 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   </select>
                 </div>
               )}
+              {writerStatus.capabilities.includes("live_commit_trace") && selected && snapshot &&
+                snapshot.instance_id === cut.instance_id && snapshot.run_id === cut.run_id &&
+                snapshot.view_id === selected.view_id && snapshot.generation === selected.generation &&
+                <FollowResult key={connection + ":" + cut.run_id + ":" + selected.view_id + ":" + selected.generation}
+                  client={client} snapshot={snapshot} target={evidenceLatest} traceUncertain={traceUncertain}
+                  busy={busy} wholeLimit={!!inspection.wholeLimit} onSnapshot={acceptFollowSnapshot}
+                  onLimit={followWholeLimit} openTrace={() => {
+                    setPage("Trace");
+                    requestAnimationFrame(() => content.current?.focus());
+                  }} />}
               {selected && (
                 <section className="panel">
                   <h2>Registered SQL</h2>
