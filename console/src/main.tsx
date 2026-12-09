@@ -13,6 +13,7 @@ import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport } from "./snapshot-export.ts";
+import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
 import "./style.css";
 
 const pages = ["Overview", "Workspace", "Trace", "Recovery lab", "Evidence"] as const;
@@ -42,10 +43,37 @@ function App() {
   const [connectionError, setConnectionError] = useState<string>();
   const [connecting, setConnecting] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
+  const [pendingTables, setPendingTables] = useState(() => new Map<string, PendingTableCreation>());
+  const tableFlights = useRef(new Set<string>());
+  const [activeTables, setActiveTables] = useState(tableFlights.current);
   const attempt = useRef<AbortController | null>(null);
   const reconnectButton = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => () => attempt.current?.abort(), []);
+
+  function rememberTable(table: PendingTableCreation, retain: boolean) {
+    setPendingTables((current) => {
+      const previous = current.get(table.instance);
+      if (previous && previous.request.table_id !== table.request.table_id) return current;
+      if ((!retain && !previous) || (retain && previous === table)) return current;
+      const next = new Map(current);
+      if (retain) next.set(table.instance, table);
+      else next.delete(table.instance);
+      return next;
+    });
+  }
+
+  function claimTable(instance: string) {
+    if (tableFlights.current.has(instance)) return null;
+    tableFlights.current = new Set(tableFlights.current).add(instance);
+    setActiveTables(tableFlights.current);
+    return () => {
+      const remaining = new Set(tableFlights.current);
+      remaining.delete(instance);
+      tableFlights.current = remaining;
+      setActiveTables(remaining);
+    };
+  }
 
   async function connect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -100,13 +128,21 @@ function App() {
   );
 
   if (session) {
+    const instance = session.status.instance_id;
+    const tableCreation: TableCreationSession = {
+      pending: pendingTables.get(instance) ?? null,
+      active: activeTables.has(instance),
+      claim: () => claimTable(instance),
+      remember: rememberTable,
+    };
     return <>
       {reconnecting && <section className="reconnect panel" aria-labelledby="reconnect-title">
         <h2 id="reconnect-title">Reconnect to this engine</h2>
         <p>Enter the current capability from the runtime directory.</p>
         {connectionForm}
       </section>}
-      <WorkspaceApp {...session} reconnectButton={reconnectButton} reconnect={() => setReconnecting(true)} disconnect={() => {
+      <WorkspaceApp {...session} tableCreation={tableCreation}
+        reconnectButton={reconnectButton} reconnect={() => setReconnecting(true)} disconnect={() => {
       attempt.current?.abort();
       setSession(null);
       cancelReconnect();
@@ -132,14 +168,16 @@ type Inspection = {
   wholeLimit?: boolean;
   selected: string;
 };
+type WorkspaceRefresh = TraceCursor & { catalogCommit: string };
 
-function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect }: {
+function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, disconnect, tableCreation }: {
   client: LocalClient;
   status: Status;
   connection: number;
   reconnectButton: Ref<HTMLButtonElement>;
   reconnect: () => void;
   disconnect: () => void;
+  tableCreation: TableCreationSession;
 }) {
   const [page, setPage] = useState<Page>("Overview");
   const [inspection, setInspection] = useState<Inspection>({ status, selected: "" });
@@ -157,9 +195,9 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const markTraceLive = useCallback(() => setTraceUncertain(false), []);
 
   const preferredView = useRef("");
-  const refreshFlight = useRef<{ client: LocalClient; viewId: string; result: Promise<TraceCursor | null> } | null>(null);
+  const refreshFlight = useRef<{ client: LocalClient; viewId: string; result: Promise<WorkspaceRefresh | null> } | null>(null);
 
-  function refresh(viewId?: string): Promise<TraceCursor | null> {
+  function refresh(viewId?: string): Promise<WorkspaceRefresh | null> {
     if (viewId !== undefined) preferredView.current = viewId;
     const selected = preferredView.current;
     const pending = refreshFlight.current;
@@ -171,7 +209,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     return result;
   }
 
-  async function readWorkspace(viewId?: string): Promise<TraceCursor | null> {
+  async function readWorkspace(viewId?: string): Promise<WorkspaceRefresh | null> {
     const controller = new AbortController();
     active.current?.abort();
     active.current = controller;
@@ -192,6 +230,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       }
       if (controller.signal.aborted) return null;
       const catalog = await client.catalog(freshStatus, controller.signal);
+      const catalogCommit = catalog.published_commit;
       const views = catalogViews(catalog);
       const selected = preferredView.current;
       const target = views.find((view) => view.view_id === selected) ?? views[0];
@@ -199,7 +238,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       if (!target) {
         preferredView.current = "";
         setInspection({ status: freshStatus, catalog, selected: "" });
-        return freshStatus.event_cursor ? { ...freshStatus, sequence: freshStatus.event_cursor.sequence } : null;
+        return freshStatus.event_cursor ? { ...freshStatus, sequence: freshStatus.event_cursor.sequence, catalogCommit } : null;
       }
       try {
         const snapshot = await client.snapshot(target.view_id, catalog, controller.signal);
@@ -207,7 +246,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
         if (snapshot.generation !== target.generation) throw new ApiFailure("VIEW_GENERATION_STALE");
         preferredView.current = target.view_id;
         setInspection({ status: freshStatus, catalog, selected: target.view_id, snapshot });
-        return { ...snapshot, sequence: snapshot.event_cursor.sequence };
+        return { ...snapshot, sequence: snapshot.event_cursor.sequence, catalogCommit };
       } catch (error) {
         if (!controller.signal.aborted && error instanceof ApiFailure &&
             (error.code === "SNAPSHOT_LIMIT" || error.code === "RESPONSE_LIMIT")) {
@@ -218,7 +257,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
             snapshot: old.snapshot?.view_id === target.view_id && old.snapshot.generation === target.generation
               ? old.snapshot : undefined,
           }));
-          return freshStatus.event_cursor ? { ...freshStatus, sequence: freshStatus.event_cursor.sequence } : null;
+          return freshStatus.event_cursor ? { ...freshStatus, sequence: freshStatus.event_cursor.sequence, catalogCommit } : null;
         }
         throw error;
       }
@@ -231,13 +270,14 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   }
   const currentRefresh = useRef(refresh);
   currentRefresh.current = refresh;
-  const resnapshot = useCallback(async (commit: string) => {
+  const resnapshot = useCallback(async (commit: string, verifyCatalog = false) => {
     const first = await currentRefresh.current();
-    if (first && BigInt(first.published_commit) >= BigInt(commit)) return first;
+    if (first && BigInt(verifyCatalog ? first.catalogCommit : first.published_commit) >= BigInt(commit)) return first;
     // An in-flight refresh may have started before this commit or been
     // superseded by an explicit selection. Read the current selection again.
     return currentRefresh.current();
   }, []);
+  const tableCreated = (commit: string) => { void resnapshot(commit, true); };
 
   useEffect(() => {
     void refresh();
@@ -370,6 +410,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                 ? <GuardedGatewayWorkspace key={status.run_id} client={client} status={writerStatus} />
                 : <GatewayWorkspace key={writerStatus.authority_epoch ?? status.instance_id}
                   client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
+                  tableCreation={tableCreation} onTableCreated={tableCreated}
                   onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
               : hasGatewayHistory(status.instance_id)
                 ? <section className="panel" aria-label="Browser writer">
@@ -377,6 +418,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                     <p role="status">Reconnect with the original delivery gateway to resume writes for this client.</p>
                   </section>
                 : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
+                  tableCreation={tableCreation} onTableCreated={tableCreated}
                   onChanged={(id) => { void refresh(id); }} />}
           </div>
 

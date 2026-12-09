@@ -38,6 +38,12 @@ The Retail total moves from **20,000** to **21,500** cents. Business stays at **
 
 To inspect a fixed result while newer writes arrive, choose **Open paged snapshot**. **Prepare export** offers result rows and a completion manifest for that same cut. Download both, then close the snapshot to release it.
 
+## Create your own table
+
+In **Workspace**, enable writes and open **Create a table**. Give the table a name, add its columns, and select a non-null INT64 or TEXT column as the primary key. For a name that includes spaces or uppercase letters, use double quotes around that name in SQL.
+
+After creating the table, use the **Query editor** to validate and register a `SELECT`. Use the **Batch composer** to insert rows and correct them. If the table request loses its reply, keep the tab open and choose **Retry exact table creation** or **Check catalog**.
+
 ## See what changed
 
 Open **Trace** to follow the live commit list. Selecting a commit or pausing the display holds the visible timeline so you can inspect it. The engine can keep accepting writes. Resume the display to catch up.

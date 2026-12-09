@@ -37,6 +37,7 @@ export type Cell = { type: DataType; value: boolean | string | null };
 
 export type InputColumn = { column_id: string; name: string; type: Exclude<DataType, "int128">; nullable: boolean };
 export type TableDefinition = { name: string; primary_key_column_id: string; columns: InputColumn[] };
+export type TableCreation = { table_id: string; definition: TableDefinition };
 export type CatalogTable = { operation: "create_table"; catalog_id: string; definition: TableDefinition; schema_version?: string };
 type CurrentTable = { table_id: string; definition: TableDefinition; schema_version: string };
 export type SchemaVersions = Record<string, string>;
@@ -760,6 +761,11 @@ export class LocalClient {
       buildPreview = preview as BuildPreview;
     }
     return { ...value as Cut, plan: object(value.plan), buildPreview };
+  }
+
+  async createTable(input: TableCreation, expected: Cut, signal?: AbortSignal) {
+    const value = cut(await this.#request("/catalog/tables", signal, JSON.stringify(input)), expected);
+    return committedCut(value, "table_id", input.table_id);
   }
 
   async registerView(input: ViewRegistration, expected: Cut, signal?: AbortSignal) {

@@ -6,6 +6,7 @@ import type { GatewayChoice } from "./gateway-writer.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
+import { TableEditor } from "./table-editor.tsx";
 import { writerMessage } from "./workspace-writes.tsx";
 import type { WorkspaceWriteProps } from "./workspace-writes.tsx";
 
@@ -52,7 +53,7 @@ export function GuardedGatewayWorkspace({ client, status }: { client: LocalClien
   </section>;
 }
 
-export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted }:
+export function GatewayWorkspace({ client, session, status, catalog, cut, selected, onChanged, onCommitted, onTableCreated, tableCreation }:
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
   const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
@@ -202,6 +203,10 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
 
   const clientSlot = selectedSlot ?? inventory[0]?.slot;
   const ready = !!writer?.ready && status.delivery_gateway?.health === "ready" && attached.current === client;
+  function authorizeRegistration() {
+    if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
+    return writer.authorizeCatalogWrite();
+  }
   const tables = catalogTables(catalog);
   const sample = matchesRevenueSample(tables);
   const sampleViewRegistered = catalogViews(catalog).some((entry) =>
@@ -286,6 +291,9 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
         })}</ul>
       </details>}
     </section>
+    <TableEditor client={client} cut={cut} authority={status.authority_epoch}
+      canWrite={ready && !pending && !viewPending} busy={!!busy || registering}
+      authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
     <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready}
       otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
       lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
@@ -293,10 +301,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, select
       fixedDecimal={status.capabilities.includes("fixed_decimal")}
       tumblingWindows={status.capabilities.includes("tumbling_windows")}
       selected={selected} onLifecyclePending={setViewPending}
-      authorizeRegistration={() => {
-        if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
-        return writer.authorizeCatalogWrite();
-      }} onRegistered={onChanged} />
+      authorizeRegistration={authorizeRegistration} onRegistered={onChanged} />
     {(availableReviews.length > 0 || selectedReview) && <section className="panel">
       <label htmlFor="reviewed-reapplication">Submission intent</label>
       <select id="reviewed-reapplication" value={selectedReview} disabled={!ready || !!busy}

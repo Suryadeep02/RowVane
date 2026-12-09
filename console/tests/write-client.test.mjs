@@ -77,6 +77,41 @@ test("catalog supplies checked source schema for composing typed changes", async
   await assert.rejects(bad.catalog(cut), { code: "PROTOCOL_ERROR" });
 });
 
+test("table creation sends the exact authenticated definition and verifies the receipt", async () => {
+  const input = {
+    table_id: table,
+    definition: {
+      name: "inventory",
+      primary_key_column_id: key,
+      columns: [
+        { column_id: key, name: "sku", type: "text", nullable: false },
+        { column_id: view, name: "unit_cost", type: "decimal(12,2)", nullable: true },
+      ],
+    },
+  };
+  const receipt = {
+    ...current, table_id: table, outcome: "committed", commit_id: cut.published_commit,
+    replayed_receipt: true,
+  };
+  for (const [reply, valid] of [
+    [receipt, true],
+    [{ ...receipt, table_id: producer }, false],
+    [{ ...receipt, commit_id: "9007199254741001" }, false],
+    [{ ...receipt, published_commit: "12" }, false],
+    [{ ...receipt, run_id: producer }, false],
+  ]) {
+    const client = new LocalClient(token, async (path, init) => {
+      assert.equal(path, "/api/v1/catalog/tables");
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers.Authorization, "Bearer " + token);
+      assert.equal(init.body, JSON.stringify(input));
+      return Response.json(reply);
+    });
+    if (valid) assert.deepEqual(await client.createTable(input, current), receipt);
+    else await assert.rejects(client.createTable(input, current), { code: "PROTOCOL_ERROR" });
+  }
+});
+
 test("SQL validation keeps server byte spans and registration identity", async () => {
   const failed = new LocalClient(token, async (path, init) => {
     assert.equal(path, "/api/v1/queries/validate");

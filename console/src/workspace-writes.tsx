@@ -5,6 +5,8 @@ import type { Catalog, CatalogView, Cut, LocalClient, Status } from "./client.ts
 import { MutationComposer } from "./mutation-composer.tsx";
 import { QueryEditor } from "./query-editor.tsx";
 import { matchesRevenueSample, revenueSample } from "./sample.ts";
+import { TableEditor } from "./table-editor.tsx";
+import type { TableCreationSession } from "./table-editor.tsx";
 
 const writerMessages: Record<string, string> = {
   WRITER_IN_ANOTHER_TAB: "Another tab holds this writer. This tab can still inspect the engine.",
@@ -44,9 +46,13 @@ export type WorkspaceWriteProps = {
   cut: Cut;
   selected?: CatalogView;
   onChanged: (viewId?: string) => void;
+  onTableCreated: (commit: string) => void;
+  tableCreation: TableCreationSession;
 };
 
-export function WorkspaceWrites({ client, session, status, catalog, cut, selected, onChanged }: WorkspaceWriteProps) {
+export function WorkspaceWrites({
+  client, session, status, catalog, cut, selected, onChanged, onTableCreated, tableCreation,
+}: WorkspaceWriteProps) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
   });
@@ -134,6 +140,11 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
     (writer?.state === "ready" || writer?.state === "committed");
   const pending = writer?.metadata.pending;
   const needsSetup = !writer || writer.state === "registration_required";
+  function authorizeRegistration() {
+    const writer = writerRef.current;
+    if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
+    return writer.authorizeCatalogWrite();
+  }
 
   return (
     <>
@@ -177,6 +188,9 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
           </>
         )}
       </section>
+      <TableEditor client={client} cut={cut} authority={status.authority_epoch}
+        canWrite={ready && !pending && !viewPending} busy={!!busy || registering}
+        authorize={authorizeRegistration} onWriting={setRegistering} onCreated={onTableCreated} session={tableCreation} />
       <QueryEditor client={client} cut={cut} sample={sample} canWrite={ready && !pending}
         otherWrite={!!busy} registering={registering} onRegistering={setRegistering}
         lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
@@ -184,11 +198,7 @@ export function WorkspaceWrites({ client, session, status, catalog, cut, selecte
         fixedDecimal={status.capabilities.includes("fixed_decimal")}
         tumblingWindows={status.capabilities.includes("tumbling_windows")}
         selected={selected} onLifecyclePending={setViewPending}
-        authorizeRegistration={() => {
-          const writer = writerRef.current;
-          if (!writer || !ready) throw new ApiFailure("WRITER_NOT_READY");
-          return writer.authorizeCatalogWrite();
-        }}
+        authorizeRegistration={authorizeRegistration}
         onRegistered={onChanged} />
       <MutationComposer tables={tables} commit={cut.published_commit} sample={sample} sampleViewRegistered={sampleViewRegistered}
         sequence={writer && ready ? (BigInt(writer.metadata.high_water_sequence) + 1n).toString() : undefined}
