@@ -96,6 +96,19 @@ Add this `sources` member to the inventory manifest above and change its format 
 
 For a tumbling report, give the target table a non-null `timestamp_utc` column and use `TUMBLE_START` in the view's SELECT and GROUP BY. Choose `"window_only"` for a versioned source when base rows can retire after their windows expire. Run the same manifest again after an interruption. RowVane checks the source's table, mode, retention and partition count and keeps its existing offsets and watermarks.
 
+### Copy a catalog to a fresh workspace
+
+Export the current table schemas, source registrations and saved SQL to a new owner-only file.
+
+```sh
+rowvane-daemon export-catalog --runtime-dir ./runtime --output catalog.json
+rowvane-daemon apply-catalog --runtime-dir ./new-runtime --manifest catalog.json
+```
+
+The manifest keeps definition IDs, including column IDs after migrations. A fresh workspace starts with empty tables, zero source offsets and new view generations. Catalog export requires portable view definitions and refuses rolling views that depend on an initialized source clock. Use a [workspace backup](operate.md#back-up-and-restore) to move data, receipts and recovery state.
+
+For an encrypted workspace, use `--confirm-plaintext yes` after choosing a directory where you can keep the unencrypted catalog. Saved SQL can contain literal values. If the process is killed while publishing, the selected directory can contain an owner-only partial stage.
+
 ## Connect to a running daemon
 
 Use the numeric loopback address in `session.json` inside the daemon's private runtime directory. The Python examples accept IPv4 loopback and bracketed IPv6 loopback such as `[::1]:8080`. Issue an authenticated `GET /api/v1/status` and check `api_major`, `lifecycle` and `capabilities` before choosing an operation. A write client can proceed when the lifecycle is `ready`.

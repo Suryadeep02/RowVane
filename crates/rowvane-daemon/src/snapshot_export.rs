@@ -20,6 +20,7 @@ mod verification;
 pub(crate) use compare::compare;
 pub(crate) use convert::convert;
 pub(crate) use live::export_live;
+pub(crate) use spool::ResultFile;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 const FORMAT: &str = "rowvane-results-v1";

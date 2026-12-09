@@ -176,7 +176,7 @@ impl Drop for Publication {
     }
 }
 
-pub(super) struct ResultFile {
+pub(crate) struct ResultFile {
     parent: File,
     stage: File,
     stage_name: CString,
@@ -184,7 +184,7 @@ pub(super) struct ResultFile {
 }
 
 impl ResultFile {
-    pub(super) fn new(output: &Path) -> io::Result<Self> {
+    pub(crate) fn new(output: &Path) -> io::Result<Self> {
         let (parent, name) = destination(output)?;
         let target_name = CString::new(name.as_bytes())?;
         require_absent(&parent, &target_name)?;
@@ -197,11 +197,11 @@ impl ResultFile {
         })
     }
 
-    pub(super) fn data_file(&self) -> io::Result<File> {
+    pub(crate) fn data_file(&self) -> io::Result<File> {
         Publication::create_leaf(&self.stage, ROWS)
     }
 
-    pub(super) fn publish(&self, data: &File) -> io::Result<()> {
+    pub(crate) fn publish(&self, data: &File) -> io::Result<()> {
         install(&self.stage, &self.parent, ROWS, &self.target_name, data)?;
         self.parent.sync_all()
     }

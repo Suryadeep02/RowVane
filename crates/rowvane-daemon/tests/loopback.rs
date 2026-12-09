@@ -24,6 +24,13 @@ impl Roots {
     }
 
     fn with_options(options: StoreOptions) -> Self {
+        Self::with_instance(
+            Id::new("24460d1e-a893-4c7d-ad9d-f8ef93bf9a74").unwrap(),
+            options,
+        )
+    }
+
+    fn with_instance(instance: Id, options: StoreOptions) -> Self {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();
         let root =
@@ -33,14 +40,7 @@ impl Roots {
             .mode(0o700)
             .create(root.join("runtime"))
             .unwrap();
-        drop(
-            EngineStore::initialize(
-                root.join("data"),
-                Id::new("24460d1e-a893-4c7d-ad9d-f8ef93bf9a74").unwrap(),
-                options,
-            )
-            .unwrap(),
-        );
+        drop(EngineStore::initialize(root.join("data"), instance, options).unwrap());
         Self(root)
     }
 }
@@ -106,6 +106,41 @@ async fn run_catalog_apply(root: &std::path::Path) -> std::process::Output {
     })
     .await
     .unwrap()
+}
+
+async fn run_catalog_export(
+    root: &std::path::Path,
+    output: &str,
+    consent: bool,
+) -> std::process::Output {
+    let (root, output) = (root.to_owned(), output.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rowvane-daemon"));
+        command.current_dir(root).args([
+            "export-catalog",
+            "--runtime-dir",
+            "runtime",
+            "--output",
+            &output,
+        ]);
+        if consent {
+            command.args(["--confirm-plaintext", "yes"]);
+        }
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+async fn catalog_fixture_post(address: SocketAddr, auth: &str, route: &str, value: Value) -> Value {
+    let body = value.to_string();
+    let request = format!(
+        "POST /api/v1/{route} HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (code, reply) = exchange(address, &request).await;
+    assert_eq!(code, 200, "{reply}");
+    reply
 }
 
 async fn run_live_export(
@@ -2318,6 +2353,287 @@ async fn native_live_export_reads_a_large_cut_while_writes_continue() {
         assert_eq!(row["values"][0]["value"], index.to_string());
         assert_eq!(row["multiplicity"], "1");
     }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_export_produces_an_owner_only_manifest() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let roots = Roots::new();
+    let (_, _, stop, task) = start_client_server(&roots).await;
+    let report = submit_receipt(run_catalog_export(&roots.0, "catalog.json", false).await);
+    assert_eq!(report["published_commit"], "0");
+    let path = roots.0.join("catalog.json");
+    let original = fs::read(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(
+        saved,
+        json!({"format_version":"2","tables":[],"sources":[],"views":[]})
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let occupied = run_catalog_export(&roots.0, "catalog.json", false).await;
+    assert!(!occupied.status.success());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_export_requires_plaintext_consent_for_encrypted_sql() {
+    use serde_json::json;
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+
+    let options = StoreOptions {
+        workspace_key: Some(Arc::new(
+            rowvane_core::privacy::WorkspaceKey::generate().unwrap(),
+        )),
+        ..StoreOptions::default()
+    };
+    let roots = Roots::with_options(options.clone());
+    let server = Server::bind_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &roots.0.join("data"),
+        &roots.0.join("runtime"),
+        None,
+        None,
+        options,
+    )
+    .await
+    .unwrap();
+    let (address, auth, stop, task) = start_submit_server(server, &roots.0).await;
+    let key = "59a9b02d-b929-412b-98fc-94e6f07dab12";
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/tables",
+        json!({
+            "table_id":"59a9b02d-b929-412b-98fc-94e6f07dab11",
+            "definition":{"name":"secrets","primary_key_column_id":key,
+                "columns":[{"column_id":key,"name":"id","type":"text","nullable":false}]},
+        }),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":"59a9b02d-b929-412b-98fc-94e6f07dab13","name":"selected_secret",
+            "sql":"SELECT id FROM secrets WHERE id = 'fixture-sensitive-literal'",
+        }),
+    )
+    .await;
+    let path = roots.0.join("catalog.json");
+    let denied = run_catalog_export(&roots.0, "catalog.json", false).await;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("PLAINTEXT_EXPORT_CONFIRMATION"));
+    assert!(!path.exists());
+    assert!(fs::read_dir(&roots.0).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".rowvane-export-")
+    }));
+    let report = submit_receipt(run_catalog_export(&roots.0, "catalog.json", true).await);
+    assert_eq!(report["views"], 1);
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("fixture-sensitive-literal")
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_export_round_trips_current_definitions_and_resets_progress() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let id = |number| format!("89ce84fb-ef35-4788-9d0d-{number:012x}");
+    let (plain, window) = (id(1), id(2));
+    let (plain_view, window_view, source) = (id(3), id(4), id(5));
+    let table = |table_id: &str, key: String, time: String, name: &str| {
+        json!({
+            "table_id":table_id,
+            "definition":{
+                "name":name,"primary_key_column_id":key,
+                "columns":[
+                    {"column_id":key,"name":"id","type":"int64","nullable":false},
+                    {"column_id":time,"name":"seen_at","type":"timestamp_utc","nullable":false},
+                ],
+            },
+        })
+    };
+    let window_sql = "SELECT TUMBLE_START(seen_at, 10, 0, 0, 20) AS bucket, COUNT(*) AS points FROM events GROUP BY TUMBLE_START(seen_at, 10, 0, 0, 20)";
+    let replaced_sql = "SELECT id, units FROM \"Sales \"\"daily\"\"\"";
+    fs::write(roots.0.join("catalog.json"), json!({
+        "format_version":"2",
+        "tables":[table(&plain,id(6),id(7),"Sales \"daily\""),table(&window,id(8),id(9),"events")],
+        "sources":[{"source_id":source,"definition":{"table_id":window,
+            "mode":"versioned","retention":"window_only","partitions":1}}],
+        "views":[
+            {"view_id":plain_view,"name":"sales","sql":"SELECT id FROM \"Sales \"\"daily\"\"\""},
+            {"view_id":window_view,"name":"event_counts","sql":window_sql}
+        ]
+    }).to_string()).unwrap();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    assert_eq!(
+        submit_receipt(run_catalog_apply(&roots.0).await)["applied"],
+        5
+    );
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/migrations",
+        json!({
+            "operation_id":id(10),"table_id":plain,"expected_schema_version":"1",
+            "column":{"column_id":id(11),"name":"units","type":"int64","nullable":false},
+            "default":{"type":"int64","value":"0"},
+        }),
+    )
+    .await;
+    let replaced = catalog_fixture_post(address, &auth, "catalog/view-replacements", json!({
+        "operation_id":id(12),"view_id":plain_view,"expected_generation":"1","expected_commit":null,"sql":replaced_sql,
+    })).await;
+    assert_eq!(replaced["generation"], "2");
+    let batch = json!({
+        "source_id":source,"epoch":"1","partition":0,"offset":"1",
+        "events":[{"revision":"1","change":{"op":"upsert","row":[
+            {"type":"int64","value":"1"},{"type":"timestamp_utc","value":"1"}
+        ]}}],
+    });
+    catalog_fixture_post(address, &auth, "source-batches", batch.clone()).await;
+    let report = submit_receipt(run_catalog_export(&roots.0, "portable.json", false).await);
+    assert_eq!(report["tables"], 2);
+    assert_eq!(report["sources"], 1);
+    assert_eq!(report["views"], 2);
+    assert_eq!(report["published_commit"], "8");
+    let exported = fs::read(roots.0.join("portable.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&exported).unwrap();
+    assert_eq!(manifest["format_version"], "2");
+    assert_eq!(manifest.as_object().unwrap().len(), 4);
+    assert_eq!(
+        manifest["tables"][0]["definition"]["columns"][2]["column_id"],
+        id(11)
+    );
+    assert_eq!(
+        manifest["views"][0],
+        json!({"name":"sales","view_id":plain_view,"sql":replaced_sql})
+    );
+    assert_eq!(
+        manifest["sources"][0],
+        json!({"source_id":source,"definition":{
+            "table_id":window,"mode":"versioned","retention":"window_only","partitions":1,
+        }})
+    );
+
+    let other = Roots::with_instance(Id::new(&id(13)).unwrap(), StoreOptions::default());
+    fs::write(other.0.join("catalog.json"), exported).unwrap();
+    let (fresh, fresh_auth, fresh_stop, fresh_task) = start_client_server(&other).await;
+    let deployment = submit_receipt(run_catalog_apply(&other.0).await);
+    assert_ne!(deployment["instance_id"], report["instance_id"]);
+    assert_eq!(deployment["applied"], 5);
+    let get =
+        |route: &str| format!("GET /api/v1/{route} HTTP/1.1\r\nHost: {fresh}\r\n{fresh_auth}\r\n");
+    let (_, fresh_plain) = exchange(fresh, &get(&format!("views/{plain_view}/snapshot"))).await;
+    assert_eq!(fresh_plain["generation"], "1");
+    assert_eq!(fresh_plain["columns"][1]["name"], "units");
+    assert_eq!(fresh_plain["rows"], json!([]));
+    let snapshot = get(&format!("views/{window_view}/snapshot"));
+    let (_, fresh_window) = exchange(fresh, &snapshot).await;
+    assert_eq!(fresh_window["rows"], json!([]));
+    let position = get(&format!("sources/{source}/partitions/0"));
+    let (_, fresh_source) = exchange(fresh, &position).await;
+    assert_eq!(fresh_source["high_water"], "0");
+    assert_eq!(fresh_source["control_sequence"], "0");
+    assert_eq!(fresh_source["partition_watermark"], Value::Null);
+
+    catalog_fixture_post(fresh, &fresh_auth, "source-batches", batch).await;
+    let (_, loaded) = exchange(fresh, &snapshot).await;
+    assert_eq!(loaded["rows"][0]["values"][1]["value"], "1");
+    catalog_fixture_post(
+        fresh,
+        &fresh_auth,
+        "source-controls",
+        json!({
+            "source_id":source,"epoch":"1","partition":0,"sequence":"1","expected_offset":"1",
+            "action":{"op":"advance_watermark","watermark":{"type":"timestamp_utc","value":"30"}},
+        }),
+    )
+    .await;
+    assert_eq!(exchange(fresh, &snapshot).await.1["rows"], json!([]));
+    fresh_stop.send(()).unwrap();
+    fresh_task.await.unwrap().unwrap();
+
+    let rolling_source = id(14);
+    catalog_fixture_post(address, &auth, "sources", json!({
+        "source_id":rolling_source,"definition":{"table_id":plain,"mode":"arrival_order","partitions":1},
+    })).await;
+    catalog_fixture_post(address, &auth, "source-clocks", json!({
+        "source_id":rolling_source,"epoch":"1","sequence":"1","time":{"type":"timestamp_utc","value":"100"},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({
+            "view_id":id(15),"name":"rolling_sales",
+            "sql":"SELECT id FROM \"Sales \"\"daily\"\"\" WHERE ROLLING_LAST(seen_at, 10, 0)",
+        }),
+    )
+    .await;
+    let rejected = run_catalog_export(&roots.0, "rolling.json", false).await;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("CATALOG_NOT_PORTABLE"));
+    assert!(!roots.0.join("rolling.json").exists());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn catalog_export_refuses_definitions_above_the_manifest_limit() {
+    use serde_json::json;
+
+    let roots = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let prefix = "a".repeat(16_000);
+    let column_id = |index| format!("59a9b02d-b929-412b-98fc-{index:012x}");
+    let columns = (0..40)
+        .map(|index| {
+            json!({
+                "column_id":column_id(index), "name":format!("{prefix}{index}"),
+                "type":"int64", "nullable":false,
+            })
+        })
+        .collect::<Vec<_>>();
+    for table in 1..=2 {
+        catalog_fixture_post(
+            address,
+            &auth,
+            "catalog/tables",
+            json!({
+                "table_id":format!("89ce84fb-ef35-4788-9d0d-{table:012x}"),
+            "definition":{"name":format!("wide_{table}"),"primary_key_column_id":column_id(0),"columns":columns},
+            }),
+        )
+        .await;
+    }
+    let export = run_catalog_export(&roots.0, "oversize.json", false).await;
+    assert!(!export.status.success());
+    assert!(String::from_utf8_lossy(&export.stderr).contains("CATALOG_MANIFEST"));
+    assert!(!roots.0.join("oversize.json").exists());
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

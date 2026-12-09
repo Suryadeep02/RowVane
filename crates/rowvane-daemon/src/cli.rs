@@ -54,6 +54,7 @@ rowvane-daemon export-live-results --runtime-dir PATH --view ID --name FILE [--c
 rowvane-daemon convert-results --input FILE --output NEW_PATH
 rowvane-daemon compare-results --before FILE --after FILE --output NEW_PATH
 rowvane-daemon apply-catalog --runtime-dir PATH --manifest FILE
+rowvane-daemon export-catalog --runtime-dir PATH --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progress-dir PATH
 rowvane-daemon ingest-live-file --runtime-dir PATH --manifest PATH --input PATH
 rowvane-daemon list-sources --runtime-dir PATH
@@ -93,6 +94,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "convert-results" => &["--input", "--output"],
         "compare-results" => &["--before", "--after", "--output"],
         "apply-catalog" => &["--runtime-dir", "--manifest"],
+        "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
         "ingest-live-file" => &["--runtime-dir", "--manifest", "--input"],
         "list-sources" => &["--runtime-dir"],
         "inspect-import" => &["--runtime-dir", "--source", "--partition"],
@@ -219,20 +221,22 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(serde_json::to_value(report)?)?;
         return Ok(());
     }
+    if command == "export-catalog" {
+        let report = server_runtime()?.block_on(catalog_apply::export(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--output")?),
+            plaintext_consent(flags.get("--confirm-plaintext"))?,
+        ))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
     if command == "export-live-results" {
         let view = Id::new(get("--view")?.to_str().ok_or("view ID must be UTF-8")?)?;
-        let consent = match flags.get("--confirm-plaintext") {
-            None => false,
-            Some(value) if value == "yes" => true,
-            Some(_) => {
-                return Err("use --confirm-plaintext yes to consent to plaintext export".into());
-            }
-        };
         let manifest = server_runtime()?.block_on(snapshot_export::export_live(
             Path::new(get("--runtime-dir")?),
             &view,
             get("--name")?,
-            consent,
+            plaintext_consent(flags.get("--confirm-plaintext"))?,
         ))?;
         output(serde_json::to_value(manifest)?)?;
         return Ok(());
@@ -544,6 +548,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         _ => unreachable!("validated command"),
     }
     Ok(())
+}
+
+fn plaintext_consent(value: Option<&OsString>) -> Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == "yes" => Ok(true),
+        Some(_) => Err("use --confirm-plaintext yes to consent to plaintext export".into()),
+    }
 }
 
 fn output(v: serde_json::Value) -> io::Result<()> {

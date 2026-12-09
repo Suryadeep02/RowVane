@@ -1,6 +1,7 @@
 use crate::{
     api::{SourceInput, TableInput, ViewInput, decode},
     client_submit::{Client, input_bytes, open_private_directory, read_session},
+    snapshot_export::ResultFile,
     transport::BODY_LIMIT,
 };
 use rowvane_core::{
@@ -9,11 +10,12 @@ use rowvane_core::{
         CatalogDefinition, CatalogOperation, DecimalU64, Id, MAX_SOURCES, SourceDefinition,
         SourceMode, SourceRetention, TableDefinition,
     },
+    sql,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, io::Write, path::Path};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "format_version", deny_unknown_fields)]
 enum ManifestFormat {
     #[serde(rename = "1")]
@@ -37,14 +39,15 @@ struct Manifest {
 
 impl Manifest {
     fn read(path: &Path) -> Result<Self> {
-        let bad = || {
-            Error::new(
-                "CATALOG_MANIFEST",
-                "provide a version 1 or 2 catalog manifest within 1 MiB",
-            )
-        };
-        let bytes = input_bytes(path, BODY_LIMIT).map_err(|_| bad())?;
-        let manifest = match decode(&bytes).map_err(|_| bad())? {
+        let bytes = input_bytes(path, BODY_LIMIT).map_err(|_| invalid_manifest())?;
+        Self::from_bytes(&bytes)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > BODY_LIMIT {
+            return Err(invalid_manifest());
+        }
+        let manifest = match decode(bytes).map_err(|_| invalid_manifest())? {
             ManifestFormat::TablesAndViews { tables, views } => Self {
                 tables,
                 sources: Vec::new(),
@@ -89,6 +92,13 @@ impl Manifest {
         }
         Ok(manifest)
     }
+}
+
+fn invalid_manifest() -> Error {
+    Error::new(
+        "CATALOG_MANIFEST",
+        "provide a version 1 or 2 catalog manifest within 1 MiB",
+    )
 }
 
 #[derive(Deserialize)]
@@ -504,6 +514,162 @@ fn conflict(id: &Id) -> Error {
             id.as_str()
         ),
     )
+}
+
+#[derive(Serialize)]
+pub(crate) struct ExportReport {
+    instance_id: Id,
+    published_commit: DecimalU64,
+    tables: usize,
+    sources: usize,
+    views: usize,
+}
+
+pub(crate) async fn export(
+    runtime_path: &Path,
+    output: &Path,
+    consent: bool,
+) -> Result<ExportReport> {
+    let runtime = open_private_directory(runtime_path)?;
+    let client = Client::new(read_session(&runtime)?)?;
+    let status: Status = client.checked_get("/api/v1/status").await?;
+    let supported = |name| {
+        status
+            .capabilities
+            .iter()
+            .any(|capability| capability == name)
+    };
+    if status.api_major != 1 || (supported("ordered_sources") && !supported("source_inventory")) {
+        return Err(Error::new(
+            "CATALOG_UNAVAILABLE",
+            "catalog export needs the current catalog and any registered sources",
+        ));
+    }
+    if supported("encrypted_storage") && !consent {
+        return Err(Error::new(
+            "PLAINTEXT_EXPORT_CONFIRMATION",
+            "this writes unencrypted catalog definitions and saved SQL; use --confirm-plaintext yes to proceed",
+        ));
+    }
+    let (catalog, inventory) = read_definitions(
+        &client,
+        &status.instance_id,
+        status.published_commit,
+        supported("source_inventory"),
+    )
+    .await?;
+    let manifest = export_manifest(&catalog, inventory)?;
+    let bytes = serde_json::to_vec(&manifest).map_err(|_| invalid_manifest())?;
+    let checked = Manifest::from_bytes(&bytes)?;
+    let result = ExportReport {
+        instance_id: status.instance_id,
+        published_commit: catalog.published_commit,
+        tables: checked.tables.len(),
+        sources: checked.sources.len(),
+        views: checked.views.len(),
+    };
+    let output_error = |_| {
+        Error::new(
+            "CATALOG_EXPORT_PATH",
+            "could not publish the catalog at a new owner-only path",
+        )
+    };
+    let publication = ResultFile::new(output).map_err(output_error)?;
+    let mut data = publication.data_file().map_err(output_error)?;
+    data.write_all(&bytes).map_err(output_error)?;
+    data.sync_all().map_err(output_error)?;
+    publication.publish(&data).map_err(output_error)?;
+    Ok(result)
+}
+
+fn export_manifest(
+    catalog: &Catalog,
+    inventory: Option<SourceInventory>,
+) -> Result<ManifestFormat> {
+    let mut bind_catalog = sql::Catalog::default();
+    let mut tables = Vec::new();
+    for record in &catalog.operations {
+        if record.operation != CatalogOperation::CreateTable {
+            continue;
+        }
+        let table_id = &record.catalog_id;
+        let (definition, _) = catalog.effective_table(table_id).ok_or_else(incompatible)?;
+        let table = sql::CatalogTable {
+            id: table_id.as_str().to_owned(),
+            name: definition.name.clone(),
+            schema: definition.schema()?,
+        };
+        if bind_catalog
+            .tables
+            .insert(table.name.clone(), table)
+            .is_some()
+        {
+            return Err(incompatible());
+        }
+        tables.push(TableInput {
+            table_id: table_id.clone(),
+            definition: definition.clone(),
+        });
+    }
+
+    let sources: Vec<_> = inventory
+        .into_iter()
+        .flat_map(|inventory| inventory.sources)
+        .map(|source| SourceInput {
+            definition: source.definition(),
+            source_id: source.source_id,
+        })
+        .collect();
+    let owned_tables: BTreeSet<_> = sources
+        .iter()
+        .map(|source| source.definition.table_id.as_str())
+        .collect();
+    if sources.iter().any(|source| {
+        !tables
+            .iter()
+            .any(|table| table.table_id == source.definition.table_id)
+    }) {
+        return Err(incompatible());
+    }
+    let mut views = Vec::new();
+    for view in &catalog.views {
+        let plan = sql::bind(&view.sql, &bind_catalog).map_err(|_| {
+            Error::new(
+                "CATALOG_NOT_PORTABLE",
+                format!(
+                    "view {} cannot bind against the exported tables",
+                    view.view_id.as_str()
+                ),
+            )
+        })?;
+        if plan.rolling.is_some() {
+            return Err(Error::new(
+                "CATALOG_NOT_PORTABLE",
+                format!(
+                    "view {} requires an initialized source clock",
+                    view.view_id.as_str()
+                ),
+            ));
+        }
+        if plan.window.is_some()
+            && !plan
+                .inputs
+                .first()
+                .is_some_and(|input| owned_tables.contains(input.id.as_str()))
+        {
+            return Err(incompatible());
+        }
+        views.push(ViewInput {
+            view_id: view.view_id.clone(),
+            name: view.name.clone(),
+            sql: view.sql.clone(),
+        });
+    }
+    Ok(ManifestFormat::WithSources {
+        tables,
+        sources,
+        views,
+    })
 }
 
 fn write_error(error: Error) -> Error {
