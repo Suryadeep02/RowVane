@@ -98,6 +98,27 @@ impl Server {
         gateway_dir: Option<&Path>,
         options: StoreOptions,
     ) -> io::Result<Self> {
+        Self::bind_workspace(
+            address,
+            data,
+            runtime,
+            console_dir,
+            gateway_dir,
+            options,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn bind_workspace(
+        address: SocketAddr,
+        data: &Path,
+        runtime: &Path,
+        console_dir: Option<&Path>,
+        gateway_dir: Option<&Path>,
+        options: StoreOptions,
+        instance: Option<rowvane_core::durable::Id>,
+    ) -> io::Result<Self> {
         let data_path = data.to_owned();
         Self::bind_with(
             address,
@@ -105,7 +126,12 @@ impl Server {
             runtime,
             console_dir,
             gateway_dir,
-            move || EngineStore::open(data_path, options),
+            move || match instance {
+                Some(expected) => {
+                    EngineStore::open_expected_instance(data_path, options, &expected)
+                }
+                None => EngineStore::open(data_path, options),
+            },
         )
         .await
     }

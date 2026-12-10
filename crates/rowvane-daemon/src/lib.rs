@@ -17,6 +17,7 @@ mod json_size;
 mod keyfile;
 mod live_workspace;
 mod relationships;
+mod service_unit;
 mod session;
 mod snapshot_export;
 mod snapshot_leases;

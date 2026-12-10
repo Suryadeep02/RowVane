@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
+    io::Write,
     net::TcpListener,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -137,6 +138,255 @@ fn otherwise_healthy(output: Output) -> Value {
         }
     }
     result(output, platform == "OK")
+}
+
+#[test]
+fn prepared_user_service_uses_private_portable_config_and_never_starts_the_workspace() {
+    let fixture = Fixture::new();
+    let workspace = "sales % \"daily\" $ \\ rows";
+    let initialized = fixture.run(&[
+        "init-workspace",
+        "--workspace-dir",
+        workspace,
+        "--bind",
+        "127.0.0.1:0",
+    ]);
+    assert!(initialized.status.success(), "{initialized:?}");
+    let real_config = fixture.0.join(workspace).join("config.json");
+    std::os::unix::fs::symlink(&real_config, fixture.0.join("service-alias.json")).unwrap();
+    let before = fixture.snapshot();
+    let args = [
+        "prepare-service",
+        "--config",
+        "service-alias.json",
+        "--format",
+        "systemd-user",
+    ];
+    let printed = fixture.run(&args);
+    assert!(printed.status.success(), "{printed:?}");
+    assert!(printed.stderr.is_empty());
+    let unit = std::str::from_utf8(&printed.stdout).unwrap();
+    assert!(unit.starts_with("[Unit]\n"));
+    assert!(unit.contains("Type=exec\n"));
+    assert!(unit.contains(" serve --service-config "));
+    assert!(unit.contains(r#"sales %% \"daily\" $ \\ rows/config.json"#));
+    assert!(!unit.contains("service-alias.json"));
+    assert!(unit.contains("Restart=on-failure\n"));
+    assert!(unit.contains("UMask=0077\n"));
+    assert!(unit.ends_with("WantedBy=default.target\n"));
+    assert_eq!(before, fixture.snapshot());
+    assert!(
+        !fixture
+            .0
+            .join(workspace)
+            .join("runtime/session.json")
+            .exists()
+    );
+
+    let mut file_args = args.to_vec();
+    file_args.extend(["--output", "rowvane-sales.service"]);
+    let file = fixture.0.join("rowvane-sales.service");
+    assert!(fixture.run(&file_args).status.success());
+    assert_eq!(fs::read(&file).unwrap(), printed.stdout);
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!fixture.run(&file_args).status.success());
+    fs::remove_file(file).unwrap();
+    assert_eq!(before, fixture.snapshot());
+}
+
+#[test]
+fn service_preparation_checks_private_config_absolute_roles_and_loopback_without_overwriting_output()
+ {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .run(&["init-workspace", "--workspace-dir", "orders"])
+            .status
+            .success()
+    );
+    let config = fixture.0.join("orders/config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let args = [
+        "prepare-service",
+        "--config",
+        "orders/config.json",
+        "--format",
+        "systemd-user",
+    ];
+    let destination = fixture.0.join("rowvane-orders.service");
+
+    fn refuses(output: Output, diagnostic: &str) {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert!(!stderr.contains("private-doctor-fixture-"));
+    }
+
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    refuses(fixture.run(&args), "SERVICE_CONFIG");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(fixture.run(&args).status.success());
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    document["bind"] = json!("0.0.0.0:12345");
+    fs::write(&config, serde_json::to_vec(&document).unwrap()).unwrap();
+    let mut file_args = args.to_vec();
+    file_args.extend(["--output", "rowvane-orders.service"]);
+    refuses(fixture.run(&file_args), "BIND_NON_LOOPBACK");
+    assert!(!destination.exists());
+
+    document["bind"] = json!("[::1]:0");
+    document.as_object_mut().unwrap().remove("path_base");
+    fs::write(&config, serde_json::to_vec(&document).unwrap()).unwrap();
+    refuses(fixture.run(&args), "path_base");
+    document["data_dir"] = json!(fixture.0.join("orders/engine"));
+    document["runtime_dir"] = json!(fixture.0.join("orders/runtime"));
+    document["key_file"] = json!(fixture.0.join("private-secret-sentinel.key"));
+    fs::write(&config, serde_json::to_vec(&document).unwrap()).unwrap();
+    let printed = fixture.run(&args);
+    assert!(printed.status.success(), "{printed:?}");
+    assert!(
+        !String::from_utf8(printed.stdout)
+            .unwrap()
+            .contains("private-secret-sentinel")
+    );
+
+    let kept = fixture.0.join("existing-file");
+    fs::write(&kept, b"existing bytes").unwrap();
+    std::os::unix::fs::symlink(&kept, &destination).unwrap();
+    let before = fixture.snapshot();
+    refuses(fixture.run(&file_args), "SERVICE_DESTINATION");
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn starting_a_prepared_service_rechecks_private_config_and_effective_paths() {
+    let fixture = Fixture::new();
+    let created = fixture.run(&["init-workspace", "--workspace-dir", "systemd"]);
+    assert!(created.status.success(), "{created:?}");
+    let config = fixture.0.join("systemd/config.json");
+    let alternate = fixture.0.join("systemd/private-config.json");
+    let args = ["serve", "--service-config", "systemd/config.json"];
+
+    fn refused(fixture: &Fixture, args: &[&str], reason: &str) {
+        let before = fixture.snapshot();
+        let output = fixture.run(args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("private-doctor-fixture-"));
+        assert_eq!(fixture.snapshot(), before);
+    }
+
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    refused(&fixture, &args, "SERVICE_CONFIG");
+    refused(
+        &fixture,
+        &["doctor", "--service-config", "systemd/config.json"],
+        "SERVICE_CONFIG",
+    );
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    fs::rename(&config, &alternate).unwrap();
+    std::os::unix::fs::symlink(&alternate, &config).unwrap();
+    refused(&fixture, &args, "SERVICE_CONFIG");
+    fs::remove_file(&config).unwrap();
+    fs::rename(&alternate, &config).unwrap();
+
+    let mut body: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    body["bind"] = json!("0.0.0.0:0");
+    fs::write(&config, serde_json::to_vec(&body).unwrap()).unwrap();
+    refused(&fixture, &args, "BIND_NON_LOOPBACK");
+    body["bind"] = json!("127.0.0.1:0");
+    body.as_object_mut().unwrap().remove("path_base");
+    fs::write(&config, serde_json::to_vec(&body).unwrap()).unwrap();
+    refused(&fixture, &args, "path_base");
+    assert!(!fixture.0.join("systemd/runtime/session.json").exists());
+}
+
+#[test]
+fn service_instance_fence_refuses_a_substituted_engine_before_repairing_its_wal() {
+    let fixture = Fixture::new();
+    let primary = fixture.run(&["init-workspace", "--workspace-dir", "primary"]);
+    let substitute = fixture.run(&[
+        "init-workspace",
+        "--workspace-dir",
+        "substitute",
+        "--gateway",
+        "yes",
+    ]);
+    assert!(primary.status.success() && substitute.status.success());
+    let metadata: Value = serde_json::from_slice(&primary.stdout).unwrap();
+    let expected = metadata["instance_id"].as_str().unwrap();
+    let config = fixture.0.join("primary/config.json");
+    let prepared = fixture.run(&[
+        "prepare-service",
+        "--config",
+        "primary/config.json",
+        "--format",
+        "systemd-user",
+        "--expect-instance",
+        expected,
+    ]);
+    assert!(prepared.status.success(), "{prepared:?}");
+    assert!(
+        String::from_utf8(prepared.stdout)
+            .unwrap()
+            .contains(&format!("--expect-instance {expected}\n"))
+    );
+
+    let engine = fixture.0.join("substitute/engine");
+    let ledger = fixture.0.join("substitute/gateway");
+    let mut wal = OpenOptions::new()
+        .append(true)
+        .open(engine.join("wal/wal-00000000000000000001.log"))
+        .unwrap();
+    wal.write_all(b"IVMLOG01").unwrap();
+    wal.sync_all().unwrap();
+    drop(wal);
+    let mut body: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    body["data_dir"] = json!(engine);
+    body["gateway_dir"] = json!(ledger);
+    fs::write(&config, serde_json::to_vec(&body).unwrap()).unwrap();
+
+    let protected = || {
+        fixture
+            .snapshot()
+            .into_iter()
+            .filter(|(path, _)| {
+                path.starts_with(&engine)
+                    || path.starts_with(&ledger)
+                    || path.starts_with(fixture.0.join("primary/engine"))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = protected();
+    let refused = fixture.run(&[
+        "serve",
+        "--service-config",
+        "primary/config.json",
+        "--expect-instance",
+        expected,
+    ]);
+    assert!(!refused.status.success());
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(error.contains("WORKSPACE_INSTANCE_MISMATCH"), "{error}");
+    assert!(!error.contains("private-doctor-fixture-"));
+    assert_eq!(protected(), before);
+    let ready = fixture.run(&[
+        "status",
+        "--runtime-dir",
+        "primary/runtime",
+        "--require-ready",
+        "yes",
+    ]);
+    assert!(!ready.status.success());
+    assert!(ready.stdout.is_empty());
 }
 
 #[test]

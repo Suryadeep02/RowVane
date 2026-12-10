@@ -407,6 +407,55 @@ rowvane-daemon serve --config ./orders-moved/config.json
 
 The workspace keeps its instance and published data. Point the CLI at the moved runtime directory and reconnect the console to the current address and session capability.
 
+### Prepare a Linux user service
+
+On the qualified ARM64 Linux setup, you can prepare a unit for an existing workspace and review it before giving it to systemd. Use the installed daemon from its final location. The configuration must be owner-only and use a loopback address. Configurations produced by `init-workspace` already resolve their relative paths from the config directory. Older configurations can use absolute paths or set `path_base` to `config_directory`.
+
+```sh
+"$HOME/apps/RowVane/rowvane-daemon" doctor --service-config ./orders/config.json
+"$HOME/apps/RowVane/rowvane-daemon" prepare-service --config ./orders/config.json \
+  --format systemd-user --output ./rowvane-orders.service
+systemd-analyze --user verify ./rowvane-orders.service
+```
+
+`prepare-service` prints the unit if you omit `--output`. The file option requires a new name. The unit uses the real executable and config paths, so prepare it again after moving either. The daemon rechecks the config's ownership, permissions and path rules at each service launch. Use an executable path without quotes or backslashes. [Debian service unit syntax](https://manpages.debian.org/bookworm/systemd/systemd.service.5.en.html)
+
+Use `--expect-instance` with the UUID recorded when the workspace was initialized to bind the unit to that workspace. At startup, RowVane checks the selected engine's identity before recovering its journal. This catches a config or mount that points the service at a different workspace.
+
+After reviewing the unit, install it under a distinct service name in your existing systemd user session.
+
+```sh
+mkdir -p "$HOME/.config/systemd/user"
+install -m 600 ./rowvane-orders.service "$HOME/.config/systemd/user/rowvane-orders.service"
+systemctl --user daemon-reload
+systemctl --user enable --now rowvane-orders.service
+```
+
+Check readiness or watch a running report using the real private config file. `prepare-service` resolves a config symlink when it writes the unit. Launch and live commands take the resulting regular file path.
+
+```sh
+rowvane-daemon status --service-config ./orders/config.json --wait-readable 30
+rowvane-daemon watch-workspace --service-config ./orders/config.json --wait-readable 30
+rowvane-daemon watch-view --service-config ./orders/config.json --view-name 'Watched orders'
+```
+
+Use `--wait-readable` for dashboards or a guarded restore. Writers can use `--wait-ready` and `--expect-instance` with the workspace's recorded UUID. Reconnect clients with the session capability from the new run after a restart.
+
+A scheduled job can use the config to wait for delivery and export at a verified cut. Save the source requirements and report pair request before running the job. The commands resolve those input files from the job's working directory.
+
+```sh
+rowvane-daemon check-source-progress --service-config ./orders/config.json --requirements required.json
+rowvane-daemon wait-source --service-config ./orders/config.json --requirements required.json \
+  --timeout 60 --output delivered.json
+rowvane-daemon export-live-report-pair --service-config ./orders/config.json --request reports.json \
+  --after delivered.json --name daily-reports
+rowvane-daemon verify-report-pair --input ./orders/runtime/exports/daily-reports --expect-request reports.json
+```
+
+For a single view, `export-live-results` also supports `--service-config` with `--wait-for` and `--timeout`, or with a saved proof under `--after`. The same export consent applies to encrypted workspaces. A guarded workspace can publish verified read results while write readiness remains unavailable.
+
+Use `systemctl --user stop rowvane-orders.service` for a clean stop and `journalctl --user -u rowvane-orders.service` to inspect startup. Whether the user manager runs after logout or starts at boot depends on the account's linger policy. [systemd user lingering](https://manpages.debian.org/bookworm/systemd/loginctl.1.en.html)
+
 ## Measure source correction cost
 
 From a source checkout, run the release benchmark for one-key corrections with 1,000, 10,000, and 99,000 retained source revisions. It reports elapsed time, charged work and estimated staged bytes for live-only and delete-heavy histories. Each timed correction includes WAL synchronization. Compare runs on the same filesystem and hardware.

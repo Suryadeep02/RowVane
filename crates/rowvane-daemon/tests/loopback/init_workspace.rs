@@ -96,6 +96,213 @@ async fn submit_item(root: &Path, runtime: &Path, client: &str, id: &str) -> std
 }
 
 #[tokio::test]
+async fn service_config_selects_live_status_and_watchers_without_requiring_the_runtime_path() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let alternate = root.join("independent caller");
+    fs::create_dir(&alternate).unwrap();
+    fs::write(
+        root.join("service-catalog.json"),
+        json!({
+            "format_version":"1",
+            "tables":[{"table_id":TABLE,"definition":{"name":"items","primary_key_column_id":KEY,
+                "columns":[{"column_id":KEY,"name":"id","type":"int64","nullable":false}]}}],
+            "views":[{"view_id":VIEW,"name":"Service items","sql":"SELECT id FROM items"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let created = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "init-workspace",
+                "--workspace-dir",
+                "checked service",
+                "--catalog-manifest",
+                "service-catalog.json",
+            ],
+        )
+        .await,
+    );
+    let expected = created["instance_id"].as_str().unwrap();
+    let workspace = root.join("checked service");
+    let config = workspace.join("config.json");
+    let runtime = workspace.join("runtime");
+    let conf = "../checked service/config.json";
+
+    let unavailable = run_cli(
+        &alternate,
+        &[
+            "status",
+            "--service-config",
+            conf,
+            "--wait-readable",
+            "1",
+            "--expect-instance",
+            expected,
+        ],
+    )
+    .await;
+    assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
+    let error = String::from_utf8(unavailable.stderr).unwrap();
+    assert!(error.contains("WORKSPACE_READABLE_TIMEOUT"), "{error}");
+    let daemon = ServerProcess::start(&alternate, &config);
+    let observed = submit_receipt(
+        run_cli(
+            &alternate,
+            &[
+                "status",
+                "--service-config",
+                conf,
+                "--wait-ready",
+                "4",
+                "--expect-instance",
+                expected,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(observed, ready(&alternate, &runtime).await);
+
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(alternate.join("service-client"))
+        .unwrap();
+    let written = submit_receipt(submit_item(&alternate, &runtime, "service-client", "47").await);
+    let commit = written["receipt"]["commit"].as_str().unwrap();
+    let inventory = submit_receipt(
+        run_cli(
+            &alternate,
+            &[
+                "watch-workspace",
+                "--service-config",
+                conf,
+                "--count",
+                "1",
+                "--expect-instance",
+                expected,
+                "--min-commit",
+                commit,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(inventory["instance_id"], expected);
+    assert_eq!(inventory["published_commit"], commit);
+    let report = submit_receipt(
+        run_cli(
+            &alternate,
+            &[
+                "watch-view",
+                "--service-config",
+                conf,
+                "--view",
+                VIEW,
+                "--preview",
+                "1",
+                "--count",
+                "1",
+                "--expect-instance",
+                expected,
+                "--expect-generation",
+                "1",
+                "--min-commit",
+                commit,
+            ],
+        )
+        .await,
+    );
+    let direct = submit_receipt(
+        run_cli(
+            &alternate,
+            &[
+                "watch-view",
+                "--runtime-dir",
+                runtime.to_str().unwrap(),
+                "--view",
+                VIEW,
+                "--preview",
+                "1",
+                "--count",
+                "1",
+                "--expect-instance",
+                expected,
+                "--expect-generation",
+                "1",
+                "--min-commit",
+                commit,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(report, direct);
+    assert!(serde_json::to_string(&report).unwrap().contains("\"47\""));
+
+    let wrong = "9d0051a7-acc1-45e7-ae99-4ba7ac7935a4";
+    let wrong_instance = run_cli(
+        &alternate,
+        &[
+            "status",
+            "--service-config",
+            conf,
+            "--expect-instance",
+            wrong,
+        ],
+    )
+    .await;
+    assert!(!wrong_instance.status.success() && wrong_instance.stdout.is_empty());
+    assert!(
+        String::from_utf8(wrong_instance.stderr)
+            .unwrap()
+            .contains("WORKSPACE_INSTANCE_MISMATCH")
+    );
+    let conflicting = run_cli(
+        &alternate,
+        &[
+            "watch-workspace",
+            "--service-config",
+            "unreadable",
+            "--runtime-dir",
+            "elsewhere",
+            "--count",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!conflicting.status.success() && conflicting.stdout.is_empty());
+    assert!(
+        String::from_utf8(conflicting.stderr)
+            .unwrap()
+            .contains("separately")
+    );
+
+    daemon.stop();
+    let restarted = ServerProcess::start(root, &config);
+    let retained = submit_receipt(
+        run_cli(
+            &alternate,
+            &[
+                "status",
+                "--service-config",
+                conf,
+                "--wait-readable",
+                "4",
+                "--expect-instance",
+                expected,
+                "--min-commit",
+                commit,
+            ],
+        )
+        .await,
+    );
+    assert_eq!(retained["instance_id"], expected);
+    assert_eq!(retained["published_commit"], commit);
+    assert_ne!(retained["run_id"], observed["run_id"]);
+    restarted.stop();
+}
+
+#[tokio::test]
 async fn initialized_workspace_runs_from_an_unrelated_directory_and_keeps_its_instance() {
     let roots = Roots::new();
     let root = &roots.0;
@@ -332,6 +539,9 @@ async fn initialized_revenue_workspace_installs_the_existing_sample_tables() {
 
 #[tokio::test]
 async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_release() {
+    const SOURCE: &str = "a00d51a7-acc1-45e7-ae99-4ba7ac7935a5";
+    const SOURCE_TABLE: &str = "a00d51a7-acc1-45e7-ae99-4ba7ac7935a6";
+    const SOURCE_KEY: &str = "a00d51a7-acc1-45e7-ae99-4ba7ac7935a7";
     let roots = Roots::new();
     let root = &roots.0;
     for directory in ["original-client", "released-client", "elsewhere"] {
@@ -391,6 +601,18 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
         }),
     )
     .await;
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":SOURCE_TABLE,"definition":{"name":"source_items","primary_key_column_id":SOURCE_KEY,"columns":[
+            {"column_id":SOURCE_KEY,"name":"id","type":"int64","nullable":false}]},
+    })).await;
+    catalog_fixture_post(address, &auth, "sources", json!({
+        "source_id":SOURCE,"definition":{"table_id":SOURCE_TABLE,"mode":"versioned","partitions":1},
+    })).await;
+    catalog_fixture_post(address, &auth, "source-batches", json!({
+        "source_id":SOURCE,"epoch":"1","partition":0,"offset":"1","events":[{"revision":"1","change":{
+            "op":"upsert","row":[{"type":"int64","value":"23"}]
+        }}],
+    })).await;
     let first = submit_receipt(submit_item(root, &runtime, "original-client", "41").await);
     daemon.stop();
 
@@ -640,7 +862,7 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
             .unwrap()
             .contains(&dependency["view"])
     );
-    let pair_request = root.join("pair-request.json");
+    let pair_request = cwd.join("pair-request.json");
     fs::write(
         &pair_request,
         json!({"format_version":"1","views":[
@@ -649,6 +871,115 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
         .to_string(),
     )
     .unwrap();
+    let config_arg = "../moved/config.json";
+    let inventory =
+        submit_receipt(run_cli(&cwd, &["list-sources", "--runtime-dir", runtime_path]).await);
+    assert_eq!(inventory["lineage"]["kind"], "guarded");
+    for (input, offset) in [("ready-source.json", "1"), ("pending-source.json", "2")] {
+        fs::write(
+            cwd.join(input),
+            json!({"format_version":"1","instance_id":instance,"lineage":inventory["lineage"],
+                "positions":[{"source_id":SOURCE,"epoch":"1","partition":0,"min_offset":offset}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let progress = submit_receipt(
+        run_cli(
+            &cwd,
+            &[
+                "check-source-progress",
+                "--service-config",
+                config_arg,
+                "--requirements",
+                "ready-source.json",
+            ],
+        )
+        .await,
+    );
+    let direct = submit_receipt(
+        run_cli(
+            &cwd,
+            &[
+                "check-source-progress",
+                "--runtime-dir",
+                runtime_path,
+                "--requirements",
+                "ready-source.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(progress, direct);
+    assert_eq!(progress["status"], "ready");
+    assert_eq!(progress["published_commit"], minimum);
+    let missing = run_cli(
+        &cwd,
+        &[
+            "wait-source",
+            "--service-config",
+            config_arg,
+            "--requirements",
+            "pending-source.json",
+            "--timeout",
+            "1",
+            "--output",
+            "pending-proof.json",
+        ],
+    )
+    .await;
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("SOURCE_WAIT_TIMEOUT"));
+    assert!(!cwd.join("pending-proof.json").exists());
+    let waiting = run_cli(
+        &cwd,
+        &[
+            "export-live-results",
+            "--service-config",
+            config_arg,
+            "--view",
+            VIEW,
+            "--name",
+            "pending.ndjson",
+            "--wait-for",
+            "pending-source.json",
+            "--timeout",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!waiting.status.success() && waiting.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&waiting.stderr).contains("SOURCE_WAIT_TIMEOUT"));
+    assert!(!runtime.join("exports/pending.ndjson").exists());
+    assert!(
+        !runtime
+            .join("exports/pending.ndjson.manifest.json")
+            .exists()
+    );
+    let proof = submit_receipt(
+        run_cli(
+            &cwd,
+            &[
+                "wait-source",
+                "--service-config",
+                config_arg,
+                "--requirements",
+                "ready-source.json",
+                "--timeout",
+                "3",
+                "--output",
+                "ready-proof.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(proof["lineage"], inventory["lineage"]);
+    assert_eq!(proof["published_commit"], minimum);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(cwd.join("ready-proof.json")).unwrap()).unwrap(),
+        proof
+    );
     let watch = run_cli(
         &cwd,
         &[
@@ -674,8 +1005,8 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
         &cwd,
         &[
             "export-live-results",
-            "--runtime-dir",
-            runtime_path,
+            "--service-config",
+            config_arg,
             "--view",
             VIEW,
             "--name",
@@ -684,6 +1015,12 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
             instance,
             "--min-commit",
             minimum,
+            "--expect-generation",
+            "1",
+            "--wait-for",
+            "ready-source.json",
+            "--timeout",
+            "3",
         ],
     )
     .await;
@@ -691,16 +1028,18 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
         &cwd,
         &[
             "export-live-report-pair",
-            "--runtime-dir",
-            runtime_path,
+            "--service-config",
+            config_arg,
             "--request",
-            pair_request.to_str().unwrap(),
+            "pair-request.json",
             "--name",
             "guarded-pair",
             "--expect-instance",
             instance,
             "--min-commit",
             minimum,
+            "--after",
+            "ready-proof.json",
         ],
     )
     .await;
@@ -723,6 +1062,21 @@ async fn prepared_restore_starts_guarded_after_a_move_then_accepts_writes_after_
     assert!(runtime.join("exports/guarded.ndjson").is_file());
     assert!(runtime.join("exports/guarded-pair/complete.json").is_file());
     let exports = runtime.join("exports");
+    let verified = submit_receipt(
+        run_cli(
+            &cwd,
+            &[
+                "verify-report-pair",
+                "--input",
+                exports.join("guarded-pair").to_str().unwrap(),
+                "--expect-request",
+                "pair-request.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(verified["published_commit"], minimum);
+    assert_eq!(verified["instance_id"], instance);
     let exported_before = fs::read(exports.join("guarded.ndjson")).unwrap();
     let pair_before = fs::read(exports.join("guarded-pair/complete.json")).unwrap();
     let too_new = (minimum.parse::<u64>().unwrap() + 1).to_string();

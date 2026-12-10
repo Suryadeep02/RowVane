@@ -423,6 +423,15 @@ impl EngineStore<NativeFs> {
     pub fn open(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
         Self::open_with_fs(NativeFs::new(path)?, options)
     }
+
+    /// Check the locked identity before recovery can repair or write workspace files.
+    pub fn open_expected_instance(
+        path: impl AsRef<Path>,
+        options: StoreOptions,
+        expected: &Id,
+    ) -> Result<Self> {
+        Self::open_matching(NativeFs::new(path)?, options, Some(expected))
+    }
 }
 impl<F: StorageFs> EngineStore<F> {
     pub fn initialize_with_fs(fs: F, instance: Id, options: StoreOptions) -> Result<Self> {
@@ -437,11 +446,18 @@ impl<F: StorageFs> EngineStore<F> {
         Self::recover(directory, options)
     }
     pub fn open_with_fs(fs: F, options: StoreOptions) -> Result<Self> {
+        Self::open_matching(fs, options, None)
+    }
+    fn open_matching(fs: F, options: StoreOptions, expected: Option<&Id>) -> Result<Self> {
         options.validate()?;
-        let mut store = Self::recover(
-            OwnedDirectory::open_with_budget(fs, options.limits.max_staged_bytes)?,
-            options,
-        )?;
+        let directory = OwnedDirectory::open_with_budget(fs, options.limits.max_staged_bytes)?;
+        if expected.is_some_and(|expected| expected != directory.instance_id()) {
+            return Err(Error::new(
+                "WORKSPACE_INSTANCE_MISMATCH",
+                "the workspace does not match the expected instance",
+            ));
+        }
+        let mut store = Self::recover(directory, options)?;
         if store.options.workspace_key.is_some()
             && store.report.replayed_frames != 0
             && store.restore_status.is_none()

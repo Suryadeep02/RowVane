@@ -41,17 +41,20 @@ use std::{
 const USAGE: &str =
     "rowvane-daemon init|status|checkpoint|compact-history|inspect-log|export-diagnostics --data-dir PATH
 rowvane-daemon init-workspace --workspace-dir NEW_PATH [--bind IP:PORT] [--gateway yes] [--console-dir PATH] [--catalog-manifest FILE | --sample revenue]
+rowvane-daemon prepare-service --config PATH --format systemd-user [--expect-instance ID] [--output NEW_PATH]
 rowvane-daemon retention-report --data-dir PATH [--gateway-dir PATH] [--package PATH] [--workspace-package PATH] [--output PATH]
 rowvane-daemon rotate-key|rewrap-key --config PATH --new-key-file NEW_PATH
 rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH
 rowvane-daemon demo-trace --sample revenue
 rowvane-daemon serve --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon serve --config PATH
+rowvane-daemon serve --service-config PATH [--expect-instance ID]
+rowvane-daemon doctor --service-config PATH
 rowvane-daemon doctor --data-dir PATH --runtime-dir PATH --bind IP:PORT [--console-dir PATH] [--gateway-dir PATH]
 rowvane-daemon doctor --config PATH
 rowvane-daemon doctor --runtime-dir PATH
-rowvane-daemon status --runtime-dir PATH [--require-ready yes | --wait-ready SECONDS | --wait-readable SECONDS] [--expect-instance ID] [--min-commit N]
-rowvane-daemon watch-workspace --runtime-dir PATH [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--interval-ms MS] [--count FRAMES]
+rowvane-daemon status (--runtime-dir PATH | --service-config PATH) [--require-ready yes | --wait-ready SECONDS | --wait-readable SECONDS] [--expect-instance ID] [--min-commit N]
+rowvane-daemon watch-workspace (--runtime-dir PATH | --service-config PATH) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--interval-ms MS] [--count FRAMES]
 rowvane-daemon checkpoint --runtime-dir PATH
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
@@ -71,11 +74,11 @@ rowvane-daemon inspect-workspace-reapplication --runtime-dir PATH --review N
 rowvane-daemon check-gateway-receipt --runtime-dir PATH --receipt FILE
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
-rowvane-daemon export-live-results --runtime-dir PATH (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
-rowvane-daemon export-live-report-pair --runtime-dir PATH --request FILE --name NEW_DIR [--expect-instance ID] [--min-commit N] [--after PROOF | --after-write PROOF] [--confirm-plaintext yes]
-rowvane-daemon wait-source --runtime-dir PATH --requirements FILE --timeout SECONDS [--output NEW_PATH]
-rowvane-daemon check-source-progress --runtime-dir PATH --requirements FILE
-rowvane-daemon watch-view --runtime-dir PATH (--view ID | --view-name NAME) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
+rowvane-daemon export-live-results (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
+rowvane-daemon export-live-report-pair (--runtime-dir PATH | --service-config PATH) --request FILE --name NEW_DIR [--expect-instance ID] [--min-commit N] [--after PROOF | --after-write PROOF] [--confirm-plaintext yes]
+rowvane-daemon wait-source (--runtime-dir PATH | --service-config PATH) --requirements FILE --timeout SECONDS [--output NEW_PATH]
+rowvane-daemon check-source-progress (--runtime-dir PATH | --service-config PATH) --requirements FILE
+rowvane-daemon watch-view (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST] [--expect-instance ID] [--expect-view ID] [--expect-generation N] [--min-commit N] [--output NEW_PATH]
 rowvane-daemon verify-report-pair --input DIRECTORY [--expect-request FILE]
@@ -160,6 +163,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--catalog-manifest",
             "--sample",
         ],
+        "prepare-service" => &["--config", "--format", "--expect-instance", "--output"],
         "demo-init" => &["--data-dir", "--sample"],
         "demo-trace" => &["--sample"],
         "submit" => &["--runtime-dir", "--client-dir", "--request"],
@@ -170,6 +174,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "list-producer-slots" => &["--runtime-dir"],
         "export-live-results" => &[
             "--runtime-dir",
+            "--service-config",
             "--view",
             "--view-name",
             "--name",
@@ -184,6 +189,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "export-live-report-pair" => &[
             "--runtime-dir",
+            "--service-config",
             "--request",
             "--name",
             "--expect-instance",
@@ -192,10 +198,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--after-write",
             "--confirm-plaintext",
         ],
-        "wait-source" => &["--runtime-dir", "--requirements", "--timeout", "--output"],
-        "check-source-progress" => &["--runtime-dir", "--requirements"],
+        "wait-source" => &[
+            "--runtime-dir",
+            "--service-config",
+            "--requirements",
+            "--timeout",
+            "--output",
+        ],
+        "check-source-progress" => &["--runtime-dir", "--service-config", "--requirements"],
         "watch-workspace" => &[
             "--runtime-dir",
+            "--service-config",
             "--wait-readable",
             "--expect-instance",
             "--min-commit",
@@ -204,6 +217,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "watch-view" => &[
             "--runtime-dir",
+            "--service-config",
             "--view",
             "--view-name",
             "--expect-instance",
@@ -324,6 +338,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--runtime-dir",
             "--bind",
             "--config",
+            "--service-config",
+            "--expect-instance",
             "--console-dir",
             "--gateway-dir",
         ],
@@ -403,6 +419,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--data-dir",
             "--config",
             "--runtime-dir",
+            "--service-config",
             "--require-ready",
             "--wait-ready",
             "--wait-readable",
@@ -541,22 +558,18 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             );
         }
         let fence = status_fence(&flags)?;
-        if let Some(runtime) = flags.get("--runtime-dir") {
-            if flags.contains_key("--data-dir") || flags.contains_key("--config") {
-                return Err("use --runtime-dir separately from --data-dir or --config".into());
-            }
-            let runtime = Path::new(runtime);
+        if let Some(runtime) = live_runtime_path(&flags)? {
             let executor = server_runtime()?;
             let report = if command == "checkpoint" {
-                serde_json::to_value(executor.block_on(live_workspace::checkpoint(runtime))?)?
+                serde_json::to_value(executor.block_on(live_workspace::checkpoint(&runtime))?)?
             } else if let Some((target, wait)) = wait {
                 serde_json::to_value(
                     executor
-                        .block_on(live_workspace::wait_status(runtime, wait, target, &fence))?,
+                        .block_on(live_workspace::wait_status(&runtime, wait, target, &fence))?,
                 )?
             } else {
                 serde_json::to_value(executor.block_on(live_workspace::read(
-                    runtime,
+                    &runtime,
                     require_ready,
                     &fence,
                 ))?)?
@@ -565,13 +578,15 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             return Ok(());
         }
         if require_ready {
-            return Err("--require-ready needs --runtime-dir".into());
+            return Err("--require-ready needs --runtime-dir or --service-config".into());
         }
         if let Some((flag, _)) = wait_option {
-            return Err(format!("{flag} needs --runtime-dir").into());
+            return Err(format!("{flag} needs --runtime-dir or --service-config").into());
         }
         if fence.is_fenced() {
-            return Err("--expect-instance and --min-commit need --runtime-dir".into());
+            return Err(
+                "--expect-instance and --min-commit need --runtime-dir or --service-config".into(),
+            );
         }
     }
     if command == "compare-results" {
@@ -1135,8 +1150,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         if !(100..=60_000).contains(&interval) {
             return Err("--interval-ms must be from 100 through 60000".into());
         }
+        let runtime = required_live_runtime_path(&flags)?;
         server_runtime()?.block_on(live_workspace::watch(
-            Path::new(get("--runtime-dir")?),
+            &runtime,
             live_workspace::WatchOptions {
                 fence: status_fence(&flags)?,
                 wait: flags
@@ -1162,8 +1178,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             })
             .transpose()?
             .unwrap_or(0);
+        let runtime = required_live_runtime_path(&flags)?;
         server_runtime()?.block_on(watch_view::watch(
-            Path::new(get("--runtime-dir")?),
+            &runtime,
             &view,
             watch_view::WatchOptions {
                 preview,
@@ -1187,7 +1204,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     if command == "export-live-results" {
         let mut view = view_selector(&flags)?;
         let fence = status_fence(&flags)?;
-        let runtime = Path::new(get("--runtime-dir")?);
+        let runtime = required_live_runtime_path(&flags)?;
         let name = get("--name")?;
         let consent = plaintext_consent(flags.get("--confirm-plaintext"))?;
         let expected_generation = expected_generation(&flags)?;
@@ -1205,7 +1222,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             let source = match wait {
                 Some((requirements, duration)) => Some(
                     snapshot_export::wait_for_export(
-                        runtime,
+                        &runtime,
                         requirements,
                         duration,
                         name,
@@ -1223,7 +1240,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 .map(snapshot_export::ExportGuard::Source)
                 .or_else(|| write.as_ref().map(snapshot_export::ExportGuard::Write));
             snapshot_export::export_live(
-                runtime,
+                &runtime,
                 &view,
                 name,
                 consent,
@@ -1238,6 +1255,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if command == "export-live-report-pair" {
         let fence = status_fence(&flags)?;
+        let runtime = required_live_runtime_path(&flags)?;
         let after = flags.get("--after").map(Path::new);
         let after_write = flags.get("--after-write").map(Path::new);
         if after.is_some() && after_write.is_some() {
@@ -1250,7 +1268,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .map(snapshot_export::ExportGuard::Source)
             .or_else(|| write.as_ref().map(snapshot_export::ExportGuard::Write));
         let report = server_runtime()?.block_on(snapshot_export::export_report_pair(
-            Path::new(get("--runtime-dir")?),
+            &runtime,
             Path::new(get("--request")?),
             get("--name")?,
             plaintext_consent(flags.get("--confirm-plaintext"))?,
@@ -1279,7 +1297,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if command == "wait-source" {
         let proof = server_runtime()?.block_on(source_handoff::wait(
-            Path::new(get("--runtime-dir")?),
+            &required_live_runtime_path(&flags)?,
             Path::new(get("--requirements")?),
             source_timeout(get("--timeout")?)?,
         ))?;
@@ -1297,7 +1315,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if command == "check-source-progress" {
         let report = server_runtime()?.block_on(crate::source_handoff::check(
-            Path::new(get("--runtime-dir")?),
+            &required_live_runtime_path(&flags)?,
             Path::new(get("--requirements")?),
         ))?;
         output(serde_json::to_value(report)?)?;
@@ -1328,6 +1346,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             action,
         ))?;
         output(receipt)?;
+        return Ok(());
+    }
+    if command == "prepare-service" {
+        if get("--format")? != "systemd-user" {
+            return Err("use --format systemd-user to prepare a user service".into());
+        }
+        crate::service_unit::prepare(
+            Path::new(get("--config")?),
+            flags.get("--output").map(Path::new),
+            expected_id(&flags, "--expect-instance")?.as_ref(),
+        )?;
         return Ok(());
     }
     if command == "init-workspace" {
@@ -1386,18 +1415,34 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     if command == "restore-workspace" && flags.contains_key("--console-dir") && !prepare_restore {
         return Err("use --prepare-startup yes with --console-dir".into());
     }
-    let config = flags
-        .get("--config")
-        .map(|path| ServeConfig::read(Path::new(path)))
-        .transpose()
-        .map_err(|error| {
-            if command == "doctor" {
-                "cannot read configuration; check the path and supply a valid server JSON file"
-                    .into()
-            } else {
-                error
-            }
-        })?;
+    let service_path = flags.get("--service-config");
+    let service_instance = if command == "serve" && service_path.is_some() {
+        expected_id(&flags, "--expect-instance")?
+    } else {
+        if matches!(command, "serve" | "doctor") && flags.contains_key("--expect-instance") {
+            return Err("use --expect-instance with serve --service-config".into());
+        }
+        None
+    };
+    let config = if let Some(path) = service_path {
+        if flags.len() != 1 + usize::from(service_instance.is_some()) {
+            return Err("use --service-config separately from other server options".into());
+        }
+        Some(crate::service_unit::checked_config(Path::new(path))?)
+    } else {
+        flags
+            .get("--config")
+            .map(|path| ServeConfig::read(Path::new(path)))
+            .transpose()
+            .map_err(|error| {
+                if command == "doctor" {
+                    "cannot read configuration; check the path and supply a valid server JSON file"
+                        .into()
+                } else {
+                    error
+                }
+            })?
+    };
     if command == "doctor" {
         let config = server_config(config, &flags)?;
         let (ok, report) = server_runtime()?.block_on(doctor::diagnose(&config));
@@ -1452,7 +1497,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             options: &comparison_options,
         });
     match command {
-        "serve" => server_runtime()?.block_on(serve(server_config(config, &flags)?, options))?,
+        "serve" => server_runtime()?.block_on(serve(
+            server_config(config, &flags)?,
+            options,
+            service_instance,
+        ))?,
         "init" => {
             let id = Id::new(&session::random_id()?)?;
             if let Some(path) = key_file {
@@ -1790,6 +1839,30 @@ fn status_fence(flags: &BTreeMap<String, OsString>) -> Result<live_workspace::St
     })
 }
 
+fn live_runtime_path(flags: &BTreeMap<String, OsString>) -> Result<Option<PathBuf>> {
+    let runtime = flags.get("--runtime-dir");
+    let cold = flags.contains_key("--data-dir") || flags.contains_key("--config");
+    if let Some(service) = flags.get("--service-config") {
+        if runtime.is_some() || cold {
+            return Err(
+                "use --service-config separately from --runtime-dir, --data-dir, and --config"
+                    .into(),
+            );
+        }
+        return Ok(Some(
+            crate::service_unit::checked_config(Path::new(service))?.runtime_dir,
+        ));
+    }
+    if runtime.is_some() && cold {
+        return Err("use --runtime-dir separately from --data-dir or --config".into());
+    }
+    Ok(runtime.map(PathBuf::from))
+}
+
+fn required_live_runtime_path(flags: &BTreeMap<String, OsString>) -> Result<PathBuf> {
+    live_runtime_path(flags)?.ok_or_else(|| "provide --runtime-dir or --service-config".into())
+}
+
 fn unsigned_decimal(value: &OsString, flag: &str) -> Result<DecimalU64> {
     value
         .to_str()
@@ -1935,14 +2008,34 @@ pub(crate) struct ApiLimits {
 }
 impl ServeConfig {
     fn read(path: &Path) -> Result<Self> {
+        Self::read_config(path, false)
+    }
+
+    pub(crate) fn read_private(path: &Path) -> Result<Self> {
+        Self::read_config(path, true)
+    }
+
+    fn read_config(path: &Path, private: bool) -> Result<Self> {
         let mut text = String::new();
+        let flags = if private {
+            libc::O_NONBLOCK | libc::O_NOFOLLOW
+        } else {
+            libc::O_NONBLOCK
+        };
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(flags)
             .open(path)?;
         let opened = file.metadata()?;
         if !opened.is_file() {
             return Err("configuration must be a regular file".into());
+        }
+        if private {
+            if !crate::session::private(&opened, 0o600) && !crate::session::private(&opened, 0o400)
+            {
+                return Err("configuration must be an owner-only readable file".into());
+            }
+            crate::session::require_no_extended_acl(&file)?;
         }
         (&file)
             .take((MAX_CONFIG_BYTES + 1) as u64)
@@ -2033,17 +2126,18 @@ fn server_runtime() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-async fn serve(config: ServeConfig, options: StoreOptions) -> Result<()> {
+async fn serve(config: ServeConfig, options: StoreOptions, instance: Option<Id>) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let server = Server::bind_options(
+    let server = Server::bind_workspace(
         config.bind,
         &config.data_dir,
         &config.runtime_dir,
         config.console_dir.as_deref(),
         config.gateway_dir.as_deref(),
         options,
+        instance,
     )
     .await?;
     output(json!({"listening":server.local_addr().to_string(),"api_major":1}))?;

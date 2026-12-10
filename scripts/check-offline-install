@@ -46,7 +46,7 @@ print(json.dumps(value, separators=(",", ":")))
 }
 
 check_ordered_source_cli() {
-  local workspace="$PWD/ordered-source" runtime config
+  local workspace="$PWD/ordered-source % \$" runtime config instance previous_capability address response
   local table=5c24100d-e4d0-46bc-b350-fd5b74449fd1 key=5c24100d-e4d0-46bc-b350-fd5b74449fd2
   local view=5c24100d-e4d0-46bc-b350-fd5b74449fd3 source=5c24100d-e4d0-46bc-b350-fd5b74449fd4
   runtime="$workspace/runtime"
@@ -54,9 +54,15 @@ check_ordered_source_cli() {
   printf '{"format_version":"2","tables":[{"table_id":"%s","definition":{"name":"items","primary_key_column_id":"%s","columns":[{"column_id":"%s","name":"id","type":"int64","nullable":false}]}}],"sources":[{"source_id":"%s","definition":{"table_id":"%s","partitions":1,"mode":"versioned"}}],"views":[{"view_id":"%s","name":"Source items","sql":"SELECT id FROM items"}]}\n' \
     "$table" "$key" "$key" "$source" "$table" "$view" > ordered-catalog.json
   "$daemon" init-workspace --workspace-dir "$workspace" --catalog-manifest ordered-catalog.json > ordered.json
-  "$daemon" serve --config "$config" > ordered-listen.json &
+  instance=$(field instance_id ordered.json)
+  "$daemon" prepare-service --config "$config" --format systemd-user --expect-instance "$instance" --output ordered-source.service
+  [[ ! -e "$runtime/session.json" ]]
+  /usr/bin/grep -Fq 'ordered-source %% $/config.json"' ordered-source.service
+  /usr/bin/grep -Fq 'UMask=0077' ordered-source.service
+  /usr/bin/grep -Fq -- "--expect-instance $instance" ordered-source.service
+  "$daemon" serve --service-config "$config" --expect-instance "$instance" > ordered-listen.json &
   server=$!
-  "$daemon" status --runtime-dir "$runtime" --wait-ready 10 > ordered-before.json
+  "$daemon" status --service-config "$config" --wait-ready 10 --expect-instance "$instance" > ordered-before.json
   printf '{"source_id":"%s","epoch":"1","partition":0,"offset":"1","events":[{"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":"59"}]}}]}\n' \
     "$source" > ordered-batch.json
   "$daemon" prepare-source-batch --runtime-dir "$runtime" --request ordered-batch.json \
@@ -73,15 +79,30 @@ check_ordered_source_cli() {
   [[ $(field receipt.offset ordered-receipt.json) == 1 ]]
   [[ $(field receipt.outcomes.0 ordered-receipt.json) == applied ]]
   [[ $(field replayed_receipt ordered-receipt.json) == false ]]
-  "$daemon" export-live-results --runtime-dir "$runtime" --view "$view" --name ordered.ndjson > ordered-export.json
+  printf '{"format_version":"1","instance_id":"%s","lineage":{"kind":"original"},"positions":[{"source_id":"%s","epoch":"1","partition":0,"min_offset":"1"}]}\n' \
+    "$instance" "$source" > ordered-requirements.json
+  "$daemon" check-source-progress --service-config "$config" --requirements ordered-requirements.json > ordered-progress.json
+  [[ $(field status ordered-progress.json) == ready ]]
+  "$daemon" wait-source --service-config "$config" --requirements ordered-requirements.json --timeout 5 \
+    --output ordered-proof.json > ordered-wait.json
+  [[ $(field published_commit ordered-proof.json) == "$(field receipt.commit ordered-receipt.json)" ]]
+  "$daemon" export-live-results --service-config "$config" --view "$view" --name ordered.ndjson \
+    --after ordered-proof.json > ordered-export.json
   [[ $(field total_rows ordered-export.json) == 1 ]]
   /usr/bin/grep -Fq '"value":"59"' "$runtime/exports/ordered.ndjson"
+  previous_capability=$(field bearer_token "$runtime/session.json")
   kill -TERM "$server"
   wait "$server"
   server=
-  "$daemon" serve --config "$config" > ordered-restart.json &
+  "$daemon" serve --service-config "$config" --expect-instance "$instance" > ordered-restart.json &
   server=$!
-  "$daemon" status --runtime-dir "$runtime" --wait-ready 10 > ordered-after.json
+  "$daemon" status --service-config "$config" --wait-ready 10 --expect-instance "$instance" > ordered-after.json
+  [[ "$previous_capability" != "$(field bearer_token "$runtime/session.json")" ]]
+  address=$(field address "$runtime/session.json")
+  response=$(printf 'header = "Authorization: Bearer %s"\n' "$previous_capability" |
+    /usr/bin/curl -q --silent --show-error --noproxy '*' --max-time 5 --output /dev/null --write-out '%{http_code}' --config - \
+      --header 'X-RowVane-API-Major: 1' "http://$address/api/v1/status")
+  [[ "$response" == 401 ]]
   "$daemon" submit-source-batch --runtime-dir "$runtime" --request ordered-batch.json \
     --binding ordered-binding.json > ordered-replayed.json
   "$daemon" check-source-batch --runtime-dir "$runtime" --request ordered-batch.json > ordered-retained.json
@@ -93,10 +114,15 @@ check_ordered_source_cli() {
   [[ $(field state ordered-retained.json) == already_committed ]]
   [[ $(field receipt_commit ordered-retained.json) == "$(field receipt.commit ordered-receipt.json)" ]]
   [[ $(field published_commit ordered-after.json) == "$(field receipt.commit ordered-receipt.json)" ]]
+  "$daemon" watch-workspace --service-config "$config" --expect-instance "$instance" --count 1 > ordered-workspace.json
+  "$daemon" watch-view --service-config "$config" --view "$view" --expect-instance "$instance" --count 1 > ordered-view.json
+  [[ $(field run_id ordered-workspace.json) == "$(field run_id ordered-after.json)" ]]
+  [[ $(field published_commit ordered-view.json) == "$(field published_commit ordered-after.json)" ]]
   check_partition_completion "$runtime" "$source"
   kill -TERM "$server"
   wait "$server"
   server=
+  printf '%s\n' 'Installed service preparation escaped the config path. Readiness, source proof and verified export used that config.'
   printf '%s\n' 'Installed source submission published a report row and confirmed the same receipt after restart.'
 }
 
@@ -198,7 +224,7 @@ check_initialized_workspace() {
 
 serve_and_check() {
   local config=$1 runtime=$2 expected=$3 instance=$4 minimum=$5 address bearer
-  (cd first-cwd && "$daemon" doctor --config "$config") > "$runtime/doctor.json"
+  (cd first-cwd && "$daemon" doctor --service-config "$config") > "$runtime/doctor.json"
   [[ $(field ok "$runtime/doctor.json") == true ]]
   if [[ "$platform" == 'Linux aarch64' ]]; then
     [[ $(field checks.platform.details.architecture "$runtime/doctor.json") == aarch64 ]]
@@ -209,9 +235,9 @@ serve_and_check() {
   fi
   [[ $(field checks.engine.reconciliation_required "$runtime/doctor.json") == "$expected" ]]
   [[ ! -e "$runtime/session.json" && ! -e "$runtime/session.lock" ]]
-  (cd first-cwd && exec "$daemon" serve --config "$config") > "$runtime/listen.json" &
+  (cd first-cwd && exec "$daemon" serve --service-config "$config" --expect-instance "$instance") > "$runtime/listen.json" &
   server=$!
-  "$daemon" status --runtime-dir "$runtime" --wait-readable 10 --expect-instance "$instance" \
+  "$daemon" status --service-config "$config" --wait-readable 10 --expect-instance "$instance" \
     --min-commit "$minimum" > "$runtime/operator-status.json"
   [[ $(field readable "$runtime/operator-status.json") == true ]]
   address=$(field address "$runtime/session.json")
@@ -246,7 +272,7 @@ serve_and_check() {
     [[ $(field lifecycle "$runtime/live-doctor.json") == reconciliation_required ]]
     [[ $(field lifecycle "$runtime/status.json") == reconciliation_required ]]
     [[ $(field ready "$runtime/operator-status.json") == false ]]
-    if "$daemon" status --runtime-dir "$runtime" --require-ready yes > "$runtime/readiness.json" 2> "$runtime/readiness.err"; then
+    if "$daemon" status --service-config "$config" --require-ready yes > "$runtime/readiness.json" 2> "$runtime/readiness.err"; then
       fail 'A guarded workspace reported it could admit writes.'
     fi
     [[ ! -s "$runtime/readiness.json" ]]
@@ -261,14 +287,14 @@ serve_and_check() {
     fi
     [[ ! -s "$runtime/reviews.json" ]]
     /usr/bin/grep -Fq WORKSPACE_REAPPLICATION_UNAVAILABLE "$runtime/reviews.err"
-    "$daemon" watch-view --runtime-dir "$runtime" --view-name 'Watched orders' --count 1 \
+    "$daemon" watch-view --service-config "$config" --view-name 'Watched orders' --count 1 \
       --wait-readable 10 --expect-instance "$instance" --min-commit "$minimum" > "$runtime/guarded-watch.json"
-    "$daemon" export-live-results --runtime-dir "$runtime" --view-name 'Watched orders' \
+    "$daemon" export-live-results --service-config "$config" --view-name 'Watched orders' \
       --name guarded-startup.ndjson --expect-instance "$instance" --min-commit "$minimum" > "$runtime/guarded-export.json"
     [[ $(field published_commit "$runtime/guarded-watch.json") == "$minimum" ]]
     [[ $(field published_commit "$runtime/guarded-export.json") == "$minimum" ]]
     printf '%s\n' '{"format_version":"1","views":[{"view_id":"554ecd7b-100a-4c05-b0f9-dcd485809eb9","generation":"1"},{"view_id":"f145b140-c968-4567-a533-4de4409051b4","generation":"1"}]}' > "$runtime/guarded-pair-request.json"
-    "$daemon" export-live-report-pair --runtime-dir "$runtime" --request "$runtime/guarded-pair-request.json" \
+    "$daemon" export-live-report-pair --service-config "$config" --request "$runtime/guarded-pair-request.json" \
       --name guarded-startup-pair --expect-instance "$instance" --min-commit "$minimum" > "$runtime/guarded-pair.json"
     [[ $(field instance_id "$runtime/guarded-pair.json") == "$instance" ]]
     [[ $(field published_commit "$runtime/guarded-pair.json") == "$minimum" ]]
