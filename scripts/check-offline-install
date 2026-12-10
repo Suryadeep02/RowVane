@@ -90,6 +90,12 @@ check_ordered_source_cli() {
     --after ordered-proof.json > ordered-export.json
   [[ $(field total_rows ordered-export.json) == 1 ]]
   /usr/bin/grep -Fq '"value":"59"' "$runtime/exports/ordered.ndjson"
+  "$daemon" export-table-csv --service-config "$config" --table "$table" --name ordered-transfer \
+    --expect-instance "$instance" --min-commit "$(field receipt.commit ordered-receipt.json)" > ordered-transfer.json
+  [[ $(field instance_id ordered-transfer.json) == "$instance" ]]
+  [[ $(field published_commit ordered-transfer.json) == "$(field receipt.commit ordered-receipt.json)" ]]
+  [[ $(field schema_version ordered-transfer.json) == 1 ]]
+  [[ $(field total_rows ordered-transfer.json) == 1 ]]
   previous_capability=$(field bearer_token "$runtime/session.json")
   kill -TERM "$server"
   wait "$server"
@@ -124,6 +130,39 @@ check_ordered_source_cli() {
   server=
   printf '%s\n' 'Installed service preparation escaped the config path. Readiness, source proof and verified export used that config.'
   printf '%s\n' 'Installed source submission published a report row and confirmed the same receipt after restart.'
+  check_table_transfer "$runtime/exports/ordered-transfer" "$instance" "$table"
+}
+
+check_table_transfer() {
+  local transfer=$1 source_instance=$2 source_table=$3 table instance
+  local target="$PWD/transfer-target"
+  local config="$target/config.json"
+  "$daemon" prepare-csv-snapshot --schema "$transfer/schema.json" --input "$transfer/rows.csv" \
+    --output transfer-plan.json > transfer-prepared.json
+  [[ $(field file_sha256 transfer-prepared.json) == "$(field file_sha256 ordered-transfer.json)" ]]
+  [[ $(field total_rows transfer-prepared.json) == 1 ]]
+  table=$(field table_id transfer-prepared.json)
+  [[ "$table" != "$source_table" ]]
+  "$daemon" init-workspace --workspace-dir "$target" > transfer-created.json
+  instance=$(field instance_id transfer-created.json)
+  [[ "$instance" != "$source_instance" ]]
+  "$daemon" serve --service-config "$config" --expect-instance "$instance" > transfer-listen.json &
+  server=$!
+  "$daemon" status --service-config "$config" --wait-ready 10 --expect-instance "$instance" > transfer-ready.json
+  "$daemon" apply-catalog --runtime-dir "$target/runtime" --plan transfer-plan.json > transfer-applied.json
+  "$daemon" check-import --runtime-dir "$target/runtime" --plan transfer-plan.json \
+    --input "$transfer/rows.csv" > transfer-checked.json
+  [[ $(field remaining_records transfer-checked.json) == 1 ]]
+  "$daemon" ingest-live-file --runtime-dir "$target/runtime" --plan transfer-plan.json \
+    --input "$transfer/rows.csv" > transfer-ingested.json
+  "$daemon" inspect-table --runtime-dir "$target/runtime" --table "$table" > transfer-rows.json
+  [[ $(field total_rows transfer-rows.json) == 1 ]]
+  [[ $(field rows.0.0.type transfer-rows.json) == int64 ]]
+  [[ $(field rows.0.0.value transfer-rows.json) == 59 ]]
+  kill -TERM "$server"
+  wait "$server"
+  server=
+  printf '%s\n' 'Installed table CSV export loaded its typed value into a separate workspace.'
 }
 
 check_partition_completion() {

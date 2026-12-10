@@ -1,0 +1,611 @@
+use super::*;
+use serde_json::json;
+use std::{
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+    process::Output,
+    time::Duration,
+};
+
+const TABLE: &str = "6793f2af-c997-49a4-a4bc-000000000001";
+const KEY: &str = "6793f2af-c997-49a4-a4bc-000000000002";
+const LABEL: &str = "6793f2af-c997-49a4-a4bc-000000000003";
+
+async fn table_rows(
+    address: SocketAddr,
+    auth: &str,
+    table: &str,
+    cut: &Value,
+    key: usize,
+) -> Vec<Value> {
+    let expected = json!({"instance_id":cut["instance_id"],"run_id":cut["run_id"],"published_commit":cut["published_commit"]});
+    let mut after = Value::Null;
+    let mut rows = Vec::new();
+    loop {
+        let body = json!({"expected":expected,"query":{"kind":"page","after":after}}).to_string();
+        let (code, page) = exchange(address, &format!(
+            "POST /api/v1/tables/{table}/inspect HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len(),
+        )).await;
+        assert_eq!(code, 200, "{page}");
+        rows.extend(page["rows"].as_array().unwrap().iter().cloned());
+        if page["truncated"] == false {
+            return rows;
+        }
+        assert!(rows.len() < 100);
+        after = rows.last().unwrap()[key].clone();
+    }
+}
+
+async fn live_status(address: SocketAddr, auth: &str) -> Value {
+    let (code, mut status) = exchange(
+        address,
+        &format!("GET /api/v1/status HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200, "{status}");
+    status.as_object_mut().unwrap().remove("request_id");
+    status
+}
+
+async fn export(root: &Path, name: &str, flags: &[&str]) -> Output {
+    let mut args = vec![
+        "export-table-csv",
+        "--runtime-dir",
+        "runtime",
+        "--table",
+        TABLE,
+        "--name",
+        name,
+    ];
+    args.extend_from_slice(flags);
+    run_cli(root, &args).await
+}
+
+fn refused(output: Output, code: &str) {
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && output.stdout.is_empty() && error.contains(code),
+        "{error}"
+    );
+}
+
+fn no_export(root: &Path) {
+    let path = root.join("runtime/exports");
+    if path.exists() {
+        assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+    }
+}
+
+async fn create_integer_table(address: SocketAddr, auth: &str, count: u64) {
+    const PRODUCER: &str = "6793f2af-c997-49a4-a4bc-000000000021";
+    catalog_fixture_post(
+        address,
+        auth,
+        "catalog/tables",
+        json!({
+            "table_id":TABLE,"definition":{"name":"items","primary_key_column_id":KEY,"columns":[
+                {"column_id":KEY,"name":"id","type":"int64","nullable":false},
+            ]},
+        }),
+    )
+    .await;
+    if count == 0 {
+        return;
+    }
+    catalog_fixture_post(
+        address,
+        auth,
+        "producers",
+        json!({"producer_id":PRODUCER,"definition":{"label":"CSV page test"}}),
+    )
+    .await;
+    let mutations: Vec<_> = (1..=count)
+        .map(|value| {
+            json!({"table_id":TABLE,"op":"insert",
+                "row":[{"type":"int64","value":value.to_string()}],
+            })
+        })
+        .collect();
+    catalog_fixture_post(
+        address,
+        auth,
+        "transactions",
+        json!({
+            "producer_id":PRODUCER,"sequence":"1","expected_commit":null,"mutations":mutations,
+        }),
+    )
+    .await;
+}
+
+async fn intercept_session(path: &Path) -> (tokio::net::TcpListener, Vec<u8>) {
+    let original = fs::read(path).unwrap();
+    let mut replacement: Value = serde_json::from_slice(&original).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    replacement["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(path, replacement.to_string()).unwrap();
+    (listener, original)
+}
+
+#[tokio::test]
+async fn empty_table_exports_an_importable_private_csv_and_schema_at_one_cut() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let created = catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":TABLE,"definition":{"name":"Inventory items","primary_key_column_id":KEY,"columns":[
+            {"column_id":LABEL,"name":"Label","type":"text","nullable":true},
+            {"column_id":KEY,"name":"Item key","type":"text","nullable":false},
+        ]},
+    })).await;
+    let instance = created["instance_id"].as_str().unwrap();
+    let args = [
+        "export-table-csv",
+        "--runtime-dir",
+        "runtime",
+        "--table",
+        TABLE,
+        "--name",
+        "empty-export",
+        "--expect-instance",
+        instance,
+    ];
+    let exported = submit_receipt(run_cli(root, &args).await);
+    assert_eq!(exported["instance_id"], created["instance_id"]);
+    assert_eq!(exported["run_id"], created["run_id"]);
+    assert_eq!(exported["published_commit"], created["published_commit"]);
+    assert_eq!(exported["table_id"], TABLE);
+    assert_eq!(exported["schema_version"], "1");
+    assert_eq!(exported["total_rows"], "0");
+
+    let directory = root.join("runtime/exports/empty-export");
+    let rows = directory.join("rows.csv");
+    let schema = directory.join("schema.json");
+    let contents = fs::read(&rows).unwrap();
+    assert_eq!(contents, b"\"Label\",\"Item key\"\r\n");
+    let schema_text = fs::read(&schema).unwrap();
+    let definition: Value = serde_json::from_slice(&schema_text).unwrap();
+    assert_eq!(definition["name"], "Inventory items");
+    assert_eq!(definition["primary_key"], "Item key");
+    assert_eq!(
+        definition["columns"],
+        json!([
+            {"name":"Label","type":"text","nullable":true},{"name":"Item key","type":"text","nullable":false},
+        ])
+    );
+    assert_eq!(
+        directory.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for file in [&rows, &schema] {
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let collision = run_cli(root, &args).await;
+    assert!(!collision.status.success() && collision.stdout.is_empty());
+    assert_eq!(fs::read(&rows).unwrap(), contents);
+    assert_eq!(fs::read(&schema).unwrap(), schema_text);
+
+    let plan = submit_receipt(
+        run_cli(
+            root,
+            &[
+                "prepare-csv-snapshot",
+                "--schema",
+                schema.to_str().unwrap(),
+                "--input",
+                rows.to_str().unwrap(),
+            ],
+        )
+        .await,
+    );
+    assert_eq!(plan["total_rows"], "0");
+    assert_eq!(plan["file_sha256"], exported["file_sha256"]);
+    let current = live_status(address, &auth).await;
+    assert_eq!(current["published_commit"], created["published_commit"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn migrated_table_round_trips_exact_types_and_keys_across_workspaces() {
+    const PRICE: &str = "6793f2af-c997-49a4-a4bc-000000000004";
+    const TIME: &str = "6793f2af-c997-49a4-a4bc-000000000005";
+    const PRODUCER: &str = "6793f2af-c997-49a4-a4bc-000000000006";
+    const CHANGE: &str = "6793f2af-c997-49a4-a4bc-000000000007";
+    const ACTIVE: &str = "6793f2af-c997-49a4-a4bc-000000000008";
+    let source = Roots::new();
+    let root = &source.0;
+    let (address, auth, stop, task) = start_client_server(&source).await;
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":TABLE,"definition":{"name":"Stock in transit","primary_key_column_id":KEY,"columns":[
+            {"column_id":LABEL,"name":"Line \"note\"","type":"text","nullable":true},
+            {"column_id":KEY,"name":"Item key","type":"text","nullable":false},
+            {"column_id":PRICE,"name":"Exact cost","type":"decimal(25,4)","nullable":true},
+            {"column_id":TIME,"name":"Seen at","type":"timestamp_utc","nullable":true},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "producers",
+        json!({"producer_id":PRODUCER,"definition":{"label":"CSV table fixture"}}),
+    )
+    .await;
+    let special_keys = [
+        "",
+        "a\nvalue",
+        "embedded,\"quoted\"\r\nkey",
+        "null",
+        "éclair",
+    ];
+    let changes: Vec<_> = (0..26)
+        .map(|index| {
+            let ordinary = format!("sku-{index:03}");
+            let key = special_keys.get(index).copied().unwrap_or(&ordinary);
+            let note = [
+                None,
+                Some("null"),
+                Some("private-table-sentinel\r\nline"),
+                Some(""),
+            ][index % 4];
+            let price = [
+                None,
+                Some("-9007199254740993.0001"),
+                Some("9007199254740994.0100"),
+            ][index % 3];
+            let seen = [Some("-1"), None, Some("9007199254741012")][index % 3];
+            json!({"table_id":TABLE,"op":"insert","row":[
+                {"type":"text","value":note}, {"type":"text","value":key},
+                {"type":"decimal(25,4)","value":price}, {"type":"timestamp_utc","value":seen},
+            ]})
+        })
+        .collect();
+    catalog_fixture_post(
+        address,
+        &auth,
+        "transactions",
+        json!({
+            "producer_id":PRODUCER,"sequence":"1","expected_commit":null,"mutations":changes,
+        }),
+    )
+    .await;
+    let migrated = catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/migrations",
+        json!({
+            "operation_id":CHANGE,"table_id":TABLE,"expected_schema_version":"1",
+            "column":{"column_id":ACTIVE,"name":"In stock","type":"bool","nullable":false},
+            "default":{"type":"bool","value":true},
+        }),
+    )
+    .await;
+    let initial = live_status(address, &auth).await;
+    assert_eq!(initial["published_commit"], migrated["published_commit"]);
+    let expected = table_rows(address, &auth, TABLE, &initial, 1).await;
+    assert_eq!(expected.len(), 26);
+    assert_eq!(expected[0][1]["value"], "");
+    assert!(expected.iter().all(|row| row[4]["value"] == true));
+
+    let config = json!({"path_base":"config_directory","data_dir":"data","runtime_dir":"runtime","bind":address.to_string()});
+    let mut config_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("workspace.json"))
+        .unwrap();
+    config_file
+        .write_all(config.to_string().as_bytes())
+        .unwrap();
+    drop(config_file);
+    let stdout = run_cli(
+        root,
+        &[
+            "export-table-csv",
+            "--service-config",
+            "workspace.json",
+            "--table",
+            TABLE,
+            "--name",
+            "transfer",
+            "--min-commit",
+            initial["published_commit"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(!String::from_utf8_lossy(&stdout.stdout).contains("private-table-sentinel"));
+    let exported = submit_receipt(stdout);
+    assert_eq!(exported["published_commit"], initial["published_commit"]);
+    assert_eq!(exported["total_rows"], "26");
+    assert_eq!(exported["schema_version"], "2");
+    assert_eq!(live_status(address, &auth).await, initial);
+    let transfer = root.join("runtime/exports/transfer");
+    let original_csv = transfer.join("rows.csv");
+    let original_schema = transfer.join("schema.json");
+    let csv = fs::read(&original_csv).unwrap();
+    assert_eq!(exported["bytes"], csv.len().to_string());
+    assert!(String::from_utf8_lossy(&csv).contains("\"embedded,\"\"quoted\"\"\r\nkey\""));
+    assert!(String::from_utf8_lossy(&csv).contains("-9007199254740993.0001"));
+
+    let recipient = Roots::with_instance(
+        Id::new("6793f2af-c997-49a4-a4bc-000000000099").unwrap(),
+        StoreOptions::default(),
+    );
+    let target = &recipient.0;
+    fs::copy(&original_csv, target.join("rows.csv")).unwrap();
+    fs::copy(&original_schema, target.join("schema.json")).unwrap();
+    let manifest = submit_receipt(
+        run_cli(
+            target,
+            &[
+                "prepare-csv-snapshot",
+                "--schema",
+                "schema.json",
+                "--input",
+                "rows.csv",
+                "--batch-rows",
+                "7",
+                "--output",
+                "plan.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(manifest["file_sha256"], exported["file_sha256"]);
+    let destination_table = manifest["table_id"].as_str().unwrap();
+    assert_ne!(destination_table, TABLE);
+    let (destination_address, destination_auth, destination_stop, destination_task) =
+        start_client_server(&recipient).await;
+    submit_receipt(
+        run_cli(
+            target,
+            &[
+                "apply-catalog",
+                "--runtime-dir",
+                "runtime",
+                "--plan",
+                "plan.json",
+            ],
+        )
+        .await,
+    );
+    for action in ["check-import", "ingest-live-file"] {
+        submit_receipt(
+            run_cli(
+                target,
+                &[
+                    action,
+                    "--runtime-dir",
+                    "runtime",
+                    "--plan",
+                    "plan.json",
+                    "--input",
+                    "rows.csv",
+                ],
+            )
+            .await,
+        );
+    }
+    let destination_cut = live_status(destination_address, &destination_auth).await;
+    assert_ne!(destination_cut["instance_id"], exported["instance_id"]);
+    assert_eq!(
+        table_rows(
+            destination_address,
+            &destination_auth,
+            destination_table,
+            &destination_cut,
+            1
+        )
+        .await,
+        expected
+    );
+    assert_eq!(live_status(address, &auth).await, initial);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    destination_stop.send(()).unwrap();
+    destination_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn table_export_refuses_excessive_counts_changed_page_metadata_and_a_real_new_cut() {
+    #[derive(Clone, Copy)]
+    enum Fault {
+        ExcessiveCount,
+        WrongSchema,
+        EarlyEnd,
+        Moved,
+    }
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 22).await;
+    let session = root.join("runtime/session.json");
+    for (fault, error) in [
+        (Fault::ExcessiveCount, "TABLE_EXPORT_LIMIT"),
+        (Fault::WrongSchema, "TABLE_INSPECTION_MISMATCH"),
+        (Fault::EarlyEnd, "TABLE_INSPECTION_MISMATCH"),
+        (Fault::Moved, "TABLE_CUT_CHANGED"),
+    ] {
+        let (listener, original) = intercept_session(&session).await;
+        let relay = async {
+            let calls = if matches!(fault, Fault::ExcessiveCount) {
+                2
+            } else {
+                3
+            };
+            for index in 0..calls {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (stream, first, request) = relay_request(stream, address).await;
+                assert!(first.starts_with(if index == 0 {
+                    "GET /api/v1/status "
+                } else {
+                    "POST /api/v1/tables/"
+                }));
+                if matches!(fault, Fault::Moved) && index == 2 {
+                    catalog_fixture_post(address, &auth, "producers", json!({
+                        "producer_id":"6793f2af-c997-49a4-a4bc-000000000022","definition":{"label":"Moved cut"},
+                    })).await;
+                }
+                let (code, mut reply) = exchange(address, &request).await;
+                match (fault, index) {
+                    (Fault::ExcessiveCount, 1) => reply["total_rows"] = json!("10001"),
+                    (Fault::WrongSchema, 2) => reply["schema_version"] = json!("2"),
+                    (Fault::EarlyEnd, 2) => {
+                        reply["rows"].as_array_mut().unwrap().pop();
+                    }
+                    (Fault::Moved, 2) => assert_eq!(code, 409),
+                    _ => {}
+                }
+                relay_reply(stream, code, &reply.to_string()).await;
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(8), async {
+            tokio::join!(export(root, "refused-export", &[]), relay)
+        })
+        .await
+        .unwrap();
+        fs::write(&session, original).unwrap();
+        refused(result, error);
+        no_export(root);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn table_export_preserves_a_destination_created_during_paging() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 22).await;
+    let cut = live_status(address, &auth).await;
+    let session = root.join("runtime/session.json");
+    let (listener, original) = intercept_session(&session).await;
+    let exports = root.join("runtime/exports");
+    let destination = exports.join("transfer");
+    let marker = destination.join("already-here");
+    let relay = async {
+        for index in 0..3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, _, request) = relay_request(stream, address).await;
+            let (code, reply) = exchange_text(address, &request).await;
+            assert_eq!(code, 200);
+            if index == 2 {
+                assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+                fs::create_dir(&destination).unwrap();
+                fs::write(&marker, b"the other job's report").unwrap();
+            }
+            relay_reply(stream, code, &reply).await;
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(export(root, "transfer", &[]), relay)
+    })
+    .await
+    .unwrap();
+    fs::write(&session, original).unwrap();
+    refused(result, "EXPORT_DESTINATION");
+    assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert_eq!(fs::read(marker).unwrap(), b"the other job's report");
+    assert_eq!(live_status(address, &auth).await, cut);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn table_export_discards_a_complete_second_page_from_a_retired_run() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 22).await;
+    let before = live_status(address, &auth).await;
+    let (listener, _) = intercept_session(&root.join("runtime/session.json")).await;
+    let relay = async {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, _, request) = relay_request(stream, address).await;
+            let (code, reply) = exchange_text(address, &request).await;
+            relay_reply(stream, code, &reply).await;
+        }
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, route, request) = relay_request(stream, address).await;
+        assert!(route.starts_with("POST /api/v1/tables/"));
+        let (code, reply) = exchange(address, &request).await;
+        assert_eq!(code, 200);
+        assert_eq!(reply["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(reply["truncated"], false);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let (address, auth, stop, task) = start_client_server(&roots).await;
+        let after = live_status(address, &auth).await;
+        assert_eq!(after["published_commit"], before["published_commit"]);
+        assert_ne!(after["run_id"], before["run_id"]);
+        relay_reply(stream, code, &reply.to_string()).await;
+        (stop, task)
+    };
+    let (result, (stop, task)) = timeout(Duration::from_secs(8), async {
+        tokio::join!(export(root, "retired-export", &[]), relay)
+    })
+    .await
+    .unwrap();
+    refused(result, "TABLE_CUT_CHANGED");
+    no_export(root);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn table_export_requires_encrypted_plaintext_consent_and_refuses_disk_backed_rows() {
+    use rowvane_core::privacy::WorkspaceKey;
+    use std::sync::Arc;
+
+    for options in [
+        StoreOptions {
+            workspace_key: Some(Arc::new(WorkspaceKey::generate().unwrap())),
+            ..StoreOptions::default()
+        },
+        StoreOptions {
+            disk_state: true,
+            ..StoreOptions::default()
+        },
+    ] {
+        let disk = options.disk_state;
+        let roots = Roots::with_options(options.clone());
+        let root = &roots.0;
+        let server = Server::bind_options(
+            "127.0.0.1:0".parse().unwrap(),
+            &root.join("data"),
+            &root.join("runtime"),
+            None,
+            None,
+            options,
+        )
+        .await
+        .unwrap();
+        let (address, auth, stop, task) = start_submit_server(server, root).await;
+        create_integer_table(address, &auth, 1).await;
+        if disk {
+            refused(
+                export(root, "disk", &["--confirm-plaintext", "yes"]).await,
+                "TABLE_EXPORT_UNSUPPORTED_STORAGE",
+            );
+            no_export(root);
+        } else {
+            refused(
+                export(root, "secret", &[]).await,
+                "PLAINTEXT_EXPORT_CONFIRMATION",
+            );
+            no_export(root);
+            let report =
+                submit_receipt(export(root, "consented", &["--confirm-plaintext", "yes"]).await);
+            assert_eq!(report["total_rows"], "1");
+            assert_eq!(
+                fs::read(root.join("runtime/exports/consented/rows.csv")).unwrap(),
+                b"\"id\"\r\n1\r\n",
+            );
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}

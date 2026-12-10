@@ -49,6 +49,8 @@ mod source_handoff;
 mod source_key;
 #[path = "loopback/table_inspection.rs"]
 mod table_inspection;
+#[path = "loopback/table_transfer.rs"]
+mod table_transfer;
 #[path = "loopback/transaction_check.rs"]
 mod transaction_check;
 #[path = "loopback/workspace_capacity.rs"]

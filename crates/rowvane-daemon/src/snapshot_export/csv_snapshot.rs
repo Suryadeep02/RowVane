@@ -123,20 +123,10 @@ pub(crate) fn convert_snapshot(
             },
         )?;
     let publication = ResultFile::new(output).map_err(destination)?;
-    let mut writer = BufWriter::new(publication.data_file().map_err(destination)?);
-    let mut record = Vec::new();
-    let mut written = 0;
-    let mut digest = Sha256::new();
-    for (index, column) in schema.columns().iter().enumerate() {
-        if index > 0 {
-            record.push(b',');
-        }
-        csv_quoted(&mut record, column.name.as_str()).map_err(destination)?;
-        if record.len() > MAX_TRANSACTION_BYTES {
-            return Err(row_limit());
-        }
-    }
-    write_record(&mut writer, &mut record, &mut written, &mut digest)?;
+    let mut csv = SnapshotCsv::new(BufWriter::new(
+        publication.data_file().map_err(destination)?,
+    ));
+    csv.header(schema.columns())?;
 
     let mut keys = BTreeSet::new();
     while let Some(row) = pair.next()? {
@@ -152,19 +142,7 @@ pub(crate) fn convert_snapshot(
                 "several result rows have the same primary key",
             ));
         }
-        for (index, value) in row.values.iter().enumerate() {
-            if index > 0 {
-                record.push(b',');
-            }
-            match value {
-                Value::Text(Some(text)) => csv_quoted(&mut record, text).map_err(destination)?,
-                value if value.is_null() => record.extend_from_slice(b"null"),
-                value => csv_field(&mut record, &csv_value(value)?).map_err(destination)?,
-            }
-            if record.len() > MAX_TRANSACTION_BYTES {
-                return Err(row_limit());
-            }
-        }
+        csv.encode_row(&row.values)?;
         if group_rows.is_none() {
             let offset = if target.is_some() {
                 DecimalU64::new(keys.len() as u64)
@@ -174,15 +152,15 @@ pub(crate) fn convert_snapshot(
             let schema_version = target.is_none().then_some(DecimalU64::new(u64::MAX));
             check_row_request(&row.values, source_id, offset, schema_version)?;
         }
-        write_record(&mut writer, &mut record, &mut written, &mut digest)?;
+        csv.write_record()?;
     }
     drop(keys);
     let verified = pair.finish()?;
+    let (writer, written, file_sha256) = csv.finish();
     let mut data = writer
         .into_inner()
         .map_err(|error| destination(error.into_error()))?;
     data.sync_all().map_err(destination)?;
-    let file_sha256 = format!("{:x}", digest.finalize());
     if let Some(max_rows) = group_rows {
         // Run the same planner as prepare-import against the completed private CSV.
         data.seek(SeekFrom::Start(0)).map_err(destination)?;
@@ -220,31 +198,90 @@ pub(crate) fn convert_snapshot(
     Ok(report)
 }
 
-fn write_record(
-    writer: &mut impl Write,
-    record: &mut Vec<u8>,
-    written: &mut u64,
-    digest: &mut Sha256,
-) -> Result<()> {
-    record.extend_from_slice(b"\r\n");
-    if record.len() > MAX_TRANSACTION_BYTES {
-        return Err(row_limit());
-    }
-    let next = *written + record.len() as u64;
-    if next > MAX_FILE_BYTES {
-        return Err(Error::new(
-            "RESULT_SNAPSHOT_LIMIT",
-            "CSV snapshot exceeds the input file limit",
-        ));
-    }
-    writer.write_all(record).map_err(destination)?;
-    digest.update(&*record);
-    record.clear();
-    *written = next;
-    Ok(())
+pub(super) struct SnapshotCsv<W> {
+    writer: W,
+    record: Vec<u8>,
+    written: u64,
+    digest: Sha256,
 }
 
-fn check_row_request(
+impl<W: Write> SnapshotCsv<W> {
+    pub(super) fn new(writer: W) -> Self {
+        Self {
+            writer,
+            record: Vec::new(),
+            written: 0,
+            digest: Sha256::new(),
+        }
+    }
+
+    pub(super) fn header(&mut self, columns: &[rowvane_core::Column]) -> Result<()> {
+        for (index, column) in columns.iter().enumerate() {
+            if index > 0 {
+                self.record.push(b',');
+            }
+            csv_quoted(&mut self.record, column.name.as_str()).map_err(destination)?;
+            self.check_record()?;
+        }
+        self.write_record()
+    }
+
+    pub(super) fn row(&mut self, values: &[Value]) -> Result<()> {
+        self.encode_row(values)?;
+        self.write_record()
+    }
+
+    fn encode_row(&mut self, values: &[Value]) -> Result<()> {
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                self.record.push(b',');
+            }
+            match value {
+                Value::Text(Some(text)) => {
+                    csv_quoted(&mut self.record, text).map_err(destination)?
+                }
+                value if value.is_null() => self.record.extend_from_slice(b"null"),
+                value => csv_field(&mut self.record, &csv_value(value)?).map_err(destination)?,
+            }
+            self.check_record()?;
+        }
+        Ok(())
+    }
+
+    fn check_record(&self) -> Result<()> {
+        if self.record.len() > MAX_TRANSACTION_BYTES {
+            return Err(row_limit());
+        }
+        Ok(())
+    }
+
+    fn write_record(&mut self) -> Result<()> {
+        self.record.extend_from_slice(b"\r\n");
+        self.check_record()?;
+        let next = self.written + self.record.len() as u64;
+        if next > MAX_FILE_BYTES {
+            return Err(Error::new(
+                "RESULT_SNAPSHOT_LIMIT",
+                "CSV snapshot exceeds the input file limit",
+            ));
+        }
+        self.writer.write_all(&self.record).map_err(destination)?;
+        self.digest.update(&self.record);
+        self.record.clear();
+        self.written = next;
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> (W, u64, String) {
+        (
+            self.writer,
+            self.written,
+            format!("{:x}", self.digest.finalize()),
+        )
+    }
+}
+
+pub(super) fn check_row_request(
     row: &[Value],
     source: &Id,
     offset: DecimalU64,

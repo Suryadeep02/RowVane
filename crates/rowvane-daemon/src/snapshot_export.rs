@@ -17,6 +17,7 @@ mod live;
 mod pair;
 mod report_pair;
 mod spool;
+mod table_transfer;
 mod verification;
 
 pub(crate) use compare::{ComparisonChange, ComparisonFormat, KeyedComparison, compare};
@@ -28,6 +29,7 @@ pub(crate) use report_pair::{
     check_report_views, convert_report_pair, export_report_pair, verify_report_pair,
 };
 pub(crate) use spool::ResultFile;
+pub(crate) use table_transfer::export_table_csv;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 const FORMAT: &str = "rowvane-results-v1";

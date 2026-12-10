@@ -1143,6 +1143,27 @@ Keep the plan and exact CSV bytes together for retries. Preparing a new plan gen
 
 Snapshot CSVs accept a UTF-8 byte order mark and either LF or CRLF line endings. Quote a field that contains a comma or a line break, and double any quote inside it. RowVane preserves the line breaks inside quoted text and counts each complete row toward the batch size.
 
+#### Copy a table from another RowVane workspace
+
+Use `list-tables` on the source workspace to find the table ID, then choose a new export directory name.
+
+```sh
+rowvane-daemon list-tables --runtime-dir ./source/runtime
+rowvane-daemon export-table-csv --runtime-dir ./source/runtime \
+  --table "$TABLE_ID" --name inventory-transfer
+
+transfer=./source/runtime/exports/inventory-transfer
+rowvane-daemon prepare-csv-snapshot --schema "$transfer/schema.json" \
+  --input "$transfer/rows.csv" --output ./inventory.plan.json
+rowvane-daemon apply-catalog --runtime-dir ./destination/runtime --plan ./inventory.plan.json
+rowvane-daemon check-import --runtime-dir ./destination/runtime --plan ./inventory.plan.json \
+  --input "$transfer/rows.csv"
+rowvane-daemon ingest-live-file --runtime-dir ./destination/runtime --plan ./inventory.plan.json \
+  --input "$transfer/rows.csv"
+```
+
+The export keeps the current column types, primary key, and NULL values. It supports memory-backed tables within 10,000 rows, 1,024 pages, and 16 MiB of CSV. If the published commit changes between reads, retry during a quieter period. For an encrypted source workspace, pass `--confirm-plaintext yes` to write the owner-only plaintext files. Keep both files together and retain the generated plan for import retries.
+
 #### Use an existing empty table
 
 If you have already created an empty table with no registered source, use its exact name and choose a source UUID. Put the column names in table order. You can also start from a verified result exported by another RowVane workspace. [Convert a verified result for import](operate.md#convert-a-verified-result-for-import)

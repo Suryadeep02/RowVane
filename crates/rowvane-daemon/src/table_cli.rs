@@ -40,11 +40,11 @@ pub(crate) struct Report {
     run_id: Id,
     published_commit: DecimalU64,
     table_id: Id,
-    definition: TableDefinition,
-    schema_version: DecimalU64,
-    storage: Storage,
-    total_rows: DecimalU64,
-    rows: Vec<Row>,
+    pub(crate) definition: TableDefinition,
+    pub(crate) schema_version: DecimalU64,
+    pub(crate) storage: Storage,
+    pub(crate) total_rows: DecimalU64,
+    pub(crate) rows: Vec<Row>,
     truncated: bool,
     #[serde(skip_deserializing)]
     next: Option<Continuation>,
@@ -152,7 +152,7 @@ pub(crate) async fn inspect(
 }
 
 impl Report {
-    fn next_key(&self, table: &Id, request: &Request) -> Result<Option<Value>> {
+    pub(crate) fn next_key(&self, table: &Id, request: &Request) -> Result<Option<Value>> {
         let invalid = || {
             Error::new(
                 "TABLE_INSPECTION_MISMATCH",

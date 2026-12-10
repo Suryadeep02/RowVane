@@ -98,6 +98,31 @@ fn text(value: &str) -> Value {
 }
 
 #[test]
+fn snapshot_writer_accepts_exact_file_limit_and_rejects_the_next_record() {
+    let mut csv = SnapshotCsv::new(std::io::sink());
+    csv.header(&[column("note", DataType::Text, false)])
+        .unwrap();
+    let header_bytes = b"\"note\"\r\n".len() as u64;
+    let max_text_bytes = rowvane_core::types::MAX_TEXT_BYTES;
+    let record_bytes = (max_text_bytes * 2 + 4) as u64;
+    let available = MAX_FILE_BYTES - header_bytes;
+    let long_row = [text(&"\"".repeat(max_text_bytes))];
+    for _ in 0..available / record_bytes {
+        csv.row(&long_row).unwrap();
+    }
+    let remainder = available % record_bytes;
+    let last = "\"".repeat(((remainder - 4) / 2) as usize);
+    csv.row(&[text(&last)]).unwrap();
+    assert_eq!(
+        csv.row(&[text("")]).unwrap_err().code,
+        "RESULT_SNAPSHOT_LIMIT"
+    );
+    let (_, bytes, digest) = csv.finish();
+    assert_eq!(bytes, MAX_FILE_BYTES);
+    assert_eq!(digest.len(), 64);
+}
+
+#[test]
 fn verified_snapshot_requires_a_distinct_base_key_and_multiplicity_one() {
     let fixture = Fixture::new();
     let columns = [

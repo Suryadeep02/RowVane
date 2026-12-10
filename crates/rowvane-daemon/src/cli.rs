@@ -76,6 +76,7 @@ rowvane-daemon export-results --data-dir PATH --view ID --commit current --outpu
 rowvane-daemon list-views --runtime-dir PATH
 rowvane-daemon export-live-results (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
 rowvane-daemon export-live-report-pair (--runtime-dir PATH | --service-config PATH) --request FILE --name NEW_DIR [--expect-instance ID] [--min-commit N] [--after PROOF | --after-write PROOF] [--confirm-plaintext yes]
+rowvane-daemon export-table-csv (--runtime-dir PATH | --service-config PATH) --table ID --name NEW_DIR [--expect-instance ID] [--min-commit N] [--confirm-plaintext yes]
 rowvane-daemon wait-source (--runtime-dir PATH | --service-config PATH) --requirements FILE --timeout SECONDS [--output NEW_PATH]
 rowvane-daemon check-source-progress (--runtime-dir PATH | --service-config PATH) --requirements FILE
 rowvane-daemon watch-view (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
@@ -196,6 +197,15 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--min-commit",
             "--after",
             "--after-write",
+            "--confirm-plaintext",
+        ],
+        "export-table-csv" => &[
+            "--runtime-dir",
+            "--service-config",
+            "--table",
+            "--name",
+            "--expect-instance",
+            "--min-commit",
             "--confirm-plaintext",
         ],
         "wait-source" => &[
@@ -1276,6 +1286,20 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             &fence,
         ))?;
         output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
+    if command == "export-table-csv" {
+        let runtime = required_live_runtime_path(&flags)?;
+        let table = expected_id(&flags, "--table")?.ok_or("missing --table")?;
+        output(
+            server_runtime()?.block_on(snapshot_export::export_table_csv(
+                &runtime,
+                &table,
+                get("--name")?,
+                plaintext_consent(flags.get("--confirm-plaintext"))?,
+                &status_fence(&flags)?,
+            ))?,
+        )?;
         return Ok(());
     }
     if command == "prepare-write-proof" {

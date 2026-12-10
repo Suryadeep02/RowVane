@@ -74,6 +74,37 @@ fn publish_json(document: &impl Serialize, path: &Path) -> Result<()> {
     })
 }
 
+fn sheet_schema(name: Identifier, layout: &Schema) -> Result<SheetSchema> {
+    let sheet = SheetSchema {
+        name,
+        primary_key: layout.columns()[layout.primary_key()].name.clone(),
+        columns: layout
+            .columns()
+            .iter()
+            .map(|column| SheetColumn {
+                name: column.name.clone(),
+                data_type: column.data_type,
+                nullable: column.nullable,
+            })
+            .collect(),
+    };
+    crate::json_size::wire_size(&sheet, MAX_MANIFEST_BYTES as usize - 1).ok_or_else(|| {
+        Error::new(
+            "SNAPSHOT_PLAN_LIMIT",
+            "the snapshot schema exceeds its byte limit",
+        )
+    })?;
+    Ok(sheet)
+}
+
+pub(crate) fn csv_snapshot_schema(definition: &TableDefinition) -> Result<Value> {
+    serde_json::to_value(sheet_schema(
+        definition.name.clone(),
+        &definition.schema()?,
+    )?)
+    .map_err(|_| invalid_schema())
+}
+
 pub(crate) fn draft_csv_schema(
     input: &Path,
     name: Identifier,
@@ -110,25 +141,7 @@ pub(crate) fn draft_csv_schema(
         )
     })?;
     let layout = Schema::new(columns, primary)?;
-    let draft = SheetSchema {
-        name,
-        primary_key,
-        columns: layout
-            .columns()
-            .iter()
-            .map(|column| SheetColumn {
-                name: column.name.clone(),
-                data_type: column.data_type,
-                nullable: column.nullable,
-            })
-            .collect(),
-    };
-    crate::json_size::wire_size(&draft, MAX_MANIFEST_BYTES as usize - 1).ok_or_else(|| {
-        Error::new(
-            "SNAPSHOT_PLAN_LIMIT",
-            "the drafted schema exceeds its byte limit",
-        )
-    })?;
+    let draft = sheet_schema(name, &layout)?;
     if let Some(path) = output {
         publish_json(&draft, path)?;
     }
