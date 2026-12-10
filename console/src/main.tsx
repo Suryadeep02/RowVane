@@ -3,6 +3,9 @@ import type { FormEvent, Ref } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
 import type { Catalog, Cut, MaterializedResult, Snapshot, SnapshotPage, SourceBatchIntent, Status } from "./client.ts";
+import { chartResult } from "./result-chart.ts";
+import { compareChartCuts } from "./result-chart-comparison.ts";
+import { WorkspaceChart } from "./workspace-chart.tsx";
 import { CellValue } from "./cell-value.tsx";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { WorkspaceCapacity } from "./workspace-capacity.tsx";
@@ -678,6 +681,7 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
   const sort = sorting?.generation === snapshot?.generation ? sorting : undefined;
   const [pending, setPending] = useState(false);
   const [expired, setExpired] = useState(false);
+  const chartCuts = useMemo(() => compareChartCuts(display, snapshot, wholeLimit, expired), [display, snapshot, wholeLimit, expired]);
   const [message, setMessage] = useState<string>();
   const [download, setDownload] = useState<VerifiedDownload>();
   const [comparison, setComparison] = useState<SnapshotComparison>();
@@ -777,6 +781,7 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
 
   const caption = display && (display.rows.length === 0 ? "0 distinct result rows" :
     `Rows ${BigInt(display.offset) + 1n}–${BigInt(display.offset) + BigInt(display.rows.length)} of ${display.total_rows} distinct rows · Total multiplicity ${display.total_multiplicity}`);
+  const shown = display ?? snapshot;
   return <>
     {(paging || wholeLimit) && <section className="panel" aria-label="Snapshot paging">
       {wholeLimit && <p>This result exceeds the whole snapshot limit.</p>}
@@ -806,6 +811,8 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
       {message && <p role="alert">{message}</p>}
       {download && <ExportDownloads key={download.name} download={download} />}
     </section>}
+    <WorkspaceChart key={`${cut.instance_id}:${cut.run_id}:${viewId}:${shown?.generation ?? ""}`}
+      selection={chartResult(snapshot, display, wholeLimit)} expired={expired} pin={display?.handle} cuts={chartCuts} />
     {display ? <ResultTable snapshot={display} caption={caption} /> : snapshot && <ResultTable snapshot={snapshot}
       sort={sort} onSort={(column) => {
         if (sort?.column === column && sort.direction === "descending") {

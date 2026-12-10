@@ -117,6 +117,25 @@ Choose **Follow updates** in Workspace to refresh the selected report as new com
 
 In a complete Workspace result, select a column header to sort ascending. Select it again for descending order, or a third time for the original order. The selected sort applies as new results arrive. Paged snapshots and their exports use the original order.
 
+### Chart a saved report
+
+Open **Chart result** under the selected view. For the revenue report, choose the customer category as the dimension and the revenue total as the metric. **Follow updates** refreshes the chart and table after a correction. Open a paged snapshot when you want the chart and table to keep the same commit while newer changes arrive. A pinned result can be charted when its first page contains the entire result.
+
+Text and integer dimensions use category bars. A TIMESTAMP_UTC dimension plots points in elapsed time. Use **Inspect chart point** to read an exact value, including the UTC timestamp in microseconds. Charts require at most 48 rows, a multiplicity of one, and non-NULL dimensions and numeric values. The table remains available for every result.
+
+Choose **Split by** when a report groups by two columns. For example, this query shows hourly revenue by region from a registered source table named `sales`. The window width and retention are in microseconds.
+
+```sql
+SELECT TUMBLE_START(seen_at, 3600000000, 0, 0, 86400000000) AS hour_start,
+       region, SUM(amount) AS revenue
+FROM sales
+GROUP BY TUMBLE_START(seen_at, 3600000000, 0, 0, 86400000000), region;
+```
+
+Use `hour_start` as the dimension, `revenue` as the metric, and `region` under **Split by**. A split supports up to four text or integer series. Each dimension and series pair needs one row. Missing pairs leave empty space and the point selector can inspect values that share the same position.
+
+With a complete snapshot pinned, use **Follow updates** or **Refresh** to read a newer result. Choose **Compare chart with current preview** to plot both commits already loaded in the tab on one scale. The chart matches the selected dimensions and series, shows the exact difference when both values exist, and marks added or removed values as missing on their other side. Both results must use the same report generation and fit within 48 distinct pairs and four series together. If the console reports that the pin expired, open a fresh snapshot to compare again.
+
 Open **Trace** to follow the live commit list. Selecting a commit or pausing the display holds the visible timeline so you can inspect it. The engine can keep accepting writes. Resume the display to catch up.
 
 The sample also has a recorded operator trace. Run this in a second terminal from the repository root and open the file under **Open recorded revenue trace**. Pick S1 to see the old contribution removed and the corrected one added.
