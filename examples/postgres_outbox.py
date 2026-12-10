@@ -1,12 +1,14 @@
 """Follow the live PostgreSQL outbox installed by postgres_outbox.sql."""
 
 import argparse
+from contextlib import contextmanager
 import errno
 from hashlib import sha256
 import http.client
 import json
 import os
 import re
+import signal
 import stat
 from pathlib import Path
 import subprocess
@@ -25,6 +27,14 @@ UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 DEFAULT_OUTBOX_SCHEMA = "rowvane_orders"
 MAX_REQUIREMENT_FEEDS = 8
 MAX_FEED_DOCUMENT_BYTES = 1_048_576
+MAX_AUDIT_ROWS = 1_000
+MAX_AUDIT_ROW_BYTES = 512 * 1024
+MAX_AUDIT_RECEIPT_BYTES = 1_048_576
+MAX_AUDIT_GROUP_EVIDENCE_BYTES = 4 * 1_048_576
+MAX_AUDIT_ROWVANE_BYTES = 2 * 1_048_576
+MAX_AUDIT_KEY_BYTES = 4096
+MAX_AUDIT_WAIT_SECONDS = 600
+AUDIT_TIMEOUT_MESSAGE = "The mapped audit did not reach a checked delivery cut before the deadline"
 
 
 class OutboxCutMoved(RuntimeError):
@@ -32,6 +42,10 @@ class OutboxCutMoved(RuntimeError):
 
 
 class OutboxCursorAdvanced(RuntimeError):
+    pass
+
+
+class AuditPageBytesExceeded(RuntimeError):
     pass
 
 
@@ -45,18 +59,22 @@ def pin_mapped_projection(schema):
     return f"DO $check$ BEGIN PERFORM {schema}.checked_projection(); END $check$;"
 
 
-def postgres_query(psql, statement):
+def postgres_query(psql, statement, *, audit=False, timeout=30):
     environment = dict(os.environ)
     options = environment.get("PGOPTIONS", "")
     environment["PGOPTIONS"] = f"{options} -c search_path=pg_catalog,pg_temp -c client_encoding=UTF8".strip()
     environment["PGCLIENTENCODING"] = "UTF8"
     environment.setdefault("PGCONNECT_TIMEOUT", "5")
+    command = [psql, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1"]
+    command.extend(["--file=-"] if audit else ["--command", statement])
     try:
-        result = subprocess.run([psql, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--command", statement],
-                                capture_output=True, encoding="utf-8", timeout=30, env=environment)
+        result = subprocess.run(command, input=statement if audit else None, capture_output=True,
+                                encoding="utf-8", timeout=timeout, env=environment)
     except FileNotFoundError:
         raise RuntimeError("PostgreSQL client psql was not found") from None
     except subprocess.TimeoutExpired:
+        if audit:
+            raise TimeoutError("The PostgreSQL audit read reached its deadline") from None
         raise RuntimeError("PostgreSQL outbox query did not finish within 30 seconds") from None
     except UnicodeError:
         raise RuntimeError("PostgreSQL returned invalid UTF-8 in the outbox result") from None
@@ -78,7 +96,7 @@ def read_outbox(pg, *, inspection=False, mapped=False, outbox_schema=DEFAULT_OUT
     return pg(statement)
 
 
-def outbox_select(schema, *, inspection, mapped):
+def outbox_select(schema, *, inspection, mapped, audit=False):
     fields = ""
     consumer = f"CROSS JOIN {schema}.consumer c"
     if inspection:
@@ -86,18 +104,25 @@ def outbox_select(schema, *, inspection, mapped):
         if mapped:
             fields += f"'projection', {schema}.checked_projection(),"
         consumer = f"LEFT JOIN {schema}.consumer c ON c.singleton"
+
+    def evidence(position):
+        selected = f"SELECT id, image FROM {schema}.change_log WHERE position = {position} ORDER BY id LIMIT 1001"
+        if audit:
+            return f"""WITH evidence AS MATERIALIZED ({selected}), measured AS (
+                SELECT coalesce(sum(octet_length(convert_to(to_jsonb(evidence)::text, 'UTF8')) + 2), 0) AS bytes
+                FROM evidence
+            )
+                SELECT CASE WHEN bytes <= {MAX_AUDIT_RECEIPT_BYTES}
+                    THEN (SELECT jsonb_agg(to_jsonb(evidence) ORDER BY id) FROM evidence)
+                    ELSE '"limit_exceeded"'::jsonb END FROM measured"""
+        return f"SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM ({selected}) r"
+
     return f"""
         SELECT jsonb_build_object(
             {fields}
             'feed_id', f.feed_id, 'position', f.position, 'cursor', to_jsonb(c),
-            'previous', (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM (
-                SELECT id, image FROM {schema}.change_log
-                WHERE position = c.confirmed_position ORDER BY id LIMIT 1001
-            ) r),
-            'next', (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM (
-                SELECT id, image FROM {schema}.change_log
-                WHERE position = c.confirmed_position + 1 ORDER BY id LIMIT 1001
-            ) r)
+            'previous', ({evidence("c.confirmed_position")}),
+            'next', ({evidence("c.confirmed_position + 1")})
         ) FROM {schema}.feed f {consumer}
     """
 
@@ -362,6 +387,428 @@ def inspect_outbox(pg, send, table_id, *, mapped=False, outbox_schema=DEFAULT_OU
     return report
 
 
+def audit_identifier(value):
+    if type(value) is not str or not value or "\0" in value or len(value) > 63:
+        raise RuntimeError("The installed PostgreSQL mapping has an invalid identifier")
+    return '"' + value.replace('"', '""') + '"'
+
+
+def audit_pg_json(value):
+    encoded = json.dumps(value, ensure_ascii=True).encode("ascii").hex()
+    return f"convert_from(decode('{encoded}', 'hex'), 'UTF8')::jsonb"
+
+
+def read_audit_key(path):
+    def unique_fields(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("an audit key repeats a JSON field")
+        return dict(pairs)
+
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError("an audit key must be a regular file")
+        contents = source.read(MAX_AUDIT_KEY_BYTES + 1)
+    if len(contents) > MAX_AUDIT_KEY_BYTES:
+        raise ValueError("an audit key file exceeds 4 KiB")
+    try:
+        key = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_fields)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        raise ValueError("provide a UTF-8 typed JSON audit key") from None
+    if key is None:
+        raise ValueError("provide a typed JSON audit key")
+    checked_audit_keys(key, None)
+    return key
+
+
+def checked_audit_keys(after, through, kind=None):
+    typed = [key for key in (after, through) if key is not None]
+    if not typed:
+        return
+    wire = rowvane_type(kind) if kind is not None else None
+    if kind is None and isinstance(typed[0], dict):
+        wire = typed[0].get("type")
+    try:
+        valid = wire in ("int64", "text") and all(
+            valid_audit_cell(key, {"type": wire, "nullable": False})
+            and len(key["value"].encode("utf-8")) <= MAX_AUDIT_KEY_BYTES
+            and (kind != "uuid" or UUID_TEXT.fullmatch(key["value"]) is not None) for key in typed)
+    except UnicodeError:
+        valid = False
+    if not valid:
+        raise ValueError("audit keys must match the mapped INT64 or TEXT primary key")
+    convert = int if wire == "int64" else str
+    if after is not None and through is not None and convert(after["value"]) > convert(through["value"]):
+        raise ValueError("the audit lower key exceeds its upper key")
+
+
+def audit_mapping_select(schema):
+    return f"""SELECT CASE WHEN octet_length(convert_to(specification::text, 'UTF8')) <= 16384
+                    THEN jsonb_build_object('specification', specification, 'projection', {schema}.checked_projection()) END
+               FROM {schema}.capture_mapping WHERE singleton"""
+
+
+def audit_sample_select(schema, mapping, max_rows, after, through):
+    if (not isinstance(mapping, dict) or not isinstance(mapping.get("specification"), dict)
+            or set(mapping["specification"]) != {"schema", "table", "key", "columns"}):
+        raise RuntimeError("The installed PostgreSQL mapping exceeds the audit scope")
+    specification = mapping["specification"]
+    columns = projection_columns(mapping["projection"])
+    attributes = specification["columns"]
+    if (not isinstance(attributes, list) or len(attributes) != len(columns)
+            or any(not isinstance(entry, dict) or set(entry) != {"source", "target"}
+                   or entry["target"] != column[0] for entry, column in zip(attributes, columns))
+            or specification["key"] != attributes[0]["source"]):
+        raise RuntimeError("The installed PostgreSQL mapping differs from its checked projection")
+    relation = audit_identifier(specification["schema"]) + "." + audit_identifier(specification["table"])
+    key = "source." + audit_identifier(specification["key"])
+    key_kind = columns[0][1]
+    checked_audit_keys(after, through, key_kind)
+    sql_key_type = {"int64": "bigint", "uuid": "uuid", "text": "text"}[key_kind]
+    range_filters = " ".join(f"AND {key} {operator} ({audit_pg_json(bound)}->>'value')::{sql_key_type}"
+                             for operator, bound in ((">", after), ("<=", through)) if bound is not None)
+    expressions = []
+    for attribute, (name, kind, _) in zip(attributes, columns):
+        column = "source." + audit_identifier(attribute["source"])
+        if kind == "timestamp_utc":
+            column = f"{schema}.timestamp_micros({column})"
+        elif kind.startswith("decimal("):
+            column = f"{schema}.fixed_decimal_text({column})"
+        if re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", name) is None:
+            raise RuntimeError("The installed PostgreSQL mapping has an invalid target name")
+        expressions.append(f"'{name}', {column}")
+    projection = ", ".join(expressions)
+    original_mapping = audit_pg_json(specification)
+    original_projection = audit_pg_json(mapping["projection"])
+    outbox = outbox_select(schema, inspection=True, mapped=True, audit=True)
+    return f"""
+        WITH binding AS MATERIALIZED (
+            SELECT ({outbox}) AS outbox,
+                specification = {original_mapping}
+                  AND {schema}.checked_projection() = {original_projection} AS same_mapping
+            FROM {schema}.capture_mapping WHERE singleton
+        ), sample AS MATERIALIZED (
+            SELECT {key} AS id, jsonb_build_object({projection}) AS image
+            FROM ONLY {relation} AS source CROSS JOIN binding
+            WHERE same_mapping AND outbox->'cursor'->'confirmed_position' = outbox->'position' {range_filters}
+            ORDER BY {key} LIMIT {max_rows + 1}
+        ), size AS (
+            SELECT count(*) AS rows, coalesce(sum(octet_length(convert_to(to_jsonb(sample)::text, 'UTF8')) + 2), 0) AS bytes
+            FROM sample
+        )
+        SELECT jsonb_build_object('outbox', outbox, 'same_mapping', same_mapping,
+            'sample_rows', size.rows, 'sample_bytes', size.bytes,
+            'limited', size.rows > {max_rows} OR size.bytes > {MAX_AUDIT_ROW_BYTES},
+            'rows', CASE WHEN size.rows <= {max_rows} AND size.bytes <= {MAX_AUDIT_ROW_BYTES}
+                         THEN coalesce((SELECT jsonb_agg(to_jsonb(sample) ORDER BY id) FROM sample), '[]'::jsonb)
+                    END) FROM binding CROSS JOIN size
+    """
+
+
+def read_audit_rows(pg, schemas, max_rows, key_ranges):
+    pins = " ".join(pin_mapped_projection(schema) for schema in sorted(schemas))
+    transaction = f"BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL statement_timeout = '10s'; {pins}"
+    selectors = ", ".join(f"({audit_mapping_select(schema)})" for schema in schemas)
+    mappings = pg(f"{transaction} SELECT jsonb_build_array({selectors}); COMMIT;")
+    if not isinstance(mappings, list) or len(mappings) != len(schemas):
+        raise RuntimeError("PostgreSQL did not return a checked mapping for every audit feed")
+    queries = ", ".join(f"({audit_sample_select(schema, mapping, max_rows, after, through)})"
+                        for schema, mapping, (after, through) in zip(schemas, mappings, key_ranges))
+    return pg(f"""
+        {transaction}
+        WITH collected AS MATERIALIZED (SELECT jsonb_build_array({queries}) AS samples),
+        measured AS (
+            SELECT sum((sample->>'sample_rows')::bigint) > {max_rows}
+                OR sum((sample->>'sample_bytes')::bigint) > {MAX_AUDIT_ROW_BYTES} AS limited,
+                sum(octet_length(convert_to((sample->'outbox')::text, 'UTF8')))
+                  > {MAX_AUDIT_GROUP_EVIDENCE_BYTES} AS evidence_limited
+            FROM collected CROSS JOIN LATERAL jsonb_array_elements(samples) AS item(sample)
+        )
+        SELECT CASE WHEN evidence_limited
+            THEN jsonb_build_object('evidence_limited', true)
+            ELSE jsonb_build_object('limited', limited, 'samples',
+                CASE WHEN limited THEN (
+                    SELECT jsonb_agg(sample - 'rows' ORDER BY index)
+                    FROM jsonb_array_elements(samples) WITH ORDINALITY AS item(sample, index)
+                ) ELSE samples END)
+            END FROM collected CROSS JOIN measured;
+        COMMIT;
+    """)
+
+
+def valid_audit_cell(cell, column):
+    kind = column["type"]
+    if not isinstance(cell, dict) or set(cell) != {"type", "value"} or cell["type"] != kind:
+        return False
+    value = cell["value"]
+    if value is None:
+        return column["nullable"]
+    if kind == "bool":
+        return type(value) is bool
+    if kind == "text":
+        return type(value) is str and "\0" not in value
+    if kind in ("int64", "timestamp_utc"):
+        return (type(value) is str and len(value) <= 20 and re.fullmatch(r"0|-?[1-9][0-9]*", value)
+                and -(1 << 63) <= int(value) < 1 << 63)
+    return decimal_text(value, *decimal_type(kind))
+
+
+def audit_table_rows(send, catalog, table_id, expected, postgres_rows, max_rows, after=None, through=None):
+    definition = next(entry["definition"] for entry in catalog["operations"]
+                      if entry["operation"] == "create_table" and entry["catalog_id"] == table_id)
+    key_type = definition["columns"][0]["type"]
+    key_value = int if key_type == "int64" else str
+    bounded = after is not None or through is not None
+    from_start = after is None
+    ceiling = key_value(through["value"]) if through is not None else None
+    postgres_keys = [key_value(row[0]["value"]) for row in postgres_rows]
+    if any(left >= right for left, right in zip(postgres_keys, postgres_keys[1:])):
+        raise RuntimeError("PostgreSQL mapped rows are not in strict primary-key order")
+    postgres_index = 0
+    compared = {"equal": 0, "changed": 0, "postgres_only": 0, "rowvane_only": 0}
+    consumed = 0
+    total = None
+    last_key = key_value(after["value"]) if after is not None else None
+    while True:
+        page = send("POST", f"/tables/{table_id}/inspect", {"expected": expected, "query": {"kind": "page", "after": after}})
+        if any(page.get(field) != value for field, value in expected.items()):
+            raise OutboxCutMoved("RowVane moved during the mapped audit; rerun the entire audit")
+        count = page.get("total_rows")
+        if (page.get("table_id") != table_id or page.get("schema_version") != "1" or page.get("storage") != "memory"
+                or page.get("definition") != definition or type(count) is not str or not count.isascii()
+                or not count.isdecimal() or len(count) > 20 or str(int(count)) != count
+                or (total is not None and total != int(count)) or type(page.get("truncated")) is not bool
+                or not isinstance(page.get("rows"), list) or len(page["rows"]) > 20):
+            raise RuntimeError("RowVane returned an inconsistent mapped table page")
+        total = int(count)
+        if not bounded and total > max_rows:
+            return total, None
+        page_size = len(page["rows"])
+        if (consumed + page_size > total or
+                (from_start and page["truncated"] != (consumed + page_size < total)) or
+                (page["truncated"] and not page["rows"])):
+            raise RuntimeError("RowVane returned an incomplete mapped table page")
+        reached_end = False
+        for row in page["rows"]:
+            if (not isinstance(row, list) or len(row) != len(definition["columns"])
+                    or any(not valid_audit_cell(cell, column)
+                           for cell, column in zip(row, definition["columns"]))):
+                raise RuntimeError("RowVane mapped row differs from the checked schema")
+            after = row[0]
+            value = key_value(after["value"])
+            if last_key is not None and value <= last_key:
+                raise RuntimeError("RowVane mapped table pages are not in strict primary-key order")
+            last_key = value
+            if ceiling is not None and value > ceiling:
+                reached_end = True
+                continue
+            if consumed == max_rows:
+                return consumed + 1, None
+            consumed += 1
+            while postgres_index < len(postgres_keys) and postgres_keys[postgres_index] < value:
+                compared["postgres_only"] += 1
+                postgres_index += 1
+            if postgres_index < len(postgres_keys) and postgres_keys[postgres_index] == value:
+                compared["equal" if postgres_rows[postgres_index] == row else "changed"] += 1
+                postgres_index += 1
+            else:
+                compared["rowvane_only"] += 1
+        if reached_end or not page["truncated"] or (ceiling is not None and last_key == ceiling):
+            compared["postgres_only"] += len(postgres_keys) - postgres_index
+            return consumed, compared
+        if key_type == "text" and len(after["value"].encode("utf-8")) > MAX_AUDIT_KEY_BYTES:
+            return consumed, None
+
+
+def audit_outbox(pg, send, table_id, *, outbox_schema, max_rows=MAX_AUDIT_ROWS, after=None, through=None,
+                 observe_postgres=None):
+    group = audit_group(pg, send, [{"schema": outbox_schema, "table_id": table_id,
+                                   "after": after, "through": through}], max_rows=max_rows,
+                        observe_postgres=observe_postgres)
+    return group["feeds"][0]
+
+
+def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=None):
+    if type(max_rows) is not int or not 1 <= max_rows <= MAX_AUDIT_ROWS:
+        raise ValueError(f"the audit row limit must be between 1 and {MAX_AUDIT_ROWS}")
+    feeds = [(target["schema"], target["table_id"]) for target in targets]
+    check_requirements_selection(feeds)
+    if any(schema == DEFAULT_OUTBOX_SCHEMA or not canonical_uuid4(table) for schema, table in feeds):
+        raise ValueError("the mapped audit needs named PostgreSQL feeds and RowVane table UUIDs")
+    schemas = [schema_identifier(schema) for schema, _ in feeds]
+    key_ranges = [(target.get("after"), target.get("through")) for target in targets]
+    for after, through in key_ranges:
+        checked_audit_keys(after, through)
+    status = send("GET", "/status")
+    if not {"table_inspection", "table_paging"}.issubset(status["capabilities"]):
+        raise RuntimeError("the mapped audit requires RowVane table paging")
+    read = outbox_metadata_reader(send, status)
+    measured = read_audit_rows(pg, schemas, max_rows, key_ranges)
+    if not isinstance(measured, dict):
+        raise RuntimeError("PostgreSQL returned an invalid mapped audit group")
+    if measured.get("evidence_limited") is True:
+        raise RuntimeError("PostgreSQL group receipt evidence exceeds the audit byte limit")
+    samples = measured.get("samples")
+    if (not isinstance(samples, list) or len(samples) != len(feeds) or type(measured.get("limited")) is not bool
+            or any(not isinstance(sample, dict) or sample.get("same_mapping") is not True
+                   or not isinstance(sample.get("outbox"), dict) for sample in samples)):
+        raise RuntimeError("The PostgreSQL mapping changed during the audit")
+    outboxes = [sample["outbox"] for sample in samples]
+    identities = feed_identities(outboxes)
+    if any(outbox.get(side) == "limit_exceeded" for outbox in outboxes for side in ("previous", "next")):
+        raise RuntimeError("PostgreSQL receipt evidence exceeds the audit byte limit")
+    if observe_postgres is not None:
+        snapshot = {field: status[field] for field in ("instance_id", "run_id", "published_commit")}
+        snapshot["feeds"] = []
+        for (schema, table), outbox, source in zip(feeds, outboxes, identities):
+            head, confirmed = outbox_positions(outbox, source, snapshot["instance_id"], table)
+            snapshot["feeds"].append({"schema": schema, "table_id": table, "feed_id": source,
+                                      "outbox_head": head, "confirmed_position": confirmed, "rowvane_offset": None})
+        # Preserve the PostgreSQL baseline even if a subsequent RowVane read loses its cut.
+        observe_postgres(snapshot)
+    catalog, inventory = read("/catalog"), read("/sources")
+    if catalog["published_commit"] != inventory["published_commit"]:
+        raise OutboxCutMoved("RowVane moved while binding the mapped audit; rerun the entire audit")
+    expected = {field: inventory[field] for field in ("instance_id", "run_id", "published_commit")}
+    names = {target["table_id"]: target["table_name"] for target in targets if "table_name" in target}
+    if names:
+        check_grouped_tables(catalog, names)
+    bindings = [observe_outbox_at_cut(outbox, read, table, catalog, inventory, mapped=True, named=True)
+                for (_, table), outbox in zip(feeds, outboxes)]
+    reports = []
+    available = max_rows
+    page_bytes = MAX_AUDIT_ROWVANE_BYTES
+
+    def read_page(method, path, payload):
+        nonlocal page_bytes
+        page = send(method, path, payload)
+        page_bytes -= len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if page_bytes < 0:
+            raise AuditPageBytesExceeded
+        return page
+
+    for (schema, table), sample, (binding, columns), (after, through) in zip(feeds, samples, bindings, key_ranges):
+        report = {"feed_id": binding["feed_id"], "schema": schema, "table_id": table, **expected,
+              "outbox_head": binding["outbox_head"], "confirmed_position": binding["confirmed_position"],
+              "rowvane_offset": binding["rowvane_offset"]}
+        if after is not None or through is not None:
+            report["scope"] = "key_range"
+        if binding["state"] != "caught_up":
+            reports.append({"state": "delivery_pending", **report})
+        elif measured["limited"] or page_bytes <= 0:
+            reports.append({"state": "limit_exceeded", **report})
+        else:
+            try:
+                metrics, used = compare_audit_sample(
+                    read_page, catalog, table, expected, binding, columns, sample, available, after, through,
+                )
+            except AuditPageBytesExceeded:
+                reports.append({"state": "limit_exceeded", **report})
+            else:
+                available -= used
+                reports.append({**metrics, **report})
+    states = {feed["state"] for feed in reports}
+    state = next(candidate for candidate in ("limit_exceeded", "delivery_pending", "different", "matched")
+                 if candidate in states)
+    return {"format_version": "1", "state": state, **expected, "feeds": reports}
+
+
+def compare_audit_sample(send, catalog, table_id, expected, binding, columns, sample, available, after, through):
+    pg_rows = sample.get("rows")
+    if (sample.get("limited") is not False or not isinstance(pg_rows, list)
+            or type(sample.get("sample_rows")) is not int
+            or len(pg_rows) != sample["sample_rows"] or len(pg_rows) > MAX_AUDIT_ROWS
+            or any(not isinstance(row, dict) or set(row) != {"id", "image"} or not isinstance(row["image"], dict)
+                   for row in pg_rows)):
+        raise RuntimeError("PostgreSQL returned an incomplete mapped audit sample")
+    typed_rows = []
+    if pg_rows:
+        payload = batch(binding["feed_id"], 1, 1, pg_rows, None, columns)
+        typed_rows = [entry["change"]["row"] for entry in payload["events"]]
+    total, compared = audit_table_rows(send, catalog, table_id, expected, typed_rows, available, after, through)
+    if compared is None:
+        return {"state": "limit_exceeded"}, min(total, available)
+    return ({"state": "matched" if compared["equal"] == total == len(typed_rows) else "different",
+             "postgres_rows": str(len(typed_rows)), "rowvane_rows": str(total),
+             "rows": {kind: str(count) for kind, count in compared.items()}}, total)
+
+
+def audit_read_timeout(deadline, cap):
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(AUDIT_TIMEOUT_MESSAGE)
+    return min(remaining, cap)
+
+
+@contextmanager
+def audit_http_deadline(deadline):
+    if deadline is None:
+        yield
+        return
+
+    # Socket timeouts limit inactivity. A timed CLI read must also stop a continuously arriving response.
+    def expire(_signal, _frame):
+        raise TimeoutError(AUDIT_TIMEOUT_MESSAGE)
+
+    remaining = audit_read_timeout(deadline, float("inf"))
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_time, previous_interval = signal.getitimer(signal.ITIMER_REAL)
+    started = time.monotonic()
+    signal.signal(signal.SIGALRM, expire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        if previous_time:
+            signal.setitimer(signal.ITIMER_REAL, max(1e-6, previous_time - (time.monotonic() - started)),
+                             previous_interval)
+
+
+def wait_for_audit(check, deadline):
+    prior = None
+    postgres = None
+
+    def observe_postgres(snapshot):
+        nonlocal postgres
+        if postgres is not None:
+            verify_audit_continuity(postgres, snapshot)
+        postgres = snapshot
+
+    while True:
+        audit_read_timeout(deadline, 1)
+        try:
+            report = check(observe_postgres)
+        except (OutboxCutMoved, OutboxCursorAdvanced, TimeoutError):
+            report = None
+        if report is not None:
+            if prior is not None:
+                verify_audit_continuity(prior, report)
+            if report["state"] != "delivery_pending":
+                audit_read_timeout(deadline, 1)
+                return report
+            prior = report
+        time.sleep(audit_read_timeout(deadline, 0.25))
+
+
+def verify_audit_continuity(prior, current):
+    if (any(prior[field] != current[field] for field in ("instance_id", "run_id"))
+            or int(current["published_commit"]) < int(prior["published_commit"])):
+        raise RuntimeError("The RowVane workspace or run changed while waiting for the audit")
+    previous_feeds = prior.get("feeds", [prior])
+    latest_feeds = current.get("feeds", [current])
+    if len(previous_feeds) != len(latest_feeds):
+        raise RuntimeError("The selected PostgreSQL feeds changed while waiting for the audit")
+    for before, after in zip(previous_feeds, latest_feeds):
+        if any(before[field] != after[field] for field in ("schema", "feed_id", "table_id")):
+            raise RuntimeError("A PostgreSQL feed changed identity while waiting for the audit")
+        for field in ("outbox_head", "confirmed_position", "rowvane_offset"):
+            if before[field] is not None and (after[field] is None or int(after[field]) < int(before[field])):
+                raise RuntimeError("A mapped feed position regressed while waiting for the audit")
+
+
 def observe_outbox(pg, send, table_id, status, *, mapped, outbox_schema, expected_name=None):
     read = outbox_metadata_reader(send, status)
     outbox = read_outbox(pg, inspection=True, mapped=mapped, outbox_schema=outbox_schema)
@@ -398,6 +845,14 @@ def outbox_metadata_reader(send, status):
     return checked_get
 
 
+def outbox_positions(outbox, source_id, instance_id, table_id):
+    head = outbox["position"]
+    if type(head) is not int or not 0 <= head < (1 << 63):
+        raise RuntimeError("PostgreSQL returned an invalid outbox head")
+    confirmed = cursor_position(outbox, source_id, instance_id, table_id)[0] if outbox["cursor"] is not None else None
+    return head, confirmed
+
+
 def observe_outbox_at_cut(outbox, read, table_id, catalog, inventory, *, mapped, named):
     instance_id = inventory["instance_id"]
     commit = int(inventory["published_commit"])
@@ -405,11 +860,7 @@ def observe_outbox_at_cut(outbox, read, table_id, catalog, inventory, *, mapped,
         raise RuntimeError("This PostgreSQL feed has an explicit table mapping; start the adapter with --mapped")
     columns = projection_columns(outbox["projection"]) if mapped else ORDERS_COLUMNS
     source_id = str(UUID(outbox["feed_id"]))
-    head = outbox["position"]
-    if type(head) is not int or not 0 <= head < (1 << 63):
-        raise RuntimeError("PostgreSQL returned an invalid outbox head")
-
-    confirmed = cursor_position(outbox, source_id, instance_id, table_id)[0] if outbox["cursor"] is not None else None
+    head, confirmed = outbox_positions(outbox, source_id, instance_id, table_id)
     check_table_projection(catalog, table_id, columns, mapped)
     related = [source for source in inventory["sources"]
                if source["source_id"] == source_id or source["table_id"] == table_id]
@@ -787,6 +1238,11 @@ def main():
     parser.add_argument("--psql", default="psql", help="Path to psql. Connection settings come from libpq.")
     parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
     parser.add_argument("--inspect", action="store_true", help="Read the outbox and RowVane positions once")
+    parser.add_argument("--audit", action="store_true", help="Compare one caught-up named mapped feed with its RowVane table")
+    parser.add_argument("--audit-max-rows", type=int, metavar="N", help=f"Maximum rows per side for --audit (default {MAX_AUDIT_ROWS})")
+    parser.add_argument("--audit-after-key", type=Path, metavar="FILE", help="Start after a typed primary key in a single-feed audit")
+    parser.add_argument("--audit-through-key", type=Path, metavar="FILE", help="Include rows through a typed primary key in a single-feed audit")
+    parser.add_argument("--audit-wait", type=int, metavar="SECONDS", help="Wait for separate watchers to deliver a checked audit cut")
     parser.add_argument("--prepare-catalog", metavar="TABLE_NAME",
                         help="Print a catalog manifest from the checked PostgreSQL mapping")
     parser.add_argument("--prepare-requirements", action="store_true",
@@ -796,6 +1252,8 @@ def main():
                          help="Prepare one catalog from a JSON plan of named PostgreSQL feeds")
     grouped.add_argument("--inspect-group", type=Path, metavar="FEEDS_JSON",
                          help="Inspect the same named feeds at one checked RowVane cut")
+    grouped.add_argument("--audit-group", type=Path, metavar="FEEDS_JSON",
+                         help="Compare the named mapped feeds at one checked RowVane cut")
     grouped.add_argument("--prepare-requirements-group", type=Path, metavar="FEEDS_JSON",
                          help="Prepare wait-source requirements from the grouped feed plan")
     grouped.add_argument("--drain-group", type=Path, metavar="FEEDS_JSON",
@@ -807,31 +1265,32 @@ def main():
     parser.add_argument("--prune-confirmed", action="store_true",
                         help="Remove up to 1000 older confirmed rows after verifying the latest receipt")
     options = parser.parse_args()
-    plan_path = options.prepare_catalog_group or options.inspect_group or options.prepare_requirements_group or options.drain_group
+    plan_path = (options.prepare_catalog_group or options.inspect_group or options.audit_group
+                 or options.prepare_requirements_group or options.drain_group)
     targets = None
     if plan_path is not None:
         if (options.table_id is not None or options.mapped or options.outbox_schema is not None or options.feed
-                or options.once or options.inspect or options.prune_confirmed or options.prepare_catalog is not None
+                or options.once or options.inspect or options.audit or options.prune_confirmed or options.prepare_catalog is not None
                 or options.prepare_requirements):
             parser.error("use the grouped feed plan without single-feed selectors or other modes")
         if options.prepare_catalog_group is not None and options.runtime_dir is not None:
             parser.error("--prepare-catalog-group reads PostgreSQL only and uses no --runtime-dir")
         if options.prepare_catalog_group is None and options.runtime_dir is None:
-            parser.error("grouped inspection, report requirements and delivery need --runtime-dir")
+            parser.error("grouped inspection, audits, report requirements and delivery need --runtime-dir")
         if options.drain_group is not None and options.output is not None:
             parser.error("--drain-group reports delivery to stdout; use --inspect-group to save a report")
         targets = read_feed_plan(plan_path)
     elif options.prepare_requirements:
         if (options.table_id is not None or options.mapped or options.outbox_schema is not None
-                or options.once or options.inspect or options.prune_confirmed or options.prepare_catalog is not None):
+                or options.once or options.inspect or options.audit or options.prune_confirmed or options.prepare_catalog is not None):
             parser.error("--prepare-requirements uses --feed without other outbox modes or selectors")
         try:
             check_requirements_selection(options.feed)
         except ValueError as error:
             parser.error(str(error))
     else:
-        if options.feed or options.output is not None:
-            parser.error("--feed and --output require --prepare-requirements")
+        if options.feed or (options.output is not None and not options.audit):
+            parser.error("--feed requires --prepare-requirements, and --output needs a report mode")
         if options.table_id is None:
             parser.error("--table-id is required")
     if options.outbox_schema is None:
@@ -844,10 +1303,25 @@ def main():
         parser.error("a custom --outbox-schema requires --mapped")
     if options.inspect and options.prune_confirmed:
         parser.error("choose inspection or history pruning")
-    one_shot = options.once or options.inspect or options.prepare_requirements or plan_path is not None
+    if options.audit and (not options.mapped or options.outbox_schema == DEFAULT_OUTBOX_SCHEMA or options.inspect
+                          or options.once or options.prune_confirmed or options.prepare_catalog is not None):
+        parser.error("--audit needs one named mapped feed and no delivery or inspection mode")
+    auditing = options.audit or options.audit_group is not None
+    if options.audit_max_rows is not None and (
+            not auditing or not 1 <= options.audit_max_rows <= MAX_AUDIT_ROWS):
+        parser.error(f"--audit-max-rows requires an audit and a value between 1 and {MAX_AUDIT_ROWS}")
+    if options.audit_wait is not None and (
+            not auditing or not 1 <= options.audit_wait <= MAX_AUDIT_WAIT_SECONDS):
+        parser.error(f"--audit-wait requires an audit and a duration between 1 and {MAX_AUDIT_WAIT_SECONDS} seconds")
+    if (options.audit_after_key is not None or options.audit_through_key is not None) and not options.audit:
+        parser.error("typed key bounds require a single-feed --audit")
+    after = None if options.audit_after_key is None else read_audit_key(options.audit_after_key)
+    through = None if options.audit_through_key is None else read_audit_key(options.audit_through_key)
+    one_shot = options.once or options.inspect or options.audit or options.prepare_requirements or plan_path is not None
+    deadline = None if options.audit_wait is None else time.monotonic() + options.audit_wait
 
     def pg(statement):
-        return postgres_query(options.psql, statement)
+        return postgres_query(options.psql, statement, audit=auditing, timeout=audit_read_timeout(deadline, 30))
 
     def emit(result, destination=None, *, bounded=False):
         line = json.dumps(result) + "\n"
@@ -875,12 +1349,16 @@ def main():
             session = json.loads((options.runtime_dir / "session.json").read_text(encoding="utf-8"))
 
             def send(method, path, payload=None):
-                status, document = request(session, method, path, payload)
+                limits = {"max_bytes": MAX_FEED_DOCUMENT_BYTES, "timeout": audit_read_timeout(deadline, 5)} if auditing else {}
+                with audit_http_deadline(deadline):
+                    status, document = request(session, method, path, payload, **limits)
                 if status == 401:
                     raise ConnectionError("RowVane session changed")
                 if status != 200:
                     error = document.get("error", {})
                     code = error.get("code", "UNKNOWN_ERROR")
+                    if auditing and code == "TABLE_CUT_CHANGED":
+                        raise OutboxCutMoved("RowVane moved during the mapped audit; rerun the entire audit")
                     message = f"RowVane {method} {path} returned {status} ({code})"
                     if not one_shot and error.get("retryable") is True:
                         # Reopen from both durable positions before deciding whether to send again.
@@ -904,6 +1382,19 @@ def main():
                 return
             if options.inspect:
                 emit(inspect_outbox(pg, send, options.table_id, mapped=options.mapped, outbox_schema=options.outbox_schema))
+                return
+            if auditing:
+                maximum = options.audit_max_rows or MAX_AUDIT_ROWS
+
+                def check(observe_postgres=None):
+                    if options.audit_group is not None:
+                        return audit_group(pg, send, targets, max_rows=maximum, observe_postgres=observe_postgres)
+                    return audit_outbox(pg, send, options.table_id, outbox_schema=options.outbox_schema,
+                                        max_rows=maximum, after=after, through=through,
+                                        observe_postgres=observe_postgres)
+
+                result = wait_for_audit(check, deadline) if deadline is not None else check()
+                emit(result, options.output, bounded=True)
                 return
             result = drain(pg, send, options.table_id, progress=emit if not options.once else lambda _: None,
                            prune_confirmed=options.prune_confirmed, mapped=options.mapped,

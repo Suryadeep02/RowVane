@@ -969,6 +969,49 @@ GRANT INSERT (singleton, feed_id, instance_id, table_id),
 
 The first three grants are enough for `--prepare-catalog` and `--inspect`. For `--prepare-requirements`, give the reporting role those three grants for each selected feed. The final grant lets the watcher create and advance its cursor. The watcher can run without access to the source table or the other outbox schemas. Grant `DELETE ON inventory_feed.change_log` only to a role that performs cleanup. To use the role, set the PostgreSQL connection settings for the Python command, such as a libpq service with its own user. [PostgreSQL connection services](https://www.postgresql.org/docs/18/libpq-pgservice.html)
 
+#### Compare a mapped feed with RowVane
+
+Run a read-only audit after bootstrapping a named mapped feed or when checking a long-running capture. The audit verifies the outbox receipt and then compares the mapped PostgreSQL rows with the RowVane base table. Both readings are tied to the same delivered offset.
+
+```sh
+python3 examples/postgres_outbox.py --audit --mapped --outbox-schema inventory_feed \
+  --runtime-dir ./runtime --table-id "$TABLE_UUID" --audit-max-rows 1000
+```
+
+The audit returns one JSON record with the feed position, RowVane cut and outcome. After comparing, it counts equal rows, keys with different values, and keys present only in PostgreSQL or only in RowVane. It never includes individual keys or row values.
+
+| State | Meaning |
+| --- | --- |
+| `matched` | Both sides contain exactly the same mapped rows. |
+| `different` | A key or value differs. Equal row counts can still produce this result. |
+| `delivery_pending` | The current feed position is still being delivered or the feed has yet to bind. |
+| `limit_exceeded` | The audit refused a comparison above its row or byte limit. |
+
+The audit handles up to 1,000 rows per side. It stops if the RowVane cut changes while reading pages. Rerun the complete audit to check a new cut. Use the watcher separately to deliver pending positions.
+
+To audit one section of a larger table, save the typed primary keys in JSON files and pass `--audit-after-key lower.json` or `--audit-through-key upper.json`. For an integer key, use `{"type":"int64","value":"9007199254740993"}`. For a VARCHAR or a mapped UUID key, use a TEXT cell. The lower bound is exclusive and the upper bound is inclusive. The limits and counts apply to that range, and the report omits both keys.
+
+Use an existing [named feed plan](#follow-multiple-tables-in-one-database) to audit several feeds at one PostgreSQL snapshot and one RowVane cut.
+
+```sh
+python3 examples/postgres_outbox.py --audit-group ./feeds.json \
+  --runtime-dir ./runtime --output ./feed-audit.json
+```
+
+The row and byte limits apply across the group. A feed waiting for delivery receives its own status without reading its RowVane table. If the cut or a source binding changes, the command stops without saving the report. An output path must be new.
+
+For a commissioning job, add `--audit-wait 60` to wait up to 60 seconds for the separate watchers to catch up. The time limit covers database and RowVane reads as well as retries. If a cut moves, the next check must keep the workspace and feed identities and advance from the last observed PostgreSQL positions. The job produces no output file if time runs out or a binding changes. `--output` saves the completed JSON in a new owner-only file for either audit mode.
+
+For an audit-only PostgreSQL role, give it the outbox read and checked-projection privileges above. Also grant access to the installed mapping and to the mapped source columns. Timestamp and fixed numeric columns use the feed's typed conversion functions.
+
+```sql
+GRANT SELECT (singleton, specification) ON inventory_feed.capture_mapping TO inventory_auditor;
+GRANT USAGE ON SCHEMA warehouse TO inventory_auditor;
+GRANT SELECT (sku, quantity) ON warehouse.stock TO inventory_auditor;
+GRANT EXECUTE ON FUNCTION inventory_feed.timestamp_micros(timestamptz),
+    inventory_feed.fixed_decimal_text(numeric) TO inventory_auditor;
+```
+
 #### Clean up confirmed outbox history
 
 By default, the adapter keeps the full captured history. Add `--prune-confirmed` to remove up to 1,000 older records each time the adapter catches up and confirms the latest receipt. The latest confirmed position and any pending positions stay available for retries. Repeat `--once --prune-confirmed` to clean up another batch of older records.

@@ -62,14 +62,18 @@ def open_response(session, method, path, payload=None, *, timeout=5):
     try:
         body = json.dumps(payload) if payload is not None else None
         connection.request(method, "/api/v1" + path, body, headers)
-        yield connection.getresponse()
+        with connection.getresponse() as response:
+            yield response
     finally:
         connection.close()
 
 
-def request(session, method, path, payload=None):
-    with open_response(session, method, path, payload) as response:
-        return response.status, json.loads(response.read())
+def request(session, method, path, payload=None, *, max_bytes=None, timeout=5):
+    with open_response(session, method, path, payload, timeout=timeout) as response:
+        data = response.read() if max_bytes is None else response.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise RuntimeError("RowVane returned a response above the read limit")
+        return response.status, json.loads(data)
 
 
 def wait_for_session(runtime, process):

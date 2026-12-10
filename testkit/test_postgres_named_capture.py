@@ -2,14 +2,17 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
 import os
 from pathlib import Path
 import select
+from shlex import quote
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 import unittest
 from unittest.mock import patch
@@ -86,6 +89,171 @@ class RequirementsOutputTest(unittest.TestCase):
             self.assertIn("regular file", result.stderr)
 
 
+class AuditPageValidationTest(unittest.TestCase):
+    def test_rejects_invalid_single_feed_arguments_before_connecting(self):
+        def forbidden(*_):
+            self.fail("an invalid audit attempted to open a connection")
+
+        table = str(uuid4())
+        for namespace, table_id, limit in [
+            ("rowvane_orders", table, 2), ("example;invalid", table, 2),
+            ("inventory", table.upper(), 2), ("inventory", table, 0),
+            ("inventory", table, True), ("inventory", table, postgres_outbox.MAX_AUDIT_ROWS + 1),
+        ]:
+            with self.subTest(namespace=namespace, limit=limit), self.assertRaises(ValueError):
+                postgres_outbox.audit_outbox(forbidden, forbidden, table_id, outbox_schema=namespace, max_rows=limit)
+
+    def test_rejects_bad_page_counts_order_or_cells_without_printing_row_values(self):
+        table = str(uuid4())
+        key = str(uuid4())
+        definition = {"name": "Items", "primary_key_column_id": key, "columns": [
+            {"name": "id", "column_id": key, "type": "int64", "nullable": False},
+            {"name": "secret", "column_id": str(uuid4()), "type": "text", "nullable": True},
+        ]}
+        cut = {"instance_id": str(uuid4()), "run_id": str(uuid4()), "published_commit": "180"}
+        catalog = {"operations": [{"operation": "create_table", "catalog_id": table, "definition": definition}]}
+        rows = [[{"type": "int64", "value": value}, {"type": "text", "value": "secret-mapped-label"}]
+                for value in ["-1", "2"]]
+        good = {**cut, "table_id": table, "schema_version": "1", "definition": definition, "storage": "memory",
+                "total_rows": "2", "rows": rows, "truncated": False}
+        self.assertEqual(
+            postgres_outbox.audit_table_rows(lambda *_: good, catalog, table, cut, rows, 3),
+            (2, {"equal": 2, "changed": 0, "postgres_only": 0, "rowvane_only": 0}),
+        )
+        for error in [
+            {"total_rows": "03"}, {"total_rows": "3"}, {"truncated": True}, {"schema_version": "2"},
+            {"rows": list(reversed(rows))}, {"rows": [rows[0], rows[0]]},
+            {"rows": [[{**rows[0][0], "value": "-0"}, rows[0][1]], rows[1]]},
+            {"rows": [[rows[0][0], {**rows[0][1], "value": False}], rows[1]]},
+        ]:
+            with self.subTest(fields=list(error)), self.assertRaises(RuntimeError) as failure:
+                postgres_outbox.audit_table_rows(lambda *_: {**good, **error}, catalog, table, cut, rows, 3)
+            self.assertNotIn("secret-mapped-label", str(failure.exception))
+
+    def test_wait_does_not_switch_workspace_or_feed_or_accept_a_regression(self):
+        prior = {"state": "delivery_pending", "instance_id": str(uuid4()), "run_id": str(uuid4()),
+                 "published_commit": "93", "schema": "inventory", "feed_id": str(uuid4()), "table_id": str(uuid4()),
+                 "outbox_head": "10", "confirmed_position": "8", "rowvane_offset": "8"}
+        ready = {**prior, "state": "matched", "published_commit": "95", "confirmed_position": "10", "rowvane_offset": "10"}
+        for replacement in [
+            {"instance_id": str(uuid4())}, {"run_id": str(uuid4())}, {"published_commit": "92"}, {"feed_id": str(uuid4())},
+            {"table_id": str(uuid4())}, {"outbox_head": "9"}, {"confirmed_position": None}, {"rowvane_offset": "7"},
+        ]:
+            with self.subTest(fields=list(replacement)), patch("postgres_outbox.time.sleep"):
+                observations = iter([prior, {**ready, **replacement}])
+                with self.assertRaises(RuntimeError):
+                    postgres_outbox.wait_for_audit(lambda _: next(observations), time.monotonic() + 5)
+        with patch("postgres_outbox.time.sleep"):
+            observations = iter([prior, ready])
+            self.assertEqual(postgres_outbox.wait_for_audit(lambda _: next(observations), time.monotonic() + 5), ready)
+
+    def test_expired_audit_refuses_even_a_late_matched_read(self):
+        with patch("postgres_outbox.time.monotonic", side_effect=[0.2, 1.0]):
+            with self.assertRaisesRegex(TimeoutError, "did not reach a checked delivery cut"):
+                postgres_outbox.wait_for_audit(lambda _: {"state": "matched"}, deadline=1.0)
+
+    def test_wait_deadline_interrupts_a_dripping_http_body(self):
+        body = json.dumps({"lifecycle": "ready", "instance_id": str(uuid4()), "run_id": str(uuid4()),
+                           "published_commit": "0", "capabilities": ["table_inspection", "table_paging",
+                                                                       "ordered_sources", "source_inventory"]}).encode()
+
+        class DrippingStatus(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body) + 35))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                    for _ in range(35):
+                        time.sleep(0.1)
+                        self.wfile.write(b" ")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *_):
+                pass
+
+        with (ThreadingHTTPServer(("127.0.0.1", 0), DrippingStatus) as server,
+              tempfile.TemporaryDirectory(prefix="rowvane-audit-drip-") as directory):
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            root = Path(directory)
+            (root / "session.json").write_text(json.dumps({"api_major": 1, "bearer_token": "0" * 64,
+                                                          "address": f"127.0.0.1:{server.server_port}"}))
+            report = root / "audit.json"
+            try:
+                started = time.monotonic()
+                result = subprocess.run([sys.executable, "-B", ROOT / "examples/postgres_outbox.py",
+                                         "--runtime-dir", root, "--audit", "--mapped", "--outbox-schema", "items",
+                                         "--table-id", str(uuid4()), "--audit-wait", "1", "--output", report],
+                                        capture_output=True, text=True, timeout=6)
+                self.assertLess(time.monotonic() - started, 2.5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("did not reach a checked delivery cut", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(report.exists())
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_wait_retains_the_postgres_snapshot_when_the_first_cut_moves(self):
+        table = str(uuid4())
+        feed = str(uuid4())
+        cut = {"instance_id": str(uuid4()), "run_id": str(uuid4()), "published_commit": "2"}
+        status = {**cut, "capabilities": ["table_inspection", "table_paging", "ordered_sources", "source_inventory"]}
+        cursor = {"feed_id": feed, "instance_id": cut["instance_id"], "table_id": table,
+                  "confirmed_position": 5, "rowvane_offset": 5}
+        original = {"feed_id": feed, "position": 7, "cursor": cursor}
+
+        with tempfile.TemporaryDirectory(prefix="rowvane-audit-cut-race-") as directory:
+            root = Path(directory)
+            (root / "session.json").write_text("{}")
+            cli = ["postgres_outbox.py", "--runtime-dir", str(root), "--audit", "--mapped", "--outbox-schema", "items",
+                   "--table-id", table, "--audit-wait", "5", "--output"]
+            replacement = str(uuid4())
+            for name, new_snapshot, error in [
+                ("replacement", {"feed_id": replacement, "cursor": {**cursor, "feed_id": replacement}}, "changed identity"),
+                ("head", {"position": 6}, "position regressed"),
+                ("cursor", {"cursor": {**cursor, "confirmed_position": 4, "rowvane_offset": 4}}, "position regressed"),
+                ("run", {}, "workspace or run changed"),
+            ]:
+                snapshots = [{"limited": True, "samples": [{"same_mapping": True, "outbox": outbox}]}
+                             for outbox in (original, {**original, **new_snapshot})]
+                retry = {**status, "run_id": str(uuid4())} if name == "run" else status
+                responses = [(200, status), (200, cut), (200, {**cut, "published_commit": "3"}),
+                             (200, retry), (200, cut), (200, cut)]
+                binding = {"feed_id": new_snapshot.get("feed_id", feed), "state": "caught_up", "outbox_head": "7",
+                           "confirmed_position": "7", "rowvane_offset": "7"}
+                output = StringIO()
+                destination = root / f"{name}.json"
+                with self.subTest(case=name):
+                    with (patch.object(sys, "argv", [*cli, str(destination)]),
+                          patch("postgres_outbox.request", side_effect=responses),
+                          patch("postgres_outbox.read_audit_rows", side_effect=snapshots),
+                          patch("postgres_outbox.observe_outbox_at_cut", return_value=(binding, [])),
+                          patch("postgres_outbox.time.sleep"), redirect_stdout(output),
+                          self.assertRaisesRegex(RuntimeError, error)):
+                        postgres_outbox.main()
+                    self.assertEqual(output.getvalue(), "")
+                    self.assertFalse(destination.exists())
+
+    def test_audit_key_files_preserve_boundaries_and_reject_ambiguous_documents(self):
+        with tempfile.TemporaryDirectory(prefix="rowvane-audit-key-") as directory:
+            path = Path(directory) / "key.json"
+            for value in ["-9223372036854775808", "9223372036854775807"]:
+                key = {"type": "int64", "value": value}
+                path.write_text(json.dumps(key), encoding="utf-8")
+                self.assertEqual(postgres_outbox.read_audit_key(path), key)
+            for invalid in [
+                b'null', b'[]', b'{"type":"int64","value":1}', b'{"type":"int64","value":"-0"}',
+                b'{"type":"int64","value":"9223372036854775808"}', b'{"type":"text","value":"\\u0000"}',
+                b'{"type":"int64","value":"0","\\u0076alue":"1"}', b'{' * 4097,
+            ]:
+                path.write_bytes(invalid)
+                with self.subTest(invalid=invalid[:50]), self.assertRaises(ValueError):
+                    postgres_outbox.read_audit_key(path)
+
+
 @unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
 class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
     def install_uuid_feed(self):
@@ -103,6 +271,417 @@ class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
             {"source": "Quantity", "target": "quantity"},
         ]}
         self.install(mapping, outbox_schema="uuid_feed")
+
+    def test_audit_caught_up_uuid_feed_compares_every_row_without_disclosing_values(self):
+        self.install_uuid_feed()
+        sql(PSQL, """
+            INSERT INTO "Warehouse Read"."UUID Items"
+            SELECT ('20000000-0000-0000-0000-' || lpad(i::text, 12, '0'))::uuid, NULL, i
+            FROM generate_series(1, 25) AS g(i);
+        """)
+        manifest = postgres_outbox.prepare_catalog(self.pg, str(uuid4()), "Audited inventory", outbox_schema="uuid_feed")
+        table_id = manifest["tables"][0]["table_id"]
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-feed-audit-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+
+                def send(method, route, payload=None):
+                    status, document = request(session, method, route, payload)
+                    self.assertEqual(status, 200, document)
+                    return document
+
+                drain(self.pg, send, table_id, mapped=True, outbox_schema="uuid_feed")
+                requests = []
+
+                def trace(method, route, payload=None):
+                    requests.append((method, route, payload))
+                    return send(method, route, payload)
+
+                def audit(max_rows=100):
+                    return postgres_outbox.audit_outbox(
+                        self.pg, trace, table_id, outbox_schema="uuid_feed", max_rows=max_rows,
+                    )
+
+                before = send("GET", "/status")["published_commit"]
+                matched = audit()
+                self.assertEqual(matched["state"], "matched")
+                self.assertEqual(matched["postgres_rows"], "27")
+                self.assertEqual(matched["rowvane_rows"], "27")
+                self.assertEqual(matched["rows"], {"equal": "27", "changed": "0", "postgres_only": "0", "rowvane_only": "0"})
+                self.assertEqual(send("GET", "/status")["published_commit"], before)
+                self.assertEqual(len([route for method, route, _ in requests if method == "POST"]), 2)
+                self.assertTrue(all(method == "GET" or route == f"/tables/{table_id}/inspect"
+                                    for method, route, _ in requests))
+                self.assertEqual(audit(max_rows=20)["state"], "limit_exceeded")
+                lower = {"type": "text", "value": "20000000-0000-0000-0000-000000000025"}
+                upper = {"type": "text", "value": "aaaaaaaa-0000-0000-0000-000000000010"}
+                narrowed = postgres_outbox.audit_outbox(
+                    self.pg, trace, table_id, outbox_schema="uuid_feed", max_rows=1, after=lower, through=upper,
+                )
+                self.assertEqual((narrowed["state"], narrowed["scope"], narrowed["rowvane_rows"]),
+                                 ("matched", "key_range", "1"))
+                self.assertNotIn(upper["value"], json.dumps(narrowed))
+                empty = postgres_outbox.audit_outbox(
+                    self.pg, trace, table_id, outbox_schema="uuid_feed", max_rows=1, after=upper, through=upper,
+                )
+                self.assertEqual((empty["state"], empty["rowvane_rows"]), ("matched", "0"))
+                requests.clear()
+                crossing = postgres_outbox.audit_outbox(
+                    self.pg, trace, table_id, outbox_schema="uuid_feed", max_rows=21,
+                    after={"type": "text", "value": "20000000-0000-0000-0000-000000000004"},
+                    through=lower,
+                )
+                self.assertEqual(crossing["rows"], {
+                    "equal": "21", "changed": "0", "postgres_only": "0", "rowvane_only": "0",
+                })
+                pages = [payload["query"]["after"]["value"] for method, _, payload in requests if method == "POST"]
+                self.assertEqual(pages, [
+                    "20000000-0000-0000-0000-000000000004",
+                    "20000000-0000-0000-0000-000000000024",
+                ])
+                with self.assertRaisesRegex(ValueError, "mapped INT64 or TEXT primary key"):
+                    postgres_outbox.audit_outbox(
+                        self.pg, trace, table_id, outbox_schema="uuid_feed",
+                        after={"type": "text", "value": "NOT-A-UUID"},
+                    )
+                with patch("postgres_outbox.MAX_AUDIT_ROW_BYTES", 128):
+                    self.assertEqual(audit()["state"], "limit_exceeded")
+                with patch("postgres_outbox.MAX_AUDIT_RECEIPT_BYTES", 8):
+                    with self.assertRaisesRegex(RuntimeError, "receipt evidence exceeds"):
+                        audit()
+
+                sql(PSQL, """
+                    BEGIN;
+                    SET LOCAL session_replication_role = replica;
+                    UPDATE "Warehouse Read"."UUID Items" SET "Quantity" = 784739929
+                    WHERE "Item ID" = 'aaaaaaaa-0000-0000-0000-000000000010';
+                    COMMIT;
+                """)
+                different = audit()
+                self.assertEqual(different["state"], "different")
+                self.assertEqual(different["postgres_rows"], different["rowvane_rows"])
+                self.assertEqual(different["rows"], {"equal": "26", "changed": "1", "postgres_only": "0", "rowvane_only": "0"})
+                for hidden in ["784739929", "aaaaaaaa-0000-0000-0000-000000000010", "Warehouse Read"]:
+                    self.assertNotIn(hidden, json.dumps(different))
+                sql(PSQL, """
+                    BEGIN;
+                    SET LOCAL session_replication_role = replica;
+                    DELETE FROM "Warehouse Read"."UUID Items" WHERE "Item ID" = '10000000-0000-0000-0000-000000000020';
+                    INSERT INTO "Warehouse Read"."UUID Items" VALUES ('f1000000-0000-0000-0000-000000000021', NULL, 91);
+                    COMMIT;
+                """)
+                locations = audit()["rows"]
+                self.assertEqual(locations, {"equal": "25", "changed": "1", "postgres_only": "1", "rowvane_only": "1"})
+                sql(PSQL, """
+                    BEGIN;
+                    SET LOCAL session_replication_role = replica;
+                    DELETE FROM "Warehouse Read"."UUID Items" WHERE "Item ID" = 'f1000000-0000-0000-0000-000000000021';
+                    INSERT INTO "Warehouse Read"."UUID Items" VALUES ('10000000-0000-0000-0000-000000000020', NULL, 2);
+                    COMMIT;
+                """)
+
+                sql(PSQL, """
+                    UPDATE "Warehouse Read"."UUID Items" SET "Quantity" = 8
+                    WHERE "Item ID" = 'aaaaaaaa-0000-0000-0000-000000000010';
+                """)
+                requests.clear()
+                self.assertEqual(audit()["state"], "delivery_pending")
+                self.assertTrue(all(method == "GET" for method, _, _ in requests))
+                drain(self.pg, send, table_id, mapped=True, outbox_schema="uuid_feed")
+                self.assertEqual(audit()["state"], "matched")
+
+                def move_cut(method, route, payload=None):
+                    if route.endswith("/inspect") and payload["query"]["after"] is not None:
+                        send("POST", "/producers", {
+                            "producer_id": str(uuid4()), "definition": {"label": "Audit paging fixture"},
+                        })
+                        code, document = request(session, method, route, payload)
+                        self.assertEqual(code, 409)
+                        self.assertEqual(document["error"]["code"], "TABLE_CUT_CHANGED")
+                        raise postgres_outbox.OutboxCutMoved("RowVane moved during the mapped audit")
+                    return send(method, route, payload)
+
+                with self.assertRaises(postgres_outbox.OutboxCutMoved):
+                    postgres_outbox.audit_outbox(self.pg, move_cut, table_id, outbox_schema="uuid_feed")
+
+                cli = [
+                    sys.executable, "-B", str(ROOT / "examples/postgres_outbox.py"),
+                    "--runtime-dir", str(runtime), "--psql", PSQL,
+                    "--table-id", table_id, "--mapped", "--outbox-schema", "uuid_feed", "--audit",
+                ]
+                result = subprocess.run(cli, capture_output=True, text=True, timeout=20, check=True)
+                self.assertEqual(json.loads(result.stdout)["state"], "matched")
+                self.assertEqual(result.stderr, "")
+                report_path = root / "single-audit.json"
+                saved = subprocess.run(cli + ["--output", str(report_path)], capture_output=True, text=True,
+                                       timeout=20, check=True)
+                self.assertEqual(report_path.read_text(encoding="utf-8"), saved.stdout)
+                self.assertEqual(report_path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(saved.stdout), json.loads(result.stdout))
+                limited = subprocess.run(cli + ["--audit-max-rows", "1"], capture_output=True, text=True,
+                                         timeout=20, check=True)
+                self.assertEqual(json.loads(limited.stdout)["state"], "limit_exceeded")
+                after_file, through_file = root / "audit-lower.json", root / "audit-upper.json"
+                after_file.write_text(json.dumps(lower), encoding="utf-8")
+                through_file.write_text(json.dumps(upper), encoding="utf-8")
+                bounded = subprocess.run(cli + ["--audit-max-rows", "1", "--audit-after-key", str(after_file),
+                                         "--audit-through-key", str(through_file)],
+                                         capture_output=True, text=True, timeout=20, check=True)
+                self.assertEqual(json.loads(bounded.stdout)["rows"]["equal"], "1")
+                self.assertNotIn(upper["value"], bounded.stdout)
+                arguments, statement = root / "audit-arguments.txt", root / "audit-stdin.sql"
+                psql = root / "audit-capture-psql"
+                psql.write_text("#!/bin/sh\numask 077\n"
+                                f"printf '%s\\n' \"$@\" >> {quote(str(arguments))}\n"
+                                f"tee -a {quote(str(statement))} | {quote(PSQL)} \"$@\"\n")
+                psql.chmod(0o700)
+                private = [str(psql) if argument == PSQL else argument for argument in cli]
+                result = subprocess.run(private + ["--audit-after-key", str(after_file), "--audit-through-key", str(through_file)],
+                                        capture_output=True, text=True, timeout=20, check=True)
+                self.assertEqual(json.loads(result.stdout)["rows"]["equal"], "1")
+                encoded_key = json.dumps(upper, ensure_ascii=True).encode("ascii").hex()
+                self.assertIn(encoded_key, statement.read_text())
+                self.assertNotIn(encoded_key, arguments.read_text())
+                self.assertNotIn(upper["value"], arguments.read_text())
+                self.assertNotIn("--command", arguments.read_text())
+                incompatible = subprocess.run(cli + ["--prune-confirmed"], capture_output=True, text=True, timeout=20)
+                self.assertEqual(incompatible.returncode, 2)
+                self.assertEqual(incompatible.stdout, "")
+                self.assertIn("--audit needs one named mapped feed", incompatible.stderr)
+
+    def test_audit_named_integer_and_utf8_feeds_with_an_audit_only_role(self):
+        for namespace in ("signed_audit_feed", "text_audit_feed"):
+            self.addCleanup(sql, PSQL, f"DROP SCHEMA IF EXISTS {namespace} CASCADE;")
+        self.addCleanup(sql, PSQL, "DROP OWNED BY rowvane_audit_reader; DROP ROLE rowvane_audit_reader;")
+        sql(PSQL, """
+            CREATE ROLE rowvane_audit_reader NOLOGIN;
+            CREATE TABLE "Warehouse Read"."Signed Audit" (
+                "ID" bigint PRIMARY KEY, "Exact Cost" numeric(21,4), "Seen At" timestamptz, "Flag" boolean
+            );
+            INSERT INTO "Warehouse Read"."Signed Audit" VALUES
+                (-9223372036854775808, -9007199254740993.0001, '1969-12-31 23:59:59.999999+00', NULL),
+                (9223372036854775807, NULL, NULL, false);
+            CREATE TABLE "Warehouse Read"."Text Audit" (
+                "ID" varchar(16) COLLATE "C" PRIMARY KEY, "Line ""note"" count" varchar(16), "Exact Cost" numeric(21,4)
+            );
+            INSERT INTO "Warehouse Read"."Text Audit" VALUES
+                ('éclair', 'stock', -9.0001), ('zebra', NULL, NULL), ('''quote', E'line\nline', 42.0000);
+            GRANT USAGE ON SCHEMA "Warehouse Read" TO rowvane_audit_reader;
+            GRANT SELECT ("ID", "Exact Cost", "Seen At", "Flag") ON "Warehouse Read"."Signed Audit" TO rowvane_audit_reader;
+            GRANT SELECT ("ID", "Line ""note"" count", "Exact Cost") ON "Warehouse Read"."Text Audit" TO rowvane_audit_reader;
+        """)
+        specifications = [
+            ("signed_audit_feed", "Signed Audit", [("Exact Cost", "cost"), ("Seen At", "seen_at"), ("Flag", "flag")], 2),
+            ("text_audit_feed", "Text Audit", [('Line "note" count', "note"), ("Exact Cost", "cost")], 3),
+        ]
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-audit-role-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                targets = []
+
+                def send(method, route, payload=None):
+                    status, outcome = request(session, method, route, payload)
+                    self.assertEqual(status, 200, outcome)
+                    return outcome
+
+                for namespace, name, attributes, count in specifications:
+                    self.install({"schema": "Warehouse Read", "table": name, "key": "ID", "columns": [
+                        {"source": previous, "target": projected} for previous, projected in [("ID", "id"), *attributes]
+                    ]}, outbox_schema=namespace)
+                    sql(PSQL, f"""
+                        GRANT USAGE ON SCHEMA {namespace} TO rowvane_audit_reader;
+                        GRANT SELECT ON {namespace}.feed, {namespace}.consumer, {namespace}.change_log TO rowvane_audit_reader;
+                        GRANT SELECT (singleton, specification) ON {namespace}.capture_mapping TO rowvane_audit_reader;
+                        GRANT EXECUTE ON FUNCTION {namespace}.checked_projection(boolean),
+                            {namespace}.timestamp_micros(timestamptz), {namespace}.fixed_decimal_text(numeric) TO rowvane_audit_reader;
+                    """)
+                    table = str(uuid4())
+                    manifest = postgres_outbox.prepare_catalog(self.pg, table, name, outbox_schema=namespace)
+                    path = root / f"{namespace}.json"
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+                    drain(self.pg, send, table, mapped=True, outbox_schema=namespace)
+                    targets.append({"schema": namespace, "table_id": table, "table_name": name})
+                    readonly = lambda query: self.pg("SET ROLE rowvane_audit_reader; " + query)
+                    report = postgres_outbox.audit_outbox(readonly, send, table, outbox_schema=namespace)
+                    self.assertEqual(report["state"], "matched")
+                    self.assertEqual(report["rowvane_rows"], str(count))
+                    privileges = readonly(f"SELECT to_json(has_table_privilege('{namespace}.consumer', 'UPDATE'));")
+                    self.assertFalse(privileges)
+                    if namespace == "signed_audit_feed":
+                        key = {"type": "int64", "value": "-9223372036854775808"}
+                        last = {"type": "int64", "value": "9223372036854775807"}
+                    else:
+                        key = {"type": "text", "value": "'quote"}
+                        last = {"type": "text", "value": "zebra"}
+                    window = postgres_outbox.audit_outbox(
+                        readonly, send, table, outbox_schema=namespace, max_rows=1, after=key, through=last,
+                    )
+                    self.assertEqual(window["state"], "matched")
+                    self.assertEqual(window["rows"]["equal"], "1")
+                    self.assertNotIn(key["value"], json.dumps(window))
+                    self.assertNotIn(last["value"], json.dumps(window))
+
+                requests = []
+
+                def traced(method, route, payload=None):
+                    requests.append((method, route, payload))
+                    return send(method, route, payload)
+
+                group = postgres_outbox.audit_group(readonly, traced, targets, max_rows=5)
+                self.assertEqual(group["state"], "matched")
+                self.assertEqual([feed["rowvane_rows"] for feed in group["feeds"]], ["2", "3"])
+                self.assertEqual([feed["published_commit"] for feed in group["feeds"]], [group["published_commit"]] * 2)
+                self.assertEqual(postgres_outbox.audit_group(readonly, traced, targets, max_rows=4)["state"], "limit_exceeded")
+                with patch("postgres_outbox.MAX_AUDIT_ROWVANE_BYTES", 40):
+                    self.assertEqual(postgres_outbox.audit_group(readonly, traced, targets)["state"], "limit_exceeded")
+
+                sql(PSQL, """
+                    UPDATE "Warehouse Read"."Text Audit" SET "Exact Cost" = 41.0000 WHERE "ID" = chr(39) || 'quote';
+                """)
+                requests.clear()
+                waiting = postgres_outbox.audit_group(readonly, traced, targets)
+                self.assertEqual(waiting["state"], "delivery_pending")
+                self.assertEqual([feed["state"] for feed in waiting["feeds"]], ["matched", "delivery_pending"])
+                self.assertEqual([route for method, route, _ in requests if method == "POST"],
+                                 [f"/tables/{targets[0]['table_id']}/inspect"])
+                plan = root / "audit-feeds.json"
+                plan.write_text(json.dumps({"format_version": "1", "feeds": targets}), encoding="utf-8")
+                cli_base = [sys.executable, "-B", str(ROOT / "examples/postgres_outbox.py"),
+                            "--runtime-dir", str(runtime), "--psql", PSQL, "--audit-group", str(plan)]
+                timeout_path = root / "expired-audit.json"
+                expired = subprocess.run(cli_base + ["--audit-wait", "1", "--output", str(timeout_path)],
+                                         capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(expired.returncode, 0)
+                self.assertIn("The mapped audit did not reach a checked delivery cut", expired.stderr)
+                self.assertEqual(expired.stdout, "")
+                self.assertFalse(timeout_path.exists())
+                waited = root / "waited-audit.json"
+                with subprocess.Popen(cli_base + ["--audit-wait", "10", "--output", str(waited)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                    try:
+                        time.sleep(0.3)
+                        self.assertIsNone(process.poll())
+                        self.assertFalse(waited.exists())
+                        drain(self.pg, send, targets[1]["table_id"], mapped=True, outbox_schema=targets[1]["schema"])
+                        stdout, stderr = process.communicate(timeout=15)
+                        self.assertEqual(process.returncode, 0, stderr)
+                        self.assertEqual(json.loads(stdout)["state"], "matched")
+                        self.assertEqual(waited.read_text(encoding="utf-8"), stdout)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                self.assertEqual(postgres_outbox.audit_group(readonly, traced, targets)["state"], "matched")
+                sql(PSQL, """
+                    BEGIN;
+                    SET LOCAL session_replication_role = replica;
+                    UPDATE "Warehouse Read"."Text Audit" SET "Exact Cost" = 717717.0001 WHERE "ID" = 'zebra';
+                    COMMIT;
+                """)
+                mixed = postgres_outbox.audit_group(readonly, traced, targets)
+                self.assertEqual(mixed["state"], "different")
+                self.assertEqual([feed["state"] for feed in mixed["feeds"]], ["matched", "different"])
+                self.assertEqual(mixed["feeds"][1]["rows"]["changed"], "1")
+                self.assertNotIn("717717", json.dumps(mixed))
+
+                output = root / "verified-audit.json"
+                cli = cli_base + ["--output", str(output)]
+                run = subprocess.run(cli, capture_output=True, text=True, timeout=20, check=True)
+                self.assertEqual(json.loads(run.stdout), mixed)
+                self.assertEqual(output.read_text(encoding="utf-8"), run.stdout)
+                self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+                old_bytes = output.read_bytes()
+                exists = subprocess.run(cli, capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(exists.returncode, 0)
+                self.assertEqual(output.read_bytes(), old_bytes)
+                wrong = root / "changed-binding-plan.json"
+                wrong.write_text(json.dumps({"format_version": "1", "feeds": [
+                    targets[0], {**targets[1], "table_name": "A different saved table"},
+                ]}), encoding="utf-8")
+                refused_output = root / "refused-audit.json"
+                bad = subprocess.run([arg if arg not in (str(plan), str(output)) else
+                                      str(wrong) if arg == str(plan) else str(refused_output) for arg in cli],
+                                     capture_output=True, text=True, timeout=20)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertEqual(bad.stdout, "")
+                self.assertFalse(refused_output.exists())
+
+                cut_moved_output = root / "moved-cut-audit.json"
+                observed_pages = []
+
+                def move_later_peer(wire_session, method, route, payload=None, **limits):
+                    if method == "POST" and route.endswith("/inspect"):
+                        observed_pages.append(route)
+                        if route == f"/tables/{targets[1]['table_id']}/inspect":
+                            send("POST", "/producers", {"producer_id": str(uuid4()),
+                                 "definition": {"label": "Two-feed audit cut fixture"}})
+                    return request(wire_session, method, route, payload, **limits)
+
+                output_buffer = StringIO()
+                with (patch.object(sys, "argv", ["postgres_outbox.py", *cli_base[3:],
+                                                 "--output", str(cut_moved_output)]),
+                      patch("postgres_outbox.request", side_effect=move_later_peer),
+                      redirect_stdout(output_buffer),
+                      self.assertRaisesRegex(postgres_outbox.OutboxCutMoved, "rerun the entire audit")):
+                    postgres_outbox.main()
+                self.assertEqual(observed_pages, [f"/tables/{target['table_id']}/inspect" for target in targets])
+                self.assertEqual(output_buffer.getvalue(), "")
+                self.assertFalse(cut_moved_output.exists())
+
+    def test_audit_counts_utf8_bytes_for_mapped_latin1_identifiers_and_values(self):
+        database = "rowvane_audit_latin1"
+        sql(PSQL, f"CREATE DATABASE {database} ENCODING 'LATIN1' TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C';")
+        self.addCleanup(sql, PSQL, f"DROP DATABASE {database};")
+        table_name = "é" * 40
+        label = "é" * 16
+        mapping = {"schema": "public", "table": table_name, "key": "id", "columns": [
+            {"source": "id", "target": "id"}, {"source": "label", "target": "label"},
+        ]}
+        with tempfile.TemporaryDirectory(prefix="rowvane-latin1-audit-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            wrapper = root / "latin1-psql"
+            wrapper.write_text("#!/bin/sh\nexport PGCLIENTENCODING=UTF8\n"
+                               'export PGOPTIONS="${PGOPTIONS:-} -c client_encoding=UTF8"\n'
+                               f"exec {quote(PSQL)} --dbname={database} \"$@\"\n")
+            wrapper.chmod(0o700)
+            sql(str(wrapper), f"""
+                CREATE TABLE "{table_name}" (id integer PRIMARY KEY, label varchar(16));
+                INSERT INTO "{table_name}" VALUES (1, '{label}');
+            """)
+            self.install(mapping, outbox_schema="latin_feed", psql=str(wrapper))
+            pg = lambda query: postgres_outbox.postgres_query(str(wrapper), query, audit=True)
+            table_id = str(uuid4())
+            manifest = postgres_outbox.prepare_catalog(pg, table_id, "Latin-1 audit", outbox_schema="latin_feed")
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", manifest_path)
+
+                def send(method, route, payload=None):
+                    code, document = request(session, method, route, payload)
+                    self.assertEqual(code, 200, document)
+                    return document
+
+                drain(pg, send, table_id, mapped=True, outbox_schema="latin_feed")
+                self.assertEqual(postgres_outbox.audit_outbox(pg, send, table_id, outbox_schema="latin_feed")["state"], "matched")
+                latin1_bytes = len(json.dumps({"id": 1, "image": {"id": 1, "label": label}},
+                                              ensure_ascii=False).encode("latin1")) + 2
+                with patch("postgres_outbox.MAX_AUDIT_ROW_BYTES", latin1_bytes):
+                    report = postgres_outbox.audit_outbox(pg, send, table_id, outbox_schema="latin_feed")
+                self.assertEqual(report["state"], "limit_exceeded")
+                self.assertNotIn(label, json.dumps(report, ensure_ascii=False))
 
     def test_named_uuid_capture_bootstraps_exact_native_keys_and_nullable_values(self):
         self.install_uuid_feed()

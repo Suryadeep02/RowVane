@@ -54,10 +54,10 @@ class MappedPostgresFixture:
             INSERT INTO "Warehouse Read"."Stock Items" VALUES (19, 5, NULL, 'spare'), (-3, 2, 400, NULL);
         """)
 
-    def install(self, mapping=MAPPING, *, error=None, outbox_schema=None):
+    def install(self, mapping=MAPPING, *, error=None, outbox_schema=None, psql=PSQL):
         namespace = [] if outbox_schema is None else [f"--set=outbox_schema={outbox_schema}"]
         install = subprocess.run([
-            PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1",
+            psql, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1",
             "--set=attach_existing=on", f"--set=capture_mapping={json.dumps(mapping)}",
             *namespace,
             "--file=-",
