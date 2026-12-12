@@ -1,5 +1,6 @@
-use super::{PublishedRead, ReadCut, Reply, decode, encode_reply, published_reply};
+use super::{EngineAccess, PublishedRead, ReadCut, Reply, decode, encode_reply, published_reply};
 use crate::json_size::wire_size;
+use crate::snapshot_export::table_wire::{Header, LINE_LIMIT, PIN_LIMIT, ROW_LIMIT, TableStream};
 use rowvane_core::{
     Error, Result, Row, Value,
     durable::{DecimalU64, Id, TableDefinition},
@@ -8,6 +9,83 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_ROWS: usize = 20;
 pub(crate) const MAX_REPLY_BYTES: usize = 1_048_576;
+
+impl EngineAccess {
+    pub(crate) fn pin_table_rows(
+        &self,
+        table: &Id,
+        minimum: &ReadCut,
+        consent: bool,
+    ) -> Result<TableStream> {
+        let published = self.published.read().expect("published table root");
+        let (root, events) = published
+            .as_ref()
+            .ok_or_else(|| Error::new("UNAVAILABLE", "no published workspace"))?;
+        let commit = root.state.commit();
+        if minimum.instance_id != root.instance_id
+            || minimum.run_id.as_str() != events.run_id()
+            || minimum.published_commit.get() > commit
+        {
+            return Err(Error::new(
+                "TABLE_CUT_CHANGED",
+                "the table stream could not pin the requested workspace cut",
+            ));
+        }
+        if root.options.disk_state {
+            return Err(Error::new(
+                "TABLE_EXPORT_UNSUPPORTED_STORAGE",
+                "CSV transfer requires a memory-backed table",
+            ));
+        }
+        if root.options.workspace_key.is_some() && !consent {
+            return Err(Error::new(
+                "PLAINTEXT_EXPORT_CONFIRMATION",
+                "confirm plaintext table export before reading rows",
+            ));
+        }
+        let state = root.state.clone();
+        let instance_id = root.instance_id.clone();
+        drop(published);
+        let database = state.database();
+        let rows = database.table_rows(table.as_str())?;
+        if rows.len() as u64 > ROW_LIMIT {
+            return Err(Error::new(
+                "TABLE_EXPORT_LIMIT",
+                "the table exceeds the 10,000-row CSV export limit",
+            ));
+        }
+        if rows.estimated_bytes() > PIN_LIMIT {
+            return Err(Error::new(
+                "TABLE_PIN_LIMIT",
+                "the table exceeds the retained row budget for streaming",
+            ));
+        }
+        // The borrowed schema is smaller than the exported definition, which additionally
+        // includes the stored column IDs. Refuse a wide table before rebuilding that definition.
+        let schema = database.table_schema(table.as_str())?;
+        if wire_size(schema.columns(), LINE_LIMIT).is_none() {
+            return Err(Error::new(
+                "TABLE_PIN_LIMIT",
+                "the effective schema exceeds the pinned table header limit",
+            ));
+        }
+        let header = Header {
+            cut: ReadCut {
+                instance_id,
+                run_id: minimum.run_id.clone(),
+                published_commit: DecimalU64::new(commit),
+            },
+            table_id: table.clone(),
+            definition: state.current_table_definition(table)?,
+            schema_version: state.table_schema_version(table)?,
+            total_rows: DecimalU64::new(rows.len() as u64),
+        };
+        Ok(TableStream {
+            header,
+            rows: rows.clone(),
+        })
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

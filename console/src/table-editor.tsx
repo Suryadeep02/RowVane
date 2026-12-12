@@ -197,7 +197,7 @@ export function TableEditor({ client, cut, authority, canWrite, busy, authorize,
     }
   }
 
-  return <details className="panel table-creation">
+  return <details id="workspace-table-create" className="panel table-creation">
     <summary>Create a table</summary>
     <form className="editor" noValidate onSubmit={(event) => void submit(event)}>
       <fieldset className="table-fields" disabled={busy || active || !!pending}>

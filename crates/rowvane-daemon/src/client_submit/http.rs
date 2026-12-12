@@ -254,7 +254,29 @@ impl Client {
         route: &str,
         confirm_plaintext: bool,
     ) -> Result<(Incoming, ConnectionTask)> {
-        let request = self.request(Method::GET, route, Vec::new(), confirm_plaintext)?;
+        self.ndjson(Method::GET, route, Vec::new(), confirm_plaintext)
+            .await
+    }
+
+    pub(crate) async fn post_ndjson(
+        &self,
+        route: &str,
+        body: &impl Serialize,
+        confirm_plaintext: bool,
+    ) -> Result<(Incoming, ConnectionTask)> {
+        let bytes = serde_json::to_vec(body).map_err(|_| protocol())?;
+        self.ndjson(Method::POST, route, bytes, confirm_plaintext)
+            .await
+    }
+
+    async fn ndjson(
+        &self,
+        method: Method,
+        route: &str,
+        bytes: Vec<u8>,
+        confirm_plaintext: bool,
+    ) -> Result<(Incoming, ConnectionTask)> {
+        let request = self.request(method, route, bytes, confirm_plaintext)?;
         let (response, connection) = self.receive(request).await?;
         if response.status() != StatusCode::OK {
             let (_, bytes) = json_body(response, JSON_LIMIT).await?;

@@ -1797,6 +1797,7 @@ impl PublishedRead {
                     capabilities.push("disk_backed_base");
                 } else {
                     capabilities.extend([
+                        crate::snapshot_export::table_wire::CAPABILITY,
                         "ordered_sources",
                         "query_preview",
                         "source_batch_check",
@@ -2283,6 +2284,16 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "EXPORT_LIMIT" => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "snapshot export exceeds the output byte limit",
+            false,
+        ),
+        "TABLE_EXPORT_LIMIT" | "TABLE_PIN_LIMIT" => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "the table exceeds the row or retained byte limit for a pinned export",
+            false,
+        ),
+        "TABLE_EXPORT_UNSUPPORTED_STORAGE" => (
+            StatusCode::CONFLICT,
+            "CSV transfer requires a memory-backed table",
             false,
         ),
         "COMPLETENESS_LIMIT" => (

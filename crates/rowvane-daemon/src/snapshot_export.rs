@@ -18,6 +18,7 @@ mod pair;
 mod report_pair;
 mod spool;
 mod table_transfer;
+pub(crate) mod table_wire;
 mod verification;
 
 pub(crate) use compare::{ComparisonChange, ComparisonFormat, KeyedComparison, compare};

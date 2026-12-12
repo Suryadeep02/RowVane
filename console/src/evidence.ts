@@ -1,5 +1,5 @@
 import type { Cut, Snapshot } from "./client.ts";
-import { REVENUE_FIXTURE_SHA256, REVENUE_S1_BAG_KEY, revenueSample } from "./sample.ts";
+import { REVENUE_FIXTURE_SHA256, REVENUE_S1_BAG_KEY, revenueBagKey, revenueSample } from "./sample.ts";
 
 type ViewCut = Pick<Snapshot, "instance_id" | "run_id" | "published_commit" | "view_id" | "generation">;
 type Rows = Snapshot["rows"];
@@ -43,11 +43,6 @@ function matches(value: unknown, pattern: RegExp): value is string {
 
 function int128(value: unknown, min: bigint): boolean {
   return matches(value, /^(0|-?[1-9][0-9]{0,38})$/) && BigInt(value) >= min && BigInt(value) < I128;
-}
-
-function bagKey(rows: Rows): string {
-  return JSON.stringify(rows.map((row) =>
-    JSON.stringify([row.values.map((cell) => [cell.type, cell.value]), row.multiplicity])).sort());
 }
 
 function recordedRows(input: unknown): Rows {
@@ -94,8 +89,8 @@ export async function parseIndependentReport(text: string): Promise<IndependentR
   } else {
     const comparison = object(raw, "status", "checker_version", "expected_rows", "observed_rows");
     require((raw.status === "matched" || raw.status === "mismatch") && comparison.checker_version === "2.0.0");
-    const expected = bagKey(recordedRows(comparison.expected_rows));
-    const observed = bagKey(recordedRows(comparison.observed_rows));
+    const expected = revenueBagKey(recordedRows(comparison.expected_rows));
+    const observed = revenueBagKey(recordedRows(comparison.observed_rows));
     require(expected === REVENUE_S1_BAG_KEY);
     require((raw.status === "matched") === (expected === observed));
   }
@@ -116,7 +111,7 @@ export function evidenceState(
   if (!sameCut(report.cut, snapshot) || report.cut.view_id !== snapshot.view_id ||
       report.cut.generation !== snapshot.generation) return "stale";
   if (report.comparison.status === "checker_failed") return "checker_failed";
-  return bagKey(snapshot.rows) === bagKey(report.comparison.observed_rows) ? report.comparison.status : "unverified";
+  return revenueBagKey(snapshot.rows) === revenueBagKey(report.comparison.observed_rows) ? report.comparison.status : "unverified";
 }
 
 export function liveEvidence(snapshot: Snapshot, status: EvidenceState) {

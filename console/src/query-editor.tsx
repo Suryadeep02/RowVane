@@ -384,7 +384,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   return (
     <section className="panel editor">
       <h2>Query editor</h2>
-      {sample && <button type="button" disabled={pending !== null || operation !== null || validating || registering} onClick={loadSample}>
+      {sample && <button id="workspace-revenue-query" type="button" disabled={pending !== null || operation !== null || validating || registering} onClick={loadSample}>
         Use revenue query
       </button>}
       <ReportBuilder tables={tables} disabled={!!pending || !!operation || validating || registering || otherWrite}

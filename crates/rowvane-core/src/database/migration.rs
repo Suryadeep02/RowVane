@@ -3,7 +3,8 @@ use crate::{Column, Error, Result, Schema, Value, limits::Limits, operators::Wor
 use std::sync::Arc;
 
 impl Database {
-    pub(crate) fn table_schema(&self, id: &str) -> Result<&Schema> {
+    /// Borrow the effective read-only schema of a table at this database cut.
+    pub fn table_schema(&self, id: &str) -> Result<&Schema> {
         self.tables
             .get(id)
             .map(|table| &table.schema)

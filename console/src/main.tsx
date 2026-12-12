@@ -9,6 +9,10 @@ import { WorkspaceChart } from "./workspace-chart.tsx";
 import { CellValue } from "./cell-value.tsx";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { WorkspaceCapacity } from "./workspace-capacity.tsx";
+import { WorkspaceStartCard } from "./workspace-start-card.tsx";
+import { workspaceStart } from "./workspace-start.ts";
+import type { WorkspaceStart } from "./workspace-start.ts";
+import { revenueSample } from "./sample.ts";
 import type { ColumnMigrationSession, PendingColumnMigration } from "./column-editor.tsx";
 import { GatewayWorkspace, GuardedGatewayWorkspace } from "./gateway-workspace.tsx";
 import { hasGatewayHistory } from "./gateway-writer.ts";
@@ -35,6 +39,16 @@ import "./style.css";
 
 const pages = ["Overview", "Workspace", "Sources", "Trace", "Recovery lab", "Evidence"] as const;
 type Page = (typeof pages)[number];
+
+const startTargets: Partial<Record<WorkspaceStart["kind"], string>> = {
+  "create-table": "#workspace-table-create",
+  "draft-report": "#query-draft",
+  "sample-query": "#workspace-revenue-query",
+  "sample-load": "#sample-step",
+  "sample-correct": "#sample-step",
+  "sample-report": "#view",
+  "sample-result": "#view",
+};
 
 function errorText(error: unknown): string {
   if (!(error instanceof ApiFailure)) return "The request could not be completed.";
@@ -471,6 +485,25 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const connectionLabel = refreshError ? "Stale" : traceUncertain ? "Live updates unconfirmed" : busy ? "Refreshing" : "Connected";
   const connectionAnnouncement = refreshError ? "The workspace may be stale." : traceUncertain
     ? "Live updates are unconfirmed." : "Connected to the local engine.";
+  const start = page === "Overview" ? workspaceStart({ latest: evidenceLatest, lifecycle: writerStatus.lifecycle,
+    catalog, snapshot, stale: busy || Boolean(refreshError) || traceUncertain }) : undefined;
+
+  function openStart(step: WorkspaceStart) {
+    setPage(step.kind === "recovery" ? "Recovery lab" : "Workspace");
+    if ((step.kind === "sample-report" || step.kind === "sample-result") && inspection.selected !== revenueSample.view.view_id) {
+      void refresh(revenueSample.view.view_id);
+    }
+    requestAnimationFrame(() => {
+      const selector = startTargets[step.kind];
+      const target = selector ? content.current?.querySelector<HTMLElement>(selector) : undefined;
+      if (target instanceof HTMLDetailsElement) {
+        target.open = true;
+        (target.querySelector("summary") ?? content.current)?.focus();
+      } else {
+        (target ?? content.current)?.focus();
+      }
+    });
+  }
 
   function renderSources(access?: SourceWriteAccess) {
     if (page !== "Sources") return null;
@@ -560,13 +593,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                 }}>Open workspace</button>
               </section>
               <WorkspaceCapacity status={writerStatus} />
-              <section className="panel">
-                <h2>Revenue sample</h2>
-                <p>Start with empty synthetic Customers and Orders tables, then validate the query and explicitly load the sample rows in the workspace.</p>
-                <details>
-                  <summary>Create a fresh local sample</summary>
-                  <pre>rowvane-daemon demo-init --sample revenue --data-dir NEW_PATH</pre>
-                </details>
+              {start && <WorkspaceStartCard step={start} onOpen={() => openStart(start)}>
                 <details>
                   <summary>See an unmatched order example</summary>
                   <p>In this fixture, order 101 references customer 7. The order stays in the source table while an inner join omits it whenever the customer is missing.</p>
@@ -582,7 +609,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                     </table>
                   </div>
                 </details>
-              </section>
+              </WorkspaceStartCard>}
             </>
           )}
 

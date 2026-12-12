@@ -47,7 +47,8 @@ impl TableRows {
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &Value> {
         self.0.keys()
     }
-    pub(super) fn estimated_bytes(&self) -> u64 {
+    /// Estimate the bytes charged when retaining this table's complete row root.
+    pub fn estimated_bytes(&self) -> u64 {
         self.0.estimated_bytes()
     }
     pub(super) fn additional_insert_bytes(&self, key: &Value, row: &Row) -> u64 {

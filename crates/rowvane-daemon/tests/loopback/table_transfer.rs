@@ -127,6 +127,365 @@ async fn intercept_session(path: &Path) -> (tokio::net::TcpListener, Vec<u8>) {
     (listener, original)
 }
 
+fn legacy_status(reply: &mut Value) {
+    reply["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|capability| capability != "table_snapshot_stream");
+}
+
+fn stream_request(address: SocketAddr, auth: &str, status: &Value) -> String {
+    let expected = json!({"instance_id":status["instance_id"],"run_id":status["run_id"],
+        "published_commit":status["published_commit"]})
+    .to_string();
+    format!(
+        "POST /api/v1/tables/{TABLE}/export-rows HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{expected}",
+        expected.len()
+    )
+}
+
+async fn send_stream(mut socket: TcpStream, chunked: &str) {
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await.unwrap();
+    socket.write_all(chunked.as_bytes()).await.unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+async fn open_stream(
+    address: SocketAddr,
+    auth: &str,
+    status: &Value,
+) -> (
+    hyper::Response<hyper::body::Incoming>,
+    tokio::task::JoinHandle<()>,
+) {
+    use http_body_util::Full;
+    use hyper::{Request, body::Bytes, client::conn::http1};
+    use hyper_util::rt::TokioIo;
+    let socket = TcpStream::connect(address).await.unwrap();
+    let (mut client, connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let expected = json!({"instance_id":status["instance_id"],"run_id":status["run_id"],
+        "published_commit":status["published_commit"]})
+    .to_string();
+    let request = Request::post(format!("/api/v1/tables/{TABLE}/export-rows"))
+        .header("Host", address.to_string())
+        .header(
+            "Authorization",
+            auth.strip_prefix("Authorization: ").unwrap().trim_end(),
+        )
+        .header("Connection", "close")
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(expected)))
+        .unwrap();
+    (client.send_request(request).await.unwrap(), task)
+}
+
+#[tokio::test]
+async fn pinned_transfer_keeps_preceding_rows_and_schema_after_a_same_table_write() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 22).await;
+    let before = live_status(address, &auth).await;
+    assert!(
+        before["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("table_snapshot_stream"))
+    );
+    let session_path = root.join("runtime/session.json");
+    let (listener, original) = intercept_session(&session_path).await;
+    let relay = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, first, request) = relay_request(stream, address).await;
+        assert!(first.starts_with("GET /api/v1/status "));
+        let (status, reply) = exchange_text(address, &request).await;
+        relay_reply(stream, status, &reply).await;
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, first, request) = relay_request(stream, address).await;
+        assert!(first.starts_with(&format!("POST /api/v1/tables/{TABLE}/export-rows ")));
+        let opened = catalog_fixture_post(address, &auth, "producers", json!({
+            "producer_id":"6793f2af-c997-49a4-a4bc-000000000095","definition":{"label":"After status"},
+        })).await;
+        let (status, chunked) = exchange_text(address, &request).await;
+        assert_eq!(status, 200, "{chunked}");
+        let changed = catalog_fixture_post(
+            address,
+            &auth,
+            "catalog/migrations",
+            json!({
+                "operation_id":"6793f2af-c997-49a4-a4bc-000000000094", "table_id":TABLE,
+                "expected_schema_version":"1",
+                "column":{"column_id":LABEL,"name":"label","type":"text","nullable":false},
+                "default":{"type":"text","value":"new schema"},
+            }),
+        )
+        .await;
+        assert_ne!(changed["published_commit"], opened["published_commit"]);
+        send_stream(stream, &chunked).await;
+        opened["published_commit"].clone()
+    };
+    let (result, opened) = timeout(Duration::from_secs(8), async {
+        tokio::join!(export(root, "pinned", &[]), relay)
+    })
+    .await
+    .unwrap();
+    fs::write(&session_path, original).unwrap();
+    let receipt = submit_receipt(result);
+    assert_ne!(opened, before["published_commit"]);
+    assert_eq!(receipt["published_commit"], opened);
+    assert_eq!(receipt["schema_version"], "1");
+    assert_eq!(receipt["total_rows"], "22");
+    let directory = root.join("runtime/exports/pinned");
+    let csv = fs::read_to_string(directory.join("rows.csv")).unwrap();
+    assert_eq!(
+        csv,
+        format!(
+            "\"id\"\r\n{}",
+            (1..=22)
+                .map(|value| format!("{value}\r\n"))
+                .collect::<String>()
+        )
+    );
+    let descriptor: Value =
+        serde_json::from_slice(&fs::read(directory.join("schema.json")).unwrap()).unwrap();
+    assert_eq!(
+        descriptor["columns"],
+        json!([{"name":"id", "type":"int64", "nullable":false}])
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pinned_transfer_authenticates_open_and_never_publishes_a_bad_or_retired_stream() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (mut address, mut auth, mut stop, mut task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 22).await;
+    let before = live_status(address, &auth).await;
+    let (code, error) = exchange(address, &stream_request(address, "", &before)).await;
+    assert_eq!(code, 401, "{error}");
+    let mut wrong_run = before.clone();
+    wrong_run["run_id"] = json!("6793f2af-c997-49a4-a4bc-000000000097");
+    let (code, error) = exchange(address, &stream_request(address, &auth, &wrong_run)).await;
+    assert_eq!(code, 409);
+    assert_eq!(error["error"]["code"], "TABLE_CUT_CHANGED");
+
+    let session = root.join("runtime/session.json");
+    let (listener, original) = intercept_session(&session).await;
+    let truncated = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, _, request) = relay_request(stream, address).await;
+        let (code, status) = exchange_text(address, &request).await;
+        relay_reply(stream, code, &status).await;
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, _, request) = relay_request(stream, address).await;
+        let (code, mut chunked) = exchange_text(address, &request).await;
+        assert_eq!(code, 200);
+        let index = chunked.find("\"sha256\":\"").unwrap() + "\"sha256\":\"".len();
+        let replacement = if &chunked[index..index + 1] == "0" {
+            "1"
+        } else {
+            "0"
+        };
+        chunked.replace_range(index..index + 1, replacement);
+        send_stream(stream, &chunked).await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(export(root, "bad-pinned", &[]), truncated)
+    })
+    .await
+    .unwrap();
+    fs::write(&session, original).unwrap();
+    refused(result, "TABLE_EXPORT_INCOMPLETE");
+    no_export(root);
+
+    let (listener, _) = intercept_session(&session).await;
+    let retired = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, _, request) = relay_request(stream, address).await;
+        let (code, status) = exchange_text(address, &request).await;
+        relay_reply(stream, code, &status).await;
+        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, _, request) = relay_request(stream, address).await;
+        let (code, chunked) = exchange_text(address, &request).await;
+        assert_eq!(code, 200);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let restarted = start_client_server(&roots).await;
+        send_stream(stream, &chunked).await;
+        restarted
+    };
+    let (result, restarted) = timeout(Duration::from_secs(8), async {
+        tokio::join!(export(root, "retired-pinned", &[]), retired)
+    })
+    .await
+    .unwrap();
+    (address, auth, stop, task) = restarted;
+    refused(result, "TABLE_CUT_CHANGED");
+    no_export(root);
+    let after = live_status(address, &auth).await;
+    assert_eq!(before["published_commit"], after["published_commit"]);
+    assert_ne!(before["run_id"], after["run_id"]);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pinned_budget_refusal_keeps_existing_paged_transfer_available_at_the_same_cut() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 22).await;
+    let before = live_status(address, &auth).await;
+    let session = root.join("runtime/session.json");
+    let (listener, original) = intercept_session(&session).await;
+    let relay = async {
+        for index in 0..4 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, line, request) = relay_request(stream, address).await;
+            if index == 1 {
+                assert!(line.starts_with(&format!("POST /api/v1/tables/{TABLE}/export-rows ")));
+                relay_reply(stream, 413, &json!({"error":{
+                    "code":"TABLE_PIN_LIMIT","message":"the table exceeds its pinned budget","retryable":false,
+                }}).to_string()).await;
+            } else {
+                if index > 1 {
+                    assert!(line.starts_with(&format!("POST /api/v1/tables/{TABLE}/inspect ")));
+                }
+                let (code, reply) = exchange_text(address, &request).await;
+                relay_reply(stream, code, &reply).await;
+            }
+        }
+    };
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(export(root, "pin-limit-fallback", &[]), relay)
+    })
+    .await
+    .unwrap();
+    fs::write(&session, original).unwrap();
+    let report = submit_receipt(result);
+    assert_eq!(report["total_rows"], "22");
+    assert_eq!(report["published_commit"], before["published_commit"]);
+    let outputs = root.join("runtime/exports");
+    assert_eq!(fs::read_dir(&outputs).unwrap().count(), 1);
+    assert!(outputs.join("pin-limit-fallback/rows.csv").is_file());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn wide_empty_table_exceeds_pinned_budget_at_schema_admission() {
+    let roots = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 0).await;
+    for version in 1..=66 {
+        catalog_fixture_post(address, &auth, "catalog/migrations", json!({
+            "operation_id":format!("675a69df-75ba-4bdb-b762-{version:012x}"),
+            "table_id":TABLE,"expected_schema_version":version.to_string(),
+            "column":{"column_id":format!("675a69df-75ba-4bdb-b763-{version:012x}"),
+              "name":format!("{}-{version}", "x".repeat(16_300)),"type":"int64","nullable":true},
+        })).await;
+    }
+    let status = live_status(address, &auth).await;
+    let (code, error) = exchange(address, &stream_request(address, &auth, &status)).await;
+    assert_eq!(code, 413, "{error}");
+    assert_eq!(error["error"]["code"], "TABLE_PIN_LIMIT");
+    no_export(&roots.0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn paused_table_readers_are_bounded_while_a_writer_changes_the_same_table() {
+    use http_body_util::BodyExt;
+    const PRODUCER: &str = "6793f2af-c997-49a4-a4bc-000000000096";
+    let roots = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id": TABLE, "definition": { "name":"items", "primary_key_column_id": KEY, "columns":[
+            {"column_id":KEY,"name":"id","type":"int64","nullable":false},
+            {"column_id":LABEL,"name":"label","type":"text","nullable":false},
+        ]},
+    })).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "producers",
+        json!({
+            "producer_id":PRODUCER,"definition":{"label":"Bounded table stream"},
+        }),
+    )
+    .await;
+    let text = "a".repeat(16_000);
+    for batch in 0..16 {
+        let changes: Vec<_> = (1 + batch * 20..=20 + batch * 20).map(|value| json!({
+            "table_id":TABLE,"op":"insert","row":[{"type":"int64","value":value.to_string()},
+                {"type":"text","value":text}],
+        })).collect();
+        catalog_fixture_post(
+            address,
+            &auth,
+            "transactions",
+            json!({"producer_id":PRODUCER,
+                "sequence":(batch + 1).to_string(),"expected_commit":null,"mutations":changes,
+            }),
+        )
+        .await;
+    }
+    let before = live_status(address, &auth).await;
+    let (first, first_connection) = open_stream(address, &auth, &before).await;
+    assert_eq!(first.status(), 200);
+    let (second, second_connection) = open_stream(address, &auth, &before).await;
+    assert_eq!(second.status(), 200);
+    let (code, error) = exchange(address, &stream_request(address, &auth, &before)).await;
+    assert_eq!(code, 503, "{error}");
+
+    let updated = timeout(
+        Duration::from_secs(3),
+        catalog_fixture_post(
+            address,
+            &auth,
+            "transactions",
+            json!({
+                "producer_id":PRODUCER,"sequence":"17","expected_commit":null,"mutations":[{
+                    "table_id":TABLE,"op":"upsert","row":[{"type":"int64","value":"1"},
+                        {"type":"text","value":"later payload"}],
+                }],
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_ne!(updated["published_commit"], before["published_commit"]);
+    drop(second);
+    second_connection.abort();
+    let content = first.into_body().collect().await.unwrap().to_bytes();
+    first_connection.await.unwrap();
+    let stream = std::str::from_utf8(&content).unwrap();
+    let header: Value = serde_json::from_str(stream.lines().next().unwrap()).unwrap();
+    let last: Value = serde_json::from_str(stream.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        header["header"]["cut"]["published_commit"],
+        before["published_commit"]
+    );
+    assert_eq!(last["kind"], "complete");
+    assert_eq!(last["total_rows"], "320");
+    assert!(!stream.contains("later payload"));
+    let lines = stream.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 322);
+    assert_eq!(
+        serde_json::from_str::<Value>(lines[1]).unwrap()["values"][1]["value"],
+        text
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn empty_table_exports_an_importable_private_csv_and_schema_at_one_cut() {
     let roots = Roots::new();
@@ -447,6 +806,9 @@ async fn table_export_refuses_excessive_counts_changed_page_metadata_and_a_real_
                     })).await;
                 }
                 let (code, mut reply) = exchange(address, &request).await;
+                if index == 0 {
+                    legacy_status(&mut reply);
+                }
                 match (fault, index) {
                     (Fault::ExcessiveCount, 1) => reply["total_rows"] = json!("10001"),
                     (Fault::WrongSchema, 2) => reply["schema_version"] = json!("2"),
@@ -488,14 +850,17 @@ async fn table_export_preserves_a_destination_created_during_paging() {
         for index in 0..3 {
             let (stream, _) = listener.accept().await.unwrap();
             let (stream, _, request) = relay_request(stream, address).await;
-            let (code, reply) = exchange_text(address, &request).await;
+            let (code, mut reply) = exchange(address, &request).await;
+            if index == 0 {
+                legacy_status(&mut reply);
+            }
             assert_eq!(code, 200);
             if index == 2 {
                 assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
                 fs::create_dir(&destination).unwrap();
                 fs::write(&marker, b"the other job's report").unwrap();
             }
-            relay_reply(stream, code, &reply).await;
+            relay_reply(stream, code, &reply.to_string()).await;
         }
     };
     let (result, ()) = timeout(Duration::from_secs(8), async {
@@ -522,11 +887,14 @@ async fn table_export_discards_a_complete_second_page_from_a_retired_run() {
     let before = live_status(address, &auth).await;
     let (listener, _) = intercept_session(&root.join("runtime/session.json")).await;
     let relay = async {
-        for _ in 0..2 {
+        for index in 0..2 {
             let (stream, _) = listener.accept().await.unwrap();
             let (stream, _, request) = relay_request(stream, address).await;
-            let (code, reply) = exchange_text(address, &request).await;
-            relay_reply(stream, code, &reply).await;
+            let (code, mut reply) = exchange(address, &request).await;
+            if index == 0 {
+                legacy_status(&mut reply);
+            }
+            relay_reply(stream, code, &reply.to_string()).await;
         }
         let (stream, _) = listener.accept().await.unwrap();
         let (stream, route, request) = relay_request(stream, address).await;
@@ -586,6 +954,13 @@ async fn table_export_requires_encrypted_plaintext_consent_and_refuses_disk_back
         let (address, auth, stop, task) = start_submit_server(server, root).await;
         create_integer_table(address, &auth, 1).await;
         if disk {
+            let status = live_status(address, &auth).await;
+            assert!(
+                !status["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("table_snapshot_stream"))
+            );
             refused(
                 export(root, "disk", &["--confirm-plaintext", "yes"]).await,
                 "TABLE_EXPORT_UNSUPPORTED_STORAGE",
@@ -597,6 +972,10 @@ async fn table_export_requires_encrypted_plaintext_consent_and_refuses_disk_back
                 "PLAINTEXT_EXPORT_CONFIRMATION",
             );
             no_export(root);
+            let status = live_status(address, &auth).await;
+            let (code, error) = exchange(address, &stream_request(address, &auth, &status)).await;
+            assert_eq!(code, 400);
+            assert_eq!(error["error"]["code"], "PLAINTEXT_EXPORT_CONFIRMATION");
             let report =
                 submit_receipt(export(root, "consented", &["--confirm-plaintext", "yes"]).await);
             assert_eq!(report["total_rows"], "1");

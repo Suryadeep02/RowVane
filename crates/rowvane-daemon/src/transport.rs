@@ -356,6 +356,16 @@ impl App {
                 Err(unavailable())
             }
             (Ok(()), None)
+                if request.method() == Method::POST
+                    && request.uri().path().starts_with("/api/v1/tables/")
+                    && request.uri().path().ends_with("/export-rows") =>
+            {
+                match self.export_table_rows(request, id).await {
+                    Ok(response) => return response,
+                    Err(error) => Err(error),
+                }
+            }
+            (Ok(()), None)
                 if request.method() == Method::GET && request.uri().path() == "/api/v1/events" =>
             {
                 match self.subscribe(&request, id) {
@@ -393,6 +403,83 @@ impl App {
             "application/json",
             Full::new(bytes).boxed_unsync(),
         )
+    }
+
+    async fn export_table_rows(
+        &self,
+        request: Request<Incoming>,
+        id: u64,
+    ) -> Result<Response<UnsyncBoxBody<Bytes, Infallible>>, Reply> {
+        if request.uri().query().is_some() {
+            return Err(not_found());
+        }
+        let path = request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/tables/")
+            .and_then(|path| path.strip_suffix("/export-rows"))
+            .ok_or_else(not_found)?;
+        let table = Id::new(path).map_err(|_| not_found())?;
+        let headers = request.headers();
+        let mut confirmations = headers.get_all("x-rowvane-plaintext-export").iter();
+        let confirmed = confirmations
+            .next()
+            .is_some_and(|header| header.as_bytes() == b"yes")
+            && confirmations.next().is_none();
+        let (body, _budget) = self.collect(request, 4_096).await?;
+        let minimum: api::ReadCut = api::decode(&body).map_err(api::engine_error)?;
+        let slot = Arc::new(
+            Arc::clone(&self.exports)
+                .try_acquire_owned()
+                .map_err(|_| overloaded())?,
+        );
+        let worker_slot = Arc::clone(&slot);
+        let access = Arc::clone(&self.engine_access);
+        let runtime = tokio::runtime::Handle::current();
+        let deadline = tokio::time::Instant::now() + REQUEST_TIME;
+        let (send, receive) = mpsc::channel(1);
+        let (started, ready) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _slot = worker_slot;
+            let prepared = access
+                .pin_table_rows(&table, &minimum, confirmed)
+                .and_then(|stream| Ok((stream.start()?, stream)));
+            let (header, stream) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                    return;
+                }
+            };
+            if started.send(Ok(())).is_err() {
+                return;
+            }
+            let emit = |chunk| {
+                matches!(
+                    runtime.block_on(async {
+                        tokio::time::timeout_at(deadline, send.send(Bytes::from(chunk))).await
+                    }),
+                    Ok(Ok(()))
+                )
+            };
+            if let Err(error) = stream.send(header, emit) {
+                let mut line =
+                    serde_json::to_vec(&serde_json::json!({"kind":"incomplete","code":error.code}))
+                        .expect("serializable table stream error");
+                line.push(b'\n');
+                emit(line);
+            }
+        });
+        ready
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(api::engine_error)?;
+        Ok(response(
+            id,
+            StatusCode::OK,
+            "application/x-ndjson",
+            ChunkBody::new(receive, slot).boxed_unsync(),
+        ))
     }
 
     async fn export_snapshot(

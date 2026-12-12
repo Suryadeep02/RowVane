@@ -45,6 +45,8 @@ Once your tables are in place, your app can turn JSON records with field names i
 
 ## Correct an order
 
+Open **Overview** for the next step in the sample. It takes you to the existing query or batch controls and shows the Retail total when it can verify the sample result at the current commit. In an empty workspace of your own, Overview takes you to table creation.
+
 1. Open **Workspace** and select **Enable writes in this tab**.
 2. Select **Use revenue query**, then **Validate SQL** and **Register view**. This query joins orders to customers and groups revenue by the customer's current segment.
 3. Under **Revenue sample batch**, choose **S0. Load sample rows**, then **Preview sample batch** and **Submit batch**.

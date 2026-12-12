@@ -1185,7 +1185,7 @@ rowvane-daemon ingest-live-file --runtime-dir ./destination/runtime --plan ./inv
   --input "$transfer/rows.csv"
 ```
 
-The export keeps the current column types, primary key, and NULL values. It supports memory-backed tables within 10,000 rows, 1,024 pages, and 16 MiB of CSV. If the published commit changes between reads, retry during a quieter period. For an encrypted source workspace, pass `--confirm-plaintext yes` to write the owner-only plaintext files. Keep both files together and retain the generated plan for import retries.
+The export keeps the column types, primary key, and NULL values at the commit printed by the command. It supports memory-backed tables within 10,000 rows and 16 MiB of CSV. A pinned transfer can finish while writes continue. If the table exceeds the pinned memory or wire budget, or the daemon only provides live paging, the command reads up to 1,024 pages and requires one unchanged published commit. In that case, retry during a quieter period if the cut moves. For an encrypted source workspace, pass `--confirm-plaintext yes` to write the owner-only plaintext files. Keep both files together and retain the generated plan for import retries.
 
 #### Use an existing empty table
 

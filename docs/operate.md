@@ -95,7 +95,7 @@ rowvane-daemon export-live-results --runtime-dir ./runtime \
 
 ## Export a table for transfer
 
-Use `export-table-csv` to save a memory-backed table as a typed CSV and schema. The command publishes both files in one new owner-only directory under `runtime/exports/` and prints the source workspace, commit, row count, and CSV digest. Add `--expect-instance` and `--min-commit` when a job needs a specific workspace and a minimum published commit. [Copy the table into another workspace](integrate.md#copy-a-table-from-another-rowvane-workspace)
+Use `export-table-csv` to save a memory-backed table as a typed CSV and schema. The command prefers a pinned stream with a 32 MiB estimated retained-row limit and a 64 MiB limit for the header and rows, followed by a short completion record. Writers can continue after the stream pins its commit. The command publishes both files in one new owner-only directory under `runtime/exports/` and prints the source workspace, commit, row count, and CSV digest. Add `--expect-instance` and `--min-commit` when a job needs a specific workspace and a minimum published commit. [Copy the table into another workspace](integrate.md#copy-a-table-from-another-rowvane-workspace)
 
 ## Verify a received export
 
