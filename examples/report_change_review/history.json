@@ -1,0 +1,30 @@
+{
+  "format": "rowvane-report-change-history-v1",
+  "cases": [
+    {
+      "name": "A correction clears the quantity",
+      "seed": [
+        {"op": "upsert", "table": "shipments", "values": ["1", "east", "10"]},
+        {"op": "upsert", "table": "shipments", "values": ["2", "east", "20"]},
+        {"op": "upsert", "table": "shipments", "values": ["3", "west", "5"]}
+      ],
+      "steps": [
+        {
+          "name": "Independent west shipment arrives",
+          "mutations": [{"op": "upsert", "table": "shipments", "values": ["4", "west", "12"]}],
+          "retry_after_restart": false
+        },
+        {
+          "name": "Quantity becomes unknown",
+          "mutations": [{"op": "upsert", "table": "shipments", "values": ["2", "east", null]}],
+          "retry_after_restart": true
+        },
+        {
+          "name": "Quantity arrives",
+          "mutations": [{"op": "upsert", "table": "shipments", "values": ["2", "east", "30"]}],
+          "retry_after_restart": false
+        }
+      ]
+    }
+  ]
+}

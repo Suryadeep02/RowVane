@@ -1,8 +1,8 @@
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { CellValue } from "./cell-value.tsx";
-import { readReportRehearsal } from "./report-rehearsal.ts";
-import type { RehearsalCase, RehearsalCheck, RehearsalReport } from "./report-rehearsal.ts";
+import { readReportEvidence } from "./report-rehearsal.ts";
+import type { RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence } from "./report-rehearsal.ts";
 
 function Rows({ label, columns, rows }: {
   label: string; columns: RehearsalCase["columns"]; rows: RehearsalCheck["missing"];
@@ -63,10 +63,60 @@ function Results({ report }: { report: RehearsalReport }) {
   </>;
 }
 
+function ColumnDescription({ column }: { column: RehearsalCase["columns"][number] | null }) {
+  return column ? <>{column.name} <code>{column.type.toUpperCase()}</code>{!column.nullable && " NOT NULL"}</> : <span>Absent</span>;
+}
+
+function ColumnChanges({ changes }: { changes: ReportChangeCase["schema_changes"] }) {
+  if (!changes.length) return null;
+  return <div className="table-scroll" tabIndex={0} role="region" aria-label="Output column changes">
+    <table>
+      <caption>Output column changes</caption>
+      <thead><tr><th scope="col">Position</th><th scope="col">Baseline</th><th scope="col">Candidate</th></tr></thead>
+      <tbody>{changes.map(({ position, baseline, candidate }) => <tr key={position}>
+        <th scope="row">{position}</th>
+        <td><ColumnDescription column={baseline} /></td>
+        <td><ColumnDescription column={candidate} /></td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
+}
+
+function ChangeResults({ report }: { report: ReportChangeReview }) {
+  const labels = { matched: "Rows matched", different: "Rows differed", incompatible: "Output types or widths differ" };
+  const reduced = report.minimization;
+  return <>
+    <p role="status">{report.outcome === "matched" ? "No row or column differences in the recorded cases." : "The two reports differed in the recorded cases."}</p>
+    {reduced && <p>
+      Checked {reduced.attempts} witness reductions. Kept {reduced.accepted} that preserved the exact row difference.
+      {reduced.refused > 0 && ` ${reduced.refused} could not be evaluated.`}
+      {!reduced.completed && " Reached the reduction limit."}
+    </p>}
+    {report.cases.map((entry) => <div key={entry.name}>
+      <h3>{entry.name}</h3>
+      <ColumnChanges changes={entry.schema_changes} />
+      {entry.checks.map((check, index) => <details key={index} open={check.outcome === "different"}>
+        <summary>{check.name} · Commit {check.commit} · {labels[check.outcome]}</summary>
+        {check.outcome === "incompatible" && <p>Compare the column definitions to review this change.</p>}
+        {check.outcome === "matched" && <p>Both reports returned the same tuples and multiplicities.</p>}
+        {check.retry_after_restart === "receipt_and_both_results_matched" && <p>Retry after restart preserved both results and the receipt.</p>}
+        <Rows label="Extra tuples or copies in baseline" columns={entry.baseline_columns} rows={check.baseline_only} />
+        <Rows label="Extra tuples or copies in candidate" columns={entry.candidate_columns} rows={check.candidate_only} />
+      </details>)}
+    </div>)}
+    <details><summary>Review identifiers</summary>
+      <p className="result-instance">Baseline SQL SHA-256 <code>{report.baseline_sql_sha256}</code></p>
+      <p className="result-instance">Candidate SQL SHA-256 <code>{report.candidate_sql_sha256}</code></p>
+      <p className="result-instance">Schema SHA-256 <code>{report.schema_sha256}</code></p>
+      <p className="result-instance">Suite SHA-256 <code>{report.suite_sha256}</code></p>
+    </details>
+  </>;
+}
+
 export function ReportRehearsalPanel() {
   const picker = useRef<HTMLInputElement>(null);
   const revision = useRef(0);
-  const [report, setReport] = useState<RehearsalReport>();
+  const [report, setReport] = useState<ReportEvidence>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -86,10 +136,10 @@ export function ReportRehearsalPanel() {
     const selected = revision.current;
     setPending(true);
     try {
-      const result = await readReportRehearsal(file);
+      const result = await readReportEvidence(file);
       if (selected === revision.current) setReport(result);
     } catch (caught) {
-      if (selected === revision.current) setError(caught instanceof Error ? caught.message : "Could not read the rehearsal result.");
+      if (selected === revision.current) setError(caught instanceof Error ? caught.message : "Could not read report evidence.");
     } finally {
       if (selected === revision.current) setPending(false);
     }
@@ -97,12 +147,12 @@ export function ReportRehearsalPanel() {
 
   return <section className="panel editor">
     <h2>Report rehearsal</h2>
-    <p>Inspect a local result from <code>rehearse_report.py</code> to see which synthetic changes affected the report.</p>
-    <label htmlFor="report-rehearsal">Open rehearsal result</label>
+    <p>Open a rehearsal or report change review to inspect how synthetic changes affected the results.</p>
+    <label htmlFor="report-rehearsal">Open report evidence</label>
     <input id="report-rehearsal" ref={picker} type="file" accept=".json,application/json" onChange={(event) => void select(event)} />
-    {pending && <p role="status">Reading the rehearsal result…</p>}
+    {pending && <p role="status">Reading report evidence…</p>}
     {error && <p className="error" role="alert">{error}</p>}
-    {(report || pending || error) && <button type="button" onClick={() => { clear(); picker.current?.focus(); }}>Clear rehearsal</button>}
-    {report && <Results report={report} />}
+    {(report || pending || error) && <button type="button" onClick={() => { clear(); picker.current?.focus(); }}>Clear report evidence</button>}
+    {report && (report.format === "rowvane-report-rehearsal-result-v1" ? <Results report={report} /> : <ChangeResults report={report} />)}
   </section>;
 }

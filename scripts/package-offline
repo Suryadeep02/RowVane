@@ -34,8 +34,9 @@ esac
 mkdir -p "$stage/RowVane/console" "$stage/RowVane/examples"
 install -m 755 "$daemon" "$stage/RowVane/rowvane-daemon"
 install -m 644 "$task_root/THIRD_PARTY_NOTICES.txt" "$stage/RowVane/"
-install -m 644 "$task_root/examples/"{capacity_rehearsal,draft_report,guide_capacity,rehearse_report,revenue_integration,run_capacity_trials}.py "$stage/RowVane/examples/"
-mkdir "$stage/RowVane/examples/report_rehearsal"
+install -m 644 "$task_root/examples/"{capacity_rehearsal,draft_report,guide_capacity,rehearse_report,revenue_integration,review_report_change,run_capacity_trials}.py "$stage/RowVane/examples/"
+mkdir "$stage/RowVane/examples/"{report_change_review,report_rehearsal}
+install -m 644 "$task_root/examples/report_change_review/"{baseline.sql,candidate.sql,history.json,schema.json} "$stage/RowVane/examples/report_change_review/"
 install -m 644 "$task_root/examples/report_rehearsal/"{report.sql,rule.txt,schema.json,suite.json} "$stage/RowVane/examples/report_rehearsal/"
 for name in index.html rowvane.js rowvane.css; do
   [[ -s "$assets/$name" ]]

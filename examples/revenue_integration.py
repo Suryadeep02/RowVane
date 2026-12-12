@@ -92,7 +92,7 @@ def wait_for_session(runtime, process):
     raise RuntimeError("The local daemon did not become ready")
 
 
-def verify_export(lines, cut, expected_rows=None, expected_columns=None):
+def verify_export(lines, cut, expected_rows=None, expected_columns=None, *, on_row=None):
     lines = iter(lines)
     header_line = next(lines, b"")
     header = json.loads(header_line) if header_line.endswith(b"\n") else {}
@@ -121,10 +121,12 @@ def verify_export(lines, cut, expected_rows=None, expected_columns=None):
             return
         if record["kind"] != "row":
             break
+        row = {key: record[key] for key in ("values", "multiplicity")}
         if expected_rows is not None:
-            row = {key: record[key] for key in ("values", "multiplicity")}
             if rows >= len(expected_rows) or row != expected_rows[rows]:
                 raise RuntimeError("Export rows do not match the snapshot pages")
+        if on_row is not None:
+            on_row(row)
         digest.update(line)
         size += len(line)
         rows += 1

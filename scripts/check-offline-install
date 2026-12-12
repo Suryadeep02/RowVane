@@ -839,6 +839,31 @@ JSON
   server=
 }
 
+check_report_change_example() {
+  local bundle="$1" sample status=0
+  sample="$bundle/examples/report_change_review"
+  local review=(/usr/bin/python3 -B "$bundle/examples/review_report_change.py" --daemon "$daemon"
+    --schema "$sample/schema.json" --baseline-sql "$sample/baseline.sql")
+  "${review[@]}" --candidate-sql "$sample/candidate.sql" --suite "$sample/history.json" \
+    --counterexample-output review-witness.json --minimize > review-results.json || status=$?
+  [[ "$status" -eq 2 && $(field outcome review-results.json) == different ]]
+  [[ $(field cases.0.checks.2.baseline_only.0.values.1 review-results.json) == 2 ]]
+  [[ $(field cases.0.checks.2.candidate_only.0.values.1 review-results.json) == 1 ]]
+  [[ $(field cases.0.checks.2.retry_after_restart review-results.json) == receipt_and_both_results_matched ]]
+  [[ $(field minimization.accepted review-results.json) == 2 ]]
+  [[ $(field format review-witness.json) == rowvane-report-change-history-v1 ]]
+  [[ $(/usr/bin/stat -c %a review-witness.json) == 600 ]]
+  status=0
+  "${review[@]}" --candidate-sql "$sample/candidate.sql" --suite review-witness.json \
+    > review-replayed.json || status=$?
+  [[ "$status" -eq 2 && $(field outcome review-replayed.json) == different ]]
+  [[ $(field cases.0.checks.1.baseline_only.0.values.1 review-replayed.json) == 2 ]]
+  [[ $(field cases.0.checks.1.candidate_only.0.values.1 review-replayed.json) == 1 ]]
+  "${review[@]}" --candidate-sql "$sample/baseline.sql" --suite review-witness.json > review-matched.json
+  [[ $(field outcome review-matched.json) == matched ]]
+  printf '%s\n' 'Installed report change review reproduced the reduced count discrepancy and verified the repaired query.'
+}
+
 if [[ "${1:-}" == --smoke ]]; then
   daemon="$2/rowvane-daemon"
   assets="$2/console"
@@ -999,6 +1024,9 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
     /usr/bin/cmp "$report_view.single.csv" "restored/runtime/exports/report-csv/$report_view.csv"
   done
   printf '%s\n' 'Installed offline bundle verification and paired CSV conversion matched both original report files.'
+  if [[ "$platform" == 'Linux aarch64' ]]; then
+    check_report_change_example "$2"
+  fi
   exit 0
 fi
 
@@ -1028,12 +1056,18 @@ RowVane/examples/capacity_rehearsal.py
 RowVane/examples/draft_report.py
 RowVane/examples/guide_capacity.py
 RowVane/examples/rehearse_report.py
+RowVane/examples/report_change_review/
+RowVane/examples/report_change_review/baseline.sql
+RowVane/examples/report_change_review/candidate.sql
+RowVane/examples/report_change_review/history.json
+RowVane/examples/report_change_review/schema.json
 RowVane/examples/report_rehearsal/
 RowVane/examples/report_rehearsal/report.sql
 RowVane/examples/report_rehearsal/rule.txt
 RowVane/examples/report_rehearsal/schema.json
 RowVane/examples/report_rehearsal/suite.json
 RowVane/examples/revenue_integration.py
+RowVane/examples/review_report_change.py
 RowVane/examples/run_capacity_trials.py
 RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the release layout"
 /usr/bin/tar -tvzf "$copy" | awk 'substr($1,1,1) !~ /^[-d]$/ {exit 1}' ||
@@ -1044,6 +1078,8 @@ printf '%s\n' "$members"
 [[ -s "$scratch/RowVane/examples/draft_report.py" ]] || fail "missing installed SQL draft helper"
 [[ -s "$scratch/RowVane/examples/rehearse_report.py" && -s "$scratch/RowVane/examples/report_rehearsal/suite.json" ]] ||
   fail "missing installed report rehearsal tools"
+[[ -s "$scratch/RowVane/examples/review_report_change.py" && -s "$scratch/RowVane/examples/report_change_review/history.json" ]] ||
+  fail "missing installed report change review"
 [[ -s "$scratch/RowVane/examples/capacity_rehearsal.py" && -s "$scratch/RowVane/examples/guide_capacity.py" &&
    -s "$scratch/RowVane/examples/revenue_integration.py" && -s "$scratch/RowVane/examples/run_capacity_trials.py" ]] || fail "missing installed capacity tools"
 if [[ "$platform" == 'Linux aarch64' ]]; then

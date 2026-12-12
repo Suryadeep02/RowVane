@@ -239,9 +239,18 @@ def register_catalog(session, tables, sql):
         call(session, "POST", "/catalog/tables", {"table_id": identifier, "definition": {
             "name": name, "primary_key_column_id": key, "columns": columns,
         }})
+    return table_ids, register_view(session, "Rehearsed report", sql, occupied=table_ids)
+
+
+def register_view(session, name, sql, *, occupied):
+    available_name = name
+    suffix = 2
+    while available_name in occupied:
+        available_name = f"{name} {suffix}"
+        suffix += 1
     view_id = str(uuid4())
-    call(session, "POST", "/catalog/views", {"view_id": view_id, "name": "Rehearsed report", "sql": sql})
-    return table_ids, view_id
+    call(session, "POST", "/catalog/views", {"view_id": view_id, "name": available_name, "sql": sql})
+    return view_id
 
 
 @dataclass
@@ -356,27 +365,38 @@ def record_check(session, sql, observed, name, expectations, previous=None):
     return entry
 
 
-def commit_step(session, view_id, before, transaction):
-    target = {"view_id": view_id, "generation": before.generation}
+def check_step(session, target, before, transaction):
     check = call(session, "POST", "/transactions/check", {
         "expected": before.at, "request": transaction, "report_impact": target,
     })
     if (cut(check) != before.at or check["state"] != "would_commit"
             or any(check[field] != transaction[field] for field in ("producer_id", "sequence"))):
         raise DraftError("The staged change did not match the expected report cut or producer.")
-    receipt = call(session, "POST", "/transactions", transaction)
-    after = snapshot(session, view_id)
+    return check
+
+
+def verify_step(target, before, after, receipt, check):
     if (receipt["replayed_receipt"] or after.at != cut(receipt) or after.generation != before.generation
             or after.columns != before.columns
+            or any(after.at[field] != before.at[field] for field in ("instance_id", "run_id"))
             or int(after.at["published_commit"]) != int(before.at["published_commit"]) + 1
+            or receipt["receipt"]["commit"] != after.at["published_commit"]
             or any(check[field] != receipt["receipt"][field] for field in ("operation_count", "changed_key_count"))):
         raise DraftError("The committed result did not match the staged change.")
-    verify_producer(session, after.at, transaction, receipt["receipt"], check["request_sha256"])
     added, removed = after.bag - before.bag, before.bag - after.bag
     if check["report_impact"] != {**target, "added_multiplicity": str(sum(added.values())),
                                   "removed_multiplicity": str(sum(removed.values())),
                                   "changed_distinct_rows": str(len(added) + len(removed))}:
         raise DraftError("The predicted impact does not match the exact before and after bags.")
+
+
+def commit_step(session, view_id, before, transaction):
+    target = {"view_id": view_id, "generation": before.generation}
+    check = check_step(session, target, before, transaction)
+    receipt = call(session, "POST", "/transactions", transaction)
+    after = snapshot(session, view_id)
+    verify_step(target, before, after, receipt, check)
+    verify_producer(session, after.at, transaction, receipt["receipt"], check["request_sha256"])
     return after, receipt["receipt"], check["request_sha256"]
 
 
@@ -387,13 +407,17 @@ def verify_producer(session, at, transaction, receipt, fingerprint):
         raise DraftError("The durable producer receipt or request fingerprint did not match.")
 
 
-def check_replay(session, view_id, prior, transaction, original, fingerprint):
-    restarted = snapshot(session, view_id)
+def verify_recovery(prior, restarted):
     if (restarted.at["run_id"] == prior.at["run_id"]
             or any(restarted.at[key] != prior.at[key] for key in ("instance_id", "published_commit"))
             or restarted.columns != prior.columns or restarted.generation != prior.generation
             or restarted.bag != prior.bag):
         raise DraftError("The report did not recover at the same committed cut after restart.")
+
+
+def check_replay(session, view_id, prior, transaction, original, fingerprint):
+    restarted = snapshot(session, view_id)
+    verify_recovery(prior, restarted)
     replay = call(session, "POST", "/transactions", transaction)
     if (not replay["replayed_receipt"] or cut(replay) != restarted.at
             or replay["receipt"] != original or snapshot(session, view_id) != restarted):

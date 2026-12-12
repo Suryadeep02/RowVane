@@ -170,6 +170,25 @@ python3 -B examples/rehearse_report.py draft --daemon "$DAEMON" \
 
 The preview starts a private local daemon to read the query's output shape. The request includes your written rule, the selected table schemas and the output column names, types and nullability. SQL, source rows and local paths stay on your machine. Choose names and a rule you are comfortable sharing. To send, load `OPENAI_API_KEY` into the helper's environment and replace `--show-request` with `--send --output ./proposed-suite.json`. The helper requests `store: false`, checks the returned fixture, and creates a new owner-only file. Review the values and expected results, then run it offline with `--suite ./proposed-suite.json`.
 
+### Review a report change before replacing it
+
+Use the same synthetic history to run the saved SQL and a candidate. The helper registers both reports in one disposable workspace and reads both results at the exact same commits. It reports changes to names, types and nullability separately from rows that appear more often on either side. A review that finds no differences covers the recorded cases.
+
+```sh
+umask 077
+sample=examples/report_change_review
+python3 -B examples/review_report_change.py --daemon "$DAEMON" \
+  --schema "$sample/schema.json" --baseline-sql "$sample/baseline.sql" \
+  --candidate-sql "$sample/candidate.sql" --suite "$sample/history.json" \
+  --counterexample-output ./witness.json --minimize > change-review.json
+```
+
+This example exits 2. After a correction clears one shipment's quantity, the original report counts two shipments and the new query counts one. The reducer tries up to 12 simpler histories. It keeps a reduction only if the two queries reproduce the exact difference at the witnessing step. Each retained mutation in that step must still target an existing or missing key as it did in the original. Re-run the result with `--suite ./witness.json` to reproduce it. The saved witness records inputs and steps only.
+
+Open `change-review.json` under **Evidence** → **Report rehearsal** → **Open report evidence**. Use the side-by-side column definitions for aliases and type changes. The row tables show each side's additional tuples or copies. Status 0 means the tested cases matched, 2 means a row or schema differed, and 1 means the tool couldn't finish.
+
+You can pass an existing rehearsal suite, including a reviewed AI proposal, as `--suite`. Review uses the synthetic mutations from the suite and compares what both queries actually returned. For example, ask for cases where an upstream field is missing, corrected, or repeated. The review and witness reduction run locally. The optional drafting command uses the schema and rule you previewed.
+
 ### Check table and report dependencies
 
 Before changing an upstream table, list the saved reports that read it. Use the exact table name or pass `--table TABLE_ID`. The output also reports the table's current schema version and which ordered source owns it, when applicable.

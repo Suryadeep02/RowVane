@@ -78,7 +78,7 @@ class RehearsalCliTest(unittest.TestCase):
 
     def command(self, executable, *args):
         return subprocess.run(
-            [sys.executable, HELPER, "run", "--daemon", executable, "--schema", self.schema,
+            [sys.executable, "-B", HELPER, "run", "--daemon", executable, "--schema", self.schema,
              "--sql", self.sql, "--suite", self.suite, *args],
             capture_output=True, text=True, timeout=45,
         )
@@ -287,7 +287,7 @@ class RehearsalCliTest(unittest.TestCase):
         )
         executable.chmod(0o700)
         with subprocess.Popen(
-            [sys.executable, HELPER, "run", "--daemon", executable, "--schema", self.schema,
+            [sys.executable, "-B", HELPER, "run", "--daemon", executable, "--schema", self.schema,
              "--sql", self.sql, "--suite", self.suite],
             env={**os.environ, "TMPDIR": str(temp_root)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True,
