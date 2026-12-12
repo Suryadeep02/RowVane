@@ -1,0 +1,1 @@
+The report shows one row per order with its customer ID and the customer's current segment. Keep an order if the customer is missing and show NULL for its segment. When the customer arrives or is removed, update every matching order. Two orders for the same customer in the same segment contribute two rows.

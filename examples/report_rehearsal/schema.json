@@ -1,0 +1,21 @@
+{
+  "format": "rowvane-report-schema-v1",
+  "tables": [
+    {
+      "name": "orders",
+      "primary_key": "id",
+      "columns": [
+        {"name": "id", "type": "int64", "nullable": false},
+        {"name": "customer", "type": "int64", "nullable": false}
+      ]
+    },
+    {
+      "name": "customers",
+      "primary_key": "id",
+      "columns": [
+        {"name": "id", "type": "int64", "nullable": false},
+        {"name": "segment", "type": "text", "nullable": false}
+      ]
+    }
+  ]
+}

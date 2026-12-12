@@ -21,6 +21,7 @@ flowchart LR
 
 - Run the revenue sample, correct an order, and export the result. [Getting started](docs/getting-started.md)
 - Run a Python example, follow a live report, or send changes from PostgreSQL. [Integration guide](docs/integrate.md)
+- Rehearse late arrivals, cancellations, and duplicate delivery against a report with synthetic cases. [Report rehearsal](docs/integrate.md#rehearse-a-report-with-synthetic-events)
 - Install offline, diagnose startup, and back up or restore a workspace. [Operations guide](docs/operate.md)
 
 RowVane supports a subset of SQL with filters, projections, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN, MAX, and AVG. It also supports typed decimal and UTC timestamp values.

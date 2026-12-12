@@ -26,6 +26,7 @@ import { EvidencePanel } from "./evidence-panel.tsx";
 import { CapacityEvidence } from "./capacity-evidence.tsx";
 import { CapacityTrialsPanel } from "./capacity-trials-panel.tsx";
 import { InterleavedTrialsPanel } from "./interleaved-trials-panel.tsx";
+import { ReportRehearsalPanel } from "./report-rehearsal-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
 import { cellSortKey, compareCellKeys } from "./cell-order.ts";
@@ -702,6 +703,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
           <div hidden={page !== "Evidence"}>
             <EvidencePanel snapshot={snapshot} latest={evidenceLatest} connected={!busy && !refreshError && !traceUncertain}
               traceUncertain={traceUncertain} />
+            <ReportRehearsalPanel />
             <CapacityEvidence />
             <CapacityTrialsPanel />
             <InterleavedTrialsPanel />

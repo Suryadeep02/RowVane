@@ -922,7 +922,7 @@ function materializedResult(value: Record<string, unknown>, maxRows: number): Ma
   return value as MaterializedResult;
 }
 
-function resultColumns(columns: unknown[]): MaterializedResult["columns"] {
+export function resultColumns(columns: unknown[]): MaterializedResult["columns"] {
   return columns.map((raw) => {
     const column = object(raw);
     if (typeof column.name !== "string" || typeof column.nullable !== "boolean" ||

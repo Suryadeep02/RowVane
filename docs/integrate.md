@@ -136,6 +136,40 @@ From an extracted archive, use `--daemon ./rowvane-daemon` in the send command.
 
 Use **Open SQL draft** to review the generated query against the current workspace. Check the referenced tables, columns, and filters, then use **Preview rows** to see what it returns locally. Save the report when the result answers your question.
 
+### Rehearse a report with synthetic events
+
+Check what happens when a customer arrives late, a return cancels an order, or the same transaction is delivered twice. A rehearsal runs your SQL and synthetic changes in a disposable RowVane workspace. Each case starts from its own seed, checks the complete result after each change, and stops at its first unexpected result.
+
+Run the included example with Python 3.9 or newer. Set `DAEMON=./target/release/rowvane-daemon` for a source build or `DAEMON=./rowvane-daemon` in an extracted archive.
+
+```sh
+umask 077
+sample=examples/report_rehearsal
+python3 -B examples/rehearse_report.py run --daemon "$DAEMON" \
+  --schema "$sample/schema.json" --sql "$sample/report.sql" \
+  --suite "$sample/suite.json" --reviewed > rehearsal-result.json
+```
+
+Open **Evidence** → **Report rehearsal** in the console and select the result file. Expand a step to see which typed tuples were added or removed, including their multiplicities. In the example, two orders for the same missing customer appear as one tuple with multiplicity two. When the customer arrives, both orders move to their new segment. A retry after restart returns the same receipt and result.
+
+To check your own report, use the table schema download from **Query editor**, select every column used by the report, and supply its SQL in a local file. If the SQL uses `SELECT *`, include every column from the affected tables. The rehearsal uses the exact schema you supply. Review the expected tuples and pass `--reviewed` to record that review in the result. Exit status 0 means the recorded expectations matched, 2 means at least one case differed, and 1 means the tool could not finish. Add `--counterexample-output ./failing-case.json` to save the first differing case through the failing step. Use that file as `--suite` when you retry with corrected SQL.
+
+A suite supports up to four cases, four changes per case and 16 mutations per seed or change. Each expected bag is the complete result, capped at 128 distinct rows. Give each tuple once and use its multiplicity to represent identical rows. Give upsert values in table column order and expected tuple values in report column order. Integer, decimal, timestamp and multiplicity values are strings. Use UTC epoch microseconds for timestamps, JSON booleans for boolean values, and JSON null for SQL NULL. Each delete includes just the table's primary key.
+
+For small supported queries, the helper also compares the maintained result with a fresh calculation at the same commit. Both computations use RowVane, so review the business expectation as a separate check. A transaction replay checks duplicate delivery of the exact request. To check a business event sent as a new transaction, write its effect as another step with its own expected result.
+
+#### Draft synthetic cases with OpenAI
+
+Write a plain-English rule with enough detail to calculate the expected results. For an order report, specify when to include a missing customer, where the segment comes from, and what to do with repeated rows. Preview the request with a Structured Outputs model. [OpenAI Structured Outputs guide](https://developers.openai.com/api/docs/guides/structured-outputs)
+
+```sh
+python3 -B examples/rehearse_report.py draft --daemon "$DAEMON" \
+  --schema "$sample/schema.json" --sql "$sample/report.sql" \
+  --rule-file "$sample/rule.txt" --model "$OPENAI_MODEL" --show-request
+```
+
+The preview starts a private local daemon to read the query's output shape. The request includes your written rule, the selected table schemas and the output column names, types and nullability. SQL, source rows and local paths stay on your machine. Choose names and a rule you are comfortable sharing. To send, load `OPENAI_API_KEY` into the helper's environment and replace `--show-request` with `--send --output ./proposed-suite.json`. The helper requests `store: false`, checks the returned fixture, and creates a new owner-only file. Review the values and expected results, then run it offline with `--suite ./proposed-suite.json`.
+
 ### Check table and report dependencies
 
 Before changing an upstream table, list the saved reports that read it. Use the exact table name or pass `--table TABLE_ID`. The output also reports the table's current schema version and which ordered source owns it, when applicable.

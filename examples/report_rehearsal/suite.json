@@ -1,0 +1,33 @@
+{
+  "format": "rowvane-report-rehearsal-v1",
+  "cases": [
+    {
+      "name": "Keep orders while the customer is missing",
+      "seed": [
+        {"op": "upsert", "table": "orders", "values": ["1", "42"]},
+        {"op": "upsert", "table": "orders", "values": ["2", "42"]}
+      ],
+      "expected": [{"values": ["42", null], "multiplicity": "2"}],
+      "steps": [
+        {
+          "name": "Customer arrives",
+          "mutations": [{"op": "upsert", "table": "customers", "values": ["42", "retail"]}],
+          "expected": [{"values": ["42", "retail"], "multiplicity": "2"}],
+          "retry_after_restart": true
+        },
+        {
+          "name": "Customer is removed",
+          "mutations": [{"op": "delete", "table": "customers", "values": ["42"]}],
+          "expected": [{"values": ["42", null], "multiplicity": "2"}],
+          "retry_after_restart": false
+        },
+        {
+          "name": "One order is canceled",
+          "mutations": [{"op": "delete", "table": "orders", "values": ["1"]}],
+          "expected": [{"values": ["42", null], "multiplicity": "1"}],
+          "retry_after_restart": false
+        }
+      ]
+    }
+  ]
+}

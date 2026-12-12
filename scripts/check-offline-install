@@ -1027,6 +1027,12 @@ RowVane/examples/
 RowVane/examples/capacity_rehearsal.py
 RowVane/examples/draft_report.py
 RowVane/examples/guide_capacity.py
+RowVane/examples/rehearse_report.py
+RowVane/examples/report_rehearsal/
+RowVane/examples/report_rehearsal/report.sql
+RowVane/examples/report_rehearsal/rule.txt
+RowVane/examples/report_rehearsal/schema.json
+RowVane/examples/report_rehearsal/suite.json
 RowVane/examples/revenue_integration.py
 RowVane/examples/run_capacity_trials.py
 RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the release layout"
@@ -1036,6 +1042,8 @@ RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the re
 printf '%s\n' "$members"
 [[ -x "$scratch/RowVane/rowvane-daemon" && -s "$scratch/RowVane/THIRD_PARTY_NOTICES.txt" ]]
 [[ -s "$scratch/RowVane/examples/draft_report.py" ]] || fail "missing installed SQL draft helper"
+[[ -s "$scratch/RowVane/examples/rehearse_report.py" && -s "$scratch/RowVane/examples/report_rehearsal/suite.json" ]] ||
+  fail "missing installed report rehearsal tools"
 [[ -s "$scratch/RowVane/examples/capacity_rehearsal.py" && -s "$scratch/RowVane/examples/guide_capacity.py" &&
    -s "$scratch/RowVane/examples/revenue_integration.py" && -s "$scratch/RowVane/examples/run_capacity_trials.py" ]] || fail "missing installed capacity tools"
 if [[ "$platform" == 'Linux aarch64' ]]; then
