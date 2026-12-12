@@ -1124,14 +1124,14 @@ CSV record errors give the starting line and byte offset. A typed field error na
 
 To bring a spreadsheet into a fresh table, save it as a UTF-8 CSV with exact column names in the first row. Choose a column with a unique value for each row. For example, an inventory file can start with `sku,quantity` and a row such as `A-12,4`.
 
-Draft the schema from the header. This reads only the first logical record and drafts every column as TEXT, with the selected key marked non-null.
+Profile the file before preparing the import. The command reads the original CSV locally, shows its row count and suggested types, and counts NULL, empty and repeated values in the selected key. It prints column names and counts. Add `--schema-output` to save a new schema for review.
 
 ```sh
-rowvane-daemon draft-csv-schema --input ./inventory.csv --table-name inventory \
-  --primary-key sku --output ./inventory.schema.json
+rowvane-daemon profile-csv-snapshot --input ./inventory.csv --table-name inventory \
+  --primary-key sku --schema-output ./inventory.schema.json
 ```
 
-Open the schema and set the column types and nullability. For this example, keep `sku` as TEXT to preserve leading zeroes and set `quantity` to non-null INT64.
+Review the suggestions and fix any key problems before preparing the import. Zero-padded identifiers and mixed representations stay TEXT. Decimal suggestions require one fixed scale in the input. To start with text columns from the header, use `draft-csv-schema` with `--output`. A reviewed inventory schema can look like this.
 
 ```json
 {

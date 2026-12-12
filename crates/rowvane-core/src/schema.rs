@@ -2,6 +2,8 @@ use crate::{DataType, Error, Result, Value};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 
+pub const MAX_BASE_DECIMAL_PRECISION: u8 = 28;
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Identifier(String);
@@ -79,7 +81,7 @@ impl Schema {
                 return Err(Error::new("INVALID_SCHEMA", "INT128 is result-only"));
             }
             if let DataType::Decimal(kind) = column.data_type
-                && kind.precision() > 28
+                && kind.precision() > MAX_BASE_DECIMAL_PRECISION
             {
                 return Err(Error::new(
                     "INVALID_SCHEMA",

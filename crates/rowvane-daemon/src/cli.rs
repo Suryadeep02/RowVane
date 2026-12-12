@@ -111,6 +111,7 @@ rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progre
 rowvane-daemon ingest-live-file --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
 rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes] [--output NEW_PATH]
 rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
+rowvane-daemon profile-csv-snapshot --input CSV --table-name NAME --primary-key COLUMN [--schema-output NEW_PATH]
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
 rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
 rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes] [--rolling-clocks yes]
@@ -324,6 +325,12 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--output",
         ],
         "draft-csv-schema" => &["--input", "--table-name", "--primary-key", "--output"],
+        "profile-csv-snapshot" => &[
+            "--input",
+            "--table-name",
+            "--primary-key",
+            "--schema-output",
+        ],
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
         "list-sources" => &["--runtime-dir", "--watermarks", "--rolling-clocks"],
         "list-views" | "list-tables" => &["--runtime-dir"],
@@ -457,8 +464,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .ok_or("missing option value")?;
         let exact_name = matches!(flag, "--view-name" | "--table-name")
             || (command == "prepare-view" && flag == "--new-name")
-            || (matches!(command, "compare-results" | "draft-csv-schema")
-                && flag == "--primary-key");
+            || (matches!(
+                command,
+                "compare-results" | "draft-csv-schema" | "profile-csv-snapshot"
+            ) && flag == "--primary-key");
         if !exact_name && value.to_str().is_some_and(|s| s.starts_with("--")) {
             return Err("missing option value".into());
         }
@@ -749,23 +758,30 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(server_runtime()?.block_on(client.checked_get_large(route))?)?;
         return Ok(());
     }
-    if command == "draft-csv-schema" {
-        output(ingest::draft_csv_schema(
-            Path::new(get("--input")?),
-            Identifier::new(
-                get("--table-name")?
-                    .to_str()
-                    .ok_or("table name must be UTF-8")?,
-                true,
-            )?,
-            Identifier::new(
-                get("--primary-key")?
-                    .to_str()
-                    .ok_or("primary key must be UTF-8")?,
-                true,
-            )?,
-            flags.get("--output").map(Path::new),
-        )?)?;
+    if matches!(command, "draft-csv-schema" | "profile-csv-snapshot") {
+        let input = Path::new(get("--input")?);
+        let name = Identifier::new(
+            get("--table-name")?
+                .to_str()
+                .ok_or("table name must be UTF-8")?,
+            true,
+        )?;
+        let key = Identifier::new(
+            get("--primary-key")?
+                .to_str()
+                .ok_or("primary key must be UTF-8")?,
+            true,
+        )?;
+        output(if command == "draft-csv-schema" {
+            ingest::draft_csv_schema(input, name, key, flags.get("--output").map(Path::new))?
+        } else {
+            ingest::profile_csv_snapshot(
+                input,
+                name,
+                key,
+                flags.get("--schema-output").map(Path::new),
+            )?
+        })?;
         return Ok(());
     }
     if command == "prepare-csv-snapshot" {

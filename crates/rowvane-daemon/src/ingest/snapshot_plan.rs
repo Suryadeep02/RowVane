@@ -118,13 +118,22 @@ pub(crate) fn draft_csv_schema(
         .take(MAX_MANIFEST_BYTES + 4)
         .read_to_end(&mut prefix)
         .map_err(|_| storage())?;
-    let names = snapshot_header(&prefix, MAX_MANIFEST_BYTES as usize)?;
+    let layout = snapshot_layout(&prefix, &primary_key)?;
+    let draft = sheet_schema(name, &layout)?;
+    if let Some(path) = output {
+        publish_json(&draft, path)?;
+    }
+    serde_json::to_value(draft).map_err(|_| invalid_schema())
+}
+
+fn snapshot_layout(bytes: &[u8], primary_key: &Identifier) -> Result<Schema> {
+    let names = snapshot_header(bytes, MAX_MANIFEST_BYTES as usize)?;
     let mut primary = None;
     let mut columns = Vec::with_capacity(names.len());
     for (index, raw_name) in names.iter().enumerate() {
         let column_name = Identifier::new(raw_name, true)?;
         TableDefinition::validate_name(&column_name)?;
-        let is_key = column_name == primary_key;
+        let is_key = &column_name == primary_key;
         if is_key {
             primary = Some(index);
         }
@@ -140,12 +149,52 @@ pub(crate) fn draft_csv_schema(
             "the selected primary key is missing from the CSV header",
         )
     })?;
-    let layout = Schema::new(columns, primary)?;
-    let draft = sheet_schema(name, &layout)?;
+    Schema::new(columns, primary)
+}
+
+pub(crate) fn profile_csv_snapshot(
+    input: &Path,
+    name: Identifier,
+    primary_key: Identifier,
+    output: Option<&Path>,
+) -> Result<Value> {
+    TableDefinition::validate_name(&name)?;
+    let bytes = read_file(input, MAX_FILE_BYTES)?;
+    let layout = snapshot_layout(&bytes, &primary_key)?;
+    let primary = layout.primary_key();
+    let profile = super::csv_profile::scan(&bytes, layout.clone())?;
+    let suggested = Schema::new(
+        layout
+            .columns()
+            .iter()
+            .zip(&profile.columns)
+            .enumerate()
+            .map(|(index, (column, stats))| stats.column(&column.name, index == primary))
+            .collect(),
+        primary,
+    )?;
+    let decimal = DecimalU64::new;
+    let columns = suggested
+        .columns()
+        .iter()
+        .zip(&profile.columns)
+        .map(|(column, stats)| {
+            json!({
+                "name":column.name,"suggested_type":column.data_type,"nullable":column.nullable,
+                "null_rows":decimal(stats.nulls),"empty_rows":decimal(stats.empty),
+            })
+        })
+        .collect::<Vec<_>>();
+    let key = &profile.columns[primary];
+    let document = json!({
+        "kind":"rowvane-csv-snapshot-profile-v1","total_rows":decimal(profile.rows),"table_name":name,
+        "primary_key":{"column":primary_key,"null_rows":decimal(key.nulls),"empty_rows":decimal(key.empty),
+            "duplicate_rows":decimal(profile.duplicate_keys)},"columns":columns,
+    });
     if let Some(path) = output {
-        publish_json(&draft, path)?;
+        publish_json(&sheet_schema(name, &suggested)?, path)?;
     }
-    serde_json::to_value(draft).map_err(|_| invalid_schema())
+    Ok(document)
 }
 
 pub(crate) fn prepare_csv_snapshot(

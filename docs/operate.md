@@ -486,6 +486,17 @@ Open the file in **Capacity rehearsal reports**. A high missed-window count can 
 
 For several repeats, use **Evidence → Repeated capacity trials**. Select two to five files per sync mode. Match the report format, workload, arrival rate, and reported platform. Interleave runs of the two modes on the same daemon build, machine and filesystem. The console shows totals of accepted, offered and scheduled requests, plus the median and range for each timing. Its accepted p99 summary uses each run's reported p99. Expand either list to see the individual files and measurements.
 
+### Collect an interleaved trial series
+
+Run two to five trial pairs with one command. Use a new output directory. The runner copies one local daemon binary, alternates which sync mode runs first, and creates a fresh workspace for every trial.
+
+```sh
+python3 examples/run_capacity_trials.py --daemon ./rowvane-daemon --rows 100000 \
+  --writers 4 --batches 64 --arrivals-per-second 400 --pairs 2 --output-dir ./capacity-trials
+```
+
+Open **Evidence → Interleaved trial series** and select `series.json` together with the available `trial-*.json` files. The manifest records the binary checksum and the order and outcome of each attempt. The console checks each selected report against its recorded checksum and settings. A refused trial retains its original report. Failed and interrupted attempts stay visible. An attempt marked as started has no recorded outcome yet. The runner completes the other planned trials after a refusal or recoverable local failure.
+
 ### Choose the next experiment
 
 In **Capacity rehearsal reports**, open **Choose a follow-up experiment** and download the summary. The summary includes workload settings and measurements. It leaves out source rows, SQL, filenames, platform and commit identifiers.

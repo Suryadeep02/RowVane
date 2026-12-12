@@ -462,25 +462,36 @@ def run_rehearsal(daemon, workspace, profile):
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--daemon", type=Path, required=True, help="path to the local release daemon")
+def add_workload_arguments(parser):
     parser.add_argument("--rows", type=int, default=10_000)
     parser.add_argument("--writers", type=int, default=4)
     parser.add_argument("--batches", type=int, default=32, help="batches per writer")
     parser.add_argument("--batch-size", type=int, default=16, help="changes per batch")
-    parser.add_argument("--group-commit", action="store_true")
-    parser.add_argument("--include-checkpoint-profile", action="store_true", help="emit a v2 report with writer-side checkpoint timings")
     parser.add_argument("--arrivals-per-second", type=int, help="pace the aggregate arrivals and emit a v3 report")
-    options = parser.parse_args()
+
+
+def validate_workload(options):
     if platform.system() not in ("Darwin", "Linux"):
-        parser.error("this rehearsal supports macOS and Linux")
+        raise ValueError("this rehearsal supports macOS and Linux")
     if not (1 <= options.writers <= 8 and 2 <= options.batches <= 128 and 1 <= options.batch_size <= 64
             and options.writers * options.batch_size <= options.rows <= 100_000):
-        parser.error("use 1–8 writers, 2–128 batches, 1–64 changes per batch, and enough rows for one batch per writer up to 100,000")
+        raise ValueError("use 1–8 writers, 2–128 batches, 1–64 changes per batch, and enough rows for one batch per writer up to 100,000")
     if options.arrivals_per_second is not None and (not 1 <= options.arrivals_per_second <= 2_000
             or options.writers * options.batches > options.arrivals_per_second * MAX_ARRIVAL_SECONDS):
-        parser.error("use 1–2,000 arrivals per second and a paced schedule of at most 60 seconds")
+        raise ValueError("use 1–2,000 arrivals per second and a paced schedule of at most 60 seconds")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--daemon", type=Path, required=True, help="path to the local release daemon")
+    add_workload_arguments(parser)
+    parser.add_argument("--group-commit", action="store_true")
+    parser.add_argument("--include-checkpoint-profile", action="store_true", help="emit a v2 report with writer-side checkpoint timings")
+    options = parser.parse_args()
+    try:
+        validate_workload(options)
+    except ValueError as error:
+        parser.error(str(error))
     try:
         with tempfile.TemporaryDirectory(prefix="rowvane-capacity-") as scratch:
             report = run_rehearsal(options.daemon.resolve(strict=True), Path(scratch) / "workspace", options)

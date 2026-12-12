@@ -3,6 +3,7 @@ import test from "node:test";
 import { CAPACITY_REPORT_BYTES, capacityComparison, parseCapacityReport, readCapacityReport } from "../src/capacity-report.ts";
 import { buildCapacityGuidance } from "../src/capacity-guidance.ts";
 import { compareTrialSeries, readTrialSeries, summarizeTrials } from "../src/capacity-trials.ts";
+import { readInterleavedTrials } from "../src/interleaved-trials.ts";
 
 const complete = {
   format: "rowvane-capacity-rehearsal-v1",
@@ -268,4 +269,66 @@ test("trial group widths are weighted across runs and comparable only within the
   const summary = summarizeTrials(pacedGroup);
   assert.deepEqual(summary.admission, { accepted: 10, offered: 10, scheduled: 16, refused: 0, missed: 6 });
   assert.deepEqual(summary.producerSyncs, { frames: 10, syncs: 8, framesPerSync: 1.25 });
+});
+
+async function interleavedFixture() {
+  const single = { ...viablePacing, profile: { ...viablePacing.profile, group_commit: false }, pacing: {
+    ...viablePacing.pacing, writer_pressure: { ...viablePacing.pacing.writer_pressure, wal_data_syncs_by_width: [5, ...Array(15).fill(0)] },
+  } };
+  const file = (name, value) => new File([JSON.stringify(value)], name);
+  const first = file("trial-01-single.json", single);
+  const second = file("trial-01-grouped.json", viablePacing);
+  const reference = async (item) => ({ file: item.name, sha256: Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", await item.arrayBuffer())))
+    .map((byte) => byte.toString(16).padStart(2, "0")).join("") });
+  const manifest = {
+    format: "rowvane-capacity-trial-series-v1", series_id: "1".repeat(32), daemon_sha256: "a".repeat(64),
+    workload: { rows: 1000, writers: 2, batches_per_writer: 4, changes_per_batch: 16, arrivals_per_second: 20 },
+    trials: [
+      { pair: 1, mode: "single", status: "completed", failure: null, report: await reference(first) },
+      { pair: 1, mode: "grouped", status: "completed", failure: null, report: await reference(second) },
+      { pair: 2, mode: "grouped", status: "failed", failure: "timeout", report: null },
+      { pair: 2, mode: "single", status: "planned", failure: null, report: null },
+    ],
+  };
+  return { first, second, file, manifest };
+}
+
+test("an interleaved manifest verifies exact report bytes and preserves missing, failed and planned entries", async () => {
+  const { first, second, file, manifest } = await interleavedFixture();
+  const input = file("series.json", manifest);
+  const complete = await readInterleavedTrials([second, input, first]);
+  assert.equal(complete.manifest.series_id, manifest.series_id);
+  assert.deepEqual(complete.trials.map((entry) => entry.availability), ["verified", "verified", "recorded", "recorded"]);
+  assert.equal(complete.trials[2].trial.failure, "timeout");
+  assert.equal(complete.trials[3].trial.status, "planned");
+  const partial = await readInterleavedTrials([input, first]);
+  assert.deepEqual(partial.trials.map((entry) => entry.availability), ["verified", "missing", "recorded", "recorded"]);
+  const changed = file(second.name, withSeedTime(viablePacing, 152));
+  const invalid = await readInterleavedTrials([input, first, changed]);
+  assert.equal(invalid.trials[1].availability, "mismatch");
+  assert.equal(invalid.trials[1].report, undefined);
+});
+
+test("interleaved trials reject reordered plans, unreferenced files and duplicate names", async () => {
+  const { first, file, manifest } = await interleavedFixture();
+  const input = file("series.json", manifest);
+  await assert.rejects(readInterleavedTrials([input, first, first]), /same filename/);
+  await assert.rejects(readInterleavedTrials([input, file("unrelated.json", complete)]), /unlisted report file/);
+  await assert.rejects(readInterleavedTrials([file("series.json", { ...manifest, trials: [...manifest.trials].reverse() })]), /trial order/);
+  const unsafe = { ...manifest, trials: [{ ...manifest.trials[0], report: { ...manifest.trials[0].report, file: "../trial.json" } }, ...manifest.trials.slice(1)] };
+  await assert.rejects(readInterleavedTrials([file("series.json", unsafe)]), /report reference/);
+});
+
+test("a stranded running trial stays visible without lending a raw report to the pair", async () => {
+  const { first, second, file, manifest } = await interleavedFixture();
+  const running = { ...manifest, trials: [
+    ...manifest.trials.slice(0, 2),
+    { ...manifest.trials[2], status: "running", failure: null },
+    manifest.trials[3],
+  ] };
+  const selection = await readInterleavedTrials([file("series.json", running), first, second,
+    file("trial-02-grouped.json", viablePacing)]);
+  assert.equal(selection.trials[2].trial.status, "running");
+  assert.equal(selection.trials[2].availability, "recorded");
+  assert.equal(selection.trials[2].report, undefined);
 });

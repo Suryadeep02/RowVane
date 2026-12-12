@@ -239,7 +239,11 @@ fn snapshot_record_end(
     Ok((bounded.len(), lines + 1))
 }
 
-fn read_csv_fields(bytes: &[u8], columns: usize, multiline: bool) -> Result<Vec<(String, bool)>> {
+pub(super) fn read_csv_fields(
+    bytes: &[u8],
+    columns: usize,
+    multiline: bool,
+) -> Result<Vec<(String, bool)>> {
     let text = std::str::from_utf8(bytes).map_err(|_| csv_problem("CSV row is not valid UTF-8"))?;
     csv_fields(text, columns, multiline).map_err(csv_problem)
 }
@@ -317,9 +321,13 @@ fn csv_value(field: &(String, bool), column: &Column) -> Result<Value> {
     Ok(value)
 }
 
-fn scalar(field: &(String, bool), data_type: DataType) -> Option<Value> {
-    let (text, quoted) = field;
-    let is_null = text == "null" && !quoted;
+pub(super) fn csv_null(field: &(String, bool)) -> bool {
+    field.0 == "null" && !field.1
+}
+
+pub(super) fn scalar(field: &(String, bool), data_type: DataType) -> Option<Value> {
+    let text = &field.0;
+    let is_null = csv_null(field);
     Some(match data_type {
         DataType::Int64 if is_null => Value::Int64(None),
         DataType::Int64 => Value::parse_int64(text).ok()?,

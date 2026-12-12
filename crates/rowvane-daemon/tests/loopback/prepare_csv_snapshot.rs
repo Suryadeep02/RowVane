@@ -4,6 +4,189 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 
 #[tokio::test]
+async fn csv_profile_infers_exact_types_and_reports_key_problems_without_cells() {
+    let roots = Roots::new();
+    let csv = concat!(
+        "\u{feff}SKU,Units,Price,Active,Checked at,Notes,Mixed\r\n",
+        "001,7,9.50,true,2026-12-12T18:00:00Z,\"private cell marker\r\nsecond line\",1.0\r\n",
+        "001,null,10.00,false,2026-12-12T18:00:00+05:30,null,2.00\r\n",
+        "\"\",8,-12.50,true,2026-12-13T00:00:00Z,\"null\",3.0\r\n",
+        "null,9,1.50,false,null,,4.00\r\n",
+    );
+    fs::write(roots.0.join("sheet.csv"), csv).unwrap();
+    let args = [
+        "profile-csv-snapshot",
+        "--input",
+        "sheet.csv",
+        "--table-name",
+        "Warehouse",
+        "--primary-key",
+        "SKU",
+    ];
+    let output = run_cli(&roots.0, &args).await;
+    let document = submit_receipt(output);
+    assert_eq!(document["kind"], "rowvane-csv-snapshot-profile-v1");
+    assert_eq!(document["total_rows"], "4");
+    assert_eq!(
+        document["primary_key"],
+        json!({"column":"SKU","null_rows":"1","empty_rows":"1","duplicate_rows":"1"})
+    );
+    let columns = document["columns"].as_array().unwrap();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|column| column["suggested_type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "text",
+            "int64",
+            "decimal(4,2)",
+            "bool",
+            "timestamp_utc",
+            "text",
+            "text"
+        ]
+    );
+    assert_eq!(columns[1]["null_rows"], "1");
+    assert_eq!(columns[5]["null_rows"], "1");
+    assert_eq!(columns[5]["empty_rows"], "1");
+    assert!(!document.to_string().contains("private cell marker"));
+    assert!(!document.to_string().contains("001"));
+    assert!(!roots.0.join("runtime/session.json").exists());
+    assert!(!roots.0.join("schema.json").exists());
+}
+
+#[tokio::test]
+async fn a_profiled_schema_prepares_the_original_clean_csv_and_does_not_clobber() {
+    let roots = Roots::new();
+    let csv = "Order,Price,Flag,At\n1,14.00,true,2026-12-12T18:00:00Z\n2,-2.50,false,null\n";
+    fs::write(roots.0.join("sheet.csv"), csv).unwrap();
+    let args = [
+        "profile-csv-snapshot",
+        "--input",
+        "sheet.csv",
+        "--table-name",
+        "Orders",
+        "--primary-key",
+        "Order",
+        "--schema-output",
+        "schema.json",
+    ];
+    let document = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(document["primary_key"]["duplicate_rows"], "0");
+    assert_eq!(document["columns"][0]["suggested_type"], "int64");
+    let path = roots.0.join("schema.json");
+    let original = fs::read(&path).unwrap();
+    let schema: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(schema["columns"][3]["nullable"], true);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let retained = run_cli(&roots.0, &args).await;
+    assert!(!retained.status.success() && retained.stdout.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let plan = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-csv-snapshot",
+                "--schema",
+                "schema.json",
+                "--input",
+                "sheet.csv",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(plan["total_rows"], "2");
+    assert!(!roots.0.join("runtime/session.json").exists());
+}
+
+#[tokio::test]
+async fn csv_profile_refuses_bad_records_and_the_row_limit_before_publishing_schema() {
+    let roots = Roots::new();
+    let args = [
+        "profile-csv-snapshot",
+        "--input",
+        "sheet.csv",
+        "--table-name",
+        "Orders",
+        "--primary-key",
+        "id",
+        "--schema-output",
+        "schema.json",
+    ];
+    let path = roots.0.join("sheet.csv");
+    fs::write(&path, "id,note\n1,\"private unfinished marker\n").unwrap();
+    let malformed = run_cli(&roots.0, &args).await;
+    assert!(!malformed.status.success() && malformed.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert!(stderr.contains("line 2, byte 8"));
+    assert!(!stderr.contains("private unfinished marker"));
+    assert!(!roots.0.join("schema.json").exists());
+    fs::write(&path, format!("id\n{}", "1\n".repeat(100_001))).unwrap();
+    let too_many = run_cli(&roots.0, &args).await;
+    assert!(!too_many.status.success() && too_many.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&too_many.stderr).contains("SNAPSHOT_PROFILE_LIMIT"));
+    assert!(!roots.0.join("schema.json").exists());
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    let too_large = run_cli(&roots.0, &args).await;
+    assert!(!too_large.status.success() && too_large.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&too_large.stderr).contains("IMPORT_LIMIT"));
+    assert!(!roots.0.join("schema.json").exists());
+}
+
+#[tokio::test]
+async fn csv_profile_preserves_values_beyond_the_base_decimal_precision() {
+    let roots = Roots::new();
+    let csv = format!(
+        "id,AtLimit,AboveLimit,WideNumber\n1,{}.99,{}.99,{}\n",
+        "9".repeat(26),
+        "9".repeat(27),
+        "9".repeat(38)
+    );
+    fs::write(roots.0.join("wide.csv"), csv).unwrap();
+    let report = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "profile-csv-snapshot",
+                "--input",
+                "wide.csv",
+                "--table-name",
+                "Orders",
+                "--primary-key",
+                "id",
+                "--schema-output",
+                "wide.schema.json",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(report["columns"][1]["suggested_type"], "decimal(28,2)");
+    assert_eq!(report["columns"][2]["suggested_type"], "text");
+    assert_eq!(report["columns"][3]["suggested_type"], "text");
+    let plan = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-csv-snapshot",
+                "--schema",
+                "wide.schema.json",
+                "--input",
+                "wide.csv",
+            ],
+        )
+        .await,
+    );
+    assert_eq!(plan["total_rows"], "1");
+}
+
+#[tokio::test]
 async fn offline_csv_plan_loads_original_sheet_into_a_fresh_workspace() {
     let roots = Roots::new();
     let schema = json!({

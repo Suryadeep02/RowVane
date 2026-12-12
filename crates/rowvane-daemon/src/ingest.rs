@@ -1,3 +1,4 @@
+mod csv_profile;
 mod inspect;
 mod live;
 mod live_cursor;
@@ -30,7 +31,8 @@ use serde_json::{Value, json};
 pub(crate) use series::SeriesBoundary;
 use sha2::{Digest, Sha256};
 pub(crate) use snapshot_plan::{
-    csv_snapshot_schema, draft_csv_schema, prepare_csv_snapshot, read_csv_snapshot_plan,
+    csv_snapshot_schema, draft_csv_schema, prepare_csv_snapshot, profile_csv_snapshot,
+    read_csv_snapshot_plan,
 };
 use std::{
     fs::{File, OpenOptions},
