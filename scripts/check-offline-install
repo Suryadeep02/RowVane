@@ -783,6 +783,25 @@ serve_and_check() {
     sheet_table=$(field table_id "$runtime/spreadsheet-prepared.json")
     [[ $(field total_rows "$runtime/spreadsheet-prepared.json") == 2 ]]
     [[ $(field import_manifest.transaction_rows.0 "$runtime/spreadsheet-plan.json") == 2 ]]
+    "$daemon" review-csv-snapshot --plan "$runtime/spreadsheet-plan.json" \
+      --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-review.json"
+    [[ $(field kind "$runtime/spreadsheet-review.json") == rowvane-csv-snapshot-review-v1 ]]
+    [[ $(field table_id "$runtime/spreadsheet-review.json") == "$sheet_table" ]]
+    [[ $(field source_id "$runtime/spreadsheet-review.json") == "$sheet_source" ]]
+    [[ $(field file_sha256 "$runtime/spreadsheet-review.json") == "$(field file_sha256 "$runtime/spreadsheet-prepared.json")" ]]
+    [[ $(field primary_key "$runtime/spreadsheet-review.json") == SKU ]]
+    [[ $(field columns.1.type "$runtime/spreadsheet-review.json") == text ]]
+    [[ $(field total_rows "$runtime/spreadsheet-review.json") == 2 ]]
+    [[ $(field transactions "$runtime/spreadsheet-review.json") == 1 ]]
+    [[ $(field largest_transaction_rows "$runtime/spreadsheet-review.json") == 2 ]]
+    /bin/cp "$runtime/spreadsheet.csv" "$runtime/altered-sheet.csv"
+    printf '\r\n' >> "$runtime/altered-sheet.csv"
+    if "$daemon" review-csv-snapshot --plan "$runtime/spreadsheet-plan.json" --input "$runtime/altered-sheet.csv" \
+      > "$runtime/altered-review.json" 2> "$runtime/altered-review.error"; then
+      fail 'The review accepted a CSV that differs from the prepared plan.'
+    fi
+    [[ ! -s "$runtime/altered-review.json" ]]
+    /usr/bin/grep -q 'IMPORT_NEEDS_RECONCILIATION' "$runtime/altered-review.error"
     "$daemon" check-catalog --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
       > "$runtime/spreadsheet-catalog-check.json"
     "$daemon" apply-catalog --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
@@ -814,7 +833,7 @@ serve_and_check() {
     "$daemon" ingest-live-file --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
       --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-replay.json"
     /usr/bin/cmp "$runtime/spreadsheet-import.json" "$runtime/spreadsheet-replay.json"
-    printf '%s\n' 'Installed spreadsheet plan preserved typed keys and multiline CSV through import and replay.'
+    printf '%s\n' 'Installed spreadsheet review checked the CSV digest and preserved typed keys and multiline text through import and replay.'
 
     local enrollment_commit
     "$daemon" status --runtime-dir "$runtime" > "$runtime/before-enrollment.json"

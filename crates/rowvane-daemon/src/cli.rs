@@ -113,6 +113,7 @@ rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME
 rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
 rowvane-daemon profile-csv-snapshot --input CSV --table-name NAME --primary-key COLUMN [--schema-output NEW_PATH]
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
+rowvane-daemon review-csv-snapshot --plan FILE --input CSV
 rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
 rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes] [--rolling-clocks yes]
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
@@ -332,6 +333,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--schema-output",
         ],
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
+        "review-csv-snapshot" => &["--plan", "--input"],
         "list-sources" => &["--runtime-dir", "--watermarks", "--rolling-clocks"],
         "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" => &["--runtime-dir", "--request", "--after-check"],
@@ -795,6 +797,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             None => serde_json::to_value(plan)?,
         };
         output(report)?;
+        return Ok(());
+    }
+    if command == "review-csv-snapshot" {
+        output(ingest::review_csv_snapshot(
+            Path::new(get("--plan")?),
+            Path::new(get("--input")?),
+        )?)?;
         return Ok(());
     }
     if command == "prepare-source-batch" {

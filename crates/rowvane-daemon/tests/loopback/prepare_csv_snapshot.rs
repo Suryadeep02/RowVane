@@ -187,6 +187,96 @@ async fn csv_profile_preserves_values_beyond_the_base_decimal_precision() {
 }
 
 #[tokio::test]
+async fn csv_import_review_checks_the_original_file_and_reports_only_plan_metadata() {
+    let roots = Roots::new();
+    let csv =
+        "sku,note\r\n001,\"private first line\r\nsecond line\"\r\n002,\"null\"\r\n003,null\r\n";
+    let csv_path = roots.0.join("stock.csv");
+    fs::write(&csv_path, csv).unwrap();
+    submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "profile-csv-snapshot",
+                "--input",
+                "stock.csv",
+                "--table-name",
+                "Stock from sheet",
+                "--primary-key",
+                "sku",
+                "--schema-output",
+                "stock.schema.json",
+            ],
+        )
+        .await,
+    );
+    let prepared = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-csv-snapshot",
+                "--schema",
+                "stock.schema.json",
+                "--input",
+                "stock.csv",
+                "--batch-rows",
+                "2",
+                "--output",
+                "stock.plan.json",
+            ],
+        )
+        .await,
+    );
+    let review_args = [
+        "review-csv-snapshot",
+        "--plan",
+        "stock.plan.json",
+        "--input",
+        "stock.csv",
+    ];
+    let review = submit_receipt(run_cli(&roots.0, &review_args).await);
+    assert_eq!(
+        review,
+        json!({
+            "kind": "rowvane-csv-snapshot-review-v1",
+            "file_sha256": format!("{:x}", Sha256::digest(csv)),
+            "file_bytes": csv.len().to_string(),
+            "table_name": "Stock from sheet",
+            "table_id": prepared["table_id"],
+            "source_id": prepared["source_id"],
+            "total_rows": "3",
+            "transactions": "2",
+            "largest_transaction_rows": "2",
+            "primary_key": "sku",
+            "columns": [
+                {"name": "sku", "type": "text", "nullable": false},
+                {"name": "note", "type": "text", "nullable": true},
+            ],
+        })
+    );
+    assert!(!roots.0.join("runtime/session.json").exists());
+    assert!(!roots.0.join("runtime/imports").exists());
+
+    fs::write(&csv_path, csv.replace("001", "009")).unwrap();
+    let altered = run_cli(&roots.0, &review_args).await;
+    assert!(!altered.status.success() && altered.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&altered.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+
+    fs::write(&csv_path, csv).unwrap();
+    let plan_path = roots.0.join("stock.plan.json");
+    let mut plan: Value = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    plan["total_rows"] = json!("4");
+    plan["import_manifest"]
+        .as_object_mut()
+        .unwrap()
+        .remove("transaction_rows");
+    fs::write(&plan_path, plan.to_string()).unwrap();
+    let forged = run_cli(&roots.0, &review_args).await;
+    assert!(!forged.status.success() && forged.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&forged.stderr).contains("SNAPSHOT_PLAN_INPUT"));
+}
+
+#[tokio::test]
 async fn offline_csv_plan_loads_original_sheet_into_a_fresh_workspace() {
     let roots = Roots::new();
     let schema = json!({

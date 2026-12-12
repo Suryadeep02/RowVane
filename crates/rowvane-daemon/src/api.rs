@@ -1888,6 +1888,7 @@ impl PublishedRead {
                 } else {
                     capabilities.extend([
                         crate::snapshot_export::table_wire::CAPABILITY,
+                        table_inspection::BOUND_STREAM_CAPABILITY,
                         "ordered_sources",
                         "query_preview",
                         "source_batch_check",

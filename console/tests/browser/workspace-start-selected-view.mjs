@@ -27,6 +27,7 @@ async (page) => {
   await button("Refresh").click();
   await button("Open the revenue query").press("Enter");
   await page.waitForFunction(() => document.activeElement?.id === "workspace-revenue-query");
+  await page.locator(".registered-sql").getByText("Registered SQL", { exact: true }).press("Enter");
   await page.getByText("SELECT id FROM orders", { exact: true }).waitFor();
 
   await register(sample, "revenue", sql);
@@ -34,7 +35,11 @@ async (page) => {
   await button("Refresh").click();
   await button("Open the sample report").press("Enter");
   await page.waitForFunction((view) => document.querySelector("#view")?.value === view, sample);
-  await page.getByRole("heading", { name: "Registered SQL", exact: true }).locator("..").getByText(/GROUP BY c.segment/).waitFor();
+  const registered = page.locator(".registered-sql");
+  const definition = registered.getByText(/GROUP BY c.segment/);
+  if (await definition.isVisible()) throw new Error("Registered SQL crowded the result before it was requested.");
+  await registered.getByText("Registered SQL", { exact: true }).press("Enter");
+  await definition.waitFor();
   await page.locator(".result").getByText("No rows.", { exact: true }).waitFor();
   if (changes.length) throw new Error("Navigating to the sample submitted a POST request.");
   return "Guide offered the canonical query and selected the real sample from two saved views.";

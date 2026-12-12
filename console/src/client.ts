@@ -56,6 +56,7 @@ export type DataType = "bool" | "int64" | "int128" | "text" | "timestamp_utc" | 
 export type Cell = { type: DataType; value: boolean | string | null };
 
 export type InputColumn = { column_id: string; name: string; type: Exclude<DataType, "int128">; nullable: boolean };
+export { digest as validDigest, id as validId, inputType as validInputType, dependencyName as validIdentifier };
 export type TableDefinition = { name: string; primary_key_column_id: string; columns: InputColumn[] };
 export type TableCreation = { table_id: string; definition: TableDefinition };
 export type ColumnMigration = {

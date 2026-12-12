@@ -16,7 +16,7 @@ import sys
 import time
 from uuid import UUID, uuid4
 
-from revenue_integration import request
+from revenue_integration import open_response, request
 
 
 ORDERS_COLUMNS = (("id", "int64", False), ("customer_id", "int64", False), ("amount_minor", "int64", True))
@@ -279,13 +279,14 @@ def prepare_catalog(pg, table_id, table_name, *, outbox_schema=DEFAULT_OUTBOX_SC
     return manifest
 
 
-def read_feed_plan(path):
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("the feed plan repeats a JSON field")
-        return fields
+def unique_json_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("an object repeats a JSON field")
+    return fields
 
+
+def read_feed_plan(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as plan:
         if not stat.S_ISREG(os.fstat(plan.fileno()).st_mode):
             raise ValueError("the feed plan must be a regular file")
@@ -293,7 +294,7 @@ def read_feed_plan(path):
     if len(contents) > MAX_FEED_DOCUMENT_BYTES:
         raise ValueError("the feed plan exceeds 1 MiB")
     try:
-        document = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_fields)
+        document = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_json_fields)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         raise ValueError("provide a UTF-8 JSON named feed plan") from None
     if (not isinstance(document, dict) or set(document) != {"format_version", "feeds"}
@@ -545,7 +546,12 @@ def valid_audit_cell(cell, column):
     if kind == "bool":
         return type(value) is bool
     if kind == "text":
-        return type(value) is str and "\0" not in value
+        if type(value) is not str or "\0" in value or len(value) > 16_384:
+            return False
+        try:
+            return len(value.encode("utf-8")) <= 16_384
+        except UnicodeEncodeError:
+            return False
     if kind in ("int64", "timestamp_utc"):
         return (type(value) is str and len(value) <= 20 and re.fullmatch(r"0|-?[1-9][0-9]*", value)
                 and -(1 << 63) <= int(value) < 1 << 63)
@@ -619,15 +625,116 @@ def audit_table_rows(send, catalog, table_id, expected, postgres_rows, max_rows,
             return consumed, None
 
 
+def read_audit_record(response, limit):
+    data = response.readline(limit + 1)
+    if len(data) > limit:
+        raise AuditPageBytesExceeded
+    if not data.endswith(b"\n"):
+        raise RuntimeError("RowVane ended the mapped audit stream before completion")
+    try:
+        record = json.loads(data.decode("utf-8"), object_pairs_hook=unique_json_fields)
+    except (ValueError, RecursionError):
+        raise RuntimeError("RowVane returned an invalid mapped audit stream") from None
+    if not isinstance(record, dict):
+        raise RuntimeError("RowVane returned an invalid mapped audit stream")
+    return data, record
+
+
+def audit_pinned_rows(open_rows, catalog, table_id, expected, binding, postgres_rows, max_rows):
+    definition = next(entry["definition"] for entry in catalog["operations"]
+                      if entry["operation"] == "create_table" and entry["catalog_id"] == table_id)
+    payload = {"minimum": expected, "max_rows": str(max_rows),
+               "source": {"source_id": binding["feed_id"], "epoch": "1",
+                          "offset": binding["rowvane_offset"], "schema_version": "1"}}
+    key_type = int if definition["columns"][0]["type"] == "int64" else str
+    postgres = {}
+    previous = None
+    for row in postgres_rows:
+        key = key_type(row[0]["value"])
+        if previous is not None and key <= previous:
+            raise RuntimeError("PostgreSQL mapped rows are not in strict primary-key order")
+        postgres[key] = row
+        previous = key
+    compared = {"equal": 0, "changed": 0, "postgres_only": 0, "rowvane_only": 0}
+    with open_rows(f"/tables/{table_id}/export-rows", payload) as response:
+        if response.status != 200:
+            if response.status == 401:
+                raise ConnectionError("RowVane session changed")
+            try:
+                error = json.loads(response.read(4097))
+                code = error["error"]["code"]
+            except (ValueError, KeyError, TypeError, RecursionError):
+                raise RuntimeError("RowVane refused the mapped audit stream") from None
+            if code == "TABLE_CUT_CHANGED":
+                raise OutboxCutMoved("RowVane source binding changed before the mapped audit stream")
+            if code in ("TABLE_EXPORT_LIMIT", "TABLE_PIN_LIMIT"):
+                raise AuditPageBytesExceeded
+            raise RuntimeError("RowVane refused the mapped audit stream")
+        if response.getheader("Content-Type") != "application/x-ndjson":
+            raise RuntimeError("RowVane returned an invalid mapped audit stream")
+        data, first = read_audit_record(response, MAX_FEED_DOCUMENT_BYTES)
+        header = first.get("header")
+        cut = header.get("cut") if isinstance(header, dict) else None
+        if (set(first) != {"kind", "format", "header"} or first.get("kind") != "header"
+                or first.get("format") != "rowvane-table-rows-v1"
+                or not isinstance(header, dict)
+                or set(header) != {"cut", "table_id", "definition", "schema_version", "total_rows"}
+                or not isinstance(cut, dict) or set(cut) != set(expected)
+                or any(cut[field] != expected[field] for field in ("instance_id", "run_id"))
+                or not isinstance(cut["published_commit"], str)
+                or not re.fullmatch(r"0|[1-9][0-9]{0,19}", cut["published_commit"])
+                or not int(expected["published_commit"]) <= int(cut["published_commit"]) < (1 << 64)
+                or header.get("table_id") != table_id or header.get("schema_version") != "1"
+                or json.dumps(header.get("definition"), sort_keys=True) != json.dumps(definition, sort_keys=True)):
+            raise RuntimeError("RowVane returned an inconsistent mapped audit stream header")
+        total = header.get("total_rows")
+        if (not isinstance(total, str) or not re.fullmatch(r"0|[1-9][0-9]{0,3}", total)
+                or int(total) > max_rows):
+            raise RuntimeError("RowVane returned an inconsistent mapped audit row count")
+        size, digest = len(data), sha256(data)
+        if size > MAX_AUDIT_ROWVANE_BYTES:
+            raise AuditPageBytesExceeded
+        seen, last = 0, None
+        while True:
+            data, frame = read_audit_record(response, MAX_FEED_DOCUMENT_BYTES)
+            kind = frame.get("kind")
+            if kind == "complete":
+                if (len(data) > 1024 or set(frame) != {"kind", "bytes", "sha256", "total_rows"}
+                        or frame["bytes"] != str(size) or frame["sha256"] != digest.hexdigest()
+                        or frame["total_rows"] != total or str(seen) != total or response.read(1)):
+                    raise RuntimeError("RowVane mapped audit stream did not verify its completion")
+                compared["postgres_only"] = len(postgres)
+                return seen, compared, cut
+            if kind == "incomplete" and frame.get("code") == "EXPORT_LIMIT":
+                raise AuditPageBytesExceeded
+            size += len(data)
+            if size > MAX_AUDIT_ROWVANE_BYTES:
+                raise AuditPageBytesExceeded
+            digest.update(data)
+            row = frame.get("values")
+            if (kind != "row" or set(frame) != {"kind", "values"} or seen >= int(total)
+                    or not isinstance(row, list) or len(row) != len(definition["columns"])
+                    or any(not valid_audit_cell(cell, column)
+                           for cell, column in zip(row, definition["columns"]))):
+                raise RuntimeError("RowVane mapped audit stream returned an invalid typed row")
+            key = key_type(row[0]["value"])
+            if last is not None and key <= last:
+                raise RuntimeError("RowVane mapped audit stream is not in strict primary-key order")
+            last = key
+            seen += 1
+            match = postgres.pop(key, None)
+            compared["rowvane_only" if match is None else "equal" if row == match else "changed"] += 1
+
+
 def audit_outbox(pg, send, table_id, *, outbox_schema, max_rows=MAX_AUDIT_ROWS, after=None, through=None,
-                 observe_postgres=None):
+                 observe_postgres=None, open_rows=None):
     group = audit_group(pg, send, [{"schema": outbox_schema, "table_id": table_id,
                                    "after": after, "through": through}], max_rows=max_rows,
-                        observe_postgres=observe_postgres)
+                        observe_postgres=observe_postgres, open_rows=open_rows)
     return group["feeds"][0]
 
 
-def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=None):
+def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=None, open_rows=None):
     if type(max_rows) is not int or not 1 <= max_rows <= MAX_AUDIT_ROWS:
         raise ValueError(f"the audit row limit must be between 1 and {MAX_AUDIT_ROWS}")
     feeds = [(target["schema"], target["table_id"]) for target in targets]
@@ -639,6 +746,9 @@ def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=
     for after, through in key_ranges:
         checked_audit_keys(after, through)
     status = send("GET", "/status")
+    pin = (open_rows if len(feeds) == 1 and key_ranges == [(None, None)]
+           and "source_bound_table_stream" in status["capabilities"]
+           and "encrypted_storage" not in status["capabilities"] else None)
     if not {"table_inspection", "table_paging"}.issubset(status["capabilities"]):
         raise RuntimeError("the mapped audit requires RowVane table paging")
     read = outbox_metadata_reader(send, status)
@@ -666,14 +776,17 @@ def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=
         # Preserve the PostgreSQL baseline even if a subsequent RowVane read loses its cut.
         observe_postgres(snapshot)
     catalog, inventory = read("/catalog"), read("/sources")
-    if catalog["published_commit"] != inventory["published_commit"]:
+    if pin is None and catalog["published_commit"] != inventory["published_commit"]:
         raise OutboxCutMoved("RowVane moved while binding the mapped audit; rerun the entire audit")
     expected = {field: inventory[field] for field in ("instance_id", "run_id", "published_commit")}
     names = {target["table_id"]: target["table_name"] for target in targets if "table_name" in target}
     if names:
         check_grouped_tables(catalog, names)
-    bindings = [observe_outbox_at_cut(outbox, read, table, catalog, inventory, mapped=True, named=True)
+    bindings = [observe_outbox_at_cut(outbox, read, table, catalog, inventory, mapped=True, named=True,
+                                      permit_later_cut=pin is not None)
                 for (_, table), outbox in zip(feeds, outboxes)]
+    if pin is not None:
+        expected["published_commit"] = bindings[0][0]["rowvane_commit"]
     reports = []
     available = max_rows
     page_bytes = MAX_AUDIT_ROWVANE_BYTES
@@ -698,13 +811,17 @@ def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=
             reports.append({"state": "limit_exceeded", **report})
         else:
             try:
-                metrics, used = compare_audit_sample(
+                metrics, used, compared_cut = compare_audit_sample(
                     read_page, catalog, table, expected, binding, columns, sample, available, after, through,
+                    open_rows=pin,
                 )
             except AuditPageBytesExceeded:
                 reports.append({"state": "limit_exceeded", **report})
             else:
                 available -= used
+                if pin is not None:
+                    expected = compared_cut
+                    report.update(compared_cut)
                 reports.append({**metrics, **report})
     states = {feed["state"] for feed in reports}
     state = next(candidate for candidate in ("limit_exceeded", "delivery_pending", "different", "matched")
@@ -712,7 +829,8 @@ def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=
     return {"format_version": "1", "state": state, **expected, "feeds": reports}
 
 
-def compare_audit_sample(send, catalog, table_id, expected, binding, columns, sample, available, after, through):
+def compare_audit_sample(send, catalog, table_id, expected, binding, columns, sample, available, after, through,
+                         *, open_rows=None):
     pg_rows = sample.get("rows")
     if (sample.get("limited") is not False or not isinstance(pg_rows, list)
             or type(sample.get("sample_rows")) is not int
@@ -724,12 +842,15 @@ def compare_audit_sample(send, catalog, table_id, expected, binding, columns, sa
     if pg_rows:
         payload = batch(binding["feed_id"], 1, 1, pg_rows, None, columns)
         typed_rows = [entry["change"]["row"] for entry in payload["events"]]
-    total, compared = audit_table_rows(send, catalog, table_id, expected, typed_rows, available, after, through)
+    if open_rows is None:
+        total, compared = audit_table_rows(send, catalog, table_id, expected, typed_rows, available, after, through)
+    else:
+        total, compared, expected = audit_pinned_rows(open_rows, catalog, table_id, expected, binding, typed_rows, available)
     if compared is None:
-        return {"state": "limit_exceeded"}, min(total, available)
+        return {"state": "limit_exceeded"}, min(total, available), expected
     return ({"state": "matched" if compared["equal"] == total == len(typed_rows) else "different",
              "postgres_rows": str(len(typed_rows)), "rowvane_rows": str(total),
-             "rows": {kind: str(count) for kind, count in compared.items()}}, total)
+             "rows": {kind: str(count) for kind, count in compared.items()}}, total, expected)
 
 
 def audit_read_timeout(deadline, cap):
@@ -853,7 +974,7 @@ def outbox_positions(outbox, source_id, instance_id, table_id):
     return head, confirmed
 
 
-def observe_outbox_at_cut(outbox, read, table_id, catalog, inventory, *, mapped, named):
+def observe_outbox_at_cut(outbox, read, table_id, catalog, inventory, *, mapped, named, permit_later_cut=False):
     instance_id = inventory["instance_id"]
     commit = int(inventory["published_commit"])
     if outbox["mapped"] is not mapped:
@@ -873,9 +994,12 @@ def observe_outbox_at_cut(outbox, read, table_id, catalog, inventory, *, mapped,
                 or len(related[0]["partitions"]) != 1):
             raise RuntimeError("RowVane source registration does not match the PostgreSQL outbox binding")
         remote = read(f"/sources/{source_id}/partitions/0")
-        if remote["published_commit"] != inventory["published_commit"]:
-            raise OutboxCutMoved("RowVane metadata moved during outbox inspection; rerun the same command")
         summary = related[0]["partitions"][0]
+        if remote["published_commit"] != inventory["published_commit"]:
+            if (not permit_later_cut or any(summary[key] != remote[key]
+                    for key in ("partition", "high_water", "partition_ended"))):
+                raise OutboxCutMoved("RowVane metadata moved during outbox inspection; rerun the same command")
+            commit = int(remote["published_commit"])
     elif confirmed:
         raise RuntimeError("The confirmed PostgreSQL outbox cursor has no corresponding RowVane source")
 
@@ -1386,12 +1510,18 @@ def main():
             if auditing:
                 maximum = options.audit_max_rows or MAX_AUDIT_ROWS
 
+                @contextmanager
+                def open_rows(path, payload):
+                    timeout = audit_read_timeout(deadline, 5)
+                    with audit_http_deadline(deadline), open_response(session, "POST", path, payload, timeout=timeout) as reply:
+                        yield reply
+
                 def check(observe_postgres=None):
                     if options.audit_group is not None:
                         return audit_group(pg, send, targets, max_rows=maximum, observe_postgres=observe_postgres)
                     return audit_outbox(pg, send, options.table_id, outbox_schema=options.outbox_schema,
                                         max_rows=maximum, after=after, through=through,
-                                        observe_postgres=observe_postgres)
+                                        observe_postgres=observe_postgres, open_rows=open_rows)
 
                 result = wait_for_audit(check, deadline) if deadline is not None else check()
                 emit(result, options.output, bounded=True)

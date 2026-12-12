@@ -3,20 +3,59 @@ use crate::json_size::wire_size;
 use crate::snapshot_export::table_wire::{Header, LINE_LIMIT, PIN_LIMIT, ROW_LIMIT, TableStream};
 use rowvane_core::{
     Error, Result, Row, Value,
-    durable::{DecimalU64, Id, TableDefinition},
+    durable::{DecimalU64, Id, SourceMode, SourceRetention, TableDefinition},
 };
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_ROWS: usize = 20;
 pub(crate) const MAX_REPLY_BYTES: usize = 1_048_576;
+pub(crate) const BOUND_STREAM_CAPABILITY: &str = "source_bound_table_stream";
+const BOUND_STREAM_MAX_ROWS: u64 = 1_000;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ExportRequest {
+    Minimum(ReadCut),
+    SourceBound(BoundExport),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BoundExport {
+    minimum: ReadCut,
+    source: SourceBinding,
+    max_rows: DecimalU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceBinding {
+    source_id: Id,
+    epoch: DecimalU64,
+    offset: DecimalU64,
+    schema_version: DecimalU64,
+}
 
 impl EngineAccess {
     pub(crate) fn pin_table_rows(
         &self,
         table: &Id,
-        minimum: &ReadCut,
+        request: &ExportRequest,
         consent: bool,
     ) -> Result<TableStream> {
+        let (minimum, row_limit, binding) = match request {
+            ExportRequest::Minimum(minimum) => (minimum, ROW_LIMIT, None),
+            ExportRequest::SourceBound(bound) => {
+                let limit = bound.max_rows.get();
+                if !(1..=BOUND_STREAM_MAX_ROWS).contains(&limit) {
+                    return Err(Error::new(
+                        "INVALID_BODY",
+                        "source-bound stream row limit must be between 1 and 1000",
+                    ));
+                }
+                (&bound.minimum, limit, Some(&bound.source))
+            }
+        };
         let published = self.published.read().expect("published table root");
         let (root, events) = published
             .as_ref()
@@ -46,12 +85,41 @@ impl EngineAccess {
         let state = root.state.clone();
         let instance_id = root.instance_id.clone();
         drop(published);
+        let schema_version = state.table_schema_version(table)?;
+        if let Some(binding) = binding {
+            let owner = state.source_for_table(table).filter(|(id, definition)| {
+                *id == &binding.source_id
+                    && definition.partitions == 1
+                    && definition.mode == SourceMode::Versioned
+                    && definition.retention == SourceRetention::KeepRows
+            });
+            let changed = || {
+                Error::new(
+                    "TABLE_CUT_CHANGED",
+                    "audited source binding moved before the table stream",
+                )
+            };
+            if owner.is_none() || schema_version != binding.schema_version {
+                return Err(changed());
+            }
+            let source = state.source_status(&binding.source_id, 0)?;
+            if source.partition_ended
+                || source.epoch != binding.epoch
+                || source.high_water != binding.offset
+            {
+                return Err(changed());
+            }
+        }
         let database = state.database();
         let rows = database.table_rows(table.as_str())?;
-        if rows.len() as u64 > ROW_LIMIT {
+        if rows.len() as u64 > row_limit {
             return Err(Error::new(
                 "TABLE_EXPORT_LIMIT",
-                "the table exceeds the 10,000-row CSV export limit",
+                if binding.is_some() {
+                    "the table exceeds the requested audit row limit"
+                } else {
+                    "the table exceeds the 10,000-row CSV export limit"
+                },
             ));
         }
         if rows.estimated_bytes() > PIN_LIMIT {
@@ -77,7 +145,7 @@ impl EngineAccess {
             },
             table_id: table.clone(),
             definition: state.current_table_definition(table)?,
-            schema_version: state.table_schema_version(table)?,
+            schema_version,
             total_rows: DecimalU64::new(rows.len() as u64),
         };
         Ok(TableStream {

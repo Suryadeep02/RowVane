@@ -427,7 +427,8 @@ impl App {
             .is_some_and(|header| header.as_bytes() == b"yes")
             && confirmations.next().is_none();
         let (body, _budget) = self.collect(request, 4_096).await?;
-        let minimum: api::ReadCut = api::decode(&body).map_err(api::engine_error)?;
+        let stream_request: api::table_inspection::ExportRequest =
+            api::decode(&body).map_err(api::engine_error)?;
         let slot = Arc::new(
             Arc::clone(&self.exports)
                 .try_acquire_owned()
@@ -442,7 +443,7 @@ impl App {
         tokio::task::spawn_blocking(move || {
             let _slot = worker_slot;
             let prepared = access
-                .pin_table_rows(&table, &minimum, confirmed)
+                .pin_table_rows(&table, &stream_request, confirmed)
                 .and_then(|stream| Ok((stream.start()?, stream)));
             let (header, stream) = match prepared {
                 Ok(prepared) => prepared,

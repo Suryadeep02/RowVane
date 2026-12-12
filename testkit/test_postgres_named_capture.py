@@ -1,9 +1,10 @@
 """Exercise isolated named feeds backed by live PostgreSQL and RowVane."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,122 @@ from testkit.test_postgres_mapped_capture import MAPPING, MappedPostgresFixture
 from testkit.test_postgres_outbox import PSQL, ROOT, sql
 import postgres_outbox
 from postgres_outbox import drain
-from revenue_integration import daemon_command, request
+from revenue_integration import daemon_command, open_response, request
+
+
+class PinnedAuditStreamTest(unittest.TestCase):
+    def setUp(self):
+        self.table = str(uuid4())
+        self.source = str(uuid4())
+        self.expected = {"instance_id": str(uuid4()), "run_id": str(uuid4()), "published_commit": "3"}
+        self.definition = {"name": "Inventory", "primary_key_column_id": str(uuid4()), "columns": []}
+        self.definition["columns"] = [
+            {"column_id": self.definition["primary_key_column_id"], "name": "id", "type": "int64", "nullable": False},
+            {"column_id": str(uuid4()), "name": "available", "type": "bool", "nullable": False},
+        ]
+        self.catalog = {"operations": [{"operation": "create_table", "catalog_id": self.table,
+                                        "definition": self.definition}]}
+        self.header = {"kind": "header", "format": "rowvane-table-rows-v1", "header": {
+            "cut": {**self.expected, "published_commit": "4"}, "table_id": self.table,
+            "definition": self.definition, "schema_version": "1", "total_rows": "3",
+        }}
+
+    @staticmethod
+    def row(key, available=True):
+        return [{"type": "int64", "value": key}, {"type": "bool", "value": available}]
+
+    def as_stream(self, header, rows, footer=None):
+        def line(record):
+            return (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+        payload = line(header) + b"".join(line({"kind": "row", "values": row}) for row in rows)
+        return payload + line({"kind": "complete", "sha256": sha256(payload).hexdigest(),
+                               "bytes": str(len(payload)), "total_rows": "3", **(footer or {})})
+
+    def read(self, stream, *, status=200, content_type="application/x-ndjson", maximum=3):
+        class Reply(BytesIO):
+            def getheader(self, name):
+                return content_type if name.lower() == "content-type" else None
+
+        @contextmanager
+        def open_rows(route, payload):
+            self.assertEqual(route, f"/tables/{self.table}/export-rows")
+            self.assertEqual(payload, {"minimum": self.expected, "max_rows": str(maximum), "source": {
+                "source_id": self.source, "epoch": "1", "offset": "8", "schema_version": "1",
+            }})
+            with Reply(stream) as response:
+                response.status = status
+                yield response
+
+        return postgres_outbox.audit_pinned_rows(
+            open_rows, self.catalog, self.table, self.expected,
+            {"feed_id": self.source, "rowvane_offset": "8"},
+            [self.row("-9"), self.row("1"), self.row("5")], maximum,
+        )
+
+    def test_verified_stream_reports_only_counts_and_the_actual_pin(self):
+        total, counts, cut = self.read(self.as_stream(self.header, [self.row("-9"), self.row("1", False), self.row("6")]))
+        self.assertEqual(total, 3)
+        self.assertEqual(counts, {"equal": 1, "changed": 1, "postgres_only": 1, "rowvane_only": 1})
+        self.assertEqual(cut, {**self.expected, "published_commit": "4"})
+
+    def test_inconsistent_stream_refuses_result_even_if_the_first_rows_are_valid(self):
+        rows = [self.row("-9"), self.row("1"), self.row("6")]
+        good = self.as_stream(self.header, rows)
+        original_payload = good[:good.rfind(b"\n", 0, -1) + 1]
+        ambiguous = original_payload.replace(b'"value":true', b'"value":false,"value":true', 1)
+        duplicate_with_matching_digest = ambiguous + (json.dumps({
+            "kind": "complete", "sha256": sha256(ambiguous).hexdigest(),
+            "bytes": str(len(ambiguous)), "total_rows": "3",
+        }) + "\n").encode("utf-8")
+        cases = {
+            "stale cut": self.as_stream({**self.header, "header": {
+                **self.header["header"], "cut": {**self.expected, "published_commit": "2"},
+            }}, rows),
+            "different table": self.as_stream({**self.header, "header": {
+                **self.header["header"], "table_id": str(uuid4()),
+            }}, rows),
+            "duplicate key": self.as_stream(self.header, [rows[0], rows[1], rows[1]]),
+            "malformed typed key": self.as_stream(self.header, [rows[0], self.row("01"), rows[2]]),
+            "missing completion": original_payload,
+            "duplicate cell field with valid digest": duplicate_with_matching_digest,
+            "unexpected header field": self.as_stream({**self.header, "rows": []}, rows),
+            "integer nullability": self.as_stream({**self.header, "header": {
+                **self.header["header"], "definition": {**self.definition, "columns": [
+                    {**column, "nullable": int(column["nullable"])} for column in self.definition["columns"]
+                ]},
+            }}, rows),
+            "mismatched digest": self.as_stream(self.header, rows, {"sha256": "0" * 64}),
+            "incorrect byte history": self.as_stream(self.header, rows, {"bytes": "1"}),
+            "extra data after completion": good + b"{}\n",
+        }
+        for name, stream in cases.items():
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                self.read(stream)
+        with self.assertRaisesRegex(RuntimeError, "row count"):
+            self.read(good, maximum=2)
+        with self.assertRaisesRegex(RuntimeError, "invalid mapped audit stream"):
+            self.read(good, content_type="text/html")
+
+    def test_pinned_text_rejects_a_surrogate_escape_with_a_matching_digest(self):
+        self.definition["columns"][1]["type"] = "text"
+        prefix = (json.dumps(self.header) + "\n").encode("utf-8")
+        for key in ("-9", "1", "6"):
+            prefix += (json.dumps({"kind": "row", "values": [
+                {"type": "int64", "value": key}, {"type": "text", "value": "\ud800"},
+            ]}) + "\n").encode("utf-8")
+        footer = (json.dumps({"kind": "complete", "sha256": sha256(prefix).hexdigest(),
+                              "bytes": str(len(prefix)), "total_rows": "3"}) + "\n").encode("utf-8")
+        with self.assertRaisesRegex(RuntimeError, "invalid typed row"):
+            self.read(prefix + footer)
+
+    def test_cut_changes_and_resource_refusals_never_return_comparison_counts(self):
+        with self.assertRaises(postgres_outbox.OutboxCutMoved):
+            self.read(b'{"error":{"code":"TABLE_CUT_CHANGED"}}', status=409)
+        with self.assertRaises(postgres_outbox.AuditPageBytesExceeded):
+            self.read(b'{"error":{"code":"TABLE_EXPORT_LIMIT"}}', status=413)
+        with self.assertRaises(ConnectionError):
+            self.read(b"", status=401)
 
 
 class RequirementsOutputTest(unittest.TestCase):
@@ -271,6 +387,116 @@ class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
             {"source": "Quantity", "target": "quantity"},
         ]}
         self.install(mapping, outbox_schema="uuid_feed")
+
+    def test_pinned_audit_keeps_the_checked_feed_while_unrelated_rows_keep_changing(self):
+        self.install_uuid_feed()
+        sql(PSQL, """
+            INSERT INTO "Warehouse Read"."UUID Items"
+            SELECT ('20000000-0000-0000-0000-' || lpad(i::text, 12, '0'))::uuid, NULL, i
+            FROM generate_series(1, 798) AS g(i);
+        """)
+        table_id = str(uuid4())
+        manifest = postgres_outbox.prepare_catalog(
+            self.pg, table_id, "Audited inventory", outbox_schema="uuid_feed",
+        )
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-pinned-audit-") as directory:
+            root = Path(directory)
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            runtime = root / "runtime"
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", path)
+
+                def send(method, route, payload=None):
+                    status, document = request(session, method, route, payload)
+                    self.assertEqual(status, 200, document)
+                    return document
+
+                drain(self.pg, send, table_id, mapped=True, outbox_schema="uuid_feed")
+                other, key, writer = [str(uuid4()) for _ in range(3)]
+                send("POST", "/catalog/tables", {"table_id": other, "definition": {
+                    "name": "unrelated", "primary_key_column_id": key,
+                    "columns": [{"column_id": key, "name": "id", "type": "int64", "nullable": False}],
+                }})
+                send("POST", "/producers", {"producer_id": writer, "definition": {"label": "unrelated"}})
+
+                def write(number):
+                    return send("POST", "/transactions", {
+                        "producer_id": writer, "sequence": str(number), "expected_commit": None,
+                        "mutations": [{"op": "upsert", "table_id": other,
+                                       "row": [{"type": "int64", "value": str(number)}]}],
+                    })
+
+                observed = {}
+                advances_after = {"/catalog": 1, "/sources": 2}
+
+                def read_under_load(method, route, payload=None):
+                    document = send(method, route, payload)
+                    if route in advances_after:
+                        write(advances_after[route])
+                    return document
+
+                @contextmanager
+                def open_rows(route, payload):
+                    self.assertEqual(route, f"/tables/{table_id}/export-rows")
+                    self.assertEqual(payload["source"]["schema_version"], "1")
+                    observed["before"] = payload["minimum"]["published_commit"]
+                    observed["pin"] = write(3)["published_commit"]
+                    with open_response(session, "POST", route, payload) as response:
+                        with ThreadPoolExecutor(max_workers=1) as executor:
+                            writes = executor.submit(lambda: [write(i) for i in range(4, 15)])
+                            yield response
+                            observed["last"] = writes.result()[-1]["published_commit"]
+
+                audit = postgres_outbox.audit_outbox(
+                    self.pg, read_under_load, table_id, outbox_schema="uuid_feed", max_rows=800, open_rows=open_rows,
+                )
+                self.assertEqual(audit["state"], "matched")
+                self.assertEqual(audit["rows"], {"equal": "800", "changed": "0", "postgres_only": "0", "rowvane_only": "0"})
+                self.assertEqual(audit["published_commit"], observed["pin"])
+                self.assertLess(int(observed["before"]), int(observed["pin"]))
+                self.assertLess(int(observed["pin"]), int(observed["last"]))
+                self.assertEqual(send("GET", "/status")["published_commit"], observed["last"])
+                def legacy(method, route, payload=None):
+                    document = send(method, route, payload)
+                    if route == "/status":
+                        document["capabilities"].remove("source_bound_table_stream")
+                    return document
+
+                def must_not_pin(*_args, **_kwargs):
+                    self.fail("The old daemon must use the existing guarded pages")
+
+                fallback = postgres_outbox.audit_outbox(
+                    self.pg, legacy, table_id, outbox_schema="uuid_feed", max_rows=800, open_rows=must_not_pin,
+                )
+                self.assertEqual(fallback["rows"], audit["rows"])
+
+                plan = root / "group.json"
+                plan.write_text(json.dumps({"format_version": "1", "feeds": [
+                    {"schema": "uuid_feed", "table_id": table_id, "table_name": "Audited inventory"},
+                ]}), encoding="utf-8")
+                output = root / "group-audit.json"
+                cli = ["postgres_outbox.py", "--audit-group", str(plan), "--runtime-dir", str(runtime),
+                       "--psql", PSQL, "--output", str(output)]
+                pages = []
+
+                def move_after_first_page(current, method, route, payload, **kwargs):
+                    result = request(current, method, route, payload, **kwargs)
+                    if route == f"/tables/{table_id}/inspect":
+                        pages.append(result[0])
+                        if len(pages) == 1:
+                            write(15)
+                    return result
+
+                with (patch("sys.argv", cli), patch("postgres_outbox.open_response", must_not_pin),
+                      patch("postgres_outbox.request", move_after_first_page), redirect_stdout(StringIO()) as stdout):
+                    with self.assertRaises(postgres_outbox.OutboxCutMoved):
+                        postgres_outbox.main()
+                self.assertEqual(pages, [200, 409])
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertFalse(output.exists())
 
     def test_audit_caught_up_uuid_feed_compares_every_row_without_disclosing_values(self):
         self.install_uuid_feed()

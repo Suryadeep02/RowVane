@@ -1,7 +1,7 @@
 use super::{
-    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, Manifest, Records, Transactions, live,
-    manifest_document, new_snapshot_manifest, open_import_file, read_file,
-    records::snapshot_header, storage, validate_manifest,
+    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TRANSACTION_ROWS, Manifest, Records,
+    Transactions, live, manifest_document, new_snapshot_manifest, open_import_file, read_file,
+    records::snapshot_header, storage, validate_input, validate_manifest,
 };
 use crate::{
     api::decode, catalog_apply, session::random_id, snapshot_export::ResultFile,
@@ -322,6 +322,37 @@ pub(crate) fn read_csv_snapshot_plan(path: &Path) -> Result<CheckedCsvSnapshotPl
         table_name,
         total_rows: plan.total_rows,
     })
+}
+
+pub(crate) fn review_csv_snapshot(plan_path: &Path, input: &Path) -> Result<Value> {
+    let plan = read_csv_snapshot_plan(plan_path)?;
+    let bytes = read_file(input, MAX_FILE_BYTES)?;
+    validate_input(&plan.import, &bytes, "1")?;
+    let table = &plan.catalog.tables[0];
+    let schema = table.definition.schema()?;
+    let records = Records::new(&bytes, plan.import.format, schema.clone())?;
+    let mut transactions = Transactions::new(&plan.import, records).check_snapshot_keys();
+    let (mut rows, mut batches, mut largest) = (0_u64, 0_u64, 0_u64);
+    while let Some(batch) = transactions.next(None)? {
+        live::check_request_bounds(&batch, BODY_LIMIT, MAX_TRANSACTION_ROWS as u64)?;
+        let count = batch.request.events.len() as u64;
+        rows += count;
+        batches += 1;
+        largest = largest.max(count);
+    }
+    if plan.total_rows.get() != rows {
+        return Err(invalid_plan());
+    }
+    let layout = sheet_schema(plan.table_name, &schema)?;
+    Ok(json!({
+        "kind":"rowvane-csv-snapshot-review-v1",
+        "file_sha256":plan.import.file_sha256,
+        "file_bytes":DecimalU64::new(bytes.len() as u64),
+        "table_name":layout.name,"table_id":plan.import.table_id,"source_id":plan.import.source_id,
+        "total_rows":plan.total_rows,"transactions":DecimalU64::new(batches),
+        "largest_transaction_rows":DecimalU64::new(largest),
+        "primary_key":layout.primary_key,"columns":layout.columns,
+    }))
 }
 
 fn invalid_plan() -> Error {

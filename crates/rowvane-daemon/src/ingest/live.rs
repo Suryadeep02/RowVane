@@ -254,7 +254,11 @@ pub(crate) async fn prepare(
     } else {
         while let Some(mut batch) = transactions.next(None)? {
             batch.request.offset = absolute_offset(previous_offset, batch.request.offset.get())?;
-            check_request_bounds(&batch, &status.limits)?;
+            check_request_bounds(
+                &batch,
+                status.limits.request_bytes,
+                status.limits.max_batch_ops.get(),
+            )?;
         }
     }
     #[derive(Serialize)]
@@ -888,7 +892,7 @@ fn preflight_requests(
             )?;
             continue;
         }
-        check_request_bounds(&batch, limits)?;
+        check_request_bounds(&batch, limits.request_bytes, limits.max_batch_ops.get())?;
         checked.remaining_transactions += 1;
         checked.remaining_records += batch.request.events.len();
     }
@@ -1010,9 +1014,13 @@ fn encoded_size(value: &impl Serialize, limit: usize) -> Option<usize> {
     Some(limit - budget.0)
 }
 
-fn check_request_bounds(batch: &Batch, limits: &Limits) -> Result<()> {
-    let max_bytes = limits.request_bytes.min(BODY_LIMIT);
-    if batch.request.events.len() as u64 > limits.max_batch_ops.get()
+pub(super) fn check_request_bounds(
+    batch: &Batch,
+    request_bytes: usize,
+    max_batch_ops: u64,
+) -> Result<()> {
+    let max_bytes = request_bytes.min(BODY_LIMIT);
+    if batch.request.events.len() as u64 > max_batch_ops
         || serde_json::to_writer(ByteBudget(max_bytes), &batch.request).is_err()
     {
         return Err(request_limit(batch));

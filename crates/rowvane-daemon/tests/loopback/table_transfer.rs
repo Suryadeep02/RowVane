@@ -158,6 +158,19 @@ async fn open_stream(
     hyper::Response<hyper::body::Incoming>,
     tokio::task::JoinHandle<()>,
 ) {
+    let expected = json!({"instance_id":status["instance_id"],"run_id":status["run_id"],
+        "published_commit":status["published_commit"]});
+    open_stream_with_body(address, auth, expected).await
+}
+
+async fn open_stream_with_body(
+    address: SocketAddr,
+    auth: &str,
+    payload: Value,
+) -> (
+    hyper::Response<hyper::body::Incoming>,
+    tokio::task::JoinHandle<()>,
+) {
     use http_body_util::Full;
     use hyper::{Request, body::Bytes, client::conn::http1};
     use hyper_util::rt::TokioIo;
@@ -166,9 +179,6 @@ async fn open_stream(
     let task = tokio::spawn(async move {
         let _ = connection.await;
     });
-    let expected = json!({"instance_id":status["instance_id"],"run_id":status["run_id"],
-        "published_commit":status["published_commit"]})
-    .to_string();
     let request = Request::post(format!("/api/v1/tables/{TABLE}/export-rows"))
         .header("Host", address.to_string())
         .header(
@@ -177,9 +187,73 @@ async fn open_stream(
         )
         .header("Connection", "close")
         .header("Content-Type", "application/json")
-        .body(Full::new(Bytes::from(expected)))
+        .body(Full::new(Bytes::from(payload.to_string())))
         .unwrap();
     (client.send_request(request).await.unwrap(), task)
+}
+
+#[tokio::test]
+async fn a_source_bound_stream_accepts_unrelated_commits_and_refuses_a_changed_offset() {
+    use http_body_util::BodyExt;
+    const SOURCE: &str = "6793f2af-c997-49a4-a4bc-000000000031";
+    const OTHER: &str = "6793f2af-c997-49a4-a4bc-000000000032";
+    let roots = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 0).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "sources",
+        json!({
+            "source_id":SOURCE,"definition":{"table_id":TABLE,"partitions":1,"mode":"versioned"},
+        }),
+    )
+    .await;
+    let batch = |offset: &str, key: &str| {
+        json!({
+            "source_id":SOURCE,"epoch":"1","partition":0,"offset":offset,"events":[
+                {"revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":key}]}},
+            ],
+        })
+    };
+    let original = catalog_fixture_post(address, &auth, "source-batches", batch("1", "7")).await;
+    let minimum = json!({"instance_id":original["instance_id"],"run_id":original["run_id"],
+        "published_commit":original["published_commit"]});
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":OTHER,"definition":{"name":"other_items","primary_key_column_id":KEY,"columns":[
+            {"column_id":KEY,"name":"id","type":"int64","nullable":false},
+        ]},
+    })).await;
+    let latest = live_status(address, &auth).await;
+    let payload = json!({"minimum":minimum,"source":{"source_id":SOURCE,"epoch":"1","offset":"1","schema_version":"1"},
+        "max_rows":"1000"});
+    let (response, connection) = open_stream_with_body(address, &auth, payload.clone()).await;
+    let code = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    connection.await.unwrap();
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&bytes));
+    let records: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        records[0]["header"]["cut"]["published_commit"],
+        latest["published_commit"]
+    );
+    assert_eq!(records[1]["values"], json!([{"type":"int64","value":"7"}]));
+    assert_eq!(records[2]["kind"], "complete");
+    assert_eq!(live_status(address, &auth).await, latest);
+
+    catalog_fixture_post(address, &auth, "source-batches", batch("2", "8")).await;
+    let (response, connection) = open_stream_with_body(address, &auth, payload).await;
+    assert_eq!(response.status(), 409);
+    let error: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(error["error"]["code"], "TABLE_CUT_CHANGED");
+    connection.await.unwrap();
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, Ref } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
@@ -38,6 +38,7 @@ import { clearSourceBatchTracking, readSourceBatchTracking, saveSourceBatchTrack
 import { TableBrowser } from "./table-browser.tsx";
 import { FollowResult } from "./follow-result.tsx";
 import { HelpPanel } from "./help-panel.tsx";
+import { CsvImportReviewPanel } from "./csv-import-review-panel.tsx";
 import type { PendingWatermark, SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 import type { PendingRollingClock, RollingClockSession } from "./source-rolling-clock.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
@@ -355,6 +356,14 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const [sourcesRefresh, setSourcesRefresh] = useState(0);
   const active = useRef<AbortController | null>(null);
   const content = useRef<HTMLElement | null>(null);
+  const openCsvReview = useRef(false);
+  useLayoutEffect(() => {
+    if (page !== "Workspace" || !openCsvReview.current) return;
+    openCsvReview.current = false;
+    const review = content.current?.querySelector<HTMLDetailsElement>("#workspace-csv-review");
+    if (review) review.open = true;
+    (review?.querySelector("summary") ?? content.current)?.focus();
+  }, [page]);
   const observeCommit = useCallback((candidate: Cut) => {
     setObserved((old) => old?.run_id === candidate.run_id &&
       BigInt(old.published_commit) >= BigInt(candidate.published_commit) ? old : candidate);
@@ -525,6 +534,11 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       requestAnimationFrame(() => content.current?.querySelector<HTMLElement>("#event-time-replay-title")?.focus());
       return;
     }
+    if (destination === "csv-plan") {
+      openCsvReview.current = true;
+      openPage("Workspace");
+      return;
+    }
     const target = pages.find((candidate) => candidate === destination);
     if (target) {
       openPage(target);
@@ -673,16 +687,17 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                     setPage("Trace");
                     requestAnimationFrame(() => content.current?.focus());
                   }} />}
-              {selected && (
-                <section className="panel">
-                  <h2>Registered SQL</h2>
-                  <pre><code>{selected.sql}</code></pre>
-                </section>
-              )}
               {selected && <WorkspaceResults key={`${connection}:${status.run_id}:${selected.view_id}`} client={client}
                 viewId={selected.view_id} cut={cut} snapshot={snapshot} wholeLimit={inspection.wholeLimit}
                 paging={inspection.status.capabilities.includes("snapshot_paging")}
                 exporting={inspection.status.capabilities.includes("snapshot_export")} />}
+              {selected && (
+                <details className="panel registered-sql" key={selected.view_id}>
+                  <summary>Registered SQL</summary>
+                  <pre><code>{selected.sql}</code></pre>
+                </details>
+              )}
+              <CsvImportReviewPanel />
               {tables.length > 1 && writerStatus.capabilities.includes("relationship_completeness") &&
                 <RelationshipPanel key={status.run_id} client={client} cut={evidenceLatest} tables={tables}
                   traceUncertain={traceUncertain} />}
