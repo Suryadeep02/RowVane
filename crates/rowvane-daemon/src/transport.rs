@@ -663,6 +663,7 @@ impl App {
         };
         let (reply, response) = oneshot::channel();
         let envelope = Envelope {
+            writer_enqueued: None,
             lifecycle: route.catalog_request(&body)?,
             route,
             id,
@@ -1174,6 +1175,7 @@ mod tests {
         let (send, mut commands) = mpsc::channel(1);
         let (reply, response) = oneshot::channel();
         let envelope = Envelope {
+            writer_enqueued: None,
             lifecycle: None,
             route: Route::Submit,
             id: 1,
@@ -1196,6 +1198,7 @@ mod tests {
         drop(commands);
         let (reply, response) = oneshot::channel();
         let envelope = Envelope {
+            writer_enqueued: None,
             lifecycle: None,
             route: Route::Submit,
             id: 2,

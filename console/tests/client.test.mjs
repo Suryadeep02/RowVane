@@ -19,6 +19,34 @@ const snapshot = {
 
 const reply = (value, options) => Response.json(value, options);
 
+test("writer pressure rejects inconsistent waits and responses from a retired daemon", async () => {
+  const waits = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 50_000, 100_000, 500_000, 2_000_000, null]
+    .map((upper_micros, index) => ({ upper_micros, count: index === 2 ? "2" : "0" }));
+  const pressure = {
+    ...cut,
+    direct_queue: { admitted: "3", refused_full: "1", waiting: "1", peak_waiting: "2", max_wait_micros: "435", waits },
+    wal_data_syncs_by_width: ["0", "1", ...Array(14).fill("0")],
+  };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/admin/writer-pressure");
+    assert.equal(init.method, "GET");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    return reply(pressure);
+  });
+  assert.deepEqual(await client.writerPressure(cut), pressure);
+  for (const altered of [
+    { ...pressure, run_id: view },
+    { ...pressure, published_commit: "24" },
+    { ...pressure, direct_queue: { ...pressure.direct_queue, admitted: "8" } },
+    { ...pressure, direct_queue: { ...pressure.direct_queue, peak_waiting: "0" } },
+    { ...pressure, direct_queue: { ...pressure.direct_queue, waits: waits.slice(1) } },
+    { ...pressure, direct_queue: { ...pressure.direct_queue, max_wait_micros: "100" } },
+    { ...pressure, wal_data_syncs_by_width: [1] },
+  ]) {
+    await assert.rejects(new LocalClient(token, async () => reply(altered)).writerPressure(cut), { code: "PROTOCOL_ERROR" });
+  }
+});
+
 test("checkpoint profile reads are authenticated and check run, cut, and nonoverlapping phases", async () => {
   const expected = { ...cut, checkpoint: { cut: "24", generation: "4" } };
   const profile = {

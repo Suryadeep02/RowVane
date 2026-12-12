@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CAPACITY_REPORT_BYTES, capacityComparison, parseCapacityReport, readCapacityReport } from "../src/capacity-report.ts";
+import { buildCapacityGuidance } from "../src/capacity-guidance.ts";
 
 const complete = {
   format: "rowvane-capacity-rehearsal-v1",
@@ -142,4 +143,19 @@ test("comparison only pairs completed opposite modes for the same recorded profi
   assert.equal(capacityComparison(parse(complete), parse({ ...grouped, profile: { ...grouped.profile, rows: 2_000 } })), "workload");
   assert.equal(capacityComparison(parse(complete), parse({ ...grouped, platform: { ...grouped.platform, system: "Linux" } })), "platform");
   assert.equal(capacityComparison(parse(grouped), parse(refused)), "incomplete");
+});
+
+test("capacity guidance exports measurements without commits, filenames, platform or arbitrary labels", () => {
+  const summary = buildCapacityGuidance(parse(complete), parse(grouped));
+  assert.deepEqual(summary, {
+    format: "rowvane-capacity-guidance-v1",
+    workload: { rows: 1000, writers: 2, batches_per_writer: 4, changes_per_batch: 16 },
+    runs: [false, true].map((group_commit) => ({
+      group_commit, accepted: 8, refused: 0, unattempted: 0, accepted_p99_ms: 10.18,
+      checkpoint_command_ms: 13, writer_checkpoint_ms: null, candidate_write_ms: null,
+      restart_ready_ms: 110, replayed_frames: 6,
+    })),
+  });
+  assert.deepEqual(buildCapacityGuidance(parse(complete)), { ...summary, runs: summary.runs.slice(0, 1) });
+  assert.throws(() => buildCapacityGuidance(parse(complete), parse(refused)), /same workload and platform/);
 });

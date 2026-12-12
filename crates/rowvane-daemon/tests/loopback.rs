@@ -61,6 +61,8 @@ mod workspace_capacity;
 mod workspace_recovery;
 #[path = "loopback/write_export.rs"]
 mod write_export;
+#[path = "loopback/writer_pressure.rs"]
+mod writer_pressure;
 
 use rowvane_core::{
     durable::Id,

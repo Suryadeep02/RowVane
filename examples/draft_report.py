@@ -18,6 +18,7 @@ from pathlib import Path
 SCHEMA_LIMIT = 32 * 1024
 QUESTION_LIMIT = 4096
 REPLY_LIMIT = 256 * 1024
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
 SCHEMA_FORMAT = "rowvane-report-schema-v1"
 INSTRUCTIONS = (
     "Draft one read-only SELECT for RowVane using only the supplied tables and columns. "
@@ -97,8 +98,13 @@ def read_schema(path):
     return document
 
 
-def build_request(model, schema, question):
-    return {
+def check_model(model):
+    if not model or model.lower().startswith(("sk-", "sess-")) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", model):
+        raise DraftError("Specify a valid OpenAI model name with --model.")
+
+
+def build_request(model, schema, question, effort=None):
+    request = {
         "model": model,
         "store": False,
         "instructions": INSTRUCTIONS,
@@ -112,6 +118,9 @@ def build_request(model, schema, question):
                        "required": ["sql"], "additionalProperties": False},
         }},
     }
+    if effort:
+        request["reasoning"] = {"effort": effort}
+    return request
 
 
 def call_openai(request, key):
@@ -140,11 +149,11 @@ def call_openai(request, key):
         connection.close()
 
 
-def extract_sql(response):
+def structured_response(response, purpose):
     if not isinstance(response, dict) or response.get("status") != "completed":
-        raise DraftError("OpenAI did not complete the SQL draft.")
+        raise DraftError(f"OpenAI did not complete the {purpose}.")
     output = response.get("output")
-    error = "OpenAI did not return a single SQL draft."
+    error = f"OpenAI did not return a single {purpose}."
     if not isinstance(output, list) or any(not isinstance(item, dict) for item in output):
         raise DraftError(error)
     visible = [item for item in output if item.get("type") != "reasoning"]
@@ -160,8 +169,19 @@ def extract_sql(response):
         raise DraftError(error)
     try:
         parsed = json.loads(content[0]["text"])
-        if not isinstance(parsed, dict) or set(parsed) != {"sql"} or not isinstance(parsed["sql"], str):
+        if not isinstance(parsed, dict):
             raise DraftError(error)
+    except (ValueError, RecursionError):
+        raise DraftError(error) from None
+    return parsed
+
+
+def extract_sql(response):
+    parsed = structured_response(response, "SQL draft")
+    error = "OpenAI did not return a single SQL draft."
+    if set(parsed) != {"sql"} or not isinstance(parsed["sql"], str):
+        raise DraftError(error)
+    try:
         sql = parsed["sql"].strip()
         if not sql or "\x00" in sql or len(sql.encode("utf-8")) >= SCHEMA_LIMIT:
             raise DraftError("OpenAI returned an empty or oversized SQL draft.")
@@ -236,6 +256,7 @@ def main(argv=None):
     parser.add_argument("--schema", type=Path, required=True, help="downloaded RowVane report schema")
     parser.add_argument("--question-file", type=Path, required=True, help="UTF-8 question, up to 4096 bytes")
     parser.add_argument("--model", required=True, help="an OpenAI Responses model with Structured Outputs")
+    parser.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, help="optional effort supported by the selected model")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--show-request", action="store_true", help="print the request without connecting")
     mode.add_argument("--send", action="store_true", help="send the reviewed schema and question to OpenAI")
@@ -248,9 +269,8 @@ def main(argv=None):
         question = read_text(options.question_file, QUESTION_LIMIT, "question file").strip()
         if not question or "\x00" in question:
             raise DraftError("Write a nonempty question as UTF-8 text.")
-        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", options.model):
-            raise DraftError("Specify a valid OpenAI model name.")
-        request = build_request(options.model, schema, question)
+        check_model(options.model)
+        request = build_request(options.model, schema, question, options.reasoning_effort)
         key = os.environ.get("OPENAI_API_KEY", "")
         if key and key in json.dumps(request, ensure_ascii=False):
             raise DraftError("Remove the API key from the question or schema before continuing.")

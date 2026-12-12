@@ -12,6 +12,18 @@ export type Cut = {
 
 export type CheckpointObservation = Cut & { checkpoint: NonNullable<Status["checkpoint"]>; profile: CheckpointProfile | null };
 
+export type WriterPressure = Cut & {
+  direct_queue: {
+    admitted: string;
+    refused_full: string;
+    waiting: string;
+    peak_waiting: string;
+    max_wait_micros: string | null;
+    waits: { upper_micros: number | null; count: string }[];
+  };
+  wal_data_syncs_by_width: string[];
+};
+
 export type Status = Cut & {
   api_major: 1;
   lifecycle: "ready" | "faulted" | "reconciliation_required";
@@ -1334,6 +1346,39 @@ export class LocalClient {
     }
     return { instance_id: expected.instance_id, run_id: expected.run_id, published_commit: published,
       checkpoint: { cut: checkpoint, generation }, profile };
+  }
+
+  async writerPressure(expected: Cut, signal?: AbortSignal): Promise<WriterPressure> {
+    const response = await this.#fetch("/admin/writer-pressure", signal);
+    const observed = cut(await this.#readJson(response, signal, 8_192), expected);
+    const queue = object(observed.direct_queue);
+    const bounds = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 50_000, 100_000, 500_000, 2_000_000, null];
+    const counts = [queue.admitted, queue.refused_full, queue.waiting, queue.peak_waiting];
+    const maximum = queue.max_wait_micros;
+    const widths = observed.wal_data_syncs_by_width;
+    if (!counts.every((value) => integer(value, 0n, MAX_U64)) ||
+        (maximum !== null && !integer(maximum, 0n, MAX_U64)) || !Array.isArray(queue.waits) || queue.waits.length !== bounds.length ||
+        !Array.isArray(widths) || widths.length !== 16 || !widths.every((value) => integer(value, 0n, MAX_U64))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    let total = 0n;
+    let highest = -1;
+    const waits = queue.waits.map((raw, index) => {
+      const { upper_micros, count } = object(raw);
+      if (upper_micros !== bounds[index] || !integer(count, 0n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+      total += BigInt(count);
+      if (count !== "0") highest = index;
+      return { upper_micros: upper_micros as number | null, count };
+    });
+    const [admitted, refused_full, waiting, peak_waiting] = counts as [string, string, string, string];
+    const maxBucket = maximum === null ? -1 : bounds.findIndex((bound) => bound === null || BigInt(maximum) <= BigInt(bound));
+    if (total + BigInt(waiting) !== BigInt(admitted) || BigInt(waiting) > BigInt(peak_waiting) ||
+        BigInt(peak_waiting) > BigInt(admitted) || maxBucket !== highest) throw new ApiFailure("PROTOCOL_ERROR");
+    return {
+      instance_id: expected.instance_id, run_id: expected.run_id, published_commit: observed.published_commit as string,
+      direct_queue: { admitted, refused_full, waiting, peak_waiting, max_wait_micros: maximum, waits },
+      wal_data_syncs_by_width: widths,
+    };
   }
 
   async sourceProgress(expected: Cut, signal?: AbortSignal, includeRolling = false): Promise<SourceProgressInventory> {

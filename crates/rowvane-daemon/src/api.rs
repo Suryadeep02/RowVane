@@ -105,6 +105,7 @@ pub(crate) enum Route {
     Gateway(GatewayRoute),
     Checkpoint,
     CheckpointProfile,
+    WriterPressure,
     Diagnostics,
 }
 
@@ -184,6 +185,7 @@ impl Route {
             (&Method::POST, "/api/v1/transactions/fingerprint") => Self::RequestFingerprint,
             (&Method::POST, crate::checkpoint_profile::ROUTE) => Self::Checkpoint,
             (&Method::GET, crate::checkpoint_profile::ROUTE) => Self::CheckpointProfile,
+            (&Method::GET, crate::writer_pressure::ROUTE) => Self::WriterPressure,
             (&Method::POST, "/api/v1/diagnostics/export") => Self::Diagnostics,
             (&Method::POST, crate::snapshot_export::REPORT_SNAPSHOTS_ROUTE) => {
                 Self::OpenReportSnapshots
@@ -512,6 +514,7 @@ pub(crate) struct Envelope {
     pub(crate) body_budget: Option<OwnedSemaphorePermit>,
     pub(crate) reply_budget: Option<OwnedSemaphorePermit>,
     pub(crate) reply: oneshot::Sender<(Reply, Option<OwnedSemaphorePermit>)>,
+    pub(crate) writer_enqueued: Option<Instant>,
 }
 
 impl Envelope {
@@ -545,6 +548,7 @@ pub(crate) struct EngineAccess {
     snapshots: Mutex<SnapshotLeases>,
     read_evaluation: Mutex<()>,
     live_directory: OnceLock<GatewayDirectory>,
+    direct_queue: Mutex<crate::writer_pressure::DirectQueue>,
 }
 
 impl Default for EngineAccess {
@@ -555,6 +559,7 @@ impl Default for EngineAccess {
             snapshots: Mutex::new(SnapshotLeases::new(SNAPSHOT_LEASE_BYTES, LARGE_REPLY_BYTES)),
             read_evaluation: Mutex::new(()),
             live_directory: OnceLock::new(),
+            direct_queue: Mutex::default(),
         }
     }
 }
@@ -598,7 +603,7 @@ impl EngineAccess {
     pub(crate) fn admit(
         &self,
         sender: &mpsc::Sender<Envelope>,
-        command: Envelope,
+        mut command: Envelope,
     ) -> Result<Option<Envelope>, AdmissionError> {
         let mut active = self.active.lock().expect("writer admission");
         if sender.is_closed() {
@@ -618,6 +623,7 @@ impl EngineAccess {
                     | Route::CheckSourceProgress
                     | Route::CheckSourceEnrollment
                     | Route::CheckWriteProof
+                    | Route::WriterPressure
             )
         {
             return Ok(Some(command));
@@ -653,12 +659,37 @@ impl EngineAccess {
         });
         // The writer takes this lock before staging, so it sees the reservation
         // even if it receives the command immediately.
+        let mut direct_queue = matches!(command.route, Route::Submit | Route::ProducerSlotSubmit)
+            .then(|| self.direct_queue.lock().expect("direct writer queue"));
+        command.writer_enqueued = direct_queue.as_ref().map(|_| Instant::now());
         sender.try_send(command).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => AdmissionError::Full,
+            mpsc::error::TrySendError::Full(_) => {
+                if let Some(queue) = &mut direct_queue {
+                    queue.refused();
+                }
+                AdmissionError::Full
+            }
             mpsc::error::TrySendError::Closed(_) => AdmissionError::Closed,
         })?;
+        if let Some(queue) = &mut direct_queue {
+            queue.admitted();
+        }
         *active = reserved;
         Ok(None)
+    }
+
+    fn start_direct(&self, commands: &[Envelope]) {
+        let mut admitted = commands
+            .iter()
+            .filter_map(|command| command.writer_enqueued)
+            .peekable();
+        if admitted.peek().is_some() {
+            let mut direct_queue = self.direct_queue.lock().expect("direct writer queue");
+            let started = Instant::now();
+            for enqueued in admitted {
+                direct_queue.start(started.duration_since(enqueued));
+            }
+        }
     }
 
     fn begin(&self) {
@@ -725,6 +756,35 @@ impl EngineAccess {
     }
 
     pub(crate) fn read(&self, command: Envelope) -> (Reply, Option<OwnedSemaphorePermit>) {
+        if matches!(command.route, Route::WriterPressure) {
+            let (instance, run, commit, widths, queue) = {
+                // Keep the published root fixed until the bounded live sample is copied.
+                let published = self.published.read().expect("published read root");
+                let (root, events) = published.as_ref().expect("initialized published read root");
+                let queue = self
+                    .direct_queue
+                    .lock()
+                    .expect("direct writer queue")
+                    .report();
+                (
+                    root.instance_id.clone(),
+                    events.run_id().to_owned(),
+                    root.state.commit(),
+                    root.wal_data_syncs_by_width,
+                    queue,
+                )
+            };
+            let reply = published_at(
+                &instance,
+                commit,
+                &run,
+                command.id,
+                json!({
+                    "direct_queue":queue,"wal_data_syncs_by_width":widths,
+                }),
+            );
+            return (reply, command.reply_budget);
+        }
         if command.route.snapshot_lease() {
             let reply = self.leased_snapshot(&command).unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
@@ -1088,6 +1148,7 @@ pub(crate) fn start(
                 } else {
                     command
                 };
+                writer.start_direct(std::slice::from_ref(&command));
                 let Envelope {
                     id,
                     route,
@@ -1096,6 +1157,7 @@ pub(crate) fn start(
                     body_budget,
                     reply_budget,
                     reply,
+                    writer_enqueued: _,
                 } = command;
                 // A waiter can disappear after admission. The engine still resolves the command.
                 let build_finished = lifecycle.is_some();
@@ -1204,6 +1266,7 @@ fn execute_group(
     gateway: Option<&Gateway>,
     commands: Vec<Envelope>,
 ) {
+    writer.start_direct(&commands);
     let replies: Vec<_> = commands
         .into_iter()
         .map(|command| RefCell::new(Some((command, Value::Null))))
@@ -1701,6 +1764,7 @@ struct PublishedRead {
     active_wal_bytes: DecimalU64,
     checkpoint_cut: DecimalU64,
     checkpoint_profile: Option<rowvane_core::storage::CheckpointProfile>,
+    wal_data_syncs_by_width: [DecimalU64; MAX_GROUP_FRAMES],
     checkpoint_reserve: u64,
     wal_generation: DecimalU64,
     restore_base_commit: Option<DecimalU64>,
@@ -1731,6 +1795,7 @@ impl PublishedRead {
             active_wal_bytes: DecimalU64::new(store.published_active_wal_bytes()),
             checkpoint_cut: checkpoint.checkpoint.commit,
             checkpoint_profile: store.last_checkpoint_profile().cloned(),
+            wal_data_syncs_by_width: store.data_sync_widths().map(DecimalU64::new),
             checkpoint_reserve: store.native_checkpoint_reserve_bytes(),
             wal_generation: checkpoint.wal.generation,
             restore_base_commit: store
@@ -1795,6 +1860,7 @@ impl PublishedRead {
                     crate::doctor::live::CAPABILITY,
                     "workspace_capacity",
                     crate::checkpoint_profile::CAPABILITY,
+                    crate::writer_pressure::CAPABILITY,
                     catalog_dependencies::CAPABILITY,
                     source_enrollment::CAPABILITY,
                     "left_join",
@@ -2628,6 +2694,7 @@ mod tests {
         let access = EngineAccess::default();
         let (sender, mut receiver) = mpsc::channel(1);
         let command = |id, route| Envelope {
+            writer_enqueued: None,
             id,
             lifecycle: None,
             route,
@@ -2645,6 +2712,151 @@ mod tests {
         );
         assert_eq!(receiver.try_recv().unwrap().id, 1);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn writer_pressure_bypasses_a_saturated_mailbox_during_checkpoint() {
+        use rowvane_core::storage::CheckpointPoint;
+
+        let root = Root::new();
+        let instance = Id::new("a4d74606-6f8a-40cd-917a-d025707b69aa").unwrap();
+        let run = "a4d74606-6f8a-40cd-917a-d025707b69ab";
+        let mut store =
+            EngineStore::initialize(root.0.join("data"), instance, StoreOptions::default())
+                .unwrap();
+        assert!(matches!(
+            store.register_producer(
+                Id::new("a4d74606-6f8a-40cd-917a-d025707b69ac").unwrap(),
+                RegistrationDefinition {
+                    label: "checkpoint pressure fixture".into()
+                }
+            ),
+            CommitOutcome::Committed(_)
+        ));
+        let (entered, inside) = channel::sync_channel(1);
+        let (release, paused) = channel::sync_channel(1);
+        store.set_checkpoint_observer(move |point, _| {
+            if point == CheckpointPoint::Frozen {
+                entered.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        let task = start(move || Ok(store), run.into(), None, None).unwrap();
+        let command = |id, route| Envelope {
+            writer_enqueued: None,
+            id,
+            lifecycle: None,
+            route,
+            body: Bytes::new(),
+            body_budget: None,
+            reply_budget: None,
+            reply: oneshot::channel().0,
+        };
+        assert!(matches!(
+            task.access
+                .admit(&task.commands, command(1, Route::Checkpoint)),
+            Ok(None)
+        ));
+        inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        for id in 2..34 {
+            assert!(matches!(
+                task.access
+                    .admit(&task.commands, command(id, Route::Submit)),
+                Ok(None)
+            ));
+        }
+        assert!(matches!(
+            task.access
+                .admit(&task.commands, command(34, Route::Submit)),
+            Err(AdmissionError::Full)
+        ));
+        assert!(matches!(
+            task.access
+                .admit(&task.commands, command(35, Route::Checkpoint)),
+            Err(AdmissionError::Full)
+        ));
+        let observation = task
+            .access
+            .admit(&task.commands, command(36, Route::WriterPressure))
+            .ok()
+            .flatten()
+            .unwrap();
+        let (status, body) = task.access.read(observation).0.into_parts(36);
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["run_id"], run);
+        assert_eq!(body["published_commit"], "1");
+        assert_eq!(body["direct_queue"]["admitted"], "32");
+        assert_eq!(body["direct_queue"]["refused_full"], "1");
+        assert_eq!(body["direct_queue"]["waiting"], "32");
+        assert_eq!(body["direct_queue"]["max_wait_micros"], Value::Null);
+        release.send(()).unwrap();
+        drop(task.commands);
+        task.thread.join().unwrap();
+        let (status, data) = task
+            .access
+            .read(command(37, Route::WriterPressure))
+            .0
+            .into_parts(37);
+        assert_eq!(status, StatusCode::OK);
+        let drained: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(drained["direct_queue"]["waiting"], "0");
+        assert_eq!(drained["direct_queue"]["peak_waiting"], "32");
+        assert!(drained["direct_queue"]["max_wait_micros"].is_string());
+        assert_eq!(
+            drained["wal_data_syncs_by_width"],
+            body["wal_data_syncs_by_width"]
+        );
+    }
+
+    #[test]
+    fn writer_pressure_holds_the_published_cut_until_the_queue_is_sampled() {
+        let root = Root::new();
+        let instance = Id::new("a4d74606-6f8a-40cd-917a-d025707b69aa").unwrap();
+        let run = "a4d74606-6f8a-40cd-917a-d025707b69ab";
+        let store = EngineStore::initialize(
+            root.0.join("data"),
+            instance.clone(),
+            StoreOptions::default(),
+        )
+        .unwrap();
+        let events = Arc::new(Events::new(0, run.into(), instance));
+        let access = Arc::new(EngineAccess::default());
+        access.refresh(&store, &events, false, None, || {});
+        let mut queue = access.direct_queue.lock().unwrap();
+        let read_access = access.clone();
+        let read = thread::spawn(move || {
+            read_access.read(Envelope {
+                id: 1,
+                route: Route::WriterPressure,
+                lifecycle: None,
+                body: Bytes::new(),
+                body_budget: None,
+                reply_budget: None,
+                reply: oneshot::channel().0,
+                writer_enqueued: None,
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut cut_held = false;
+        while Instant::now() < deadline {
+            if access.published.try_write().is_err() {
+                cut_held = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        queue.admitted();
+        drop(queue);
+        let (status, body) = read.join().unwrap().0.into_parts(1);
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            cut_held,
+            "the snapshot could publish between sampling counters and recording its cut"
+        );
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["direct_queue"]["waiting"], "1");
+        assert_eq!(body["published_commit"], "0");
     }
 
     #[test]
@@ -2678,6 +2890,7 @@ mod tests {
             let (reply, receive) = oneshot::channel();
             (
                 Envelope {
+                    writer_enqueued: None,
                     id,
                     route,
                     lifecycle: None,
@@ -2757,6 +2970,7 @@ mod tests {
         let access = EngineAccess::default();
         let (sender, mut receiver) = mpsc::channel(2);
         let command = |id, route: Route, body: &[u8]| Envelope {
+            writer_enqueued: None,
             id,
             lifecycle: route.catalog_request(body).ok().unwrap(),
             route,
@@ -2943,6 +3157,7 @@ mod tests {
             writer.admit(
                 &sender,
                 Envelope {
+                    writer_enqueued: None,
                     id: 1,
                     route,
                     lifecycle,
@@ -3018,6 +3233,7 @@ mod tests {
         });
         reader_ready.await.unwrap();
         assert!(task.commands.try_send(Envelope {
+            writer_enqueued: None,
             id: 1, route: Route::RegisterProducer, lifecycle: None,
             body: Bytes::from_static(br#"{"producer_id":"22222222-2222-4222-8222-222222222222","definition":{"label":"writer"}}"#),
             body_budget: None, reply_budget: None, reply,
@@ -3091,6 +3307,7 @@ mod tests {
         let producer = "3cb75afa-9b8f-44be-9b80-4a4384978a5a";
         mailbox
             .try_send(Envelope {
+                writer_enqueued: None,
                 lifecycle: None,
                 route: Route::RegisterProducer,
                 id: 0,
@@ -3108,6 +3325,7 @@ mod tests {
             let (reply, response) = oneshot::channel();
             (
                 mailbox.try_send(Envelope {
+                    writer_enqueued: None,
                     lifecycle: None,
                     route: Route::Status,
                     id,
@@ -3222,6 +3440,7 @@ mod tests {
             assert!(
                 task.commands
                     .try_send(Envelope {
+                        writer_enqueued: None,
                         id,
                         route,
                         lifecycle: None,
@@ -3339,6 +3558,7 @@ mod tests {
     #[test]
     fn group_collection_preserves_the_first_command_past_each_bound() {
         let command = |id, route, len| Envelope {
+            writer_enqueued: None,
             id,
             route,
             lifecycle: None,
@@ -3415,6 +3635,7 @@ mod tests {
                 "request":{"source_id":"bdafa72d-020c-4d09-a1de-000000000003","epoch":"1",
                     "partition":0,"offset":"1","events":[]}});
             let command = Envelope {
+                writer_enqueued: None,
                 id: 3,
                 route: Route::CheckSourceBatch,
                 lifecycle: None,
@@ -3546,6 +3767,7 @@ mod tests {
         let read = |route, body| {
             let (reply, _) = oneshot::channel();
             let command = Envelope {
+                writer_enqueued: None,
                 id: 2,
                 route,
                 lifecycle: None,

@@ -3,7 +3,7 @@ use crate::{
     Error, Identifier, Result,
     database::{ReportImpact, ReportImpactCheck, ReportImpactTarget, Snapshot},
     durable::*,
-    journal::{Frame, JournalWriter, MAX_FRAME_BYTES, WriterStatus},
+    journal::{Frame, JournalWriter, MAX_FRAME_BYTES, MAX_GROUP_FRAMES, WriterStatus},
     limits::Limits,
 };
 use std::{
@@ -412,6 +412,7 @@ pub struct EngineStore<F: StorageFs = NativeFs> {
     pub(super) checkpoint_size: crate::checkpoint::CheckpointSize,
     pub(super) checkpoint_summary: Option<crate::checkpoint::CheckpointSummary>,
     pub(super) last_checkpoint_profile: Option<CheckpointProfile>,
+    data_sync_widths: [u64; MAX_GROUP_FRAMES],
     pub(super) observer: Option<Observer>,
     pub(super) capture_commit_summaries: bool,
     pub(super) commit_summary: Option<CommitSummary>,
@@ -521,6 +522,7 @@ impl<F: StorageFs> EngineStore<F> {
             checkpoint_observer: None,
             checkpoint_summary: Some(checkpoint_summary),
             last_checkpoint_profile: None,
+            data_sync_widths: [0; MAX_GROUP_FRAMES],
             directory,
         })
     }
@@ -926,6 +928,9 @@ impl<F: StorageFs> EngineStore<F> {
             }
             return CommitOutcome::Unknown(error);
         }
+        if matches!(candidate.receipt(), DurableReceipt::Data(_)) {
+            self.record_data_sync(1);
+        }
         let observation =
             observation.map(|(start, work, bytes)| (start, work, bytes, elapsed_us(start)));
         self.observe(CommitPoint::Synchronized);
@@ -1027,6 +1032,16 @@ impl<F: StorageFs> EngineStore<F> {
     /// Header and committed frame prefix covered by the current published cut.
     pub fn published_active_wal_bytes(&self) -> u64 {
         self.published_wal_bytes
+    }
+
+    /// Counts data-frame synchronizations by width since this store opened.
+    pub fn data_sync_widths(&self) -> &[u64; MAX_GROUP_FRAMES] {
+        &self.data_sync_widths
+    }
+
+    pub(super) fn record_data_sync(&mut self, frames: usize) {
+        let count = &mut self.data_sync_widths[frames - 1];
+        *count = count.saturating_add(1);
     }
     pub fn base_snapshot(&self) -> Result<Vec<crate::database::BaseSnapshot>> {
         self.state.database().base_snapshot()

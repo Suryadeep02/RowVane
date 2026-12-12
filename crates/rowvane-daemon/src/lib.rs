@@ -32,6 +32,7 @@ mod watch_output;
 mod watch_view;
 mod workspace_init;
 mod write_proof;
+mod writer_pressure;
 
 #[cfg(test)]
 #[path = "../../../testkit/native_crash_supervisor.rs"]

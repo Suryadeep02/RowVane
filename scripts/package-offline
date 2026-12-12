@@ -34,7 +34,7 @@ esac
 mkdir -p "$stage/RowVane/console" "$stage/RowVane/examples"
 install -m 755 "$daemon" "$stage/RowVane/rowvane-daemon"
 install -m 644 "$task_root/THIRD_PARTY_NOTICES.txt" "$stage/RowVane/"
-install -m 644 "$task_root/examples/draft_report.py" "$stage/RowVane/examples/"
+install -m 644 "$task_root/examples/"{capacity_rehearsal,draft_report,guide_capacity,revenue_integration}.py "$stage/RowVane/examples/"
 for name in index.html rowvane.js rowvane.css; do
   [[ -s "$assets/$name" ]]
   install -m 644 "$assets/$name" "$stage/RowVane/console/"

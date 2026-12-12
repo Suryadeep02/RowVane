@@ -1018,7 +1018,10 @@ RowVane/console/index.html
 RowVane/console/rowvane.css
 RowVane/console/rowvane.js
 RowVane/examples/
+RowVane/examples/capacity_rehearsal.py
 RowVane/examples/draft_report.py
+RowVane/examples/guide_capacity.py
+RowVane/examples/revenue_integration.py
 RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the release layout"
 /usr/bin/tar -tvzf "$copy" | awk 'substr($1,1,1) !~ /^[-d]$/ {exit 1}' ||
   fail "offline bundle contains a non-regular member"
@@ -1026,6 +1029,8 @@ RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the re
 printf '%s\n' "$members"
 [[ -x "$scratch/RowVane/rowvane-daemon" && -s "$scratch/RowVane/THIRD_PARTY_NOTICES.txt" ]]
 [[ -s "$scratch/RowVane/examples/draft_report.py" ]] || fail "missing installed SQL draft helper"
+[[ -s "$scratch/RowVane/examples/capacity_rehearsal.py" && -s "$scratch/RowVane/examples/guide_capacity.py" &&
+   -s "$scratch/RowVane/examples/revenue_integration.py" ]] || fail "missing installed capacity tools"
 if [[ "$platform" == 'Linux aarch64' ]]; then
   case "$(LC_ALL=C /usr/bin/file -b "$scratch/RowVane/rowvane-daemon")" in
     'ELF 64-bit LSB pie executable, ARM aarch64,'*|'ELF 64-bit LSB executable, ARM aarch64,'*) ;;

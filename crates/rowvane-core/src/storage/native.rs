@@ -4,7 +4,7 @@ use crate::{Error, Result, journal::JournalIo};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, IoSlice, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 fn io_error() -> Error {
@@ -165,6 +165,9 @@ impl Read for NativeFile {
 impl Write for NativeFile {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.file.write(bytes)
+    }
+    fn write_vectored(&mut self, pieces: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.file.write_vectored(pieces)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()

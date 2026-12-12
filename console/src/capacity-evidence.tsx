@@ -2,7 +2,9 @@ import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { capacityComparison, readCapacityReport } from "./capacity-report.ts";
 import type { CapacityReport } from "./capacity-report.ts";
+import { buildCapacityGuidance } from "./capacity-guidance.ts";
 import { checkpointMillis, checkpointTimes } from "./checkpoint-profile.ts";
+import { downloadJson } from "./download-json.ts";
 
 type LoadedReport = { report: CapacityReport; name: string };
 type Metric = { label: string; value: (report: CapacityReport) => string };
@@ -147,6 +149,14 @@ function ReportDetails({ title, reports }: { title: string; reports: ReportList 
     <details>
       <summary>Recovery and storage details</summary>
       <MetricsTable title="Recovery and storage" metrics={recovery} reports={reports} />
+    </details>
+    <details>
+      <summary>Choose a follow-up experiment</summary>
+      <p>Download the workload and selected numbers, then run the local helper. The summary leaves out filenames, platform, commit identifiers and rows.</p>
+      <button type="button" onClick={() => downloadJson("rowvane-capacity-summary.json", buildCapacityGuidance(reports[0], reports[1]))}>
+        Download capacity summary
+      </button>
+      <pre>python3 examples/guide_capacity.py --summary rowvane-capacity-summary.json</pre>
     </details>
   </section>;
 }

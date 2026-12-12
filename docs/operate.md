@@ -462,7 +462,7 @@ Use `systemctl --user stop rowvane-orders.service` for a clean stop and `journal
 
 ## Rehearse concurrent writes and recovery
 
-Use the source-checkout rehearsal to measure a release daemon on your machine. It creates a disposable workspace and generates synthetic data. It seeds one memory-backed table, starts independent writers, checks a pinned report through a checkpoint, restarts the daemon, and verifies the recovered result and each writer's latest receipt.
+Use the rehearsal from a source checkout or the offline archive to measure a release daemon on your machine. It creates a disposable workspace and generates synthetic data. It seeds one memory-backed table, starts independent writers, checks a pinned report through a checkpoint, restarts the daemon, and verifies the recovered result and each writer's latest receipt. Supply the path to your built or installed `rowvane-daemon`.
 
 ```sh
 python3 examples/capacity_rehearsal.py --daemon ./target/release/rowvane-daemon \
@@ -474,6 +474,16 @@ On qualified ARM64 Linux, set `TMPDIR` to a private directory on writable ext4. 
 Open **Evidence → Capacity rehearsal reports** in the console and select `capacity.json`. The browser checks counts and commit relationships locally. Load a second file to compare sync modes when both runs completed the same workload on the same reported OS and architecture. Use the same machine, filesystem and daemon build for a fair timing comparison. Add `--include-checkpoint-profile` to record writer-side phase timing in a v2 report. The default produces the original v1 format.
 
 This profile uses one aggregate report over a memory-backed table, within the current 100,000-row table limit. Each writer changes the same small set of keys across batches. The checkpoint command includes process startup and time waiting for the writer. Restart to ready includes process startup and readiness checks. Native child peak RSS can include CLI processes. Run separate experiments for workloads with high-fanout joins, more report readers, or disk-backed storage.
+
+### Choose the next experiment
+
+In **Capacity rehearsal reports**, open **Choose a follow-up experiment** and download the summary. The summary includes workload settings and measurements. It leaves out source rows, SQL, filenames, platform and commit identifiers.
+
+```sh
+python3 examples/guide_capacity.py --summary rowvane-capacity-summary.json --focus recovery
+```
+
+The helper works offline and offers two next tests for recovery, write latency, or admission. To ask an OpenAI model to rank the eligible tests, add `--model "$OPENAI_MODEL" --show-request` and review the JSON. When ready, replace `--show-request` with `--send` and set `OPENAI_API_KEY` in that process's environment. Choose a model that supports Structured Outputs. Optionally pass `--reasoning-effort` when your model supports it. The helper validates the returned experiment choices and displays the observations from the local summary. You run the suggested checks yourself. [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
 
 ## Inspect live checkpoint timing
 
@@ -487,6 +497,20 @@ rowvane-daemon checkpoint --runtime-dir ./orders/runtime --profile yes
 The second command performs a checkpoint and includes that operation's exact profile in its receipt. The timers cover preparation, retained history verification, candidate write and verification, publication and retirement where applicable. Publication includes file synchronization and the authority switch. Total writer storage time includes phases and coordinator overhead. A blank phase means that operation did not run. For example, the coordinator can verify and adopt an existing candidate without writing it again. The checkpoint profile carries no source rows or SQL.
 
 Local API clients can check for `checkpoint_profile` in the authenticated status capabilities, then use `GET /api/v1/admin/checkpoints`. The response contains the current checkpoint and the last completed `profile` or `null`, under one instance, run and published commit. A failed cleanup can leave the current checkpoint ahead of the last completed profile. An explicit `POST` to the same path with `{"include_profile":true}` returns that request's timing with the normal receipt. Times use decimal nanosecond strings. Skipped phases are `null`.
+
+## Inspect writer pressure
+
+Use **Overview → Writer pressure** or the read-only command below to see how many direct submissions waited and whether data writes shared a WAL synchronization. The observation can be read during a checkpoint. Counters start fresh each time the daemon opens.
+
+```sh
+rowvane-daemon writer-pressure --service-config ./orders/config.json
+```
+
+The direct queue counts accepted mailbox attempts, including slot submissions and retries. Wait time ends when the writer starts executing the request or its group. A full writer mailbox is counted separately from request limits, build guards and refusals after execution starts. The console shows the bucket containing the p95 wait of requests that reached the writer.
+
+WAL widths count successful synchronizations for producer transactions, including slot and gateway writes. A width of three means three new producer frames shared one synchronization. Ordered source batches, receipt replays, failed or indeterminate synchronizations, catalog writes and checkpoint files are outside these counters. A synchronized group can still have members to publish at the reported cut.
+
+For a script, the authenticated `GET /api/v1/admin/writer-pressure` response includes `direct_queue.waits` with each bucket's `upper_micros` and decimal `count`. The final bucket has a `null` upper bound. `wal_data_syncs_by_width[0]` counts single-frame synchronizations. For an interval, subtract the earlier counters from the later counters in the same instance and run. The `writer_pressure` status capability identifies support for this read.
 
 ## Measure source correction cost
 

@@ -122,6 +122,8 @@ python3 examples/draft_report.py --schema ./rowvane-report-schema.json \
   --question-file ./question.txt --model "$OPENAI_MODEL" --show-request
 ```
 
+If the selected model supports a reasoning effort setting, you can include `--reasoning-effort` in the preview and send commands. [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
+
 Load your API key from your local secret store into `OPENAI_API_KEY` for the helper process. Then send the reviewed request and validate the returned SQL against a running RowVane workspace. The helper requests `store: false` and saves the validated SQL to a new owner-only file. Each send may incur OpenAI API usage charges. [OpenAI API setup](https://developers.openai.com/api/docs/quickstart)
 
 ```sh

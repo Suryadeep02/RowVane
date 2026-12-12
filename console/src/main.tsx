@@ -10,6 +10,7 @@ import { CellValue } from "./cell-value.tsx";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { WorkspaceCapacity } from "./workspace-capacity.tsx";
 import { CheckpointProfilePanel } from "./checkpoint-profile-panel.tsx";
+import { WriterPressurePanel } from "./writer-pressure.tsx";
 import { WorkspaceStartCard } from "./workspace-start-card.tsx";
 import { workspaceStart } from "./workspace-start.ts";
 import type { WorkspaceStart } from "./workspace-start.ts";
@@ -596,7 +597,9 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
               </section>
               <WorkspaceCapacity status={writerStatus} />
               {writerStatus.capabilities.includes("checkpoint_profile") &&
-                <CheckpointProfilePanel key={connection + ":" + writerStatus.run_id} client={client} status={writerStatus} />}
+                <CheckpointProfilePanel key={"checkpoint:" + connection + ":" + writerStatus.run_id} client={client} status={writerStatus} />}
+              {writerStatus.capabilities.includes("writer_pressure") &&
+                <WriterPressurePanel key={"pressure:" + connection + ":" + writerStatus.run_id} client={client} cut={writerStatus} />}
               {start && <WorkspaceStartCard step={start} onOpen={() => openStart(start)}>
                 <details>
                   <summary>See an unmatched order example</summary>

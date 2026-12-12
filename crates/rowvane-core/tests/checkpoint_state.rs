@@ -7,7 +7,10 @@ use rowvane_core::{
     durable::*,
     limits::Limits,
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    io::{self, IoSlice, Write},
+};
 fn id(n: u32) -> Id {
     Id::new(&format!("{n:08x}-0000-4000-8000-000000000000")).unwrap()
 }
@@ -72,6 +75,91 @@ fn latest_a() -> Request {
             upsert(1, row(1, 10, Some(5))),
         ],
     }
+}
+
+#[derive(Default)]
+struct VectoredCheckpoint {
+    bytes: Vec<u8>,
+    simple_writes: usize,
+    record_writes: usize,
+    max_write: Option<usize>,
+    interrupt_next: bool,
+    stop_after: Option<usize>,
+}
+
+impl Write for VectoredCheckpoint {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.simple_writes += 1;
+        self.bytes.write(bytes)
+    }
+
+    fn write_vectored(&mut self, slices: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.record_writes += 1;
+        if std::mem::take(&mut self.interrupt_next) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if self
+            .stop_after
+            .is_some_and(|limit| self.record_writes > limit)
+        {
+            return Ok(0);
+        }
+        let mut remaining = self.max_write.unwrap_or(usize::MAX);
+        let mut written = 0;
+        for bytes in slices {
+            let length = bytes.len().min(remaining);
+            self.bytes.extend_from_slice(&bytes[..length]);
+            written += length;
+            remaining -= length;
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn checkpoint_coalesces_each_record_with_identical_bytes_and_summary() {
+    let state = populated();
+    let instance = id(42);
+    let mut expected = Vec::new();
+    let summary = write_checkpoint(
+        &mut expected,
+        &instance,
+        &state,
+        CheckpointBudget::default(),
+    )
+    .unwrap();
+    let mut output = VectoredCheckpoint::default();
+    let observed =
+        write_checkpoint(&mut output, &instance, &state, CheckpointBudget::default()).unwrap();
+    assert_eq!(observed, summary);
+    assert_eq!(output.bytes, expected);
+    assert_eq!(output.simple_writes, 1);
+    assert_eq!(output.record_writes as u64, summary.records);
+
+    let mut short = VectoredCheckpoint {
+        max_write: Some(37),
+        interrupt_next: true,
+        ..Default::default()
+    };
+    let observed =
+        write_checkpoint(&mut short, &instance, &state, CheckpointBudget::default()).unwrap();
+    assert_eq!(observed, summary);
+    assert_eq!(short.bytes, expected);
+    assert!(short.record_writes > output.record_writes);
+
+    let mut stops = VectoredCheckpoint {
+        max_write: Some(37),
+        stop_after: Some(1),
+        ..Default::default()
+    };
+    assert!(write_checkpoint(&mut stops, &instance, &state, CheckpointBudget::default()).is_err());
+    assert!(expected.starts_with(&stops.bytes));
+    assert!(stops.bytes.len() < expected.len());
+    assert_eq!(stops.record_writes, 2);
 }
 
 #[test]

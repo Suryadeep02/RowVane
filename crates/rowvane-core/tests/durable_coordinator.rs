@@ -1136,6 +1136,7 @@ fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() 
             },
         ));
     }
+    assert!(store.data_sync_widths().iter().all(|count| *count == 0));
     let observations = Arc::new(Mutex::new(Vec::new()));
     let capture = observations.clone();
     store.set_observer(move |point, state| capture.lock().unwrap().push((point, state.commit())));
@@ -1163,6 +1164,7 @@ fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() 
         ],
         |store, index, receipt, _| {
             assert_eq!(store.published_commit(), receipt.commit());
+            assert_eq!(store.data_sync_widths()[1], 1);
             assert_eq!(index, if receipt.commit() == 6 { 0 } else { 2 });
             reported_prefixes.push((receipt.commit(), store.published_active_wal_bytes()));
         },
@@ -1175,6 +1177,7 @@ fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() 
     assert_eq!(last_receipt.commit(), 7);
     assert_eq!(success(outcomes.next().unwrap()), first_receipt);
     assert!(outcomes.next().is_none());
+    assert_eq!(&store.data_sync_widths()[..3], &[0, 1, 0]);
     let contents = &disk.files()["wal/wal-00000000000000000001.log"];
     assert_eq!(reported_prefixes.len(), 2);
     assert!(reported_prefixes[0].1 < reported_prefixes[1].1);
@@ -1248,6 +1251,27 @@ fn grouped_requests_keep_validation_independent_and_publish_after_shared_sync() 
             .0,
         &vec![Value::Int128(Some(1)), Value::Int128(Some(20))]
     );
+    assert!(recovered.data_sync_widths().iter().all(|count| *count == 0));
+    let mut next = request(30);
+    next.expected_commit = Some(DecimalU64::new(7));
+    let outcome = submit_group(
+        &mut recovered,
+        vec![GroupSubmission {
+            origin: GroupOrigin::Producer(id(PRODUCER)),
+            sequence: 2,
+            request: next,
+        }],
+        |_, _, _, _| {},
+    )
+    .pop()
+    .unwrap();
+    assert_eq!(success(outcome).commit(), 8);
+    assert_eq!(recovered.data_sync_widths()[0], 1);
+    assert!(matches!(
+        recovered.checkpoint(),
+        CheckpointOutcome::Completed(_)
+    ));
+    assert_eq!(recovered.data_sync_widths()[0], 1);
 }
 
 #[test]
@@ -1308,6 +1332,7 @@ fn an_uncertain_group_sync_acknowledges_none_and_reconciles_exact_retries() {
         );
         assert_eq!(writer.lifecycle(), StoreLifecycle::Faulted);
         assert_eq!(writer.published_commit(), 4);
+        assert!(writer.data_sync_widths().iter().all(|count| *count == 0));
         assert_eq!(
             (
                 writer.published_state_budget_bytes_estimate(),

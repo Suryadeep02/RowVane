@@ -1,6 +1,6 @@
 use crate::{Error, Result, durable::Id};
 use sha2::{Digest, Sha256};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 pub(super) const CAP: usize = crate::journal::MAX_FRAME_BYTES - 96;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,6 +187,30 @@ pub(super) struct Output<'a, W: Write> {
     pub inner: &'a mut W,
     pub hash: Sha256,
     pub bytes: u64,
+}
+impl<W: Write> Output<'_, W> {
+    pub(super) fn write_record(&mut self, pieces: [&[u8]; 3]) -> io::Result<()> {
+        let length = pieces.iter().map(|piece| piece.len() as u64).sum();
+        let total = self
+            .bytes
+            .checked_add(length)
+            .ok_or_else(|| io::Error::other("checkpoint byte counter overflow"))?;
+        let mut vectors = pieces.map(IoSlice::new);
+        let mut pending = vectors.as_mut_slice();
+        while !pending.is_empty() {
+            match self.inner.write_vectored(pending) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => IoSlice::advance_slices(&mut pending, written),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        for piece in pieces {
+            self.hash.update(piece);
+        }
+        self.bytes = total;
+        Ok(())
+    }
 }
 impl<W: Write> Write for Output<'_, W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {

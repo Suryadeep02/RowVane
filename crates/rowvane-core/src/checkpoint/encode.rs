@@ -27,10 +27,9 @@ impl<W: Write> Records<'_, W> {
             .checked_add(1)
             .ok_or_else(|| Error::new("COUNTER_OVERFLOW", "checkpoint ordinal exhausted"))?;
         let header = record_header(kind, next, payload.len())?;
+        let checksum = footer(&payload);
         self.out
-            .write_all(&header)
-            .and_then(|_| self.out.write_all(&payload))
-            .and_then(|_| self.out.write_all(&footer(&payload)))
+            .write_record([&header, &payload, &checksum])
             .map_err(|_| io_error())?;
         if kind != 4 {
             logical_record(&mut self.logical, kind, &payload);

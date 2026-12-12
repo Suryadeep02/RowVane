@@ -283,6 +283,7 @@ impl<F: StorageFs> EngineStore<F> {
             });
             match written {
                 Ok(()) => {
+                    self.record_data_sync(group.frames.len());
                     let synchronized = started.map(elapsed_us);
                     self.observe(CommitPoint::Synchronized);
                     for pending in group.pending {
