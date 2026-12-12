@@ -21,3 +21,15 @@ export function sqlDraftBlob(sql: string): Blob {
   if (bytes.length > MAX_SQL_BYTES) throw new ApiFailure("QUERY_INPUT");
   return new Blob([bytes], { type: "text/plain;charset=utf-8" });
 }
+
+export function downloadDraftBlob(blob: Blob, filename: string) {
+  const href = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement("a");
+    link.href = href;
+    link.download = filename;
+    link.click();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(href), 1_000);
+  }
+}

@@ -6,7 +6,7 @@ The commands below assume `rowvane-daemon` is on your PATH. You can also use the
 
 ## Install offline on Apple Silicon macOS
 
-If you already have an archive, extract it into a new directory. Use the extracted `RowVane/rowvane-daemon` and point `--console-dir` to its `RowVane/console` directory. The archive includes the prebuilt console and third-party notices. [Sample startup commands](getting-started.md#build-and-start-the-sample)
+If you already have an archive, extract it into a new directory. Use the extracted `RowVane/rowvane-daemon` and point `--console-dir` to its `RowVane/console` directory. The archive includes the prebuilt console, third-party notices, and an optional Python helper for drafting SQL. [Sample startup commands](getting-started.md#build-and-start-the-sample) · [Draft a report](integrate.md#draft-sql-with-openai)
 
 To make an archive from a source checkout, install the pinned build dependencies once, then package and verify the result.
 
@@ -459,6 +459,19 @@ rowvane-daemon verify-report-pair --input ./orders/runtime/exports/daily-reports
 For a single view, `export-live-results` also supports `--service-config` with `--wait-for` and `--timeout`, or with a saved proof under `--after`. The same export consent applies to encrypted workspaces. A guarded workspace can publish verified read results while write readiness remains unavailable.
 
 Use `systemctl --user stop rowvane-orders.service` for a clean stop and `journalctl --user -u rowvane-orders.service` to inspect startup. Whether the user manager runs after logout or starts at boot depends on the account's linger policy. [systemd user lingering](https://manpages.debian.org/bookworm/systemd/loginctl.1.en.html)
+
+## Rehearse concurrent writes and recovery
+
+Use the source-checkout rehearsal to measure a release daemon on your machine. It creates a disposable workspace and generates synthetic data. It seeds one memory-backed table, starts independent writers, checks a pinned report through a checkpoint, restarts the daemon, and verifies the recovered result and each writer's latest receipt.
+
+```sh
+python3 examples/capacity_rehearsal.py --daemon ./target/release/rowvane-daemon \
+  --rows 100000 --writers 4 --batches 64 --batch-size 16 > capacity.json
+```
+
+On qualified ARM64 Linux, set `TMPDIR` to a private directory on writable ext4. Add `--group-commit` to repeat the same workload with group synchronization. The report includes accepted write latency percentiles, refused and unattempted batches, checkpoint and restart times, native child peak RSS, and engine disk bytes. The command reports failed checks or refused workload batches with a nonzero exit. Compare runs on the same machine and filesystem.
+
+This profile uses one aggregate report over a memory-backed table, within the current 100,000-row table limit. Run separate experiments for workloads with high-fanout joins, more report readers, or disk-backed storage.
 
 ## Measure source correction cost
 

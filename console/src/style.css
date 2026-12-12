@@ -170,6 +170,11 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .editor summary { cursor: pointer; }
 .editor details > p, .editor details > pre, .panel details > pre { margin-top: .6rem; }
 .editor-actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+.ai-report-draft fieldset {
+  min-inline-size: 0; display: grid; gap: .35rem; margin: .65rem 0; padding: .65rem; border: 1px solid var(--line);
+}
+.ai-report-draft label { overflow-wrap: anywhere; }
+.ai-report-draft p code { overflow-wrap: anywhere; }
 .table-creation summary { cursor: pointer; font-weight: 650; }
 .table-creation form { margin-top: .85rem; }
 .table-fields { display: grid; gap: .85rem; min-inline-size: 0; margin: 0; padding: 0; border: 0; }

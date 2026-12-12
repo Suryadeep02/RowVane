@@ -111,6 +111,29 @@ rowvane-daemon table-schema --runtime-dir ./runtime --table-name inventory
 
 The list shows each table's ID, name and current schema version at the reported commit. Use the exact name from the list, including its capitalization, or pass a UUID with `--table`. Schema inspection also shows the columns in write order and the primary key.
 
+### Draft SQL with OpenAI
+
+In **Workspace** open **Query editor** → **Draft SQL with AI**. Select the tables and columns needed for your report, then choose **Download table schemas**. Every chosen table includes its primary key. For a join, also select the columns that match rows between tables. The helper sends the selected metadata and your question, so review both before sending. The download and the request preview work offline.
+
+Run the helper with Python 3 from the source checkout or the extracted `RowVane` directory. Write your question in a UTF-8 file, for example `question.txt` containing `What is the total stock by warehouse?`. Set `OPENAI_MODEL` to a model available to your API project that supports Structured Outputs. Review the exact request first.
+
+```sh
+python3 examples/draft_report.py --schema ./rowvane-report-schema.json \
+  --question-file ./question.txt --model "$OPENAI_MODEL" --show-request
+```
+
+Load your API key from your local secret store into `OPENAI_API_KEY` for the helper process. Then send the reviewed request and validate the returned SQL against a running RowVane workspace. The helper requests `store: false` and saves the validated SQL to a new owner-only file. Each send may incur OpenAI API usage charges. [OpenAI API setup](https://developers.openai.com/api/docs/quickstart)
+
+```sh
+python3 examples/draft_report.py --schema ./rowvane-report-schema.json \
+  --question-file ./question.txt --model "$OPENAI_MODEL" --send \
+  --daemon ./target/release/rowvane-daemon --runtime-dir ./runtime --output ./report-draft.sql
+```
+
+From an extracted archive, use `--daemon ./rowvane-daemon` in the send command.
+
+Use **Open SQL draft** to review the generated query against the current workspace. Check the referenced tables, columns, and filters, then use **Preview rows** to see what it returns locally. Save the report when the result answers your question.
+
 ### Check table and report dependencies
 
 Before changing an upstream table, list the saved reports that read it. Use the exact table name or pass `--table TABLE_ID`. The output also reports the table's current schema version and which ordered source owns it, when applicable.

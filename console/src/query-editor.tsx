@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AiReportDraft } from "./ai-report-draft.tsx";
 import { ApiFailure } from "./client.ts";
 import type { BuildPreview, CatalogTable, CatalogView, Cut, LocalClient, MaterializedResult, QueryPreview, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
 import { DraftRows } from "./query-preview.tsx";
 import { ReportBuilder } from "./report-builder.tsx";
-import { readSqlDraft, sqlDraftBlob } from "./sql-draft-file.ts";
+import { downloadDraftBlob, readSqlDraft, sqlDraftBlob } from "./sql-draft-file.ts";
 import { revenueSample } from "./sample.ts";
 import revenueTemplates from "../../fixtures/revenue-templates.json" with { type: "json" };
 import currencyTotals from "../../fixtures/currency-totals.json" with { type: "json" };
@@ -190,12 +191,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
     if (draftLocked || !sql) return;
     if (encrypted && !window.confirm("Download this SQL draft as an unencrypted file?")) return;
     try {
-      const href = URL.createObjectURL(sqlDraftBlob(sql));
-      const link = document.createElement("a");
-      link.href = href;
-      link.download = "rowvane-draft.sql";
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(href), 1_000);
+      downloadDraftBlob(sqlDraftBlob(sql), "rowvane-draft.sql");
     } catch {
       setProblem({ message: "The SQL draft must fit in a 32 KiB UTF-8 file." });
     }
@@ -396,6 +392,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
         windows={tumblingWindows && windowSourceCut ? { client, cut: windowSourceCut } : undefined}
         rolling={rollingWindows && windowSourceCut ? { client, cut: windowSourceCut } : undefined}
         onDraft={(draft) => { loadDraft(draft); draftInput.current?.focus(); }} />
+      <AiReportDraft key={`${cut.instance_id}:${cut.run_id}`} tables={tables} encrypted={encrypted} />
       {(leftJoin || fixedDecimal) && <details>
         <summary>Revenue templates</summary>
         {leftJoin && <p>The current report uses each customer’s latest segment. The purchase report uses the segment captured in <code>orders.segment_at_purchase</code>.</p>}
