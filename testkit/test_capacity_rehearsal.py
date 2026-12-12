@@ -2,14 +2,17 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 sys.path.insert(0, str(EXAMPLES))
 
-from capacity_rehearsal import WriterRun, admission_summary, expected_rows, next_changes, run_writer
+from capacity_rehearsal import WriterRun, admission_summary, expected_rows, next_changes, pace_arrivals, pressure_delta, run_rehearsal, run_writer
+from capacity_rehearsal import request as native_request
 
 
 class CapacityModelTest(unittest.TestCase):
@@ -53,7 +56,141 @@ class CapacityModelTest(unittest.TestCase):
         self.assertIsNone(writer.latest_receipt)
 
 
+class PacedArrivalTest(unittest.TestCase):
+    def run_schedule(self, delays, *, slots=5, writer=0, writers=1, rate=10, refusal=None, initial_ms=0):
+        clock_ns = initial_ms * 1_000_000
+        offered = []
+
+        def wait(seconds):
+            nonlocal clock_ns
+            clock_ns += round(seconds * 1_000_000_000)
+
+        def offer(sequence):
+            offered.append((sequence, clock_ns // 1_000_000))
+            wait(delays.get(sequence, 0) / 1000)
+            return sequence != refusal
+
+        counts = pace_arrivals(writer, writers, slots, 0, rate, offer, clock=lambda: clock_ns, wait=wait)
+        return counts, offered
+
+    def test_stall_counts_missed_windows_without_advancing_the_producer_sequence(self):
+        counts, offered = self.run_schedule({1: 250})
+        self.assertEqual(offered, [(1, 0), (2, 250), (3, 300), (4, 400)])
+        self.assertEqual((counts.offered, counts.missed, counts.unattempted_after_refusal), (4, 1, 0))
+        self.assertEqual(counts.max_lateness_ns, 50_000_000)
+
+    def test_writer_slots_are_staggered_at_the_aggregate_rate(self):
+        counts, offered = self.run_schedule({}, writer=1, writers=4, rate=20, slots=3)
+        self.assertEqual(offered, [(1, 50), (2, 250), (3, 450)])
+        self.assertEqual((counts.offered, counts.missed, counts.max_lateness_ns), (3, 0, 0))
+
+    def test_refusal_marks_remaining_windows_with_a_distinct_reason(self):
+        counts, offered = self.run_schedule({1: 250}, refusal=2)
+        self.assertEqual(offered, [(1, 0), (2, 250)])
+        self.assertEqual((counts.offered, counts.missed, counts.unattempted_after_refusal), (2, 1, 2))
+
+    def test_windows_expired_before_receiving_a_refusal_are_still_missed(self):
+        for delay, missed, skipped in [(199, 0, 4), (200, 1, 3), (250, 1, 3), (550, 4, 0)]:
+            with self.subTest(delay=delay):
+                counts, offered = self.run_schedule({1: delay}, refusal=1)
+                self.assertEqual(offered, [(1, 0)])
+                self.assertEqual((counts.missed, counts.unattempted_after_refusal), (missed, skipped))
+
+    def test_already_elapsed_schedule_does_not_burst_traffic(self):
+        counts, offered = self.run_schedule({}, initial_ms=501)
+        self.assertEqual(offered, [])
+        self.assertEqual((counts.offered, counts.missed, counts.unattempted_after_refusal), (0, 5, 0))
+        self.assertIsNone(counts.max_lateness_ns)
+
+    def test_interval_requires_one_run_and_exact_weighted_sync_widths(self):
+        bounds = [100, 250, 500, 1000, 2000, 5000, 10_000, 50_000, 100_000, 500_000, 2_000_000, None]
+
+        def pressure(commit, admissions, refusals, single, grouped):
+            return {
+                "instance_id": "one", "run_id": "original", "published_commit": str(commit),
+                "direct_queue": {
+                    "waiting": "0", "admitted": str(admissions), "refused_full": str(refusals),
+                    "waits": [{"upper_micros": bound, "count": str(admissions if index == 3 else 0)}
+                              for index, bound in enumerate(bounds)],
+                },
+                "wal_data_syncs_by_width": [str(single), str(grouped), *("0",) * 14],
+            }
+
+        start = pressure(20, 10, 0, 10, 0)
+        end = pressure(23, 14, 1, 11, 1)
+        traffic = {"offered": 5, "accepted": 3}
+        interval = pressure_delta(start, end, traffic)
+        self.assertEqual((interval["admitted"], interval["refused_full"]), (4, 1))
+        self.assertEqual(interval["wal_data_syncs_by_width"][:2], [1, 1])
+        with self.assertRaisesRegex(RuntimeError, "changed runs"):
+            pressure_delta(start, {**end, "run_id": "retired"}, traffic)
+        with self.assertRaisesRegex(RuntimeError, "durable writes"):
+            pressure_delta(start, pressure(23, 14, 1, 11, 2), traffic)
+
+    def test_reader_refresh_keeps_using_the_original_handle_on_long_schedules(self):
+        from capacity_rehearsal import keep_pinned
+
+        pinned = {"handle": "original"}
+        expected = ["fixture"]
+        with (patch("capacity_rehearsal.verify_pinned_export") as export,
+              patch("threading.Event.wait", side_effect=[False, False, False, True]) as wait):
+            from threading import Event
+            keep_pinned({}, pinned, expected, Event())
+        self.assertEqual(wait.call_count, 4)
+        self.assertTrue(all(call.args == (10,) for call in wait.call_args_list))
+        self.assertEqual(export.call_count, 3)
+        self.assertTrue(all(call.args == ({}, pinned, expected) for call in export.call_args_list))
+
+
 class NativeCapacityTest(unittest.TestCase):
+    def test_paced_end_is_checked_before_the_probe_can_replace_an_incorrect_row(self):
+        daemon = os.environ.get("ROWVANE_DAEMON")
+        if not daemon:
+            self.skipTest("set ROWVANE_DAEMON to run against a native daemon")
+        options = SimpleNamespace(rows=270, writers=1, batches=4, batch_size=1, group_commit=False,
+                                  include_checkpoint_profile=False, arrivals_per_second=5)
+        injected = []
+
+        def send(session, method, path, payload=None, **kwargs):
+            if path == "/transactions" and payload and payload["sequence"] == "4":
+                mutation = payload["mutations"][0]
+                if mutation["op"] == "delete":
+                    payload["mutations"][0] = {"op": "upsert", "table_id": mutation["table_id"], "row": [
+                        {"type": "int64", "value": "0"}, {"type": "int64", "value": "7"}, {"type": "int64", "value": "500"},
+                    ]}
+                    injected.append(True)
+            return native_request(session, method, path, payload, **kwargs)
+
+        with tempfile.TemporaryDirectory() as scratch, patch("capacity_rehearsal.request", side_effect=send):
+            with self.assertRaisesRegex(RuntimeError, "report differs from the independent workload model"):
+                run_rehearsal(Path(daemon), Path(scratch) / "workspace", options)
+        self.assertTrue(injected)
+
+    def test_paced_report_reconciles_arrivals_and_writer_pressure_separately_from_the_probe(self):
+        daemon = os.environ.get("ROWVANE_DAEMON")
+        if not daemon:
+            self.skipTest("set ROWVANE_DAEMON to run against a native daemon")
+        process = subprocess.run([
+            sys.executable, "-B", str(EXAMPLES / "capacity_rehearsal.py"), "--daemon", daemon,
+            "--rows", "270", "--writers", "2", "--batches", "6", "--batch-size", "4", "--arrivals-per-second", "40",
+        ], capture_output=True, text=True, timeout=50)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        report = json.loads(process.stdout)
+        self.assertEqual(report["format"], "rowvane-capacity-rehearsal-v3")
+        self.assertEqual(report["profile"]["arrivals_per_second"], 40)
+        traffic, pacing = report["traffic"], report["pacing"]
+        self.assertEqual(traffic["scheduled"], 12)
+        self.assertEqual(traffic["scheduled"], traffic["offered"] + pacing["missed_windows"] + pacing["unattempted_after_refusal"])
+        self.assertEqual(traffic["accepted"], traffic["offered"])
+        self.assertGreater(traffic["accepted"], 0)
+        pressure = pacing["writer_pressure"]
+        self.assertEqual(sum(width * count for width, count in enumerate(pressure["wal_data_syncs_by_width"], 1)), traffic["accepted"])
+        self.assertEqual(sum(bucket["count"] for bucket in pressure["waits"]), pressure["admitted"])
+        self.assertEqual(pressure["admitted"], traffic["accepted"])
+        self.assertEqual(int(report["cuts"]["final"]) - int(report["cuts"]["pinned"]), traffic["accepted"] + 1)
+        self.assertEqual(report["verified"]["recovery_probe_replayed"], True)
+        self.assertEqual(report["cuts"]["final"], report["cuts"]["recovered"])
+
     def test_opt_in_report_keeps_the_exact_manual_checkpoint_and_legacy_shape(self):
         daemon = os.environ.get("ROWVANE_DAEMON")
         if not daemon:

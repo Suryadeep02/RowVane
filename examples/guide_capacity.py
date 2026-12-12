@@ -11,8 +11,10 @@ from draft_report import DraftError, REASONING_EFFORTS, call_openai, check_model
 
 
 FORMAT = "rowvane-capacity-guidance-v1"
+PACED_FORMAT = "rowvane-capacity-guidance-v2"
 SUMMARY_LIMIT = 16 * 1024
 SUMMARY_ERROR = "The capacity guidance summary has invalid fields or measurements."
+WAIT_BUCKETS = (100, 250, 500, 1000, 2000, 5000, 10_000, 50_000, 100_000, 500_000, 2_000_000)
 
 EXPERIMENTS = {
     "repeat": (
@@ -35,6 +37,10 @@ EXPERIMENTS = {
         "Vary the seeded row count",
         "Keep the writer and batch settings fixed. Compare 10,000 with 100,000 seed rows and record checkpoint and restart to ready on the same machine.",
     ),
+    "vary_rate": (
+        "Vary the target arrival rate",
+        "Keep the dataset, writer count, batch settings and sync mode fixed. Repeat at two target rates and compare missed windows, offered requests, accepted latency and writer waits.",
+    ),
     "vary_replay": (
         "Vary the number of replayed WAL frames",
         "Repeat at different batches per writer with the same seed size and write settings. Check the recorded WAL suffix actually changes before comparing restart to ready. That timer includes process startup and readiness checks.",
@@ -46,9 +52,9 @@ EXPERIMENTS = {
 }
 
 ORDER = {
-    "write-latency": ("inspect_refusals", "collect_phases", "vary_writers", "compare_modes", "repeat", "vary_rows", "vary_replay"),
-    "admission": ("inspect_refusals", "vary_writers", "compare_modes", "repeat", "vary_rows", "collect_phases", "vary_replay"),
-    "recovery": ("inspect_refusals", "vary_replay", "collect_phases", "vary_rows", "repeat", "vary_writers", "compare_modes"),
+    "write-latency": ("inspect_refusals", "collect_phases", "vary_rate", "vary_writers", "compare_modes", "repeat", "vary_rows", "vary_replay"),
+    "admission": ("inspect_refusals", "vary_rate", "vary_writers", "compare_modes", "repeat", "vary_rows", "collect_phases", "vary_replay"),
+    "recovery": ("inspect_refusals", "vary_replay", "collect_phases", "vary_rows", "repeat", "vary_rate", "vary_writers", "compare_modes"),
 }
 
 
@@ -75,35 +81,57 @@ def duration(value, maximum=86_400_000):
     return type(value) in (int, float) and 0 <= value <= maximum
 
 
+def check_paced_run(run, writers, batches):
+    accepted, refused = run["accepted"], run["refused"]
+    skipped = run["unattempted"]
+    missed = run["missed_windows"]
+    require(count(missed, 0, skipped) and 0 <= skipped - missed <= refused * (batches - 1))
+    admitted, mailbox_refusals = run["mailbox_admitted"], run["mailbox_refusals"]
+    require(count(admitted, accepted, accepted + refused) and count(mailbox_refusals, 0, accepted + refused - admitted))
+    width = writers if run["group_commit"] else 1
+    require(count(run["producer_syncs"], (accepted + width - 1) // width, accepted))
+    bucket = run["p95_wait_upper_micros"]
+    require(bucket is None or (admitted > 0 and type(bucket) is int and bucket in WAIT_BUCKETS))
+    require(count(run["replayed_frames"], 1, accepted + 1))
+
+
 def read_summary(filename):
     try:
         parsed = json.loads(read_text(filename, SUMMARY_LIMIT, "capacity guidance summary"))
     except (ValueError, RecursionError):
         raise DraftError(SUMMARY_ERROR) from None
     document = fields(parsed, "format", "workload", "runs")
-    require(document["format"] == FORMAT)
-    workload = fields(document["workload"], "rows", "writers", "batches_per_writer", "changes_per_batch")
+    paced = document["format"] == PACED_FORMAT
+    require(paced or document["format"] == FORMAT)
+    rate_fields = ("arrivals_per_second",) if paced else ()
+    workload = fields(document["workload"], "rows", "writers", "batches_per_writer", "changes_per_batch", *rate_fields)
     writers, batches, size = workload["writers"], workload["batches_per_writer"], workload["changes_per_batch"]
     require(count(writers, 1, 8) and count(batches, 2, 128) and count(size, 1, 64)
             and count(workload["rows"], writers * size, 100_000))
     scheduled = writers * batches
+    if paced:
+        require(count(workload["arrivals_per_second"], 1, 2_000) and scheduled <= workload["arrivals_per_second"] * 60)
     runs = document["runs"]
     require(type(runs) is list and 1 <= len(runs) <= 2)
     for item in runs:
+        paced_fields = ("missed_windows", "mailbox_admitted", "mailbox_refusals", "p95_wait_upper_micros", "producer_syncs") if paced else ()
         run = fields(item, "group_commit", "accepted", "refused", "unattempted", "accepted_p99_ms", "checkpoint_command_ms",
-                     "writer_checkpoint_ms", "candidate_write_ms", "restart_ready_ms", "replayed_frames")
+                     "writer_checkpoint_ms", "candidate_write_ms", "restart_ready_ms", "replayed_frames", *paced_fields)
         accepted, refused = run["accepted"], run["refused"]
         require(type(run["group_commit"]) is bool and count(refused, 0, writers) and count(accepted, 0, scheduled - refused)
-                and count(run["unattempted"], 0, scheduled) and run["unattempted"] == scheduled - accepted - refused
-                and (writers - refused) * batches <= accepted)
-        completed = writers - refused
-        other_accepted = accepted - completed * batches
-        writers_with_receipts = completed + (other_accepted + batches - 2) // (batches - 1)
-        require(count(run["replayed_frames"], completed, accepted - writers_with_receipts)
-                and (run["accepted_p99_ms"] is None if accepted == 0 else duration(run["accepted_p99_ms"]))
+                and count(run["unattempted"], 0, scheduled) and run["unattempted"] == scheduled - accepted - refused)
+        if paced:
+            check_paced_run(run, writers, batches)
+        else:
+            completed = writers - refused
+            other_accepted = accepted - completed * batches
+            require(other_accepted >= 0)
+            writers_with_receipts = completed + (other_accepted + batches - 2) // (batches - 1)
+            require(count(run["replayed_frames"], completed, accepted - writers_with_receipts))
+        require((run["accepted_p99_ms"] is None if accepted == 0 else duration(run["accepted_p99_ms"]))
                 and duration(run["restart_ready_ms"]) and duration(run["checkpoint_command_ms"]))
         writer_ms, candidate_ms = run["writer_checkpoint_ms"], run["candidate_write_ms"]
-        require(writer_ms is None or duration(writer_ms, run["checkpoint_command_ms"] + 0.0005))
+        require((writer_ms is None and not paced) or duration(writer_ms, run["checkpoint_command_ms"] + 0.0005))
         require(candidate_ms is None or (writer_ms is not None and duration(candidate_ms, writer_ms)))
     if len(runs) == 2:
         require(not any(run["refused"] for run in runs) and runs[0]["group_commit"] != runs[1]["group_commit"])
@@ -122,6 +150,8 @@ def available_experiments(summary, focus):
         available.add("collect_phases")
     if not refused and workload["rows"] >= 2 * workload["changes_per_batch"]:
         available.add("vary_writers")
+    if not refused and summary["format"] == PACED_FORMAT:
+        available.add("vary_rate")
     return [experiment for experiment in ORDER[focus] if experiment in available]
 
 
@@ -133,6 +163,7 @@ def build_request(summary, focus, available, model, effort):
         "instructions": (
             "Rank two distinct synthetic follow-up experiments for the selected focus. Use only the offered experiment IDs. "
             "A refusal affects the accepted latency denominator. A command includes client startup and queue time. "
+            "In paced runs compare missed windows alongside offered and accepted requests. "
             "Restart to ready includes process startup. Observed timings are for a synthetic fixture. "
             "Each experiment is a hypothesis testing step, never a production guarantee."
         ),
@@ -165,9 +196,17 @@ def show_guidance(summary, choices):
     workload = summary["workload"]
     scheduled = workload["writers"] * workload["batches_per_writer"]
     print(f"Synthetic workload: {workload['rows']:,} seed rows, {workload['writers']} writers, {workload['changes_per_batch']} changes per batch.")
+    paced = summary["format"] == PACED_FORMAT
+    if paced:
+        print(f"Target: {workload['arrivals_per_second']:,} arrivals per second across the writers.")
     for run in summary["runs"]:
         mode = "Group sync" if run["group_commit"] else "Single sync"
         print(f"{mode}: {run['accepted']} of {scheduled} accepted, {run['refused']} refused, {run['unattempted']} unattempted.")
+        if paced:
+            print(f"  {run['accepted'] + run['refused']} offered, {run['missed_windows']} missed windows, {run['producer_syncs']} producer synchronizations.")
+            if run["mailbox_admitted"]:
+                limit = run["p95_wait_upper_micros"]
+                print("  p95 wait bucket: " + (f"≤{limit:,} µs" if limit is not None else ">2,000,000 µs"))
         if run["accepted_p99_ms"] is not None:
             print(f"  Accepted p99: {run['accepted_p99_ms']:g} ms")
         print(f"  Checkpoint command: {run['checkpoint_command_ms']:g} ms")

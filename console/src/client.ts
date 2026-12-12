@@ -3,6 +3,7 @@ import type { TraceCursor } from "./trace-stream.ts";
 import { cellSortKey, compareCellKeys, compareTuple } from "./cell-order.ts";
 import { parseCheckpointProfile } from "./checkpoint-profile.ts";
 import type { CheckpointProfile } from "./checkpoint-profile.ts";
+import { WRITER_WAIT_BOUNDS } from "./writer-wait.ts";
 
 export type Cut = {
   instance_id: string;
@@ -1352,7 +1353,7 @@ export class LocalClient {
     const response = await this.#fetch("/admin/writer-pressure", signal);
     const observed = cut(await this.#readJson(response, signal, 8_192), expected);
     const queue = object(observed.direct_queue);
-    const bounds = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 50_000, 100_000, 500_000, 2_000_000, null];
+    const bounds = WRITER_WAIT_BOUNDS;
     const counts = [queue.admitted, queue.refused_full, queue.waiting, queue.peak_waiting];
     const maximum = queue.max_wait_micros;
     const widths = observed.wal_data_syncs_by_width;

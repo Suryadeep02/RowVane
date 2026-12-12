@@ -22,6 +22,11 @@ RUN = {
     "candidate_write_ms": 60, "restart_ready_ms": 110, "replayed_frames": 118,
 }
 REPORT = {"format": "rowvane-capacity-guidance-v1", "workload": WORKLOAD, "runs": [RUN]}
+PACED_RUN = {**RUN, "accepted": 90, "unattempted": 38, "replayed_frames": 40,
+             "missed_windows": 38, "mailbox_admitted": 90, "mailbox_refusals": 0,
+             "p95_wait_upper_micros": 5000, "producer_syncs": 90}
+PACED = {"format": "rowvane-capacity-guidance-v2", "workload": {**WORKLOAD, "arrivals_per_second": 400},
+         "runs": [PACED_RUN]}
 
 
 def response(first, second):
@@ -87,6 +92,28 @@ class CapacityGuidanceTest(unittest.TestCase):
         code, preview, stderr = self.invoke(solo, "--show-request", "--model", "example-model")
         self.assertEqual((code, stderr), (0, ""))
         self.assertNotIn("compare_modes", json.loads(json.loads(preview)["input"])["experiments"])
+
+    def test_paced_guidance_prioritizes_arrival_rate_and_keeps_numeric_pressure(self):
+        with patch.object(guide_capacity, "call_openai") as send:
+            code, text, stderr = self.invoke(PACED, "--focus", "admission")
+            self.assertEqual((code, stderr), (0, ""))
+            self.assertIn("1. Vary the target arrival rate", text)
+            self.assertIn("38 missed windows", text)
+            code, preview, stderr = self.invoke(PACED, "--show-request", "--model", "example-model")
+            self.assertEqual((code, stderr), (0, ""))
+            self.assertEqual(json.loads(json.loads(preview)["input"])["evidence"], PACED)
+            self.assertNotIn("filename", preview)
+            send.assert_not_called()
+
+    def test_paced_summary_rejects_mismatched_arrivals_and_pressure(self):
+        for changes in [
+            {"missed_windows": 39}, {"missed_windows": 37}, {"mailbox_admitted": 89},
+            {"mailbox_refusals": 1}, {"producer_syncs": 80}, {"p95_wait_upper_micros": 404},
+            {"writer_checkpoint_ms": None, "candidate_write_ms": None},
+        ]:
+            code, stdout, stderr = self.invoke({**PACED, "runs": [{**PACED_RUN, **changes}]})
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("capacity guidance summary", stderr)
 
     def test_model_chooses_only_eligible_experiments_and_cannot_supply_measurements(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "mock-key-for-test"}):

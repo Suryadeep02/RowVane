@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Cut, LocalClient, WriterPressure } from "./client.ts";
+import { writerWaitP95 } from "./writer-wait.ts";
 
 type Read = { kind: "loading" | "error" } | { kind: "sample"; value: WriterPressure };
 const integers = new Intl.NumberFormat();
@@ -7,10 +8,7 @@ const millis = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 
 function WaitAndSync({ value }: { value: WriterPressure }) {
   const queue = value.direct_queue;
-  const started = BigInt(queue.admitted) - BigInt(queue.waiting);
-  const p95 = (started * 95n + 99n) / 100n;
-  let accumulated = 0n;
-  const boundary = started > 0n ? queue.waits.find(({ count }) => (accumulated += BigInt(count)) >= p95)?.upper_micros : undefined;
+  const boundary = writerWaitP95(queue.waits);
   const p95Label = boundary === undefined ? "—" : boundary === null ? ">2,000 ms" : `≤${millis.format(boundary / 1_000)} ms`;
   const widths = value.wal_data_syncs_by_width.map((count, index) => ({ count: BigInt(count), frames: index + 1 }))
     .filter(({ count }) => count > 0n);

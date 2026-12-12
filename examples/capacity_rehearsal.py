@@ -16,13 +16,18 @@ import resource
 import subprocess
 import sys
 import tempfile
-from time import monotonic_ns
+from threading import Event
+from time import monotonic_ns, sleep
 from uuid import uuid4
 
 from revenue_integration import daemon_command, open_response, request, verify_export, wait_for_session
 
 
 BUCKETS = 137
+NANOS_PER_SECOND = 1_000_000_000
+MAX_ARRIVAL_SECONDS = 60
+WRITER_PRESSURE = "/admin/writer-pressure"
+PIN_REFRESH_SECONDS = 10
 CUT_FIELDS = ("instance_id", "run_id", "published_commit", "generation", "view_id")
 
 
@@ -94,6 +99,45 @@ class WriterRun:
     latest_receipt: dict | None
 
 
+@dataclass
+class ArrivalCounts:
+    offered: int = 0
+    missed: int = 0
+    unattempted_after_refusal: int = 0
+    max_lateness_ns: int | None = None
+
+
+def wait_until(deadline, clock=monotonic_ns, wait=sleep):
+    now = clock()
+    while now < deadline:
+        wait((deadline - now) / NANOS_PER_SECOND)
+        now = clock()
+    return now
+
+
+def pace_arrivals(writer, writers, slots, start, rate, offer, *, clock=monotonic_ns, wait=sleep):
+    counts = ArrivalCounts()
+
+    def begins_at(slot):
+        return start + (writer + slot * writers) * NANOS_PER_SECOND // rate
+
+    for slot in range(slots):
+        begins = begins_at(slot)
+        now = wait_until(begins, clock, wait)
+        if now >= begins_at(slot + 1):
+            counts.missed += 1
+            continue
+        counts.offered += 1
+        counts.max_lateness_ns = max(counts.max_lateness_ns or 0, now - begins)
+        if not offer(counts.offered):
+            received = clock()
+            expired = sum(begins_at(later + 1) <= received for later in range(slot + 1, slots))
+            counts.missed += expired
+            counts.unattempted_after_refusal = slots - slot - 1 - expired
+            break
+    return counts
+
+
 def run_writer(session, producer, writer, table, sequences, batch_size, result):
     for sequence in sequences:
         mutation = transaction(producer, sequence, table, next_changes(writer, sequence, batch_size))
@@ -122,6 +166,7 @@ def start_report(session, view):
 
 
 def read_report(session, page, expected):
+    first = page
     cut = {key: page[key] for key in CUT_FIELDS}
     columns = page["columns"]
     path = f"/snapshot-handles/{page['handle']}"
@@ -139,11 +184,21 @@ def read_report(session, page, expected):
         page = call(session, "GET", f"{path}/pages/{cursor}")
     if rows != expected:
         raise RuntimeError("The complete typed report differs from the independent workload model.")
-    with open_response(session, "GET", path + "/export", timeout=15) as response:
+    verify_pinned_export(session, first, rows)
+    return cut["published_commit"]
+
+
+def verify_pinned_export(session, page, rows):
+    cut = {key: page[key] for key in CUT_FIELDS}
+    with open_response(session, "GET", f"/snapshot-handles/{page['handle']}/export", timeout=15) as response:
         if response.status != 200:
             raise RuntimeError(f"Pinned report export returned HTTP {response.status}.")
-        verify_export(response, cut, expected_rows=rows, expected_columns=columns)
-    return cut["published_commit"]
+        verify_export(response, cut, expected_rows=rows, expected_columns=page["columns"])
+
+
+def keep_pinned(session, pinned, expected, done):
+    while not done.wait(PIN_REFRESH_SECONDS):
+        verify_pinned_export(session, pinned, expected)
 
 
 @contextmanager
@@ -188,7 +243,92 @@ def initialize(session, count):
     return table, view, rows
 
 
+def checkpoint_workspace(daemon, workspace, include_profile):
+    profile_args = ("--profile", "yes") if include_profile else ()
+    started = monotonic_ns()
+    receipt = daemon_command(daemon, "checkpoint", "--runtime-dir", workspace / "runtime", *profile_args)
+    return receipt, monotonic_ns() - started
+
+
+def pressure_delta(before, after, traffic):
+    if any(before[field] != after[field] for field in ("instance_id", "run_id")):
+        raise RuntimeError("Writer pressure changed runs during the traffic interval.")
+    if int(after["published_commit"]) - int(before["published_commit"]) != traffic["accepted"]:
+        raise RuntimeError("The writer pressure cut does not account for the accepted paced writes.")
+    start, end = before["direct_queue"], after["direct_queue"]
+    if start["waiting"] != "0" or end["waiting"] != "0":
+        raise RuntimeError("Writer pressure cannot be reconciled while scheduled writers are still waiting.")
+    admitted = int(end["admitted"]) - int(start["admitted"])
+    refused_full = int(end["refused_full"]) - int(start["refused_full"])
+    start_widths, end_widths = before["wal_data_syncs_by_width"], after["wal_data_syncs_by_width"]
+    if len(start_widths) != 16 or len(end_widths) != 16 or len(start["waits"]) != 12 or len(end["waits"]) != 12:
+        raise RuntimeError("Writer pressure has unexpected histogram bounds.")
+    widths = [int(last) - int(first) for first, last in zip(start_widths, end_widths)]
+    waits = []
+    for first, last in zip(start["waits"], end["waits"]):
+        if first["upper_micros"] != last["upper_micros"]:
+            raise RuntimeError("Writer wait buckets changed during the traffic interval.")
+        waits.append({"upper_micros": last["upper_micros"], "count": int(last["count"]) - int(first["count"])})
+    if (min(widths) < 0 or any(bucket["count"] < 0 for bucket in waits)
+            or not traffic["accepted"] <= admitted <= traffic["offered"]
+            or not 0 <= refused_full <= traffic["offered"] - admitted
+            or sum(bucket["count"] for bucket in waits) != admitted
+            or sum(width * count for width, count in enumerate(widths, 1)) != traffic["accepted"]):
+        raise RuntimeError("Writer pressure does not account for the observed arrivals and durable writes.")
+    return {"admitted": admitted, "refused_full": refused_full, "waits": waits, "wal_data_syncs_by_width": widths}
+
+
+def paced_traffic(pool, session, daemon, workspace, table, producers, pinned, initial_rows, profile, rate, status):
+    before = call(session, "GET", WRITER_PRESSURE)
+    if any(before[field] != status[field] for field in ("instance_id", "run_id", "published_commit")):
+        raise RuntimeError("The pinned report and the initial writer pressure cut disagree.")
+    scheduled = profile.writers * profile.batches
+    start = monotonic_ns() + 50_000_000
+
+    def run(index, producer):
+        writer = WriterRun([], None, None, None)
+
+        def offer(sequence):
+            run_writer(session, producer, index, table, range(sequence, sequence + 1), profile.batch_size, writer)
+            return writer.refusal is None
+
+        return writer, pace_arrivals(index, profile.writers, profile.batches, start, rate, offer)
+
+    pending = [pool.submit(run, index, producer) for index, producer in enumerate(producers)]
+    halfway = start + (scheduled // 2) * NANOS_PER_SECOND // rate
+    done = Event()
+    reader = pool.submit(keep_pinned, session, pinned, initial_rows, done)
+    try:
+        checkpoint_called = wait_until(halfway)
+        checkpoint, checkpoint_ns = checkpoint_workspace(daemon, workspace, True)
+    finally:
+        done.set()
+        reader.result()
+    pinned_commit = read_report(session, pinned, initial_rows)
+    writers, arrivals = zip(*(task.result() for task in pending))
+    after = call(session, "GET", WRITER_PRESSURE)
+    latencies = [latency for writer in writers for latency in writer.latencies]
+    refusals = [writer.refusal for writer in writers if writer.refusal is not None]
+    traffic = admission_summary(latencies, refusals, scheduled)
+    missed = sum(item.missed for item in arrivals)
+    unattempted = sum(item.unattempted_after_refusal for item in arrivals)
+    if traffic["offered"] != sum(item.offered for item in arrivals) or traffic["unattempted"] != missed + unattempted:
+        raise RuntimeError("The paced arrival windows do not account for the offered requests.")
+    if (checkpoint["instance_id"] != before["instance_id"] or checkpoint["run_id"] != before["run_id"]
+            or not int(before["published_commit"]) <= int(checkpoint["cut"]) <= int(after["published_commit"])):
+        raise RuntimeError("The checkpoint cut was outside the paced traffic interval.")
+    pacing = {
+        "missed_windows": missed, "unattempted_after_refusal": unattempted,
+        "max_offer_lateness_ns": max((item.max_lateness_ns for item in arrivals if item.max_lateness_ns is not None), default=None),
+        "checkpoint_call_lateness_ns": checkpoint_called - halfway,
+        "writer_pressure": pressure_delta(before, after, traffic),
+    }
+    return writers, checkpoint, checkpoint_ns, pinned_commit, traffic, pacing, after["published_commit"]
+
+
 def run_rehearsal(daemon, workspace, profile):
+    rate = getattr(profile, "arrivals_per_second", None)
+    include_profile = profile.include_checkpoint_profile or rate is not None
     daemon_command(daemon, "init-workspace", "--workspace-dir", workspace)
     if profile.group_commit:
         path = workspace / "config.json"
@@ -201,33 +341,42 @@ def run_rehearsal(daemon, workspace, profile):
         table, view, rows = initialize(session, profile.rows)
         seed_ns = monotonic_ns() - started
         producers = [register_producer(session, f"rehearsal writer {index}") for index in range(profile.writers)]
+        probe_producer = register_producer(session, "rehearsal recovery probe") if rate is not None else None
         before = call(session, "GET", "/status")
         pinned = start_report(session, view)
         initial_rows = expected_rows(rows)
         started = monotonic_ns()
-        with ThreadPoolExecutor(max_workers=profile.writers) as pool:
-            initial = [pool.submit(run_writer, session, producer, index, table, range(1, 2), profile.batch_size,
-                                   WriterRun([], None, None, None)) for index, producer in enumerate(producers)]
-            writers = [task.result() for task in initial]
-            def submit_phase(sequences):
-                return [pool.submit(run_writer, session, producer, index, table, sequences, profile.batch_size, writer)
-                        for index, (producer, writer) in enumerate(zip(producers, writers))
-                        if writer.refusal is None]
+        probe = None
+        pacing = None
+        if rate is not None:
+            with ThreadPoolExecutor(max_workers=profile.writers + 1) as pool:
+                writers, checkpoint, checkpoint_ns, pinned_commit, traffic, pacing, paced_end = paced_traffic(
+                    pool, session, daemon, workspace, table, producers, pinned, initial_rows, profile, rate, before,
+                )
+        else:
+            with ThreadPoolExecutor(max_workers=profile.writers) as pool:
+                initial = [pool.submit(run_writer, session, producer, index, table, range(1, 2), profile.batch_size,
+                                       WriterRun([], None, None, None)) for index, producer in enumerate(producers)]
+                writers = [task.result() for task in initial]
 
-            pending = submit_phase(range(2, profile.batches))
-            checkpoint_started = monotonic_ns()
-            profile_args = ("--profile", "yes") if profile.include_checkpoint_profile else ()
-            checkpoint = daemon_command(daemon, "checkpoint", "--runtime-dir", workspace / "runtime", *profile_args)
-            checkpoint_ns = monotonic_ns() - checkpoint_started
-            pinned_commit = read_report(session, pinned, initial_rows)
-            for task in pending:
-                task.result()
-            # Hold the last batch until after checkpointing so a successful run must recover a WAL suffix.
-            for task in submit_phase(range(profile.batches, profile.batches + 1)):
-                task.result()
+                def submit_phase(sequences):
+                    return [pool.submit(run_writer, session, producer, index, table, sequences, profile.batch_size, writer)
+                            for index, (producer, writer) in enumerate(zip(producers, writers))
+                            if writer.refusal is None]
+
+                pending = submit_phase(range(2, profile.batches))
+                checkpoint, checkpoint_ns = checkpoint_workspace(daemon, workspace, include_profile)
+                pinned_commit = read_report(session, pinned, initial_rows)
+                for task in pending:
+                    task.result()
+                # Hold the last batch until after checkpointing so the run must recover a WAL suffix.
+                for task in submit_phase(range(profile.batches, profile.batches + 1)):
+                    task.result()
         traffic_ns = monotonic_ns() - started
         latencies = [latency for writer in writers for latency in writer.latencies]
         refusals = [writer.refusal for writer in writers if writer.refusal is not None]
+        if pacing is None:
+            traffic = admission_summary(latencies, refusals, profile.writers * profile.batches)
         for index, writer in enumerate(writers):
             for sequence in range(1, len(writer.latencies) + 1):
                 for key, row in next_changes(index, sequence, profile.batch_size):
@@ -235,15 +384,22 @@ def run_rehearsal(daemon, workspace, profile):
                         rows.pop(key, None)
                     else:
                         rows[key] = row
+        if pacing is not None:
+            if read_report(session, start_report(session, view), expected_rows(rows)) != paced_end:
+                raise RuntimeError("The checked paced report did not match the interval cut.")
+            probe = run_writer(session, probe_producer, 0, table, range(1, 2), 1, WriterRun([], None, None, None))
+            if probe.refusal is not None or len(probe.latencies) != 1:
+                raise RuntimeError("The post-checkpoint recovery probe was not accepted.")
+            rows.update(next_changes(0, 1, 1))
         expected = expected_rows(rows)
         final = call(session, "GET", "/status")
         final_page = start_report(session, view)
         final_commit = read_report(session, final_page, expected)
         if (pinned_commit != before["published_commit"] or final_commit != final["published_commit"]
-                or int(final_commit) - int(pinned_commit) != len(latencies)
+                or int(final_commit) - int(pinned_commit) != len(latencies) + int(probe is not None)
                 or not int(pinned_commit) <= int(checkpoint["cut"]) <= int(final_commit)):
             raise RuntimeError("The observed publication, writer receipts and checkpoint cuts disagree.")
-        if not refusals and int(final_commit) - int(checkpoint["cut"]) < profile.writers:
+        if pacing is None and not refusals and int(final_commit) - int(checkpoint["cut"]) < profile.writers:
             raise RuntimeError("The successful run did not produce a post-checkpoint suffix for each writer.")
 
     recovery_started = monotonic_ns()
@@ -261,7 +417,7 @@ def run_rehearsal(daemon, workspace, profile):
         if status == 200 or error_code(expired) != "SNAPSHOT_EXPIRED":
             raise RuntimeError("A snapshot from the retired process remained readable.")
         retained = 0
-        for writer in writers:
+        for writer in (*writers, probe) if probe else writers:
             if writer.latest_request is None:
                 continue
             replay = call(session, "POST", "/transactions", writer.latest_request)
@@ -279,10 +435,10 @@ def run_rehearsal(daemon, workspace, profile):
         "format": "rowvane-capacity-rehearsal-v1", "platform": {"system": system, "architecture": platform.machine()},
         "profile": {"rows": profile.rows, "writers": profile.writers, "batches_per_writer": profile.batches,
                     "changes_per_batch": profile.batch_size, "group_commit": profile.group_commit},
-        "traffic": admission_summary(latencies, refusals, profile.writers * profile.batches),
+        "traffic": traffic,
         "cuts": {"pinned": pinned_commit, "checkpoint": checkpoint["cut"], "final": final_commit, "recovered": recovered_commit},
         "verified": {"seed_groups": len(initial_rows), "final_groups": len(expected),
-                     "recovered_receipts": retained, "old_lease_retired": True,
+                     "recovered_receipts": retained - int(probe is not None), "old_lease_retired": True,
                      "post_checkpoint_commits": int(final_commit) - int(checkpoint["cut"]), "replayed_frames": replayed_frames},
         "milliseconds": {"seed": round(seed_ns / 1e6, 3), "traffic_with_reader_and_checkpoint": round(traffic_ns / 1e6, 3),
                          "checkpoint": round(checkpoint_ns / 1e6, 3), "restart_ready": round(recovery_ns / 1e6, 3)},
@@ -290,13 +446,19 @@ def run_rehearsal(daemon, workspace, profile):
         "storage": {"pinned_active_wal_bytes": int(before["usage"]["active_wal_bytes"]),
                     "final_active_wal_bytes": int(final["usage"]["active_wal_bytes"]), "engine_bytes": engine_bytes},
     }
-    if profile.include_checkpoint_profile:
+    if include_profile:
         recorded = checkpoint.get("profile")
         if (not isinstance(recorded, dict) or recorded.get("cut") != checkpoint["cut"]
                 or recorded.get("trigger") != "manual" or int(recorded["elapsed_nanos"]) > checkpoint_ns):
             raise RuntimeError("The checkpoint command did not return its exact writer profile.")
         report["format"] = "rowvane-capacity-rehearsal-v2"
         report["checkpoint_profile"] = recorded
+    if pacing is not None:
+        report["format"] = "rowvane-capacity-rehearsal-v3"
+        report["profile"]["arrivals_per_second"] = rate
+        report["pacing"] = pacing
+        report["cuts"]["paced_end"] = paced_end
+        report["verified"]["recovery_probe_replayed"] = True
     return report
 
 
@@ -309,16 +471,22 @@ def main():
     parser.add_argument("--batch-size", type=int, default=16, help="changes per batch")
     parser.add_argument("--group-commit", action="store_true")
     parser.add_argument("--include-checkpoint-profile", action="store_true", help="emit a v2 report with writer-side checkpoint timings")
+    parser.add_argument("--arrivals-per-second", type=int, help="pace the aggregate arrivals and emit a v3 report")
     options = parser.parse_args()
     if platform.system() not in ("Darwin", "Linux"):
         parser.error("this rehearsal supports macOS and Linux")
     if not (1 <= options.writers <= 8 and 2 <= options.batches <= 128 and 1 <= options.batch_size <= 64
             and options.writers * options.batch_size <= options.rows <= 100_000):
         parser.error("use 1–8 writers, 2–128 batches, 1–64 changes per batch, and enough rows for one batch per writer up to 100,000")
+    if options.arrivals_per_second is not None and (not 1 <= options.arrivals_per_second <= 2_000
+            or options.writers * options.batches > options.arrivals_per_second * MAX_ARRIVAL_SECONDS):
+        parser.error("use 1–2,000 arrivals per second and a paced schedule of at most 60 seconds")
     try:
         with tempfile.TemporaryDirectory(prefix="rowvane-capacity-") as scratch:
             report = run_rehearsal(options.daemon.resolve(strict=True), Path(scratch) / "workspace", options)
         print(json.dumps(report, indent=2))
+        if options.arrivals_per_second is not None:
+            return int(report["traffic"]["refused"] > 0)
         return int(report["traffic"]["accepted"] != report["traffic"]["scheduled"])
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         print(f"capacity rehearsal: {error}", file=sys.stderr)

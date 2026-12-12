@@ -475,6 +475,17 @@ Open **Evidence → Capacity rehearsal reports** in the console and select `capa
 
 This profile uses one aggregate report over a memory-backed table, within the current 100,000-row table limit. Each writer changes the same small set of keys across batches. The checkpoint command includes process startup and time waiting for the writer. Restart to ready includes process startup and readiness checks. Native child peak RSS can include CLI processes. Run separate experiments for workloads with high-fanout joins, more report readers, or disk-backed storage.
 
+For a fixed arrival schedule, add `--arrivals-per-second`. This is the target across all writers. Each writer keeps one request in flight and counts windows that elapsed before it could offer another. The v3 report separates missed windows, explicit refusals, and windows skipped after a refusal. It includes writer wait buckets and synchronization counts from the traffic interval. The verification write after that interval is accounted for separately.
+
+```sh
+python3 examples/capacity_rehearsal.py --daemon ./target/release/rowvane-daemon \
+  --rows 100000 --writers 4 --batches 64 --arrivals-per-second 200 > paced.json
+```
+
+Open the file in **Capacity rehearsal reports**. A high missed-window count can coexist with a short p99 because latency covers accepted requests. Compare both measurements. The rate accepts 1–2,000 arrivals per second and a schedule of up to 60 seconds. Missed windows are included in completed results. Known refusals set a nonzero exit, and indeterminate outcomes produce an error without a report.
+
+For several repeats, use **Evidence → Repeated capacity trials**. Select two to five files per sync mode. Match the report format, workload, arrival rate, and reported platform. Interleave runs of the two modes on the same daemon build, machine and filesystem. The console shows totals of accepted, offered and scheduled requests, plus the median and range for each timing. Its accepted p99 summary uses each run's reported p99. Expand either list to see the individual files and measurements.
+
 ### Choose the next experiment
 
 In **Capacity rehearsal reports**, open **Choose a follow-up experiment** and download the summary. The summary includes workload settings and measurements. It leaves out source rows, SQL, filenames, platform and commit identifiers.

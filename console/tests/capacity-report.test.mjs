@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CAPACITY_REPORT_BYTES, capacityComparison, parseCapacityReport, readCapacityReport } from "../src/capacity-report.ts";
 import { buildCapacityGuidance } from "../src/capacity-guidance.ts";
+import { compareTrialSeries, readTrialSeries, summarizeTrials } from "../src/capacity-trials.ts";
 
 const complete = {
   format: "rowvane-capacity-rehearsal-v1",
@@ -37,6 +38,31 @@ const noneAccepted = {
   cuts: Object.fromEntries(Object.keys(complete.cuts).map((key) => [key, complete.cuts.pinned])),
   verified: { ...complete.verified, recovered_receipts: 0, post_checkpoint_commits: 0, replayed_frames: 0 },
 };
+const paced = {
+  ...grouped,
+  format: "rowvane-capacity-rehearsal-v3",
+  profile: { ...grouped.profile, arrivals_per_second: 20 },
+  traffic: { ...grouped.traffic, offered: 5, accepted: 5, unattempted: 3 },
+  cuts: { ...grouped.cuts, paced_end: "9007199254740999", final: "9007199254741000", recovered: "9007199254741000" },
+  verified: { ...grouped.verified, post_checkpoint_commits: 4, replayed_frames: 4, recovery_probe_replayed: true },
+  checkpoint_profile: {
+    cut: grouped.cuts.checkpoint, generation: "2", trigger: "manual", already_current: false, elapsed_nanos: "7000000",
+    phases: {
+      prepare_nanos: "1200000", pending_retirement_nanos: null, retained_verify_nanos: "1000000",
+      candidate: { write_nanos: "600000", verify_nanos: "300000", verification: "digest" },
+      publish_nanos: "1000000", retire_nanos: null,
+    },
+  },
+  pacing: {
+    missed_windows: 3, unattempted_after_refusal: 0, max_offer_lateness_ns: 40000, checkpoint_call_lateness_ns: 100000,
+    writer_pressure: {
+      admitted: 5, refused_full: 0, wal_data_syncs_by_width: [1, 2, ...Array(14).fill(0)],
+      waits: [100, 250, 500, 1000, 2000, 5000, 10000, 50000, 100000, 500000, 2000000, null]
+        .map((upper_micros, index) => ({ upper_micros, count: index === 1 ? 5 : 0 })),
+    },
+  },
+};
+const viablePacing = { ...paced, milliseconds: { ...paced.milliseconds, traffic_with_reader_and_checkpoint: 600 } };
 
 const parse = (fixture) => parseCapacityReport(JSON.stringify(fixture));
 
@@ -158,4 +184,88 @@ test("capacity guidance exports measurements without commits, filenames, platfor
   });
   assert.deepEqual(buildCapacityGuidance(parse(complete)), { ...summary, runs: summary.runs.slice(0, 1) });
   assert.throws(() => buildCapacityGuidance(parse(complete), parse(refused)), /same workload and platform/);
+});
+
+test("paced reports keep missed windows and the recovery probe apart from accepted latency", () => {
+  assert.deepEqual(parse(viablePacing), viablePacing);
+  assert.throws(() => parse(paced), /paced checkpoint timing/);
+  assert.throws(() => parse({ ...viablePacing, milliseconds: { ...paced.milliseconds, traffic_with_reader_and_checkpoint: 350 } }),
+    /paced schedule timing/);
+  assert.equal(parse({ ...viablePacing, milliseconds: { ...paced.milliseconds, traffic_with_reader_and_checkpoint: 400 } })
+    .milliseconds.traffic_with_reader_and_checkpoint, 400);
+  const single = { ...viablePacing, profile: { ...paced.profile, group_commit: false },
+    pacing: { ...paced.pacing, writer_pressure: { ...paced.pacing.writer_pressure, wal_data_syncs_by_width: [5, ...Array(15).fill(0)] } } };
+  assert.equal(capacityComparison(parse(viablePacing), parse(single)), "comparable");
+  assert.equal(capacityComparison(parse(viablePacing), parse(complete)), "workload");
+  assert.equal(capacityComparison(parse(viablePacing), parse({ ...single, profile: { ...single.profile, arrivals_per_second: 21 } })), "workload");
+});
+
+test("the paced reader rejects impossible queue counts, timing and recovery proof", () => {
+  const pressure = paced.pacing.writer_pressure;
+  for (const changed of [
+    { cuts: { ...paced.cuts, paced_end: paced.cuts.final } },
+    { verified: { ...paced.verified, recovery_probe_replayed: false } },
+    { pacing: { ...paced.pacing, missed_windows: 2, unattempted_after_refusal: 1 } },
+    { pacing: { ...paced.pacing, max_offer_lateness_ns: 100_000_000 } },
+    { pacing: { ...paced.pacing, writer_pressure: { ...pressure, refused_full: 1 } } },
+    { pacing: { ...paced.pacing, writer_pressure: { ...pressure, waits: pressure.waits.slice(1) } } },
+    { pacing: { ...paced.pacing, writer_pressure: { ...pressure, wal_data_syncs_by_width: [2, 2, ...Array(14).fill(0)] } } },
+    { profile: { ...paced.profile, group_commit: false } },
+  ]) assert.throws(() => parse({ ...viablePacing, ...changed }), /capacity rehearsal report/);
+});
+
+test("paced guidance exports the missed-window denominator and measured queue summary", () => {
+  assert.deepEqual(buildCapacityGuidance(parse(viablePacing)), {
+    format: "rowvane-capacity-guidance-v2",
+    workload: { rows: 1000, writers: 2, batches_per_writer: 4, changes_per_batch: 16, arrivals_per_second: 20 },
+    runs: [{
+      group_commit: true, accepted: 5, refused: 0, unattempted: 3, accepted_p99_ms: 10.18,
+      checkpoint_command_ms: 13, writer_checkpoint_ms: 7, candidate_write_ms: 0.6,
+      restart_ready_ms: 110, replayed_frames: 4,
+      missed_windows: 3, mailbox_admitted: 5, mailbox_refusals: 0, p95_wait_upper_micros: 250, producer_syncs: 3,
+    }],
+  });
+});
+
+const reportFile = (value) => new Blob([JSON.stringify(value)]);
+const withSeedTime = (value, seed) => ({ ...value, milliseconds: { ...value.milliseconds, seed } });
+
+test("repeated runs report independent sample counts, medians and ranges", async () => {
+  const reports = [complete, {
+    ...complete, traffic: { ...complete.traffic, accepted_latency_ms: { p50: 1, p95: 3, p99: 16 } },
+  }, noneAccepted];
+  const series = await readTrialSeries(reports.map(reportFile), false);
+  const summary = summarizeTrials(series);
+  assert.deepEqual(summary.admission, { accepted: 16, offered: 18, scheduled: 24, refused: 2, missed: null });
+  assert.deepEqual(summary.p99, { n: 2, min: 10.18, median: 13.09, max: 16 });
+  assert.equal(summary.writerCheckpoint, null);
+  assert.equal(summary.producerSyncs, null);
+  const other = await readTrialSeries([grouped, withSeedTime(grouped, 126)].map(reportFile), true);
+  assert.equal(compareTrialSeries(series, other), undefined);
+});
+
+test("trial file selection rejects duplicate content and mismatched cohorts", async () => {
+  const restyled = Object.fromEntries(Object.entries(complete).reverse());
+  await assert.rejects(readTrialSeries([reportFile(complete), reportFile(restyled)], false), /duplicate/);
+  await assert.rejects(readTrialSeries([complete, grouped].map(reportFile), false), /single-sync/);
+  await assert.rejects(readTrialSeries([viablePacing, withSeedTime({ ...viablePacing,
+    profile: { ...viablePacing.profile, arrivals_per_second: 22 } }, 126)].map(reportFile), true), /workload/);
+  await assert.rejects(readTrialSeries([viablePacing, grouped].map(reportFile), true), /report format/);
+  let read = false;
+  const input = { size: 70_000, async arrayBuffer() { read = true; } };
+  await assert.rejects(readTrialSeries(Array(6).fill(input), false), /two to five/);
+  await assert.rejects(readTrialSeries([input, reportFile(complete)], false), /64 KiB/);
+  assert.equal(read, false);
+});
+
+test("trial group widths are weighted across runs and comparable only within the same report format", async () => {
+  const third = { ...viablePacing, pacing: { ...viablePacing.pacing, writer_pressure: {
+    ...viablePacing.pacing.writer_pressure, wal_data_syncs_by_width: [5, ...Array(15).fill(0)],
+  } } };
+  const pacedGroup = await readTrialSeries([viablePacing, third].map(reportFile), true);
+  const compared = await readTrialSeries([complete, withSeedTime(complete, 126)].map(reportFile), false);
+  assert.equal(compareTrialSeries(compared, pacedGroup), "format");
+  const summary = summarizeTrials(pacedGroup);
+  assert.deepEqual(summary.admission, { accepted: 10, offered: 10, scheduled: 16, refused: 0, missed: 6 });
+  assert.deepEqual(summary.producerSyncs, { frames: 10, syncs: 8, framesPerSync: 1.25 });
 });
