@@ -55,7 +55,8 @@ class PinnedAuditStreamTest(unittest.TestCase):
         return payload + line({"kind": "complete", "sha256": sha256(payload).hexdigest(),
                                "bytes": str(len(payload)), "total_rows": "3", **(footer or {})})
 
-    def read(self, stream, *, status=200, content_type="application/x-ndjson", maximum=3):
+    def read(self, stream, *, status=200, content_type="application/x-ndjson", maximum=3, after=None, through=None,
+             postgres_rows=None):
         class Reply(BytesIO):
             def getheader(self, name):
                 return content_type if name.lower() == "content-type" else None
@@ -63,9 +64,12 @@ class PinnedAuditStreamTest(unittest.TestCase):
         @contextmanager
         def open_rows(route, payload):
             self.assertEqual(route, f"/tables/{self.table}/export-rows")
-            self.assertEqual(payload, {"minimum": self.expected, "max_rows": str(maximum), "source": {
+            expected = {"minimum": self.expected, "max_rows": str(maximum), "source": {
                 "source_id": self.source, "epoch": "1", "offset": "8", "schema_version": "1",
-            }})
+            }}
+            if after is not None or through is not None:
+                expected["range"] = {"after": after, "through": through}
+            self.assertEqual(payload, expected)
             with Reply(stream) as response:
                 response.status = status
                 yield response
@@ -73,7 +77,8 @@ class PinnedAuditStreamTest(unittest.TestCase):
         return postgres_outbox.audit_pinned_rows(
             open_rows, self.catalog, self.table, self.expected,
             {"feed_id": self.source, "rowvane_offset": "8"},
-            [self.row("-9"), self.row("1"), self.row("5")], maximum,
+            [self.row("-9"), self.row("1"), self.row("5")] if postgres_rows is None else postgres_rows,
+            maximum, after, through,
         )
 
     def test_verified_stream_reports_only_counts_and_the_actual_pin(self):
@@ -139,6 +144,24 @@ class PinnedAuditStreamTest(unittest.TestCase):
             self.read(b'{"error":{"code":"TABLE_EXPORT_LIMIT"}}', status=413)
         with self.assertRaises(ConnectionError):
             self.read(b"", status=401)
+
+    def test_pinned_rows_must_lie_inside_the_requested_range_even_with_a_valid_footer(self):
+        rows = [self.row("-9"), self.row("1"), self.row("5")]
+        stream = self.as_stream(self.header, rows)
+
+        def key(value):
+            return {"type": "int64", "value": value}
+
+        total, counts, _ = self.read(stream, after=key("-10"), through=key("5"))
+        self.assertEqual(total, 3)
+        self.assertEqual(counts["equal"], 3)
+        for after, through in [(key("-9"), None), (None, key("4"))]:
+            with self.subTest(after=after, through=through), self.assertRaisesRegex(RuntimeError, "outside"):
+                self.read(stream, after=after, through=through, postgres_rows=[self.row("1")])
+        subset = self.as_stream({**self.header, "header": {**self.header["header"], "total_rows": "2"}},
+                                rows[1:], {"total_rows": "2"})
+        with self.assertRaisesRegex(RuntimeError, "PostgreSQL mapped row falls outside"):
+            self.read(subset, after=key("0"), through=key("5"))
 
 
 class RequirementsOutputTest(unittest.TestCase):
@@ -473,6 +496,31 @@ class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
                 )
                 self.assertEqual(fallback["rows"], audit["rows"])
 
+                lower = {"type": "text", "value": "20000000-0000-0000-0000-000000000001"}
+                upper = {"type": "text", "value": "20000000-0000-0000-0000-000000000501"}
+                range_pin = {}
+
+                @contextmanager
+                def open_range(route, payload):
+                    self.assertEqual(payload["range"], {"after": lower, "through": upper})
+                    self.assertEqual(payload["max_rows"], "500")
+                    range_pin["cut"] = write(15)["published_commit"]
+                    with open_response(session, "POST", route, payload) as response:
+                        yield response
+
+                scoped = postgres_outbox.audit_outbox(
+                    self.pg, send, table_id, outbox_schema="uuid_feed", max_rows=500, after=lower,
+                    through=upper, open_rows=open_range,
+                )
+                self.assertEqual(scoped["state"], "matched")
+                self.assertEqual(scoped["scope"], "key_range")
+                self.assertEqual(scoped["published_commit"], range_pin["cut"])
+                self.assertEqual(scoped["rows"], {"equal": "500", "changed": "0", "postgres_only": "0", "rowvane_only": "0"})
+                restricted = postgres_outbox.audit_outbox(
+                    self.pg, send, table_id, outbox_schema="uuid_feed", max_rows=500, after=lower, through=upper,
+                )
+                self.assertEqual(restricted["rows"], scoped["rows"])
+
                 plan = root / "group.json"
                 plan.write_text(json.dumps({"format_version": "1", "feeds": [
                     {"schema": "uuid_feed", "table_id": table_id, "table_name": "Audited inventory"},
@@ -487,7 +535,7 @@ class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
                     if route == f"/tables/{table_id}/inspect":
                         pages.append(result[0])
                         if len(pages) == 1:
-                            write(15)
+                            write(16)
                     return result
 
                 with (patch("sys.argv", cli), patch("postgres_outbox.open_response", must_not_pin),

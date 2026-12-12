@@ -1,5 +1,8 @@
-use crate::{Result, Row, Value, memory, operators::WorkBudget, paged_map::PagedMap};
-use std::sync::Arc;
+use crate::{Error, Result, Row, Value, memory, operators::WorkBudget, paged_map::PagedMap};
+use std::{
+    ops::Bound::{Excluded, Included, Unbounded},
+    sync::Arc,
+};
 
 /// A read-only, primary-key-ordered view of the rows at one database cut.
 #[derive(Clone, Debug, Default)]
@@ -46,6 +49,36 @@ impl TableRows {
     }
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &Value> {
         self.0.keys()
+    }
+    /// Retain only rows within an exclusive lower and inclusive upper key.
+    pub fn retain_range(
+        &self,
+        after: Option<&Value>,
+        through: Option<&Value>,
+        row_limit: usize,
+        byte_limit: u64,
+    ) -> Result<Vec<Arc<Row>>> {
+        let mut rows = Vec::new();
+        let mut remaining = byte_limit;
+        for (_, row, bytes) in self.0.range_entries(
+            after.map_or(Unbounded, Excluded),
+            through.map_or(Unbounded, Included),
+        ) {
+            if rows.len() == row_limit {
+                return Err(Error::new(
+                    "TABLE_EXPORT_LIMIT",
+                    "the selected range exceeds the row limit",
+                ));
+            }
+            remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+                Error::new(
+                    "TABLE_PIN_LIMIT",
+                    "the selected range exceeds the retained byte limit",
+                )
+            })?;
+            rows.push(Arc::clone(row));
+        }
+        Ok(rows)
     }
     /// Estimate the bytes charged when retaining this table's complete row root.
     pub fn estimated_bytes(&self) -> u64 {
@@ -99,6 +132,66 @@ mod tests {
 
     fn number(value: i64) -> Value {
         Value::Int64(Some(value))
+    }
+
+    #[test]
+    fn a_bounded_range_shares_only_requested_rows_with_exact_key_bounds() {
+        let limits = Limits::default();
+        let mut table = TableRows::default();
+        for id in 0..512 {
+            let key = number(id);
+            let row = vec![key.clone(), Value::Text(Some("x".repeat(20)))];
+            table
+                .insert(key, row, &mut WorkBudget::new(&limits))
+                .unwrap();
+        }
+        let lower = number(254);
+        let upper = number(257);
+        let rows = table
+            .retain_range(Some(&lower), Some(&upper), 3, 1024)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+            [number(255), number(256), number(257)],
+        );
+        assert!(std::ptr::eq(
+            rows[0].as_ref(),
+            table.get(&number(255)).unwrap()
+        ));
+        assert!(
+            table
+                .retain_range(Some(&lower), Some(&lower), 3, 1024)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            table.retain_range(None, Some(&number(0)), 3, 1024).unwrap()[0][0],
+            number(0)
+        );
+        assert_eq!(
+            table
+                .retain_range(Some(&number(510)), None, 3, 1024)
+                .unwrap()[0][0],
+            number(511)
+        );
+        assert_eq!(
+            table
+                .retain_range(Some(&lower), Some(&upper), 2, 1024)
+                .unwrap_err()
+                .code,
+            "TABLE_EXPORT_LIMIT"
+        );
+        assert_eq!(
+            table
+                .retain_range(Some(&lower), Some(&upper), 3, 1)
+                .unwrap_err()
+                .code,
+            "TABLE_PIN_LIMIT"
+        );
+        table
+            .remove(&number(255), &mut WorkBudget::new(&limits))
+            .unwrap();
+        assert_eq!(rows[0][0], number(255));
     }
 
     #[test]

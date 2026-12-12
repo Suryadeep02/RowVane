@@ -13,8 +13,8 @@ mod transactions;
 use crate::api::decode;
 pub(crate) use inspect::run as inspect_import;
 pub(crate) use live::{
-    PrepareOptions, PrepareSeries, check as check_import, prepare as prepare_import,
-    run as run_live,
+    PrepareOptions, PrepareSeries, check as check_import, check_csv as check_csv_import,
+    prepare as prepare_import, run as run_live,
 };
 use progress::{Binding, Progress, ProgressFile};
 use records::Records;

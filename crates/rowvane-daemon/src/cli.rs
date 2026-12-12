@@ -113,8 +113,9 @@ rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME
 rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
 rowvane-daemon profile-csv-snapshot --input CSV --table-name NAME --primary-key COLUMN [--schema-output NEW_PATH]
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
-rowvane-daemon review-csv-snapshot --plan FILE --input CSV
+rowvane-daemon review-csv-snapshot --plan FILE --input CSV [--bind-plan yes]
 rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
+rowvane-daemon check-csv-import --runtime-dir PATH --plan FILE --input CSV
 rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes] [--rolling-clocks yes]
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
 rowvane-daemon inspect-source-key --runtime-dir PATH --source ID --key-file FILE
@@ -311,6 +312,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "ingest-live-file" | "check-import" => {
             &["--runtime-dir", "--manifest", "--plan", "--input"]
         }
+        "check-csv-import" => &["--runtime-dir", "--plan", "--input"],
         "prepare-import" => &[
             "--runtime-dir",
             "--table",
@@ -333,7 +335,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--schema-output",
         ],
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
-        "review-csv-snapshot" => &["--plan", "--input"],
+        "review-csv-snapshot" => &["--plan", "--input", "--bind-plan"],
         "list-sources" => &["--runtime-dir", "--watermarks", "--rolling-clocks"],
         "list-views" | "list-tables" => &["--runtime-dir"],
         "source-control" => &["--runtime-dir", "--request", "--after-check"],
@@ -800,9 +802,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Ok(());
     }
     if command == "review-csv-snapshot" {
+        let bind_plan = match flags.get("--bind-plan") {
+            None => false,
+            Some(value) if value == "yes" => true,
+            Some(_) => {
+                return Err("use --bind-plan yes to attach the prepared plan fingerprint".into());
+            }
+        };
         output(ingest::review_csv_snapshot(
             Path::new(get("--plan")?),
             Path::new(get("--input")?),
+            bind_plan,
         )?)?;
         return Ok(());
     }
@@ -1105,6 +1115,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             executor.block_on(ingest::run_live(runtime, manifest, input))?
         };
         output(report)?;
+        return Ok(());
+    }
+    if command == "check-csv-import" {
+        output(server_runtime()?.block_on(ingest::check_csv_import(
+            Path::new(get("--runtime-dir")?),
+            Path::new(get("--plan")?),
+            Path::new(get("--input")?),
+        ))?)?;
         return Ok(());
     }
     if command == "compare-catalog" {

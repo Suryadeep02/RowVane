@@ -351,7 +351,7 @@ pub(crate) async fn run(
     manifest: ManifestInput<'_>,
     input: &Path,
 ) -> Result<Value> {
-    run_import(runtime_path, manifest, input, false).await
+    run_import(runtime_path, manifest, input, ImportMode::Apply).await
 }
 
 pub(crate) async fn check(
@@ -359,15 +359,33 @@ pub(crate) async fn check(
     manifest: ManifestInput<'_>,
     input: &Path,
 ) -> Result<Value> {
-    run_import(runtime_path, manifest, input, true).await
+    run_import(runtime_path, manifest, input, ImportMode::Check).await
+}
+
+pub(crate) async fn check_csv(runtime_path: &Path, plan: &Path, input: &Path) -> Result<Value> {
+    run_import(
+        runtime_path,
+        ManifestInput::SnapshotPlan(plan),
+        input,
+        ImportMode::ReviewCsv,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ImportMode {
+    Apply,
+    Check,
+    ReviewCsv,
 }
 
 async fn run_import(
     runtime_path: &Path,
     manifest: ManifestInput<'_>,
     input: &Path,
-    check_only: bool,
+    mode: ImportMode,
 ) -> Result<Value> {
+    let check_only = mode != ImportMode::Apply;
     let LiveInput {
         manifest,
         bytes,
@@ -557,7 +575,10 @@ async fn run_import(
         .check_snapshot_keys();
         preflight_requests(preflight, &status.limits, cursor.progress(), recovered)?
     };
-    if snapshot.is_some_and(|plan| plan.final_offset != checked.planned_offset) {
+    if snapshot
+        .as_ref()
+        .is_some_and(|plan| plan.final_offset != checked.planned_offset)
+    {
         return Err(Error::new(
             "SNAPSHOT_PLAN_INPUT",
             "the prepared snapshot row count differs from the input",
@@ -584,6 +605,18 @@ async fn run_import(
         )?;
         report["instance_id"] = json!(status.instance_id);
         report["run_id"] = json!(client.run_id);
+        if mode == ImportMode::ReviewCsv {
+            let plan = snapshot.ok_or_else(reconcile)?;
+            let retained = existing
+                .as_ref()
+                .and_then(|source| source.latest_receipt.as_ref())
+                .map(|receipt| json!({"offset":receipt.offset, "commit":receipt.commit}));
+            return Ok(json!({
+                "kind":"rowvane-csv-import-check-v1",
+                "table_id":manifest.table_id, "file_sha256":manifest.file_sha256,
+                "plan_sha256":plan.plan_sha256, "progress":report, "retained_receipt":retained,
+            }));
+        }
         return Ok(report);
     }
     let progress_file = progress_file.ok_or_else(reconcile)?;
@@ -680,6 +713,7 @@ struct LiveInput {
 struct SnapshotTarget {
     table_name: Identifier,
     final_offset: u64,
+    plan_sha256: String,
 }
 
 fn load_live_input(manifest: ManifestInput<'_>, input: &Path) -> Result<LiveInput> {
@@ -698,6 +732,7 @@ fn load_live_input(manifest: ManifestInput<'_>, input: &Path) -> Result<LiveInpu
             let target = SnapshotTarget {
                 table_name: plan.table_name,
                 final_offset,
+                plan_sha256: plan.plan_sha256,
             };
             (plan.import, None, Some(target))
         }

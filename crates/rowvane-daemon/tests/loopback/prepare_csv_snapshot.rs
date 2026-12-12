@@ -277,6 +277,138 @@ async fn csv_import_review_checks_the_original_file_and_reports_only_plan_metada
 }
 
 #[tokio::test]
+async fn csv_resume_check_matches_a_lost_batch_receipt_after_restart() {
+    let roots = Roots::new();
+    let input = "sku\n001\n002\n003\n";
+    fs::write(roots.0.join("resume.csv"), input).unwrap();
+    fs::write(roots.0.join("resume.schema.json"), json!({
+        "name":"resume stock","primary_key":"sku","columns":[{"name":"sku","type":"text","nullable":false}],
+    }).to_string()).unwrap();
+    let prepared = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "prepare-csv-snapshot",
+                "--schema",
+                "resume.schema.json",
+                "--input",
+                "resume.csv",
+                "--batch-rows",
+                "2",
+                "--output",
+                "resume.plan.json",
+            ],
+        )
+        .await,
+    );
+    let plan = fs::read(roots.0.join("resume.plan.json")).unwrap();
+    let mut command = [
+        "ingest-live-file",
+        "--runtime-dir",
+        "runtime",
+        "--plan",
+        "resume.plan.json",
+        "--input",
+        "resume.csv",
+    ];
+    let (address, _, stop, daemon) = start_client_server(&roots).await;
+    submit_receipt(
+        run_cli(
+            &roots.0,
+            &[
+                "apply-catalog",
+                "--runtime-dir",
+                "runtime",
+                "--plan",
+                "resume.plan.json",
+            ],
+        )
+        .await,
+    );
+    let session_path = roots.0.join("runtime/session.json");
+    let session = fs::read(&session_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let relay = tokio::spawn(drop_first_reply(
+        listener,
+        address,
+        "POST /api/v1/source-batches ",
+        true,
+    ));
+    let interrupted = run_cli(&roots.0, &command).await;
+    assert!(!interrupted.status.success() && interrupted.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&interrupted.stderr).contains("OUTCOME_UNKNOWN"));
+    let receipt = relay.await.unwrap().unwrap()["receipt"].clone();
+    let progress = roots.0.join(format!(
+        "runtime/imports/{}-0/progress.json",
+        prepared["source_id"].as_str().unwrap()
+    ));
+    let before = fs::read(&progress).unwrap();
+    stop.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+
+    let (_, _, stop, daemon) = start_client_server(&roots).await;
+    command[0] = "check-csv-import";
+    let checked = submit_receipt(run_cli(&roots.0, &command).await);
+    assert_eq!(checked["kind"], "rowvane-csv-import-check-v1");
+    assert_eq!(
+        checked["file_sha256"],
+        format!("{:x}", Sha256::digest(input))
+    );
+    assert_eq!(
+        checked["plan_sha256"],
+        format!("{:x}", Sha256::digest(&plan))
+    );
+    assert_eq!(checked["table_id"], prepared["table_id"]);
+    assert_eq!(checked["progress"]["source_id"], prepared["source_id"]);
+    assert_eq!(checked["progress"]["state"], "committed_pending");
+    assert_eq!(checked["progress"]["confirmed_offset"], "0");
+    assert_eq!(checked["progress"]["source_offset"], "1");
+    assert_eq!(checked["progress"]["remaining_records"], 1);
+    assert_eq!(
+        checked["retained_receipt"],
+        json!({"offset":receipt["offset"],"commit":receipt["commit"]})
+    );
+    assert!(!checked.to_string().contains("\"001\""));
+    assert_eq!(fs::read(&progress).unwrap(), before);
+    let mut modified: Value = serde_json::from_slice(&plan).unwrap();
+    modified["import_manifest"]["transaction_rows"] = json!([1, 2]);
+    fs::write(roots.0.join("regrouped.plan.json"), modified.to_string()).unwrap();
+    let mut regrouped = command;
+    regrouped[4] = "regrouped.plan.json";
+    let refused = run_cli(&roots.0, &regrouped).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+    fs::write(roots.0.join("altered.csv"), "sku\n009\n002\n003\n").unwrap();
+    let mut changed_csv = command;
+    changed_csv[6] = "altered.csv";
+    let refused = run_cli(&roots.0, &changed_csv).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+    assert_eq!(fs::read(&progress).unwrap(), before);
+    command[0] = "check-import";
+    assert_eq!(
+        checked["progress"],
+        submit_receipt(run_cli(&roots.0, &command).await)
+    );
+    command[0] = "ingest-live-file";
+    assert_eq!(
+        submit_receipt(run_cli(&roots.0, &command).await)["high_water"],
+        "2"
+    );
+    command[0] = "check-csv-import";
+    let done = submit_receipt(run_cli(&roots.0, &command).await);
+    assert_eq!(done["progress"]["state"], "complete");
+    assert_eq!(done["progress"]["confirmed_offset"], "2");
+    assert_eq!(done["progress"]["remaining_records"], 0);
+    assert_eq!(done["retained_receipt"]["offset"], "2");
+    stop.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn offline_csv_plan_loads_original_sheet_into_a_fresh_workspace() {
     let roots = Roots::new();
     let schema = json!({

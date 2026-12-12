@@ -1,6 +1,8 @@
 use super::{EngineAccess, PublishedRead, ReadCut, Reply, decode, encode_reply, published_reply};
 use crate::json_size::wire_size;
-use crate::snapshot_export::table_wire::{Header, LINE_LIMIT, PIN_LIMIT, ROW_LIMIT, TableStream};
+use crate::snapshot_export::table_wire::{
+    Header, LINE_LIMIT, PIN_LIMIT, ROW_LIMIT, StreamRows, TableStream,
+};
 use rowvane_core::{
     Error, Result, Row, Value,
     durable::{DecimalU64, Id, SourceMode, SourceRetention, TableDefinition},
@@ -10,7 +12,10 @@ use serde::{Deserialize, Serialize};
 pub(crate) const MAX_ROWS: usize = 20;
 pub(crate) const MAX_REPLY_BYTES: usize = 1_048_576;
 pub(crate) const BOUND_STREAM_CAPABILITY: &str = "source_bound_table_stream";
+pub(crate) const BOUND_RANGE_CAPABILITY: &str = "source_bound_table_range";
+pub(crate) const EXPORT_REQUEST_BYTES: usize = 64 * 1024;
 const BOUND_STREAM_MAX_ROWS: u64 = 1_000;
+const MAX_AUDIT_KEY_BYTES: usize = 4_096;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -25,6 +30,14 @@ pub(crate) struct BoundExport {
     minimum: ReadCut,
     source: SourceBinding,
     max_rows: DecimalU64,
+    range: Option<AuditRange>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditRange {
+    after: Option<Value>,
+    through: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -43,8 +56,8 @@ impl EngineAccess {
         request: &ExportRequest,
         consent: bool,
     ) -> Result<TableStream> {
-        let (minimum, row_limit, binding) = match request {
-            ExportRequest::Minimum(minimum) => (minimum, ROW_LIMIT, None),
+        let (minimum, row_limit, binding, range) = match request {
+            ExportRequest::Minimum(minimum) => (minimum, ROW_LIMIT, None, None),
             ExportRequest::SourceBound(bound) => {
                 let limit = bound.max_rows.get();
                 if !(1..=BOUND_STREAM_MAX_ROWS).contains(&limit) {
@@ -53,7 +66,12 @@ impl EngineAccess {
                         "source-bound stream row limit must be between 1 and 1000",
                     ));
                 }
-                (&bound.minimum, limit, Some(&bound.source))
+                (
+                    &bound.minimum,
+                    limit,
+                    Some(&bound.source),
+                    bound.range.as_ref(),
+                )
             }
         };
         let published = self.published.read().expect("published table root");
@@ -112,21 +130,23 @@ impl EngineAccess {
         }
         let database = state.database();
         let rows = database.table_rows(table.as_str())?;
-        if rows.len() as u64 > row_limit {
-            return Err(Error::new(
-                "TABLE_EXPORT_LIMIT",
-                if binding.is_some() {
-                    "the table exceeds the requested audit row limit"
-                } else {
-                    "the table exceeds the 10,000-row CSV export limit"
-                },
-            ));
-        }
-        if rows.estimated_bytes() > PIN_LIMIT {
-            return Err(Error::new(
-                "TABLE_PIN_LIMIT",
-                "the table exceeds the retained row budget for streaming",
-            ));
+        if range.is_none() {
+            if rows.len() as u64 > row_limit {
+                return Err(Error::new(
+                    "TABLE_EXPORT_LIMIT",
+                    if binding.is_some() {
+                        "the table exceeds the requested audit row limit"
+                    } else {
+                        "the table exceeds the 10,000-row CSV export limit"
+                    },
+                ));
+            }
+            if rows.estimated_bytes() > PIN_LIMIT {
+                return Err(Error::new(
+                    "TABLE_PIN_LIMIT",
+                    "the table exceeds the retained row budget for streaming",
+                ));
+            }
         }
         // The borrowed schema is smaller than the exported definition, which additionally
         // includes the stored column IDs. Refuse a wide table before rebuilding that definition.
@@ -137,6 +157,22 @@ impl EngineAccess {
                 "the effective schema exceeds the pinned table header limit",
             ));
         }
+        let rows = if let Some(range) = range {
+            let kind = schema.columns()[schema.primary_key()].data_type;
+            let (after, through) = (range.after.as_ref(), range.through.as_ref());
+            if (after.is_none() && through.is_none())
+                || after.zip(through).is_some_and(|(lower, upper)| lower > upper)
+                || after.into_iter().chain(through).any(|key| {
+                    key.is_null() || key.data_type() != kind ||
+                        matches!(key, Value::Text(Some(text)) if text.len() > MAX_AUDIT_KEY_BYTES || text.contains('\0'))
+                })
+            {
+                return Err(Error::new("INVALID_BODY", "audit range needs ordered keys of the table primary key type"));
+            }
+            StreamRows::Range(rows.retain_range(after, through, row_limit as usize, PIN_LIMIT)?)
+        } else {
+            StreamRows::All(rows.clone())
+        };
         let header = Header {
             cut: ReadCut {
                 instance_id,
@@ -148,10 +184,7 @@ impl EngineAccess {
             schema_version,
             total_rows: DecimalU64::new(rows.len() as u64),
         };
-        Ok(TableStream {
-            header,
-            rows: rows.clone(),
-        })
+        Ok(TableStream { header, rows })
     }
 }
 

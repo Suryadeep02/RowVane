@@ -558,6 +558,16 @@ def valid_audit_cell(cell, column):
     return decimal_text(value, *decimal_type(kind))
 
 
+def checked_postgres_audit_keys(rows, convert, lower, upper):
+    keys = [convert(row[0]["value"]) for row in rows]
+    if any(left >= right for left, right in zip(keys, keys[1:])):
+        raise RuntimeError("PostgreSQL mapped rows are not in strict primary-key order")
+    if ((keys and lower is not None and keys[0] <= lower)
+            or (keys and upper is not None and keys[-1] > upper)):
+        raise RuntimeError("PostgreSQL mapped row falls outside the checked audit range")
+    return keys
+
+
 def audit_table_rows(send, catalog, table_id, expected, postgres_rows, max_rows, after=None, through=None):
     definition = next(entry["definition"] for entry in catalog["operations"]
                       if entry["operation"] == "create_table" and entry["catalog_id"] == table_id)
@@ -566,14 +576,12 @@ def audit_table_rows(send, catalog, table_id, expected, postgres_rows, max_rows,
     bounded = after is not None or through is not None
     from_start = after is None
     ceiling = key_value(through["value"]) if through is not None else None
-    postgres_keys = [key_value(row[0]["value"]) for row in postgres_rows]
-    if any(left >= right for left, right in zip(postgres_keys, postgres_keys[1:])):
-        raise RuntimeError("PostgreSQL mapped rows are not in strict primary-key order")
+    last_key = key_value(after["value"]) if after is not None else None
+    postgres_keys = checked_postgres_audit_keys(postgres_rows, key_value, last_key, ceiling)
     postgres_index = 0
     compared = {"equal": 0, "changed": 0, "postgres_only": 0, "rowvane_only": 0}
     consumed = 0
     total = None
-    last_key = key_value(after["value"]) if after is not None else None
     while True:
         page = send("POST", f"/tables/{table_id}/inspect", {"expected": expected, "query": {"kind": "page", "after": after}})
         if any(page.get(field) != value for field, value in expected.items()):
@@ -640,21 +648,19 @@ def read_audit_record(response, limit):
     return data, record
 
 
-def audit_pinned_rows(open_rows, catalog, table_id, expected, binding, postgres_rows, max_rows):
+def audit_pinned_rows(open_rows, catalog, table_id, expected, binding, postgres_rows, max_rows, after=None, through=None):
     definition = next(entry["definition"] for entry in catalog["operations"]
                       if entry["operation"] == "create_table" and entry["catalog_id"] == table_id)
     payload = {"minimum": expected, "max_rows": str(max_rows),
                "source": {"source_id": binding["feed_id"], "epoch": "1",
                           "offset": binding["rowvane_offset"], "schema_version": "1"}}
     key_type = int if definition["columns"][0]["type"] == "int64" else str
-    postgres = {}
-    previous = None
-    for row in postgres_rows:
-        key = key_type(row[0]["value"])
-        if previous is not None and key <= previous:
-            raise RuntimeError("PostgreSQL mapped rows are not in strict primary-key order")
-        postgres[key] = row
-        previous = key
+    lower = key_type(after["value"]) if after is not None else None
+    upper = key_type(through["value"]) if through is not None else None
+    if lower is not None or upper is not None:
+        payload["range"] = {"after": after, "through": through}
+    keys = checked_postgres_audit_keys(postgres_rows, key_type, lower, upper)
+    postgres = dict(zip(keys, postgres_rows))
     compared = {"equal": 0, "changed": 0, "postgres_only": 0, "rowvane_only": 0}
     with open_rows(f"/tables/{table_id}/export-rows", payload) as response:
         if response.status != 200:
@@ -720,6 +726,8 @@ def audit_pinned_rows(open_rows, catalog, table_id, expected, binding, postgres_
             key = key_type(row[0]["value"])
             if last is not None and key <= last:
                 raise RuntimeError("RowVane mapped audit stream is not in strict primary-key order")
+            if (lower is not None and key <= lower) or (upper is not None and key > upper):
+                raise RuntimeError("RowVane mapped row falls outside the checked audit range")
             last = key
             seen += 1
             match = postgres.pop(key, None)
@@ -746,8 +754,8 @@ def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=
     for after, through in key_ranges:
         checked_audit_keys(after, through)
     status = send("GET", "/status")
-    pin = (open_rows if len(feeds) == 1 and key_ranges == [(None, None)]
-           and "source_bound_table_stream" in status["capabilities"]
+    pin_capability = "source_bound_table_stream" if key_ranges == [(None, None)] else "source_bound_table_range"
+    pin = (open_rows if len(feeds) == 1 and pin_capability in status["capabilities"]
            and "encrypted_storage" not in status["capabilities"] else None)
     if not {"table_inspection", "table_paging"}.issubset(status["capabilities"]):
         raise RuntimeError("the mapped audit requires RowVane table paging")
@@ -845,7 +853,9 @@ def compare_audit_sample(send, catalog, table_id, expected, binding, columns, sa
     if open_rows is None:
         total, compared = audit_table_rows(send, catalog, table_id, expected, typed_rows, available, after, through)
     else:
-        total, compared, expected = audit_pinned_rows(open_rows, catalog, table_id, expected, binding, typed_rows, available)
+        total, compared, expected = audit_pinned_rows(
+            open_rows, catalog, table_id, expected, binding, typed_rows, available, after, through,
+        )
     if compared is None:
         return {"state": "limit_exceeded"}, min(total, available), expected
     return ({"state": "matched" if compared["equal"] == total == len(typed_rows) else "different",

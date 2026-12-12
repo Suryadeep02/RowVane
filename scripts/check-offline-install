@@ -794,6 +794,9 @@ serve_and_check() {
     [[ $(field total_rows "$runtime/spreadsheet-review.json") == 2 ]]
     [[ $(field transactions "$runtime/spreadsheet-review.json") == 1 ]]
     [[ $(field largest_transaction_rows "$runtime/spreadsheet-review.json") == 2 ]]
+    "$daemon" review-csv-snapshot --plan "$runtime/spreadsheet-plan.json" --bind-plan yes \
+      --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-bound-review.json"
+    [[ $(field kind "$runtime/spreadsheet-bound-review.json") == rowvane-csv-snapshot-review-v2 ]]
     /bin/cp "$runtime/spreadsheet.csv" "$runtime/altered-sheet.csv"
     printf '\r\n' >> "$runtime/altered-sheet.csv"
     if "$daemon" review-csv-snapshot --plan "$runtime/spreadsheet-plan.json" --input "$runtime/altered-sheet.csv" \
@@ -821,6 +824,13 @@ serve_and_check() {
       --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-import-check.json"
     [[ $(field remaining_records "$runtime/spreadsheet-import-check.json") == 2 ]]
     [[ $(field published_commit "$runtime/spreadsheet-import-check.json") == "$(field published_commit "$runtime/spreadsheet-catalog.json")" ]]
+    "$daemon" check-csv-import --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
+      --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-ready.json"
+    [[ $(field kind "$runtime/spreadsheet-ready.json") == rowvane-csv-import-check-v1 ]]
+    [[ $(field file_sha256 "$runtime/spreadsheet-ready.json") == "$(field file_sha256 "$runtime/spreadsheet-review.json")" ]]
+    [[ $(field plan_sha256 "$runtime/spreadsheet-ready.json") == "$(field plan_sha256 "$runtime/spreadsheet-bound-review.json")" ]]
+    [[ $(field progress.state "$runtime/spreadsheet-ready.json") == not_registered ]]
+    [[ $(field progress.remaining_transactions "$runtime/spreadsheet-ready.json") == 1 ]]
     "$daemon" ingest-live-file --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
       --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-import.json"
     [[ $(field source_id "$runtime/spreadsheet-import.json") == "$sheet_source" ]]
@@ -833,6 +843,12 @@ serve_and_check() {
     "$daemon" ingest-live-file --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
       --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-replay.json"
     /usr/bin/cmp "$runtime/spreadsheet-import.json" "$runtime/spreadsheet-replay.json"
+    "$daemon" check-csv-import --runtime-dir "$runtime" --plan "$runtime/spreadsheet-plan.json" \
+      --input "$runtime/spreadsheet.csv" > "$runtime/spreadsheet-complete.json"
+    [[ $(field progress.state "$runtime/spreadsheet-complete.json") == complete ]]
+    [[ $(field progress.remaining_transactions "$runtime/spreadsheet-complete.json") == 0 ]]
+    [[ $(field retained_receipt.offset "$runtime/spreadsheet-complete.json") == 1 ]]
+    [[ $(field plan_sha256 "$runtime/spreadsheet-complete.json") == "$(field plan_sha256 "$runtime/spreadsheet-ready.json")" ]]
     printf '%s\n' 'Installed spreadsheet review checked the CSV digest and preserved typed keys and multiline text through import and replay.'
 
     local enrollment_commit

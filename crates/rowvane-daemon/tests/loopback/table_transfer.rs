@@ -246,11 +246,164 @@ async fn a_source_bound_stream_accepts_unrelated_commits_and_refuses_a_changed_o
     assert_eq!(live_status(address, &auth).await, latest);
 
     catalog_fixture_post(address, &auth, "source-batches", batch("2", "8")).await;
+    let latest = live_status(address, &auth).await;
+    let mut range = payload.clone();
+    range["source"]["offset"] = json!("2");
+    range["max_rows"] = json!("1");
+    range["range"] =
+        json!({"after":{"type":"int64","value":"7"}, "through":{"type":"int64","value":"8"}});
+    let (response, connection) = open_stream_with_body(address, &auth, range.clone()).await;
+    let code = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    connection.await.unwrap();
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&bytes));
+    let records: Vec<Value> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records[0]["header"]["total_rows"], "1");
+    assert_eq!(records[1]["values"], json!([{"type":"int64","value":"8"}]));
+    assert_eq!(records[2]["total_rows"], "1");
+    assert_eq!(
+        records[0]["header"]["cut"]["published_commit"],
+        latest["published_commit"]
+    );
+
+    let mut wrong = range.clone();
+    wrong["range"]["after"] = json!({"type":"text","value":"7"});
+    let (response, connection) = open_stream_with_body(address, &auth, wrong).await;
+    assert_eq!(response.status(), 400);
+    response.into_body().collect().await.unwrap();
+    connection.await.unwrap();
+
     let (response, connection) = open_stream_with_body(address, &auth, payload).await;
     assert_eq!(response.status(), 409);
     let error: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(error["error"]["code"], "TABLE_CUT_CHANGED");
+    connection.await.unwrap();
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_range_of_a_large_source_keeps_its_rows_after_a_delete_at_newer_commit() {
+    use http_body_util::BodyExt;
+    use sha2::{Digest, Sha256};
+    const SOURCE: &str = "6793f2af-c997-49a4-a4bc-000000000041";
+    let roots = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    create_integer_table(address, &auth, 0).await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "sources",
+        json!({
+            "source_id":SOURCE,"definition":{"table_id":TABLE,"partitions":1,"mode":"versioned"},
+        }),
+    )
+    .await;
+    for batch in 0..11 {
+        let events: Vec<_> = (batch * 1000..(batch + 1) * 1000).map(|value| json!({
+            "revision":"1","change":{"op":"upsert","row":[{"type":"int64","value":value.to_string()}]},
+        })).collect();
+        let offset = (batch + 1).to_string();
+        catalog_fixture_post(
+            address,
+            &auth,
+            "source-batches",
+            json!({
+                "source_id":SOURCE,"epoch":"1","partition":0,"offset":offset,"events":events,
+            }),
+        )
+        .await;
+    }
+    let before = live_status(address, &auth).await;
+    let (whole, connection) = open_stream(address, &auth, &before).await;
+    assert_eq!(whole.status(), 413);
+    let denied: Value =
+        serde_json::from_slice(&whole.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(denied["error"]["code"], "TABLE_EXPORT_LIMIT");
+    connection.await.unwrap();
+
+    let mut payload = json!({
+        "minimum":{"instance_id":before["instance_id"],"run_id":before["run_id"],"published_commit":before["published_commit"]},
+        "source":{"source_id":SOURCE,"epoch":"1","offset":"11","schema_version":"1"},"max_rows":"500",
+        "range":{"after":{"type":"int64","value":"10333"},"through":{"type":"int64","value":"10833"}},
+    });
+    let (pinned, connection) = open_stream_with_body(address, &auth, payload.clone()).await;
+    assert_eq!(pinned.status(), 200);
+    let deletion = catalog_fixture_post(
+        address,
+        &auth,
+        "source-batches",
+        json!({
+            "source_id":SOURCE,"epoch":"1","partition":0,"offset":"12","events":[
+                {"revision":"2","change":{"op":"delete","key":{"type":"int64","value":"10600"}}},
+            ],
+        }),
+    )
+    .await;
+    let bytes = pinned.into_body().collect().await.unwrap().to_bytes();
+    connection.await.unwrap();
+    let mut lines: Vec<_> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+    let footer: Value = serde_json::from_slice(lines.pop().unwrap()).unwrap();
+    let header: Value = serde_json::from_slice(lines[0]).unwrap();
+    let mut digest = Sha256::new();
+    for line in &lines {
+        digest.update(line);
+    }
+    assert_eq!(
+        header["header"]["cut"]["published_commit"],
+        before["published_commit"]
+    );
+    assert_eq!(header["header"]["total_rows"], "500");
+    assert_eq!(footer["total_rows"], "500");
+    assert_eq!(footer["sha256"], format!("{:x}", digest.finalize()));
+    assert_eq!(
+        footer["bytes"],
+        lines
+            .iter()
+            .map(|line| line.len())
+            .sum::<usize>()
+            .to_string()
+    );
+    let keys = lines[1..]
+        .iter()
+        .map(|line| {
+            let frame: Value = serde_json::from_slice(line).unwrap();
+            frame["values"][0]["value"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(keys, (10_334..=10_833).collect::<Vec<_>>());
+
+    payload["source"]["offset"] = json!("12");
+    let (current, connection) = open_stream_with_body(address, &auth, payload.clone()).await;
+    assert_eq!(current.status(), 200);
+    let bytes = current.into_body().collect().await.unwrap().to_bytes();
+    connection.await.unwrap();
+    let mut frames = bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(|line| serde_json::from_slice::<Value>(line).unwrap());
+    let head = frames.next().unwrap();
+    assert_eq!(
+        head["header"]["cut"]["published_commit"],
+        deletion["published_commit"]
+    );
+    assert_eq!(head["header"]["total_rows"], "499");
+    assert!(!frames.any(|frame| frame["values"][0]["value"] == "10600"));
+
+    payload["max_rows"] = json!("498");
+    let (limited, connection) = open_stream_with_body(address, &auth, payload).await;
+    assert_eq!(limited.status(), 413);
+    let problem: Value =
+        serde_json::from_slice(&limited.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(problem["error"]["code"], "TABLE_EXPORT_LIMIT");
     connection.await.unwrap();
     let _ = stop.send(());
     task.await.unwrap().unwrap();

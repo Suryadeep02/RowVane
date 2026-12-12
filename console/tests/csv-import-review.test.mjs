@@ -53,3 +53,15 @@ test("the reviewer supports an empty plan and never reads a size mismatch", asyn
     arrayBuffer: () => assert.fail("an oversized CSV must not be read"),
   }), false);
 });
+
+test("accounting for a prepared plan does not alter existing standalone review files", async () => {
+  const bound = { ...review, kind: "rowvane-csv-snapshot-review-v2", plan_sha256: "a".repeat(64) };
+  assert.deepEqual(await readCsvReview(file(bound)), bound);
+  for (const changed of [
+    { ...bound, plan_sha256: "a".repeat(63) },
+    { ...bound, plan_sha256: undefined },
+    { ...bound, kind: review.kind },
+  ]) {
+    await assert.rejects(readCsvReview(file(changed)), /valid RowVane CSV review/);
+  }
+});

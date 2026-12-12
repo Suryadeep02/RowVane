@@ -426,7 +426,9 @@ impl App {
             .next()
             .is_some_and(|header| header.as_bytes() == b"yes")
             && confirmations.next().is_none();
-        let (body, _budget) = self.collect(request, 4_096).await?;
+        let (body, _budget) = self
+            .collect(request, api::table_inspection::EXPORT_REQUEST_BYTES)
+            .await?;
         let stream_request: api::table_inspection::ExportRequest =
             api::decode(&body).map_err(api::engine_error)?;
         let slot = Arc::new(

@@ -2,13 +2,15 @@ import { validDigest, validId, validIdentifier, validInputType } from "./client.
 import type { InputColumn } from "./client.ts";
 
 const KIND = "rowvane-csv-snapshot-review-v1";
+const BOUND_KIND = "rowvane-csv-snapshot-review-v2";
 const REVIEW_BYTES = 256 * 1024;
 const CSV_BYTES = 16 * 1024 * 1024;
 const ROWS_LIMIT = 100_000;
 const BATCH_ROWS_LIMIT = 1000;
 
 export type CsvReview = {
-  kind: typeof KIND;
+  kind: typeof KIND | typeof BOUND_KIND;
+  plan_sha256?: string;
   file_sha256: string;
   file_bytes: string;
   table_name: string;
@@ -49,12 +51,15 @@ export async function readCsvReview(file: LocalFile): Promise<CsvReview> {
   } catch {
     throw invalid();
   }
+  const bound = !!document && typeof document === "object" && "kind" in document && document.kind === BOUND_KIND;
   const result = fields(document, [
     "kind", "file_sha256", "file_bytes", "table_name", "table_id", "source_id",
     "total_rows", "transactions", "largest_transaction_rows", "primary_key", "columns",
+    ...(bound ? ["plan_sha256"] : []),
   ]);
-  const { kind, file_sha256, table_name, table_id, source_id, primary_key } = result;
-  if (kind !== KIND || !validDigest(file_sha256) || !validIdentifier(table_name) ||
+  const { kind, file_sha256, table_name, table_id, source_id, primary_key, plan_sha256 } = result;
+  if ((kind !== KIND && kind !== BOUND_KIND) || (bound && !validDigest(plan_sha256)) ||
+      !validDigest(file_sha256) || !validIdentifier(table_name) ||
       !validId(table_id) || !validId(source_id) || !validIdentifier(primary_key) ||
       !Array.isArray(result.columns)) throw invalid();
 
@@ -76,14 +81,18 @@ export async function readCsvReview(file: LocalFile): Promise<CsvReview> {
       new Set(columns.map((column) => column.name)).size !== columns.length) throw invalid();
   return {
     kind, file_sha256, file_bytes, table_name, table_id, source_id, total_rows, transactions,
-    largest_transaction_rows, primary_key, columns,
+    largest_transaction_rows, primary_key, columns, ...(typeof plan_sha256 === "string" ? { plan_sha256 } : {}),
   };
 }
 
 export async function matchesReviewedCsv(review: CsvReview, file: LocalFile): Promise<boolean> {
   if (file.size > CSV_BYTES || file.size !== Number(review.file_bytes)) return false;
+  return matchesFileDigest(file, review.file_sha256);
+}
+
+export async function matchesFileDigest(file: LocalFile, expected: string): Promise<boolean> {
   const contents = await file.arrayBuffer();
   if (contents.byteLength !== file.size) return false;
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", contents));
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("") === review.file_sha256;
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("") === expected;
 }

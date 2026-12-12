@@ -1137,7 +1137,7 @@ python3 examples/postgres_outbox.py --audit-group ./feeds.json \
 
 The row and byte limits apply across the group. A feed waiting for delivery receives its own status without reading its RowVane table. If the cut or a source binding changes, the command stops without saving the report. An output path must be new.
 
-A full audit of one feed can use a pinned stream on supported unencrypted workspaces. Other tables can receive writes while the audit compares the rows. The pin checks the audited source's epoch, offset and schema before opening and the report records the commit that supplied the rows. Explicit key ranges, multiple feeds, encrypted workspaces and older daemons use guarded pages.
+A single-feed audit can use a pinned stream on supported unencrypted workspaces. Other tables can receive writes while the audit compares the rows. The pin checks the audited source's epoch, offset and schema before opening and the report records the commit that supplied the rows. For an explicit key range, RowVane seeks to the first key and retains only the selected rows. Grouped audits, encrypted workspaces and older daemons use guarded pages.
 
 For a commissioning job, add `--audit-wait 60` to wait up to 60 seconds for the separate watchers to catch up. The time limit covers database and RowVane reads as well as retries. If a cut moves, the next check must keep the workspace and feed identities and advance from the last observed PostgreSQL positions. The job produces no output file if time runs out or a binding changes. `--output` saves the completed JSON in a new owner-only file for either audit mode.
 
@@ -1271,7 +1271,7 @@ To review the plan and original file offline, run the command below. Open its ou
 
 ```sh
 rowvane-daemon review-csv-snapshot --plan ./inventory.plan.json \
-  --input ./inventory.csv > inventory.review.json
+  --input ./inventory.csv --bind-plan yes > inventory.review.json
 ```
 
 Use the plan with a [running workspace](#connect-to-a-running-daemon). The catalog check previews the new table. The import check validates the original CSV and the destination before the import commits any changes.
@@ -1284,6 +1284,15 @@ rowvane-daemon check-import --runtime-dir ./runtime --plan ./inventory.plan.json
 rowvane-daemon ingest-live-file --runtime-dir ./runtime --plan ./inventory.plan.json \
   --input ./inventory.csv
 ```
+
+If a CSV import stops, use the same prepared plan and original file to check what reached the daemon.
+
+```sh
+rowvane-daemon check-csv-import --runtime-dir ./runtime --plan ./inventory.plan.json \
+  --input ./inventory.csv > inventory.check.json
+```
+
+Open the bound review under **Workspace** → **Review a CSV import plan** → **Resume an interrupted import**. Select the original prepared plan to verify it against the check. When the check reports `committed_pending`, the pending batch has already committed and the remaining counts exclude it. Use the same plan and CSV when you resume and let the importer check the latest progress again.
 
 Keep the plan and exact CSV bytes together for retries. Preparing a new plan generates new table and source IDs. Both offline commands print JSON to standard output and can save to a new owner-only path with `--output`. With `--output`, the preparer prints the generated IDs, digest and row count.
 

@@ -697,7 +697,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   <pre><code>{selected.sql}</code></pre>
                 </details>
               )}
-              <CsvImportReviewPanel />
+              <CsvImportReviewPanel scope={evidenceLatest} />
               {tables.length > 1 && writerStatus.capabilities.includes("relationship_completeness") &&
                 <RelationshipPanel key={status.run_id} client={client} cut={evidenceLatest} tables={tables}
                   traceUncertain={traceUncertain} />}

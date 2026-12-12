@@ -53,6 +53,7 @@ pub(crate) struct CheckedCsvSnapshotPlan {
     pub(super) import: Manifest,
     pub(super) table_name: Identifier,
     pub(super) total_rows: DecimalU64,
+    pub(super) plan_sha256: String,
 }
 
 impl CsvSnapshotPlan {
@@ -268,8 +269,8 @@ pub(crate) fn prepare_csv_snapshot(
 }
 
 pub(crate) fn read_csv_snapshot_plan(path: &Path) -> Result<CheckedCsvSnapshotPlan> {
-    let plan: CsvSnapshotPlan =
-        decode(&read_file(path, MAX_PLAN_BYTES)?).map_err(|_| invalid_plan())?;
+    let bytes = read_file(path, MAX_PLAN_BYTES)?;
+    let plan: CsvSnapshotPlan = decode(&bytes).map_err(|_| invalid_plan())?;
     if plan.kind != PLAN_KIND
         || plan.total_rows.get() > MAX_SOURCE_KEYS as u64
         || plan.file_sha256.len() != 64
@@ -321,10 +322,15 @@ pub(crate) fn read_csv_snapshot_plan(path: &Path) -> Result<CheckedCsvSnapshotPl
         import,
         table_name,
         total_rows: plan.total_rows,
+        plan_sha256: format!("{:x}", Sha256::digest(&bytes)),
     })
 }
 
-pub(crate) fn review_csv_snapshot(plan_path: &Path, input: &Path) -> Result<Value> {
+pub(crate) fn review_csv_snapshot(
+    plan_path: &Path,
+    input: &Path,
+    bind_plan: bool,
+) -> Result<Value> {
     let plan = read_csv_snapshot_plan(plan_path)?;
     let bytes = read_file(input, MAX_FILE_BYTES)?;
     validate_input(&plan.import, &bytes, "1")?;
@@ -344,7 +350,7 @@ pub(crate) fn review_csv_snapshot(plan_path: &Path, input: &Path) -> Result<Valu
         return Err(invalid_plan());
     }
     let layout = sheet_schema(plan.table_name, &schema)?;
-    Ok(json!({
+    let mut report = json!({
         "kind":"rowvane-csv-snapshot-review-v1",
         "file_sha256":plan.import.file_sha256,
         "file_bytes":DecimalU64::new(bytes.len() as u64),
@@ -352,7 +358,12 @@ pub(crate) fn review_csv_snapshot(plan_path: &Path, input: &Path) -> Result<Valu
         "total_rows":plan.total_rows,"transactions":DecimalU64::new(batches),
         "largest_transaction_rows":DecimalU64::new(largest),
         "primary_key":layout.primary_key,"columns":layout.columns,
-    }))
+    });
+    if bind_plan {
+        report["kind"] = json!("rowvane-csv-snapshot-review-v2");
+        report["plan_sha256"] = json!(plan.plan_sha256);
+    }
+    Ok(report)
 }
 
 fn invalid_plan() -> Error {

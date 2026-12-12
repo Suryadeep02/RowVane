@@ -7,6 +7,7 @@ use rowvane_core::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub(crate) const CAPABILITY: &str = "table_snapshot_stream";
 pub(crate) const FORMAT: &str = "rowvane-table-rows-v1";
@@ -65,7 +66,28 @@ enum Frame<'a> {
 
 pub(crate) struct TableStream {
     pub(crate) header: Header,
-    pub(crate) rows: TableRows,
+    pub(crate) rows: StreamRows,
+}
+
+pub(crate) enum StreamRows {
+    All(TableRows),
+    Range(Vec<Arc<Row>>),
+}
+
+impl StreamRows {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::All(rows) => rows.len(),
+            Self::Range(rows) => rows.len(),
+        }
+    }
+
+    fn values(&self) -> Box<dyn Iterator<Item = &Row> + '_> {
+        match self {
+            Self::All(rows) => Box::new(rows.values()),
+            Self::Range(rows) => Box::new(rows.iter().map(Arc::as_ref)),
+        }
+    }
 }
 
 impl TableStream {

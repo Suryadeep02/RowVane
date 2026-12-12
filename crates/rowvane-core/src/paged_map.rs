@@ -1,7 +1,7 @@
 use crate::{Error, Result, operators::WorkBudget};
 use std::{
     collections::{BTreeMap, btree_map},
-    ops::Bound::{Excluded, Included, Unbounded},
+    ops::Bound::{self, Excluded, Included, Unbounded},
     sync::Arc,
 };
 
@@ -212,19 +212,36 @@ impl<K: Ord, V, M: Clone + Default> PagedMap<K, V, M> {
         from: &'a K,
         until: Option<&'a K>,
     ) -> impl Iterator<Item = (&'a K, &'a V)> + 'a {
-        let first = self
-            .page_for(from)
-            .map_or(Unbounded, |(key, _)| Included(key.as_ref()));
+        self.range_entries(Included(from), until.map_or(Unbounded, Excluded))
+            .map(|(key, row, _)| (key, row.as_ref()))
+    }
+
+    pub(crate) fn range_entries<'a>(
+        &'a self,
+        from: Bound<&'a K>,
+        through: Bound<&'a K>,
+    ) -> impl Iterator<Item = (&'a K, &'a Arc<V>, u64)> + 'a {
+        let first = match from {
+            Included(key) | Excluded(key) => self
+                .page_for(key)
+                .map_or(Unbounded, |(key, _)| Included(key.as_ref())),
+            Unbounded => Unbounded,
+        };
+        let upper_allows = move |key: &K| match through {
+            Included(through) => key <= through,
+            Excluded(until) => key < until,
+            Unbounded => true,
+        };
         self.pages
             .entries
             .range::<K, _>((first, Unbounded))
-            .take_while(move |(fence, _)| until.is_none_or(|until| fence.as_ref() < until))
+            .take_while(move |(fence, _)| upper_allows(fence.as_ref()))
             .flat_map(move |(_, page)| {
                 page.rows
-                    .range::<K, _>((Included(from), Unbounded))
-                    .map(|(key, (value, _))| (key.as_ref(), value.as_ref()))
+                    .range::<K, _>((from, Unbounded))
+                    .map(|(key, (value, bytes))| (key.as_ref(), value, *bytes))
             })
-            .take_while(move |(key, _)| until.is_none_or(|until| *key < until))
+            .take_while(move |(key, _, _)| upper_allows(key))
     }
 
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> {

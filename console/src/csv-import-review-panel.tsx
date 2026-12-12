@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
+import type { Cut } from "./client.ts";
 import { matchesReviewedCsv, readCsvReview } from "./csv-import-review.ts";
 import type { CsvReview } from "./csv-import-review.ts";
+import { CsvImportRecoveryPanel } from "./csv-import-recovery-panel.tsx";
 
 type Check = "pending" | "match" | "mismatch" | "unreadable";
 
@@ -12,7 +14,7 @@ const checkMessages: Record<Check, string> = {
   unreadable: "Could not read the selected CSV. Choose the file again.",
 };
 
-export function CsvImportReviewPanel() {
+export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
   const [review, setReview] = useState<CsvReview>();
   const [reading, setReading] = useState(false);
   const [check, setCheck] = useState<Check>();
@@ -65,7 +67,7 @@ export function CsvImportReviewPanel() {
   const key = review?.columns.find((column) => column.name === review.primary_key);
   return <details id="workspace-csv-review" className="panel csv-review">
     <summary>Review a CSV import plan</summary>
-    <p>Run <code>rowvane-daemon review-csv-snapshot --plan PLAN --input CSV</code> and save its output as JSON.</p>
+    <p>Run <code>rowvane-daemon review-csv-snapshot --plan PLAN --input CSV --bind-plan yes</code> and save its output as JSON.</p>
     <div className="editor-actions">
       <label htmlFor="csv-review-file">CSV review file</label>
       <input id="csv-review-file" ref={picker} type="file" accept=".json,application/json" onChange={(event) => void openReview(event)} />
@@ -86,6 +88,7 @@ export function CsvImportReviewPanel() {
       </div>
       <p role="status">{check ? checkMessages[check] : "Select the original CSV to verify its fingerprint in this browser."}</p>
       <p>Before starting the import, run <code>check-catalog</code> to check the plan against your workspace.</p>
+      <CsvImportRecoveryPanel key={scope.instance_id + ":" + scope.run_id} review={review} scope={scope} />
       <details>
         <summary>Show columns and plan details</summary>
         <div className="table-scroll" role="region" aria-label="CSV column types" tabIndex={0}>
