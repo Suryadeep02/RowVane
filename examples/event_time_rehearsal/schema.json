@@ -1,0 +1,21 @@
+{
+  "format": "rowvane-report-schema-v1",
+  "tables": [
+    {
+      "name": "events",
+      "primary_key": "id",
+      "columns": [
+        {
+          "name": "id",
+          "type": "int64",
+          "nullable": false
+        },
+        {
+          "name": "seen_at",
+          "type": "timestamp_utc",
+          "nullable": false
+        }
+      ]
+    }
+  ]
+}

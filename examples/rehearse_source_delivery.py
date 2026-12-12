@@ -28,6 +28,12 @@ SOURCE_FIELDS = ("source_id", "epoch", "partition", "offset")
 REVISION_CONFLICT = "SOURCE_REVISION_CONFLICT"
 
 
+class SourceCheckError(rehearsal.DraftError):
+    def __init__(self, status, code):
+        self.status, self.code = status, code
+        super().__init__(f"RowVane source batch check returned HTTP {status} ({code}).")
+
+
 def valid_revision(value):
     return (isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", value)
             and int(value) < 1 << 64)
@@ -100,7 +106,7 @@ def preflight(session, at, batch, state, receipt_commit=None):
         code = result.get("error", {}).get("code", "UNKNOWN_ERROR")
         if status == 409 and code == REVISION_CONFLICT and state == "would_apply":
             return None
-        raise rehearsal.DraftError(f"RowVane source batch check returned HTTP {status} ({code}).")
+        raise SourceCheckError(status, code)
     fingerprint = result["request_sha256"]
     if (rehearsal.cut(result) != at or result["state"] != state or result["receipt_commit"] != receipt_commit
             or any(result[field] != batch[field] for field in SOURCE_FIELDS)

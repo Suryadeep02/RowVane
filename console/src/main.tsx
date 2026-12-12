@@ -345,6 +345,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   sourceBatchSession: SourceBatchSession;
 }) {
   const [page, setPage] = useState<Page>("Overview");
+  const [showEventExample, setShowEventExample] = useState(false);
   const [inspection, setInspection] = useState<Inspection>({ status, selected: "" });
   const [busy, setBusy] = useState(false);
   const [refreshError, setRefreshError] = useState<string>();
@@ -586,23 +587,25 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
           {page === "Overview" && (
             <>
               <section className="panel">
-                <h2>Local native engine</h2>
-                <p>RowVane maintains materialized SQL views as source rows change.</p>
+                <h2>Your workspace</h2>
+                <p>RowVane updates saved reports as your source data arrives or changes.</p>
                 <dl className="metrics">
                   <div><dt>Write state</dt><dd>{lifecycle}</dd></div>
                   <div><dt>Source tables</dt><dd>{catalog ? tables.length : "—"}</dd></div>
-                  <div><dt>Materialized views</dt><dd>{catalog ? views.length : "—"}</dd></div>
+                  <div><dt>Saved reports</dt><dd>{catalog ? views.length : "—"}</dd></div>
                 </dl>
-                <button type="button" className="primary" onClick={() => {
-                  setPage("Workspace");
-                  requestAnimationFrame(() => content.current?.focus());
-                }}>Open workspace</button>
+                <div className="editor-actions">
+                  <button type="button" className="primary" onClick={() => {
+                    setPage("Workspace");
+                    requestAnimationFrame(() => content.current?.focus());
+                  }}>Open workspace</button>
+                  <button type="button" onClick={() => {
+                    setShowEventExample(true);
+                    setPage("Evidence");
+                    requestAnimationFrame(() => content.current?.querySelector<HTMLElement>("#event-time-replay-title")?.focus());
+                  }}>Try a report walkthrough</button>
+                </div>
               </section>
-              <WorkspaceCapacity status={writerStatus} />
-              {writerStatus.capabilities.includes("checkpoint_profile") &&
-                <CheckpointProfilePanel key={"checkpoint:" + connection + ":" + writerStatus.run_id} client={client} status={writerStatus} />}
-              {writerStatus.capabilities.includes("writer_pressure") &&
-                <WriterPressurePanel key={"pressure:" + connection + ":" + writerStatus.run_id} client={client} cut={writerStatus} />}
               {start && <WorkspaceStartCard step={start} onOpen={() => openStart(start)}>
                 <details>
                   <summary>See an unmatched order example</summary>
@@ -620,6 +623,11 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   </div>
                 </details>
               </WorkspaceStartCard>}
+              <WorkspaceCapacity status={writerStatus} />
+              {writerStatus.capabilities.includes("checkpoint_profile") &&
+                <CheckpointProfilePanel key={"checkpoint:" + connection + ":" + writerStatus.run_id} client={client} status={writerStatus} />}
+              {writerStatus.capabilities.includes("writer_pressure") &&
+                <WriterPressurePanel key={"pressure:" + connection + ":" + writerStatus.run_id} client={client} cut={writerStatus} />}
             </>
           )}
 
@@ -701,9 +709,9 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
           </div>
 
           <div hidden={page !== "Evidence"}>
+            <ReportRehearsalPanel showExample={showEventExample} setShowExample={setShowEventExample} />
             <EvidencePanel snapshot={snapshot} latest={evidenceLatest} connected={!busy && !refreshError && !traceUncertain}
               traceUncertain={traceUncertain} />
-            <ReportRehearsalPanel />
             <CapacityEvidence />
             <CapacityTrialsPanel />
             <InterleavedTrialsPanel />

@@ -883,6 +883,21 @@ check_source_delivery_example() {
   printf '%s\n' 'Installed source rehearsal preserved the stale revision, conflict offset, and restart receipt behavior.'
 }
 
+check_event_time_example() {
+  local bundle="$1" sample="$1/examples/event_time_rehearsal"
+  /usr/bin/python3 -B "$bundle/examples/rehearse_event_time.py" run --daemon "$daemon" \
+    --schema "$sample/schema.json" --sql "$sample/report.sql" --scenario "$sample/scenario.json" --reviewed > event-time-rehearsal.json
+  [[ $(field outcome event-time-rehearsal.json) == matched ]]
+  [[ $(field steps.0.positions.1.status event-time-rehearsal.json) == waiting ]]
+  [[ $(field steps.4.watermark.status event-time-rehearsal.json) == ready ]]
+  [[ $(field steps.4.rolling_clock.status event-time-rehearsal.json) == waiting ]]
+  [[ $(field steps.5.readiness event-time-rehearsal.json) == ready ]]
+  [[ $(field steps.5.delta.added.0.values.0 event-time-rehearsal.json) == 2 ]]
+  [[ $(field steps.5.delta.removed.0.values.0 event-time-rehearsal.json) == 1 ]]
+  [[ $(field steps.5.retry_after_restart event-time-rehearsal.json) == receipt_and_result_matched ]]
+  printf '%s\n' 'Installed event-time rehearsal exposed a waiting clock, exact row exchange, and retained retry.'
+}
+
 if [[ "${1:-}" == --smoke ]]; then
   daemon="$2/rowvane-daemon"
   assets="$2/console"
@@ -1046,6 +1061,7 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   if [[ "$platform" == 'Linux aarch64' ]]; then
     check_report_change_example "$2"
     check_source_delivery_example "$2"
+    check_event_time_example "$2"
   fi
   exit 0
 fi
@@ -1074,7 +1090,13 @@ RowVane/console/rowvane.js
 RowVane/examples/
 RowVane/examples/capacity_rehearsal.py
 RowVane/examples/draft_report.py
+RowVane/examples/event_time_rehearsal/
+RowVane/examples/event_time_rehearsal/report.sql
+RowVane/examples/event_time_rehearsal/rule.txt
+RowVane/examples/event_time_rehearsal/scenario.json
+RowVane/examples/event_time_rehearsal/schema.json
 RowVane/examples/guide_capacity.py
+RowVane/examples/rehearse_event_time.py
 RowVane/examples/rehearse_report.py
 RowVane/examples/rehearse_source_delivery.py
 RowVane/examples/report_change_review/
@@ -1108,6 +1130,8 @@ printf '%s\n' "$members"
   fail "missing installed report change review"
 [[ -s "$scratch/RowVane/examples/rehearse_source_delivery.py" && -s "$scratch/RowVane/examples/source_delivery_rehearsal/history.json" ]] ||
   fail "missing installed source delivery rehearsal"
+[[ -s "$scratch/RowVane/examples/rehearse_event_time.py" && -s "$scratch/RowVane/examples/event_time_rehearsal/scenario.json" ]] ||
+  fail "missing installed event-time rehearsal"
 [[ -s "$scratch/RowVane/examples/capacity_rehearsal.py" && -s "$scratch/RowVane/examples/guide_capacity.py" &&
    -s "$scratch/RowVane/examples/revenue_integration.py" && -s "$scratch/RowVane/examples/run_capacity_trials.py" ]] || fail "missing installed capacity tools"
 if [[ "$platform" == 'Linux aarch64' ]]; then

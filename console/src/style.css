@@ -170,6 +170,13 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .editor summary { cursor: pointer; }
 .editor details > p, .editor details > pre, .panel details > pre { margin-top: .6rem; }
 .editor-actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+.event-time-replay { display: grid; gap: .85rem; }
+.event-time-replay h3 { margin: 0; }
+.rehearsal-status { border-inline-start: 3px solid var(--accent); padding-inline-start: .75rem; }
+.rehearsal-requirements { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .6rem; }
+.rehearsal-requirements div { min-width: 0; border: 1px solid var(--line); border-radius: .42rem; padding: .65rem .75rem; }
+.rehearsal-requirements dt { color: var(--muted); }
+.rehearsal-requirements dd { margin: .2rem 0 0; overflow-wrap: anywhere; }
 .ai-report-draft fieldset {
   min-inline-size: 0; display: grid; gap: .35rem; margin: .65rem 0; padding: .65rem; border: 1px solid var(--line);
 }

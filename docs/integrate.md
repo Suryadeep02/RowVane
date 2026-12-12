@@ -217,6 +217,33 @@ python3 -B examples/rehearse_source_delivery.py draft --daemon "$DAEMON" \
 
 The request includes the selected schema, source table, partition count, rule and report column definitions. Keep SQL, real events, connection details and upstream positions in your local workspace. To send the reviewed request, load `OPENAI_API_KEY` for that process and replace `--show-request` with `--send --output ./source-proposal.json`. Check the proposed revisions, outcomes and expected tuples before using `--reviewed`. Running a saved history needs no provider access.
 
+### Rehearse when a time-based report is ready
+
+In **Overview**, select **Try a report walkthrough**. Use **Next step** to follow two partitions as they deliver data and reach their watermark target. The example uses recorded results from a synthetic RowVane workspace. Once both partitions catch up, the rolling report still waits for its clock. The clock advance removes one row and admits another at the same commit.
+
+To run that example yourself, use the included scenario with the native helper.
+
+```sh
+umask 077
+sample=examples/event_time_rehearsal
+python3 -B examples/rehearse_event_time.py run --daemon "$DAEMON" \
+  --schema "$sample/schema.json" --sql "$sample/report.sql" \
+  --scenario "$sample/scenario.json" --reviewed > event-time-result.json
+```
+
+Open the result under **Evidence** → **Report rehearsal**. It shows partition offsets, the effective watermark, the report clock, and exact added and removed rows. Start a custom scenario with a rolling report over one versioned table. Set the starting clock, the target offset for each partition, the effective watermark target and the report clock target. Each of up to 12 steps can deliver synthetic events, advance a partition's watermark, or advance the report clock. Specify whether the report should be ready and the complete result you expect after each step. A delivery step can expect `WINDOW_EXPIRED`, `WINDOW_FUTURE_LIMIT` or `SOURCE_REVISION_CONFLICT`. The helper checks that a refused batch leaves the offset and rows unchanged. Add `--counterexample-output ./timing-witness.json` to save the scenario through the first difference.
+
+To get an AI proposal, give the helper a written rule and an invented initial time. It binds the query locally and adds its timestamp column, horizon and future buffer to the selected schema and rule. The preview shows the exact request.
+
+```sh
+python3 -B examples/rehearse_event_time.py draft --daemon "$DAEMON" \
+  --schema "$sample/schema.json" --sql "$sample/report.sql" \
+  --source-table events --partitions 2 --initial-clock 20000000 \
+  --rule-file "$sample/rule.txt" --model "$OPENAI_MODEL" --show-request
+```
+
+Load `OPENAI_API_KEY` only for the helper process. Replace `--show-request` with `--send --output ./timing-proposal.json > timing-evidence.json` to generate and run the proposal in a fresh local workspace. Open the evidence even if the command exits 2. That status means RowVane observed a different readiness decision or result. The saved proposal has unreviewed expectations. Update them if needed and rerun with `run --scenario ./timing-proposal.json`.
+
 ### Check table and report dependencies
 
 Before changing an upstream table, list the saved reports that read it. Use the exact table name or pass `--table TABLE_ID`. The output also reports the table's current schema version and which ordered source owns it, when applicable.

@@ -1,11 +1,14 @@
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { CellValue } from "./cell-value.tsx";
-import { readReportEvidence } from "./report-rehearsal.ts";
+import sampleEvidence from "./event-time-example.json" with { type: "json" };
+import { parseEventTimeRehearsal, readReportEvidence } from "./report-rehearsal.ts";
 import type {
-  RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
+  EventTimeRehearsal, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
   SourceDeliveryRehearsal,
 } from "./report-rehearsal.ts";
+
+const timeExample = parseEventTimeRehearsal(sampleEvidence);
 
 function Rows({ label, columns, rows }: {
   label: string; columns: RehearsalCase["columns"]; rows: RehearsalCheck["missing"];
@@ -155,15 +158,78 @@ function SourceResults({ report }: { report: SourceDeliveryRehearsal }) {
   </>;
 }
 
+function TimeResults({ report, example = false }: { report: EventTimeRehearsal; example?: boolean }) {
+  const [selected, select] = useState(report.outcome === "counterexample" ? report.steps.length - 1 : 0);
+  const step = report.steps[selected]!;
+  const required = report.requirements;
+  const missedPartitions = step.positions.filter((position) => position.status === "waiting");
+  const waiting = missedPartitions.length > 0
+    ? `Waiting for data from partition ${missedPartitions.map(({ partition }) => partition).join(", ")}.`
+    : step.watermark.status === "waiting"
+      ? "Waiting for the slowest partition to reach the watermark target."
+      : "The watermark target is met. Waiting for the rolling report clock.";
+  const time = (value: string | null) => {
+    if (value === null) return "Not set";
+    if (example && BigInt(value) % 1_000_000n === 0n) return `${BigInt(value) / 1_000_000n} s`;
+    return `${BigInt(value).toLocaleString()} µs UTC`;
+  };
+  const added = step.delta.added.reduce((total, row) => total + BigInt(row.multiplicity), 0n);
+  const removed = step.delta.removed.reduce((total, row) => total + BigInt(row.multiplicity), 0n);
+  return <section className="event-time-replay" aria-labelledby="event-time-replay-title">
+    <h3 id="event-time-replay-title" tabIndex={-1}>{example ? "Why is the report waiting?" : "Event-time rehearsal"}</h3>
+    {example && <p>Follow a recorded example from a synthetic workspace. Two partitions deliver rows to a rolling report. Watch the data, the watermark and the report clock to see when it becomes ready.</p>}
+    {!example && <p>{report.outcome === "matched" ? "All recorded steps matched." : "A recorded step differed from its expectation."}
+      {" "}{report.expectations === "reviewed" ? "Expectations marked reviewed." : "Expectations marked unreviewed."}</p>}
+    <div className="editor-actions" aria-label="Rehearsal navigation">
+      <button type="button" onClick={() => select(selected - 1)} disabled={selected === 0}>Previous step</button>
+      <button type="button" className="primary" onClick={() => select(selected + 1)}
+        disabled={selected + 1 === report.steps.length}>Next step</button>
+      <span>Step {selected + 1} of {report.steps.length}</span>
+    </div>
+    <div className="rehearsal-status" role="status">
+      <strong>{step.name}</strong>
+      <p>{step.readiness === "ready" ? "The report is ready. All three requirements are met." : waiting}</p>
+      {step.expected_readiness !== step.readiness && <p>Expected readiness was {step.expected_readiness}.</p>}
+      {step.rejection && <p>Delivery refused with <code>{step.rejection}</code>. The source offset did not advance.</p>}
+      {step.expected_rejection && step.expected_rejection !== step.rejection && <p>Expected <code>{step.expected_rejection}</code>.</p>}
+      {step.expected_rejection && step.rejection === null && <p>The check accepted the proposed batch. The batch stayed unsubmitted.</p>}
+    </div>
+    {step.kind === "watermark" && <p>Partition {step.request.partition} reported a watermark of {time(step.request.time ?? null)}.</p>}
+    <dl className="rehearsal-requirements">
+      <div><dt>Data received</dt><dd>{step.positions.length - missedPartitions.length} of {step.positions.length} partitions at target</dd></div>
+      <div><dt>Watermark</dt><dd>{time(step.watermark.observed)} · target {time(required.watermark)}</dd></div>
+      <div><dt>Rolling report clock</dt><dd>{time(step.rolling_clock.observed)} · target {time(required.rolling_time)}</dd></div>
+    </dl>
+    {example && <details><summary>What do these checks mean?</summary>
+      <p>Each partition must deliver the required batches. A watermark records how far a partition says it has processed in event time. The slowest partition sets the source watermark. The rolling report clock decides which rows are in the current time window.</p>
+    </details>}
+    {added === 0n && removed === 0n && <p>The report rows stayed the same.</p>}
+    {added > 0n && added === removed && <p>{example ? "The row count stayed the same as rows entered and expired."
+      : "The result changed while its total row count stayed the same."}</p>}
+    {step.retry_after_restart === "receipt_and_result_matched" && <p>Retry after restart preserved the receipt and result at commit {step.commit}.</p>}
+    <Rows label="Rows that entered the report" columns={report.columns} rows={step.delta.added} />
+    <Rows label="Rows that left the report" columns={report.columns} rows={step.delta.removed} />
+    <Rows label="Missing from observed result" columns={report.columns} rows={step.missing} />
+    <Rows label="Unexpected in observed result" columns={report.columns} rows={step.unexpected} />
+    <details><summary>Partition offsets and commit</summary>
+      <p>Published commit {step.commit}</p>
+      <ul>{step.positions.map(({ partition, offset }) => <li key={partition}>
+        Partition {partition} · offset {offset} of {required.offsets[partition]}
+      </li>)}</ul>
+    </details>
+  </section>;
+}
+
 function ReportResults({ report }: { report: ReportEvidence }) {
   switch (report.format) {
     case "rowvane-report-rehearsal-result-v1": return <Results report={report} />;
     case "rowvane-report-change-review-v1": return <ChangeResults report={report} />;
     case "rowvane-source-delivery-rehearsal-result-v1": return <SourceResults report={report} />;
+    case "rowvane-event-time-rehearsal-result-v1": return <TimeResults report={report} />;
   }
 }
 
-export function ReportRehearsalPanel() {
+export function ReportRehearsalPanel({ showExample, setShowExample }: { showExample: boolean; setShowExample: (show: boolean) => void }) {
   const picker = useRef<HTMLInputElement>(null);
   const revision = useRef(0);
   const [report, setReport] = useState<ReportEvidence>();
@@ -175,6 +241,7 @@ export function ReportRehearsalPanel() {
     setReport(undefined);
     setPending(false);
     setError("");
+    setShowExample(false);
   }
 
   async function select(event: ChangeEvent<HTMLInputElement>) {
@@ -197,12 +264,17 @@ export function ReportRehearsalPanel() {
 
   return <section className="panel editor">
     <h2>Report rehearsal</h2>
-    <p>Open report, source delivery, or report change evidence to inspect how synthetic events affected the results.</p>
+    {!showExample && <button type="button" onClick={() => {
+      clear();
+      setShowExample(true);
+      requestAnimationFrame(() => document.getElementById("event-time-replay-title")?.focus());
+    }}>Try the event-time example</button>}
+    <p>Open a rehearsal result to inspect which changes affected the report.</p>
     <label htmlFor="report-rehearsal">Open report evidence</label>
     <input id="report-rehearsal" ref={picker} type="file" accept=".json,application/json" onChange={(event) => void select(event)} />
     {pending && <p role="status">Reading report evidence…</p>}
     {error && <p className="error" role="alert">{error}</p>}
-    {(report || pending || error) && <button type="button" onClick={() => { clear(); picker.current?.focus(); }}>Clear report evidence</button>}
-    {report && <ReportResults report={report} />}
+    {(showExample || report || pending || error) && <button type="button" onClick={() => { clear(); picker.current?.focus(); }}>Clear report evidence</button>}
+    {showExample ? <TimeResults report={timeExample} example /> : report && <ReportResults report={report} />}
   </section>;
 }

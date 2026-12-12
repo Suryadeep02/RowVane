@@ -1,4 +1,4 @@
-import { checkResultRow, resultColumns } from "./client.ts";
+import { checkResultRow, resultColumns, validInt64 } from "./client.ts";
 import type { Cell, DataType } from "./client.ts";
 
 export const REHEARSAL_REPORT_BYTES = 8 * 1024 * 1024;
@@ -81,7 +81,35 @@ export type SourceDeliveryRehearsal = {
   columns: Column[];
   steps: SourceDeliveryStep[];
 };
-export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal;
+type Readiness = "ready" | "waiting";
+type TimeGate = { observed: string | null; status: Readiness };
+type TimingRefusal = "WINDOW_EXPIRED" | "WINDOW_FUTURE_LIMIT" | "SOURCE_REVISION_CONFLICT";
+export type EventTimeStep = Omit<RehearsalCheck, "delta" | "retry_after_restart"> & {
+  kind: "delivery" | "watermark" | "clock";
+  readiness: Readiness;
+  expected_readiness: Readiness;
+  positions: { partition: number; offset: string; status: Readiness }[];
+  watermark: TimeGate;
+  rolling_clock: TimeGate;
+  rejection: TimingRefusal | null;
+  expected_rejection: TimingRefusal | null;
+  request: { partition?: number; time?: string };
+  delta: NonNullable<RehearsalCheck["delta"]>;
+  retry_after_restart: NonNullable<RehearsalCheck["retry_after_restart"]>;
+};
+export type EventTimeRehearsal = {
+  format: "rowvane-event-time-rehearsal-result-v1";
+  outcome: Outcome;
+  expectations: RehearsalReport["expectations"];
+  schema_sha256: string;
+  sql_sha256: string;
+  scenario_sha256: string;
+  initial_clock: string;
+  columns: Column[];
+  requirements: { offsets: string[]; watermark: string; rolling_time: string };
+  steps: EventTimeStep[];
+};
+export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | EventTimeRehearsal;
 
 function expect(condition: unknown): asserts condition {
   if (!condition) throw new Error(invalid);
@@ -353,6 +381,106 @@ export function parseSourceDeliveryRehearsal(raw: unknown): SourceDeliveryRehear
   }
 }
 
+function parseTimeGate(value: unknown, target: string, recorded: string | null): TimeGate {
+  const { observed, status } = object(value);
+  expect(observed === recorded);
+  const expected = recorded !== null && BigInt(recorded) >= BigInt(target) ? "ready" : "waiting";
+  expect(status === expected);
+  return { observed: recorded, status: expected };
+}
+
+function timingRefusal(value: unknown): value is TimingRefusal | null {
+  return value === null || value === "WINDOW_EXPIRED" || value === "WINDOW_FUTURE_LIMIT" || value === "SOURCE_REVISION_CONFLICT";
+}
+
+export function parseEventTimeRehearsal(raw: unknown): EventTimeRehearsal {
+  try {
+    const { format, outcome: result, expectations, schema_sha256, sql_sha256, scenario_sha256, initial_clock,
+      columns: rawColumns, requirements: rawRequirements, steps: rawSteps } = object(raw);
+    expect(format === "rowvane-event-time-rehearsal-result-v1" && outcome(result));
+    expect(expectations === "reviewed" || expectations === "unreviewed");
+    expect(hash(schema_sha256) && hash(sql_sha256) && hash(scenario_sha256));
+    expect(validInt64(initial_clock));
+    const columns = parseColumns(rawColumns);
+    const expectedColumns = columns.map((column) => ({ ...column, nullable: true }));
+    const { offsets: rawOffsets, watermark, rolling_time } = object(rawRequirements);
+    expect(validInt64(watermark) && validInt64(rolling_time));
+    const offsets = list(rawOffsets, 1, 4).map((minimum) => {
+      validateCommit(minimum, undefined);
+      return minimum;
+    });
+    const steps: EventTimeStep[] = [];
+    const watermarks = Array<string | null>(offsets.length).fill(null);
+    let clock = initial_clock;
+    let differed = false;
+    for (const rawStep of list(rawSteps, 1, 12)) {
+      const { name, kind, commit, readiness, expected_readiness, fresh_calculation, positions: rawPositions,
+        watermark: rawWatermark, rolling_clock, missing, unexpected, delta, retry_after_restart,
+        rejection, expected_rejection, request: rawRequest } = object(rawStep);
+      expect(label(name) && !differed && freshResult(fresh_calculation));
+      expect(kind === "delivery" || kind === "watermark" || kind === "clock");
+      expect(expected_readiness === "ready" || expected_readiness === "waiting");
+      expect(timingRefusal(rejection) && timingRefusal(expected_rejection));
+      const uncommitted = rejection !== null || expected_rejection !== null;
+      expect(!uncommitted || kind === "delivery");
+      const operation = object(rawRequest);
+      const request: EventTimeStep["request"] = {};
+      if (kind === "clock") {
+        expect(Object.keys(operation).length === 1 && validInt64(operation.time) && BigInt(operation.time) >= BigInt(clock));
+        request.time = clock = operation.time;
+      } else {
+        const { partition, time } = operation;
+        expect(typeof partition === "number" && Number.isInteger(partition) && partition >= 0 && partition < offsets.length);
+        request.partition = partition;
+        if (kind === "watermark") {
+          const prior = watermarks[partition];
+          expect(Object.keys(operation).length === 2 && validInt64(time) && (prior == null || BigInt(time) >= BigInt(prior)));
+          request.time = watermarks[partition] = time;
+        } else {
+          expect(Object.keys(operation).length === 1);
+        }
+      }
+      const previous = steps.at(-1);
+      validateCommit(commit, previous ? BigInt(previous.commit) : undefined, uncommitted ? 0n : 1n);
+      const observations = list(rawPositions, offsets.length, offsets.length);
+      const positions = observations.map((entry, index): EventTimeStep["positions"][number] => {
+        const { partition, offset, status } = object(entry);
+        expect(partition === index);
+        validateCommit(offset, undefined);
+        const prior = BigInt(previous?.positions[index]?.offset ?? "0");
+        const current = BigInt(offset);
+        expect(current === prior + (kind === "delivery" && !uncommitted && request.partition === index ? 1n : 0n));
+        const expected = current >= BigInt(offsets[index]!) ? "ready" : "waiting";
+        expect(status === expected);
+        return { partition, offset, status: expected };
+      });
+      const minimum = watermarks.reduce<string | null>((lowest, value) => lowest === null || value === null
+        ? null : BigInt(value) < BigInt(lowest) ? value : lowest, watermarks[0]!);
+      const effective = parseTimeGate(rawWatermark, watermark, minimum);
+      const rolling = parseTimeGate(rolling_clock, rolling_time, clock);
+      const allReady = effective.status === "ready" && rolling.status === "ready" && positions.every((item) => item.status === "ready");
+      const observedReadiness = allReady ? "ready" : "waiting";
+      expect(readiness === observedReadiness);
+      expect(retry_after_restart === "not_requested" || (kind === "clock" && retry_after_restart === "receipt_and_result_matched"));
+      const [absent, extra] = disjointBags(missing, unexpected, expectedColumns, columns);
+      const changes = object(delta);
+      const [added, removed] = disjointBags(changes.added, changes.removed, columns);
+      expect((kind !== "watermark" && !uncommitted) || (added.length === 0 && removed.length === 0));
+      differed = absent.length > 0 || extra.length > 0 || readiness !== expected_readiness || rejection !== expected_rejection;
+      steps.push({ name, kind, commit, readiness: observedReadiness, expected_readiness, fresh_calculation, positions,
+        watermark: effective, rolling_clock: rolling, retry_after_restart, missing: absent, unexpected: extra,
+        rejection, expected_rejection, request,
+        delta: { added, removed } });
+    }
+    expect(new Set(steps.map((step) => step.name)).size === steps.length);
+    expect(differed === (result === "counterexample"));
+    return { format, outcome: result, expectations, schema_sha256, sql_sha256, scenario_sha256, initial_clock, columns,
+      requirements: { offsets, watermark, rolling_time }, steps };
+  } catch {
+    throw new Error("Choose a valid RowVane event-time rehearsal.");
+  }
+}
+
 async function readEvidenceFile(file: Pick<File, "size" | "arrayBuffer">, message: string): Promise<unknown> {
   if (file.size < 1 || file.size > REHEARSAL_REPORT_BYTES) throw new Error("The report evidence file exceeds the allowed size or is empty.");
   try {
@@ -373,6 +501,7 @@ export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer"
   switch (object(raw).format) {
     case "rowvane-report-change-review-v1": return parseReportChangeReview(raw);
     case "rowvane-source-delivery-rehearsal-result-v1": return parseSourceDeliveryRehearsal(raw);
+    case "rowvane-event-time-rehearsal-result-v1": return parseEventTimeRehearsal(raw);
     default: return parseReportRehearsal(raw);
   }
 }

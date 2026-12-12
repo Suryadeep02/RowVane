@@ -1,0 +1,290 @@
+{
+  "format": "rowvane-event-time-rehearsal-result-v1",
+  "outcome": "matched",
+  "expectations": "reviewed",
+  "schema_sha256": "750cecf8f5d6efa6e49bdcc3f12049daa51320ac1d9a9c1aeb9156b85d493cad",
+  "scenario_sha256": "ed1c830ca0b2b3b1a0467f93890cade474970dd20e77fedf59b51d1b81c88802",
+  "sql_sha256": "b5ab1c62d017f2153fc0b1af33694201bfa51c554dafe34c9b69f70bc7351022",
+  "columns": [
+    {
+      "name": "id",
+      "type": "int64",
+      "nullable": false
+    }
+  ],
+  "requirements": {
+    "offsets": [
+      "1",
+      "1"
+    ],
+    "watermark": "25000000",
+    "rolling_time": "26000000"
+  },
+  "initial_clock": "20000000",
+  "steps": [
+    {
+      "name": "Current row",
+      "commit": "5",
+      "fresh_calculation": "unavailable:QUERY_PREVIEW_UNSUPPORTED",
+      "missing": [],
+      "unexpected": [],
+      "delta": {
+        "added": [
+          {
+            "values": [
+              "1"
+            ],
+            "multiplicity": "1"
+          }
+        ],
+        "removed": []
+      },
+      "readiness": "waiting",
+      "positions": [
+        {
+          "partition": 0,
+          "offset": "1",
+          "status": "ready"
+        },
+        {
+          "partition": 1,
+          "offset": "0",
+          "status": "waiting"
+        }
+      ],
+      "watermark": {
+        "observed": null,
+        "status": "waiting"
+      },
+      "rolling_clock": {
+        "observed": "20000000",
+        "status": "waiting"
+      },
+      "kind": "delivery",
+      "expected_readiness": "waiting",
+      "retry_after_restart": "not_requested",
+      "expected_rejection": null,
+      "rejection": null,
+      "request": {
+        "partition": 0
+      }
+    },
+    {
+      "name": "Buffered row",
+      "commit": "6",
+      "fresh_calculation": "unavailable:QUERY_PREVIEW_UNSUPPORTED",
+      "missing": [],
+      "unexpected": [],
+      "delta": {
+        "added": [],
+        "removed": []
+      },
+      "readiness": "waiting",
+      "positions": [
+        {
+          "partition": 0,
+          "offset": "1",
+          "status": "ready"
+        },
+        {
+          "partition": 1,
+          "offset": "1",
+          "status": "ready"
+        }
+      ],
+      "watermark": {
+        "observed": null,
+        "status": "waiting"
+      },
+      "rolling_clock": {
+        "observed": "20000000",
+        "status": "waiting"
+      },
+      "kind": "delivery",
+      "expected_readiness": "waiting",
+      "retry_after_restart": "not_requested",
+      "expected_rejection": null,
+      "rejection": null,
+      "request": {
+        "partition": 1
+      }
+    },
+    {
+      "name": "First partition reaches target",
+      "commit": "7",
+      "fresh_calculation": "unavailable:QUERY_PREVIEW_UNSUPPORTED",
+      "missing": [],
+      "unexpected": [],
+      "delta": {
+        "added": [],
+        "removed": []
+      },
+      "readiness": "waiting",
+      "positions": [
+        {
+          "partition": 0,
+          "offset": "1",
+          "status": "ready"
+        },
+        {
+          "partition": 1,
+          "offset": "1",
+          "status": "ready"
+        }
+      ],
+      "watermark": {
+        "observed": null,
+        "status": "waiting"
+      },
+      "rolling_clock": {
+        "observed": "20000000",
+        "status": "waiting"
+      },
+      "kind": "watermark",
+      "expected_readiness": "waiting",
+      "retry_after_restart": "not_requested",
+      "expected_rejection": null,
+      "rejection": null,
+      "request": {
+        "partition": 0,
+        "time": "26000000"
+      }
+    },
+    {
+      "name": "Second partition remains behind",
+      "commit": "8",
+      "fresh_calculation": "unavailable:QUERY_PREVIEW_UNSUPPORTED",
+      "missing": [],
+      "unexpected": [],
+      "delta": {
+        "added": [],
+        "removed": []
+      },
+      "readiness": "waiting",
+      "positions": [
+        {
+          "partition": 0,
+          "offset": "1",
+          "status": "ready"
+        },
+        {
+          "partition": 1,
+          "offset": "1",
+          "status": "ready"
+        }
+      ],
+      "watermark": {
+        "observed": "18000000",
+        "status": "waiting"
+      },
+      "rolling_clock": {
+        "observed": "20000000",
+        "status": "waiting"
+      },
+      "kind": "watermark",
+      "expected_readiness": "waiting",
+      "retry_after_restart": "not_requested",
+      "expected_rejection": null,
+      "rejection": null,
+      "request": {
+        "partition": 1,
+        "time": "18000000"
+      }
+    },
+    {
+      "name": "Both partition watermarks are ready",
+      "commit": "9",
+      "fresh_calculation": "unavailable:QUERY_PREVIEW_UNSUPPORTED",
+      "missing": [],
+      "unexpected": [],
+      "delta": {
+        "added": [],
+        "removed": []
+      },
+      "readiness": "waiting",
+      "positions": [
+        {
+          "partition": 0,
+          "offset": "1",
+          "status": "ready"
+        },
+        {
+          "partition": 1,
+          "offset": "1",
+          "status": "ready"
+        }
+      ],
+      "watermark": {
+        "observed": "25000000",
+        "status": "ready"
+      },
+      "rolling_clock": {
+        "observed": "20000000",
+        "status": "waiting"
+      },
+      "kind": "watermark",
+      "expected_readiness": "waiting",
+      "retry_after_restart": "not_requested",
+      "expected_rejection": null,
+      "rejection": null,
+      "request": {
+        "partition": 1,
+        "time": "25000000"
+      }
+    },
+    {
+      "name": "Advance evaluation clock",
+      "commit": "10",
+      "fresh_calculation": "unavailable:QUERY_PREVIEW_UNSUPPORTED",
+      "missing": [],
+      "unexpected": [],
+      "delta": {
+        "added": [
+          {
+            "values": [
+              "2"
+            ],
+            "multiplicity": "1"
+          }
+        ],
+        "removed": [
+          {
+            "values": [
+              "1"
+            ],
+            "multiplicity": "1"
+          }
+        ]
+      },
+      "readiness": "ready",
+      "positions": [
+        {
+          "partition": 0,
+          "offset": "1",
+          "status": "ready"
+        },
+        {
+          "partition": 1,
+          "offset": "1",
+          "status": "ready"
+        }
+      ],
+      "watermark": {
+        "observed": "25000000",
+        "status": "ready"
+      },
+      "rolling_clock": {
+        "observed": "26000000",
+        "status": "ready"
+      },
+      "kind": "clock",
+      "expected_readiness": "ready",
+      "retry_after_restart": "receipt_and_result_matched",
+      "expected_rejection": null,
+      "rejection": null,
+      "request": {
+        "time": "26000000"
+      }
+    }
+  ]
+}
