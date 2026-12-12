@@ -217,6 +217,7 @@ export type SourceClocks = Cut & {
   rolling_clock: { time: ClockTimestamp; sequence: string } | null;
   partitions: { partition: number; ended: boolean; watermark: ClockTimestamp | null }[];
 };
+export type SourceReadinessDetails = { report: SourceReadiness; partition_details: SourceClocks[] };
 export type SchemaVersions = Record<string, string>;
 export type RelationshipColumn = { table_id: string; column_id: string };
 export type Relationship = { fact: RelationshipColumn; dimension: RelationshipColumn };
@@ -1392,6 +1393,45 @@ export class LocalClient {
   async checkSourceRequirements(requirements: SourceRequirementsDocument, expected: SourceProgressInventory, signal?: AbortSignal): Promise<SourceReadiness> {
     const response = await this.#fetch("/source-progress/check", signal, JSON.stringify(requirements));
     return checkedSourceReadiness(await this.#readJson(response, signal, SOURCE_READINESS_BYTES), requirements, expected);
+  }
+
+  async diagnoseSourceRequirements(requirements: SourceRequirementsDocument, expected: SourceProgressInventory, signal?: AbortSignal): Promise<SourceReadinessDetails> {
+    const response = await this.#fetch("/source-progress/check?details=yes", signal, JSON.stringify(requirements));
+    const document = object(await this.#readJson(response, signal, SOURCE_READINESS_BYTES));
+    const report = checkedSourceReadiness(document, requirements, expected);
+    const targets = report.watermarks ?? [];
+    const details = document.partition_details;
+    if (!Array.isArray(details) || details.length !== targets.length) throw new ApiFailure("PROTOCOL_ERROR");
+    const summaries = new Map(expected.sources.map((item) => [item.source_id, item]));
+    const rolling = new Map(report.rolling_clocks?.map((item) => [item.source_id, item.observed_clock]));
+    const positions = new Map(report.positions.map((item) => [`${item.source_id}:${item.partition}`, item.partition_ended]));
+    const { instance_id, run_id, published_commit } = report;
+    const sameCut = published_commit === expected.published_commit;
+    const partition_details = details.map((raw, index) => {
+      const target = targets[index]!;
+      const summary = summaries.get(target.source_id)!;
+      const details = object(raw);
+      const detailKeys = ["source_id", "table_id", "epoch", "clock", "rolling_clock", "partitions"];
+      if (Object.keys(details).length !== detailKeys.length || !detailKeys.every((key) => Object.hasOwn(details, key))) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      const source = checkedSourceClocks({ ...details, instance_id, run_id, published_commit }, report, summary);
+      if (source.clock.watermark?.value !== target.observed_watermark?.value ||
+          source.clock.complete !== target.source_complete ||
+          (rolling.has(source.source_id) && !rollingContinues(rolling.get(source.source_id)!, source.rolling_clock, true))) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      for (const marker of source.partitions) {
+        const prior = summary.partitions[marker.partition]!;
+        const reportedEnd = positions.get(`${source.source_id}:${marker.partition}`);
+        if (((sameCut || prior.partition_ended) && marker.ended !== prior.partition_ended) ||
+            (reportedEnd !== undefined && marker.ended !== reportedEnd)) {
+          throw new ApiFailure("PROTOCOL_ERROR");
+        }
+      }
+      return source;
+    });
+    return { report, partition_details };
   }
 
   async sourceClocks(expected: Cut, source: SourceSummary, signal?: AbortSignal): Promise<SourceClocks> {

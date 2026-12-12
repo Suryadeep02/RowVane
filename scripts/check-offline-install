@@ -1088,6 +1088,7 @@ RowVane/console/index.html
 RowVane/console/rowvane.css
 RowVane/console/rowvane.js
 RowVane/examples/
+RowVane/examples/ask_rowvane.py
 RowVane/examples/capacity_rehearsal.py
 RowVane/examples/draft_report.py
 RowVane/examples/event_time_rehearsal/
@@ -1096,6 +1097,7 @@ RowVane/examples/event_time_rehearsal/rule.txt
 RowVane/examples/event_time_rehearsal/scenario.json
 RowVane/examples/event_time_rehearsal/schema.json
 RowVane/examples/guide_capacity.py
+RowVane/examples/help-topics.json
 RowVane/examples/rehearse_event_time.py
 RowVane/examples/rehearse_report.py
 RowVane/examples/rehearse_source_delivery.py
@@ -1124,6 +1126,8 @@ RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the re
 printf '%s\n' "$members"
 [[ -x "$scratch/RowVane/rowvane-daemon" && -s "$scratch/RowVane/THIRD_PARTY_NOTICES.txt" ]]
 [[ -s "$scratch/RowVane/examples/draft_report.py" ]] || fail "missing installed SQL draft helper"
+[[ -s "$scratch/RowVane/examples/ask_rowvane.py" && -s "$scratch/RowVane/examples/help-topics.json" ]] ||
+  fail "missing installed help topics and assistant"
 [[ -s "$scratch/RowVane/examples/rehearse_report.py" && -s "$scratch/RowVane/examples/report_rehearsal/suite.json" ]] ||
   fail "missing installed report rehearsal tools"
 [[ -s "$scratch/RowVane/examples/review_report_change.py" && -s "$scratch/RowVane/examples/report_change_review/history.json" ]] ||

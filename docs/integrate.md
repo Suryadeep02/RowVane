@@ -440,6 +440,10 @@ rowvane-daemon check-source-progress --runtime-dir ./runtime --requirements feed
 
 The report lists every requested offset and clock with its current value and state. `ready` means all requirements have reached their targets. `waiting` means at least one is still pending. `blocked` means a partition or source ended below its target. All three observations exit successfully. Use `wait-source` to save the proof that `export-live-results --after` accepts.
 
+In **Sources**, choose **Explain what’s waiting** after setting your requirements. The console summarizes the partitions and report clocks below their targets. Expand **Show waiting requirements** for the exact values. Choose **Check progress again** to compare with the previous observation in this session. The comparison names values that changed or stayed the same between the checked commits.
+
+API clients can check the `source_progress_details` capability and send the same requirements to `POST /api/v1/source-progress/check?details=yes`. The reply includes the usual readiness report and `partition_details` for each source named by a watermark target. Both observations come from the same published commit. Record the workspace instance, run, lineage and source epochs before comparing observations.
+
 ### Wait for a rolling report
 
 Use version 3 to wait for the logical time used by `ROLLING_LAST`. A source can reach its effective watermark or finish every partition while its rolling clock remains behind. The job keeps waiting until a clock request advances it to the specified time. An unset clock also waits.

@@ -76,6 +76,7 @@ pub(crate) enum Route {
     CheckSourceEnrollment,
     Sources { clocks: bool, rolling: bool },
     CheckSourceProgress,
+    CheckSourceProgressDetails,
     SubmitSource,
     CheckSourceBatch,
     CheckTransaction,
@@ -167,6 +168,9 @@ impl Route {
                 rolling: true,
             },
             (&Method::POST, "/api/v1/source-progress/check") => Self::CheckSourceProgress,
+            (&Method::POST, source_handoff::DETAILS_CHECK_ROUTE) => {
+                Self::CheckSourceProgressDetails
+            }
             (&Method::POST, "/api/v1/sources") => Self::RegisterSource,
             (&Method::POST, source_enrollment::ROUTE) => Self::CheckSourceEnrollment,
             (&Method::POST, "/api/v1/source-batches") => Self::SubmitSource,
@@ -323,6 +327,7 @@ impl Route {
                 | Self::TableInspection(_)
                 | Self::Sources { .. }
                 | Self::CheckSourceProgress
+                | Self::CheckSourceProgressDetails
                 | Self::ViewSummary { .. }
                 | Self::Validate
                 | Self::QueryPreview
@@ -621,6 +626,7 @@ impl EngineAccess {
                     | Route::CheckRollingClock
                     | Route::CheckSourceControl
                     | Route::CheckSourceProgress
+                    | Route::CheckSourceProgressDetails
                     | Route::CheckSourceEnrollment
                     | Route::CheckWriteProof
                     | Route::WriterPressure
@@ -815,7 +821,10 @@ impl EngineAccess {
             .unwrap_or_else(engine_error);
             return (reply, command.reply_budget);
         }
-        if matches!(command.route, Route::CheckSourceProgress) {
+        if matches!(
+            command.route,
+            Route::CheckSourceProgress | Route::CheckSourceProgressDetails
+        ) {
             let reply = self
                 .check_source_progress(&command)
                 .unwrap_or_else(engine_error);
@@ -846,7 +855,7 @@ impl EngineAccess {
 
     fn check_source_progress(&self, command: &Envelope) -> Result<Reply, Error> {
         let requirements = source_handoff::parse_requirements(&command.body)?;
-        let (inventory, run) = {
+        let (inventory, run, details_state) = {
             let published = self.published.read().expect("published read root");
             let (root, events) = published.as_ref().expect("initialized published read root");
             let run = Id::new(events.run_id())?;
@@ -861,18 +870,23 @@ impl EngineAccess {
                 requirements.includes_clocks(),
                 requirements.includes_rolling_clocks(),
             )?;
-            (inventory, run)
+            let details_state = matches!(command.route, Route::CheckSourceProgressDetails)
+                .then(|| Arc::clone(&root.state));
+            (inventory, run, details_state)
         };
         let (instance, commit) = inventory.cut();
         let instance = instance.clone();
         let report = source_handoff::check_inventory(&requirements, inventory, &run)?;
-        let reply = published_at(
-            &instance,
-            commit.get(),
-            run.as_str(),
-            command.id,
-            json!({"report":report}),
-        );
+        let document = if let Some(state) = details_state {
+            let details = requirements
+                .watermark_sources()
+                .map(|source_id| state.source_clock_details(source_id))
+                .collect::<Result<Vec<_>, _>>()?;
+            json!({"report": report, "partition_details": details})
+        } else {
+            json!({"report": report})
+        };
+        let reply = published_at(&instance, commit.get(), run.as_str(), command.id, document);
         if matches!(&reply, Reply::Encoded(bytes) if bytes.len() > source_handoff::MAX_REPORT_BYTES)
         {
             return Err(Error::new(
@@ -1855,6 +1869,7 @@ impl PublishedRead {
                     "source_clock_details",
                     "source_progress",
                     "source_progress_check",
+                    source_handoff::DETAILS_CAPABILITY,
                     crate::write_proof::CAPABILITY,
                     crate::snapshot_export::REPORT_PAIR_CAPABILITY,
                     crate::doctor::live::CAPABILITY,

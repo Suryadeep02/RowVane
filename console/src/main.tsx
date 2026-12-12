@@ -37,13 +37,14 @@ import type { SourceBatchSession } from "./source-batch-tracking.ts";
 import { clearSourceBatchTracking, readSourceBatchTracking, saveSourceBatchTracking, tabSourceBatchStorage } from "./source-batch-tracking.ts";
 import { TableBrowser } from "./table-browser.tsx";
 import { FollowResult } from "./follow-result.tsx";
+import { HelpPanel } from "./help-panel.tsx";
 import type { PendingWatermark, SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 import type { PendingRollingClock, RollingClockSession } from "./source-rolling-clock.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
 import type { PendingViewOperation, ViewOperationSession } from "./query-editor.tsx";
 import "./style.css";
 
-const pages = ["Overview", "Workspace", "Sources", "Trace", "Recovery lab", "Evidence"] as const;
+const pages = ["Overview", "Workspace", "Sources", "Trace", "Recovery lab", "Evidence", "Help"] as const;
 type Page = (typeof pages)[number];
 
 const startTargets: Partial<Record<WorkspaceStart["kind"], string>> = {
@@ -512,6 +513,25 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     });
   }
 
+  function openPage(target: (typeof pages)[number]) {
+    setPage(target);
+    if ((target === "Evidence" || target === "Sources") && page !== target) void refresh();
+  }
+
+  function openHelpDestination(destination: string) {
+    if (destination === "walkthrough") {
+      setShowEventExample(true);
+      openPage("Evidence");
+      requestAnimationFrame(() => content.current?.querySelector<HTMLElement>("#event-time-replay-title")?.focus());
+      return;
+    }
+    const target = pages.find((candidate) => candidate === destination);
+    if (target) {
+      openPage(target);
+      requestAnimationFrame(() => content.current?.focus());
+    }
+  }
+
   function renderSources(access?: SourceWriteAccess) {
     if (page !== "Sources") return null;
     if (!writerStatus.capabilities.includes("source_inventory")) return <p className="panel">This daemon does not provide source inventory.</p>;
@@ -528,6 +548,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       batchCheck={writerStatus.capabilities.includes("source_batch_check")}
       reportRequirements={writerStatus.capabilities.includes("source_progress")}
       readinessAvailable={writerStatus.capabilities.includes("source_progress_check")}
+      diagnosisAvailable={writerStatus.capabilities.includes("source_progress_details")}
       rollingReadiness={writerStatus.capabilities.includes("rolling_source_requirements")}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
       batchDelivery={writerStatus.capabilities.includes("checked_source_submission") ? {
@@ -562,10 +583,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       <div className="layout">
         <nav aria-label="Workspace">
           {pages.map((item) => (
-            <button key={item} type="button" aria-current={page === item ? "page" : undefined} onClick={() => {
-              setPage(item);
-              if ((item === "Evidence" || item === "Sources") && page !== item) void refresh();
-            }}>
+            <button key={item} type="button" aria-current={page === item ? "page" : undefined} onClick={() => openPage(item)}>
               {item}
             </button>
           ))}
@@ -573,10 +591,10 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
         <main id="content" ref={content} tabIndex={-1} aria-labelledby="page-title">
           <div className="page-header">
             <h1 id="page-title">{page}</h1>
-            <button type="button" aria-disabled={page !== "Sources" && busy} onClick={() => {
+            {page !== "Help" && <button type="button" aria-disabled={page !== "Sources" && busy} onClick={() => {
               if (page === "Sources") setSourcesRefresh((revision) => revision + 1);
               else if (!busy) void refresh();
-            }}>Refresh</button>
+            }}>Refresh</button>}
           </div>
           {refreshError && (
             <p role="alert" className="error">
@@ -599,11 +617,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                     setPage("Workspace");
                     requestAnimationFrame(() => content.current?.focus());
                   }}>Open workspace</button>
-                  <button type="button" onClick={() => {
-                    setShowEventExample(true);
-                    setPage("Evidence");
-                    requestAnimationFrame(() => content.current?.querySelector<HTMLElement>("#event-time-replay-title")?.focus());
-                  }}>Try a report walkthrough</button>
+                  <button type="button" onClick={() => openHelpDestination("walkthrough")}>Try a report walkthrough</button>
                 </div>
               </section>
               {start && <WorkspaceStartCard step={start} onOpen={() => openStart(start)}>
@@ -716,6 +730,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
             <CapacityTrialsPanel />
             <InterleavedTrialsPanel />
           </div>
+          {page === "Help" && <HelpPanel open={openHelpDestination} />}
         </main>
       </div>
     </div>

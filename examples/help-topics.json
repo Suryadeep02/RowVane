@@ -1,0 +1,92 @@
+[
+  {
+    "id": "start",
+    "question": "What does RowVane do and how do I start?",
+    "terms": ["start here", "get started", "first time", "example", "walkthrough"],
+    "answer": "RowVane keeps saved SQL reports current as the rows behind them change. Start with a recorded walkthrough, then try your own tables in a local workspace.",
+    "steps": ["Go to Overview and choose Try a report walkthrough.", "Open Workspace when you want to create a table or draft a saved report."],
+    "destination": "walkthrough",
+    "action": "Try the walkthrough",
+    "reference": {"label": "Getting started", "path": "docs/getting-started.md#build-and-start-the-sample"}
+  },
+  {
+    "id": "spreadsheet",
+    "question": "How do I load a spreadsheet or CSV?",
+    "terms": ["csv", "spreadsheet", "excel", "file import", "column type", "initial snapshot", "leading zeros"],
+    "answer": "Save the sheet as a CSV. Profile it to check the column types and the key, then prepare and load a typed snapshot.",
+    "steps": ["Choose a column that identifies one row. Review leading-zero IDs and blank values before importing.", "Run profile-csv-snapshot and use the schema it produces with the snapshot preparation steps."],
+    "destination": "Workspace",
+    "action": "Open Workspace",
+    "reference": {"label": "Load an initial snapshot CSV", "path": "docs/integrate.md#load-an-initial-snapshot-csv"}
+  },
+  {
+    "id": "postgres",
+    "question": "Can I read from a hosted PostgreSQL database?",
+    "terms": ["postgres", "postgresql", "outbox", "libpq"],
+    "answer": "Yes, if the machine running the adapter can reach PostgreSQL and you have the right grants for an outbox feed. The adapter connects to PostgreSQL. RowVane itself stays on loopback.",
+    "steps": ["Configure the database connection for psql, using the host, TLS settings and credentials from your provider.", "Try the outbox setup with a dedicated test table. Register the source locally and run the adapter."],
+    "destination": "Sources",
+    "action": "Open Sources",
+    "reference": {"label": "Connect live PostgreSQL", "path": "docs/integrate.md#connect-live-postgresql"}
+  },
+  {
+    "id": "readiness",
+    "question": "Why is a report waiting even though some feeds caught up?",
+    "terms": ["watermark", "rolling clock", "stale dashboard", "waiting", "readiness", "partition", "hold back", "late feed"],
+    "answer": "A report can require several partition offsets, an effective watermark and a separate rolling clock. One requirement can still be waiting after the others reach their targets.",
+    "steps": ["Go to Sources and open Build report requirements.", "Choose Explain what’s waiting to identify the partitions or clocks below target."],
+    "destination": "Sources",
+    "action": "Open Sources",
+    "reference": {"label": "Wait for a rolling report", "path": "docs/integrate.md#wait-for-a-rolling-report"}
+  },
+  {
+    "id": "source-revisions",
+    "question": "Why did an older revision fail to update the report?",
+    "terms": ["revision", "older change", "duplicate", "out of order", "receipt", "deleted row", "retry", "tombstone", "conflict"],
+    "answer": "A versioned source keeps the newest revision for each key. An older revision can be stale even if the delivery advances its offset. Retrying the same accepted batch returns its receipt while that batch is still the latest offset for its partition.",
+    "steps": ["Read the source partition status or check the original batch receipt.", "Use a synthetic source delivery rehearsal to test what happens after a conflicting revision or restart."],
+    "destination": "Sources",
+    "action": "Open Sources",
+    "reference": {"label": "Rehearse revision and retry behavior", "path": "docs/integrate.md#rehearse-revision-and-retry-behavior-for-a-source"}
+  },
+  {
+    "id": "report-change",
+    "question": "How can I check new SQL before replacing a report?",
+    "terms": ["new sql", "replace", "compare sql", "counterexample", "rehearsal", "regression", "missing join", "count changes", "safe sql"],
+    "answer": "Run both versions on the same synthetic history. Change review compares complete result bags at the same commits and can save the first difference as a replay file.",
+    "steps": ["Put the two SQL definitions in local files and choose a compatible synthetic scenario.", "Run the change review helper and open its result in Evidence. Keep the failing case for future tests."],
+    "destination": "Evidence",
+    "action": "Open Evidence",
+    "reference": {"label": "Review a report change", "path": "docs/integrate.md#review-a-report-change-before-replacing-it"}
+  },
+  {
+    "id": "ai",
+    "question": "How do I try the optional AI features?",
+    "terms": ["ai", "openai", "gpt", "api key", "ask model", "draft sql", "private data", "structured outputs"],
+    "answer": "AI can draft SQL or propose synthetic cases. The helpers preview the exact information shared with OpenAI, and RowVane handles the local SQL checks and test runs.",
+    "steps": ["Choose which table schemas or synthetic facts to share and run the request preview.", "Supply OPENAI_API_KEY only to the helper process when you send. Review the answer and check any generated result locally."],
+    "destination": "Workspace",
+    "action": "Open Workspace",
+    "reference": {"label": "Draft SQL with OpenAI", "path": "docs/integrate.md#draft-sql-with-openai"}
+  },
+  {
+    "id": "capacity",
+    "question": "How can I test write traffic before going live?",
+    "terms": ["capacity", "scale", "large data", "latency", "slow", "throughput", "load test", "concurrent writes", "group commit"],
+    "answer": "Use a synthetic capacity run at a representative row count and arrival rate. Compare accepted work, refusals, missed arrivals and latency at the same load before changing settings.",
+    "steps": ["Run a capacity rehearsal. Use interleaved trials to compare single and grouped sync.", "Open the resulting files in Evidence and inspect the exact workload and recovered receipts."],
+    "destination": "Evidence",
+    "action": "Open Evidence",
+    "reference": {"label": "Rehearse concurrent writes and recovery", "path": "docs/operate.md#rehearse-concurrent-writes-and-recovery"}
+  },
+  {
+    "id": "restore",
+    "question": "Why are writes unavailable after a restore?",
+    "terms": ["restore", "backup", "crash", "write unavailable", "reconciliation", "recovery", "guarded"],
+    "answer": "A restored workspace can allow verified reads while writes are guarded. Reconcile source progress with the upstream feed before releasing write authority.",
+    "steps": ["Open Recovery lab and review the current recovery state.", "Use the restoration guide to check the required source positions before resuming producers."],
+    "destination": "Recovery lab",
+    "action": "Open Recovery lab",
+    "reference": {"label": "Reconcile a restored workspace", "path": "docs/operate.md#reconcile-a-restored-workspace"}
+  }
+]

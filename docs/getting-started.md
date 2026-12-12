@@ -27,6 +27,19 @@ target/debug/rowvane-daemon serve --config "$sample_dir/config.json"
 
 Open the address printed by the daemon. In a local editor, open `runtime/session.json` inside the sample directory and paste its `bearer_token` into **Session capability**. The capability is private and changes each time the daemon starts.
 
+## Find an answer in Help
+
+Choose **Help** in the console. Ask a question about your task or browse common questions. Help finds the closest included answers on this device and links to the corresponding tool or guide. You can ask about a spreadsheet, a hosted PostgreSQL feed, a waiting report, or a restore.
+
+For an optional OpenAI match, save a question in `question.txt`. Review the request with the included Python helper.
+
+```sh
+python3 -B examples/ask_rowvane.py --question-file ./question.txt \
+  --model "$OPENAI_MODEL" --show-request
+```
+
+Load `OPENAI_API_KEY` into the helper's environment and replace `--show-request` with `--send > help-match.json` if you want OpenAI to choose a topic. The request uses your question and the public list of help topics. Open the result under **Help** → **Open an AI help match**. The console displays the maintained answer for that topic. Keep credentials and real data out of the question file.
+
 ## Start a workspace for your app
 
 Use the built or installed daemon to create a new workspace. The command creates the engine, runtime and a reusable configuration. Add `--gateway yes` for browser delivery and `--console-dir` with the path to your built console when you want the browser workspace.

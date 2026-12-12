@@ -24,6 +24,7 @@ flowchart LR
 - Rehearse late arrivals, cancellations, and duplicate delivery against a report with synthetic cases. [Report rehearsal](docs/integrate.md#rehearse-a-report-with-synthetic-events)
 - Try out-of-order source revisions, conflicts, and retries before connecting an upstream feed. [Source delivery rehearsal](docs/integrate.md#rehearse-revision-and-retry-behavior-for-a-source)
 - Follow a built-in walkthrough to see when a delayed feed is ready to report. [Event-time walkthrough](docs/integrate.md#rehearse-when-a-time-based-report-is-ready)
+- Find common answers and direct links to the right screen under **Help**. [Help guide](docs/getting-started.md#find-an-answer-in-help)
 - Install offline, diagnose startup, and back up or restore a workspace. [Operations guide](docs/operate.md)
 
 RowVane supports a subset of SQL with filters, projections, inner and left joins, DISTINCT, and grouped SUM, COUNT, MIN, MAX, and AVG. It also supports typed decimal and UTC timestamp values.

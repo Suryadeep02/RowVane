@@ -643,7 +643,9 @@ impl App {
         };
         let (body, body_budget) = if request.method() == Method::POST {
             let limit = match route {
-                Route::CheckSourceProgress => crate::source_handoff::MAX_INPUT_BYTES,
+                Route::CheckSourceProgress | Route::CheckSourceProgressDetails => {
+                    crate::source_handoff::MAX_INPUT_BYTES
+                }
                 Route::CheckSourceEnrollment => crate::api::source_enrollment::MAX_INPUT_BYTES,
                 Route::CheckWriteProof => crate::write_proof::MAX_PROOF_BYTES,
                 Route::OpenReportSnapshots => crate::snapshot_export::MAX_REPORT_PAIR_REQUEST_BYTES,

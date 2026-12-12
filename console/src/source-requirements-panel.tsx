@@ -1,6 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure, sourceReadinessContinues, validInt64 } from "./client.ts";
-import type { Cut, LocalClient, SourceProgressInventory, SourceReadiness, SourceSummary } from "./client.ts";
+import type { Cut, LocalClient, SourceProgressInventory, SourceReadiness, SourceReadinessDetails, SourceSummary } from "./client.ts";
+import { diagnoseReadiness } from "./readiness-diagnosis.ts";
+import type { Diagnosis } from "./readiness-diagnosis.ts";
+import { ReadinessDiagnosisPanel } from "./readiness-diagnosis-panel.tsx";
 import {
   draftFromSourceRequirements, makeSourceRequirements, readSourceRequirementsFile, requirementsBindingMatches, validSourceOffset,
 } from "./source-requirements.ts";
@@ -12,11 +15,12 @@ function sameSession(left: Cut, right: Cut): boolean {
   return left.instance_id === right.instance_id && left.run_id === right.run_id;
 }
 
-export function SourceRequirementsPanel({ client, cut, names, readinessAvailable, rollingAvailable }: {
+export function SourceRequirementsPanel({ client, cut, names, readinessAvailable, diagnosisAvailable, rollingAvailable }: {
   client: LocalClient;
   cut: Cut;
   names: ReadonlyMap<string, string>;
   readinessAvailable: boolean;
+  diagnosisAvailable: boolean;
   rollingAvailable: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -27,6 +31,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [readiness, setReadiness] = useState<SourceReadiness>();
+  const [diagnosis, setDiagnosis] = useState<{ observed: SourceReadiness; result: Diagnosis }>();
   const [bindingMoved, setBindingMoved] = useState(false);
   const selected = inventory?.sources.find((source) => source.source_id === sourceId);
   const clock = inventory?.clocks.find((entry) => entry.source_id === sourceId)?.clock;
@@ -34,6 +39,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
   const request = useRef<AbortController | undefined>(undefined);
   const latestAccepted = useRef<Cut | undefined>(undefined);
   const lastReadiness = useRef<SourceReadiness | undefined>(undefined);
+  const lastDiagnosis = useRef<SourceReadinessDetails | undefined>(undefined);
   const fileInput = useRef<HTMLInputElement>(null);
   const current = useRef({ client, cut });
   current.current = { client, cut };
@@ -45,6 +51,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
     (!rollingTargets.length || rollingAvailable && rollingTargets.every((target) => validInt64(target.minimum)));
   const shownReadiness = readiness && sameSession(readiness, cut) &&
     BigInt(readiness.published_commit) >= BigInt(cut.published_commit) ? readiness : undefined;
+  const shownDiagnosis = diagnosis && sameSession(diagnosis.observed, cut) && !stale ? diagnosis.result : undefined;
 
   useLayoutEffect(() => {
     setPending(false);
@@ -54,14 +61,15 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
     };
   }, [client, cut.instance_id, cut.run_id]);
 
-  async function read(action: "start" | "download" | "open" | "check", file?: File) {
-    if (request.current || ((action === "download" || action === "check") && (!inventory || stale || !valid))) return;
+  async function read(action: "start" | "download" | "open" | "check" | "diagnose", file?: File) {
+    if (request.current || ((action === "download" || action === "check" || action === "diagnose") && (!inventory || stale || !valid))) return;
     const controller = new AbortController();
     request.current = controller;
     setPending(true);
     setError("");
     setMessage("");
     setReadiness(undefined);
+    setDiagnosis(undefined);
     const expected = inventory && sameSession(inventory, cut) &&
       BigInt(inventory.published_commit) > BigInt(cut.published_commit) ? inventory : cut;
     const accept = (observed: Cut) => {
@@ -74,6 +82,16 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
       return true;
     };
     try {
+      if (action === "diagnose" && inventory) {
+        const observed = await client.diagnoseSourceRequirements(makeSourceRequirements(inventory, draft), inventory, controller.signal);
+        if (accept(observed.report)) {
+          const result = diagnoseReadiness(observed, lastDiagnosis.current);
+          latestAccepted.current = observed.report;
+          lastDiagnosis.current = observed;
+          setDiagnosis({ observed: observed.report, result });
+        }
+        return;
+      }
       if (action === "check" && inventory) {
         const report = await client.checkSourceRequirements(makeSourceRequirements(inventory, draft), inventory, controller.signal);
         if (accept(report)) {
@@ -101,6 +119,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
         setDraft(reopened);
         setBindingMoved(false);
         lastReadiness.current = undefined;
+        lastDiagnosis.current = undefined;
         if (action === "open") setMessage("Opened source requirements.");
         return;
       }
@@ -119,7 +138,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
     } catch (problem) {
       if (!controller.signal.aborted) {
         const code = problem instanceof ApiFailure ? problem.code : "";
-        if (action === "check" && ["SOURCE_WAIT_LINEAGE_CHANGED", "SOURCE_WAIT_EPOCH_CHANGED", "WORKSPACE_CHANGED",
+        if ((action === "check" || action === "diagnose") && ["SOURCE_WAIT_LINEAGE_CHANGED", "SOURCE_WAIT_EPOCH_CHANGED", "WORKSPACE_CHANGED",
           "UNKNOWN_SOURCE", "SOURCE_PARTITION"].includes(code)) {
           setBindingMoved(true);
           return;
@@ -129,6 +148,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
           SOURCE_REQUIREMENTS_INPUT: "Choose a valid RowVane source requirements JSON file within 256 KiB.",
           SOURCE_REQUIREMENTS_BINDING_CHANGED: "This file's workspace, lineage or source binding differs from the current inventory.",
           SOURCE_READINESS_MISMATCH: "The observed source values disagree with the last readiness check.",
+          SOURCE_DIAGNOSIS_MISMATCH: "The source values disagree with the previous observation. Reopen the requirements to start again.",
           SOURCE_WAIT_ROLLING_UNAVAILABLE: "This workspace does not provide rolling-time readiness.",
         };
         setError(errors[code] ?? "Could not check the current source requirements.");
@@ -148,6 +168,8 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
     setMessage("");
     setError("");
     setReadiness(undefined);
+    setDiagnosis(undefined);
+    lastDiagnosis.current = undefined;
   }
 
   function setClockTarget(kind: "watermarks" | "rolling", source: SourceSummary, minimum: string | undefined) {
@@ -157,6 +179,8 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
     setMessage("");
     setError("");
     setReadiness(undefined);
+    setDiagnosis(undefined);
+    lastDiagnosis.current = undefined;
   }
 
   const watermark = draft.watermarks.find((target) => target.sourceId === sourceId);
@@ -252,11 +276,15 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
           {count > 0 && !valid && <p>Enter a whole offset or UTC microsecond value for each selected target.</p>}
           <div className="editor-actions">
             {readinessAvailable && <button type="button" disabled={!valid} onClick={() => void read("check")}>Check readiness</button>}
+            {diagnosisAvailable && <button type="button" disabled={!valid} onClick={() => void read("diagnose")}>
+              {shownDiagnosis ? "Check progress again" : "Explain what’s waiting"}
+            </button>}
             <button type="submit" disabled={!valid}>Download source requirements</button>
           </div>
         </fieldset>
       </form>}
       {shownReadiness && <ReadinessTable report={shownReadiness} names={names} />}
+      {shownDiagnosis && <ReadinessDiagnosisPanel diagnosis={shownDiagnosis} names={names} />}
     </>}
   </section>;
 }

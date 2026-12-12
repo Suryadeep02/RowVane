@@ -31,7 +31,7 @@ impl From<Watermark> for Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Requirement {
-    source_id: Id,
+    pub(super) source_id: Id,
     epoch: DecimalU64,
     min_watermark: Watermark,
 }

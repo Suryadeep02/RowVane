@@ -458,3 +458,58 @@ test("successive readiness reports preserve overlapping observations after the i
   assert.equal(sourceReadinessContinues(active, { ...active, published_commit: "101",
     positions: [{ ...active.positions[0], high_water: "11" }] }), true);
 });
+
+test("detailed readiness binds scoped partition clocks to both types of requirements", async () => {
+  const latest = cut;
+  const earlier = { ...cut, published_commit: "18446744073709551614" };
+  const lineage = { kind: "original" };
+  const scopedSource = { ...source, partitions: source.partitions.map((part) => ({ ...part, partition_ended: false })) };
+  const identity = { source_id: source.source_id, epoch: source.epoch };
+  const observed = { time: timestamp("80"), sequence: "1" };
+  const inventory = { ...earlier, lineage, sources: [scopedSource],
+    clocks: [{ source_id: source.source_id, clock: { watermark: null, complete: false } }],
+    rolling_clocks: [{ source_id: source.source_id, rolling_clock: observed }] };
+  const input = {
+    format_version: "3", instance_id: cut.instance_id, lineage,
+    positions: [{ ...identity, partition: 0, min_offset: "9007199254741000" }],
+    watermarks: [{ ...identity, min_watermark: timestamp("100") }],
+    rolling_clocks: [{ ...identity, min_rolling_time: timestamp("110") }],
+  };
+  const details = {
+    ...identity, table_id: source.table_id,
+    clock: { watermark: timestamp("90"), complete: false }, rolling_clock: observed,
+    partitions: [
+      { partition: 0, ended: false, watermark: timestamp("120") },
+      { partition: 1, ended: false, watermark: timestamp("90") },
+    ],
+  };
+  const report = {
+    ...latest, kind: "rowvane-source-progress-v1", requirements_version: "3", lineage, status: "waiting",
+    positions: [{ ...input.positions[0], table_id: source.table_id, partition_ended: false,
+      high_water: source.partitions[0].high_water, state: "waiting" }],
+    watermarks: [{ ...input.watermarks[0], table_id: source.table_id, state: "waiting",
+      observed_watermark: details.clock.watermark, source_complete: false }],
+    rolling_clocks: [{ ...input.rolling_clocks[0], table_id: source.table_id, observed_clock: observed, state: "waiting" }],
+  };
+  const reply = { ...latest, report, partition_details: [details] };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/source-progress/check?details=yes");
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.deepEqual(JSON.parse(init.body), input);
+    return Response.json(reply);
+  });
+  assert.deepEqual(await client.diagnoseSourceRequirements(input, inventory), { report, partition_details: [{ ...latest, ...details }] });
+  for (const changed of [
+    [],
+    [{ ...details, published_commit: earlier.published_commit }],
+    [{ ...details, table_id: next.table_id }],
+    [{ ...details, partitions: details.partitions.slice(0, 1) }],
+    [{ ...details, clock: { watermark: timestamp("120"), complete: false } }],
+    [{ ...details, rolling_clock: { sequence: "2", time: timestamp("82") } }],
+    [{ ...details, partitions: [{ ...details.partitions[0], ended: true }, details.partitions[1]] }],
+  ]) {
+    const conflicting = new LocalClient(token, async () => Response.json({ ...reply, partition_details: changed }));
+    await assert.rejects(conflicting.diagnoseSourceRequirements(input, inventory), { code: "PROTOCOL_ERROR" });
+  }
+});

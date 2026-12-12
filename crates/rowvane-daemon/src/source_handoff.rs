@@ -31,6 +31,8 @@ const RETRY: Duration = Duration::from_millis(100);
 const INVENTORY: &str = "/api/v1/sources";
 pub(crate) const CLOCK_INVENTORY: &str = "/api/v1/source-progress";
 pub(crate) const ROLLING_INVENTORY: &str = "/api/v1/source-progress?rolling=yes";
+pub(crate) const DETAILS_CHECK_ROUTE: &str = "/api/v1/source-progress/check?details=yes";
+pub(crate) const DETAILS_CAPABILITY: &str = "source_progress_details";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +54,10 @@ impl Requirements {
 
     pub(crate) fn includes_rolling_clocks(&self) -> bool {
         self.rolling_clocks.is_some()
+    }
+
+    pub(crate) fn watermark_sources(&self) -> impl Iterator<Item = &Id> {
+        self.watermarks.iter().flatten().map(|item| &item.source_id)
     }
 }
 
