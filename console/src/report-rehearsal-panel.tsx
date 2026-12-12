@@ -2,7 +2,10 @@ import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { CellValue } from "./cell-value.tsx";
 import { readReportEvidence } from "./report-rehearsal.ts";
-import type { RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence } from "./report-rehearsal.ts";
+import type {
+  RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
+  SourceDeliveryRehearsal,
+} from "./report-rehearsal.ts";
 
 function Rows({ label, columns, rows }: {
   label: string; columns: RehearsalCase["columns"]; rows: RehearsalCheck["missing"];
@@ -113,6 +116,53 @@ function ChangeResults({ report }: { report: ReportChangeReview }) {
   </>;
 }
 
+function SourceResults({ report }: { report: SourceDeliveryRehearsal }) {
+  return <>
+    <h3>Source delivery</h3>
+    <p role="status">{report.outcome === "matched" ? "All recorded deliveries matched." : "A recorded delivery differed."}
+      {" "}{report.expectations === "reviewed" ? "Expectations marked reviewed." : "Expectations marked unreviewed."}</p>
+    <p>Source table <code>{report.source_table}</code> · {report.partitions} {report.partitions === 1 ? "partition" : "partitions"}</p>
+    {report.steps.map((step) => {
+      const outcomeChanged = step.expected_rejection !== step.rejection ||
+        step.outcomes.some((outcome, index) => outcome !== step.expected_outcomes[index]);
+      const failed = outcomeChanged || step.missing.length > 0 || step.unexpected.length > 0;
+      return <details key={step.name} open={failed}>
+        <summary>{step.name} · Offset {step.offset} · Commit {step.commit}{failed && " · Result differed"}</summary>
+        <p>Partition {step.partition} retained offset {step.high_water}.</p>
+        {step.rejection && <p>Rejected with <code>{step.rejection}</code>. The offset stayed available.</p>}
+        {outcomeChanged && step.expected_rejection && <p>Expected <code>{step.expected_rejection}</code>.</p>}
+        {outcomeChanged && step.expected_rejection && step.rejection === null && <p>The check accepted the proposed batch.</p>}
+        {step.outcomes.length > 0 && <p>Event outcomes {step.outcomes.join(", ")}. Changed keys {step.changed_key_count}.</p>}
+        {outcomeChanged && step.expected_outcomes.length > 0 && <p>Expected outcomes {step.expected_outcomes.join(", ")}.</p>}
+        <ul aria-label="Retained revision markers">
+          {step.key_states.map(({ revision, state }, index) => <li key={index}>
+            Event {index + 1} key · {revision === null ? "Unseen" : `Revision ${revision} · ${state}`}
+          </li>)}
+        </ul>
+        {step.retry_after_restart === "receipt_and_result_matched" && <p>Retry after restart preserved the receipt and report at the same commit.</p>}
+        {step.delta.added.length + step.delta.removed.length === 0 && <p>The report rows stayed the same.</p>}
+        <Rows label="Missing from observed result" columns={report.columns} rows={step.missing} />
+        <Rows label="Unexpected in observed result" columns={report.columns} rows={step.unexpected} />
+        <Rows label="Added by this delivery" columns={report.columns} rows={step.delta.added} />
+        <Rows label="Removed by this delivery" columns={report.columns} rows={step.delta.removed} />
+      </details>;
+    })}
+    <details><summary>Source rehearsal identifiers</summary>
+      <p className="result-instance">SQL SHA-256 <code>{report.sql_sha256}</code></p>
+      <p className="result-instance">Schema SHA-256 <code>{report.schema_sha256}</code></p>
+      <p className="result-instance">History SHA-256 <code>{report.history_sha256}</code></p>
+    </details>
+  </>;
+}
+
+function ReportResults({ report }: { report: ReportEvidence }) {
+  switch (report.format) {
+    case "rowvane-report-rehearsal-result-v1": return <Results report={report} />;
+    case "rowvane-report-change-review-v1": return <ChangeResults report={report} />;
+    case "rowvane-source-delivery-rehearsal-result-v1": return <SourceResults report={report} />;
+  }
+}
+
 export function ReportRehearsalPanel() {
   const picker = useRef<HTMLInputElement>(null);
   const revision = useRef(0);
@@ -147,12 +197,12 @@ export function ReportRehearsalPanel() {
 
   return <section className="panel editor">
     <h2>Report rehearsal</h2>
-    <p>Open a rehearsal or report change review to inspect how synthetic changes affected the results.</p>
+    <p>Open report, source delivery, or report change evidence to inspect how synthetic events affected the results.</p>
     <label htmlFor="report-rehearsal">Open report evidence</label>
     <input id="report-rehearsal" ref={picker} type="file" accept=".json,application/json" onChange={(event) => void select(event)} />
     {pending && <p role="status">Reading report evidence…</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {(report || pending || error) && <button type="button" onClick={() => { clear(); picker.current?.focus(); }}>Clear report evidence</button>}
-    {report && (report.format === "rowvane-report-rehearsal-result-v1" ? <Results report={report} /> : <ChangeResults report={report} />)}
+    {report && <ReportResults report={report} />}
   </section>;
 }

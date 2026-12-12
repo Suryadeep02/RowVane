@@ -864,6 +864,25 @@ check_report_change_example() {
   printf '%s\n' 'Installed report change review reproduced the reduced count discrepancy and verified the repaired query.'
 }
 
+check_source_delivery_example() {
+  local bundle="$1" sample="$1/examples/source_delivery_rehearsal"
+  /usr/bin/python3 -B "$bundle/examples/rehearse_source_delivery.py" run --daemon "$daemon" \
+    --schema "$sample/schema.json" --sql "$sample/report.sql" --history "$sample/history.json" --reviewed > source-delivery.json
+  [[ $(field outcome source-delivery.json) == matched ]]
+  [[ $(field steps.1.outcomes.0 source-delivery.json) == stale ]]
+  [[ $(field steps.1.retry_after_restart source-delivery.json) == receipt_and_result_matched ]]
+  [[ $(field steps.2.rejection source-delivery.json) == SOURCE_REVISION_CONFLICT ]]
+  [[ $(field steps.2.high_water source-delivery.json) == 2 ]]
+  [[ $(field steps.2.commit source-delivery.json) == "$(field steps.1.commit source-delivery.json)" ]]
+  [[ $(field steps.2.offset source-delivery.json) == "$(field steps.3.offset source-delivery.json)" ]]
+  [[ $(field steps.4.outcomes.0 source-delivery.json) == stale ]]
+  [[ $(field steps.4.key_states.0.state source-delivery.json) == deleted ]]
+  [[ $(field steps.4.key_states.0.revision source-delivery.json) == 3 ]]
+  [[ $(field steps.5.delta.added.0.values.1 source-delivery.json) == 151 ]]
+  [[ $(field steps.6.outcomes.0 source-delivery.json) == duplicate ]]
+  printf '%s\n' 'Installed source rehearsal preserved the stale revision, conflict offset, and restart receipt behavior.'
+}
+
 if [[ "${1:-}" == --smoke ]]; then
   daemon="$2/rowvane-daemon"
   assets="$2/console"
@@ -1026,6 +1045,7 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   printf '%s\n' 'Installed offline bundle verification and paired CSV conversion matched both original report files.'
   if [[ "$platform" == 'Linux aarch64' ]]; then
     check_report_change_example "$2"
+    check_source_delivery_example "$2"
   fi
   exit 0
 fi
@@ -1056,6 +1076,7 @@ RowVane/examples/capacity_rehearsal.py
 RowVane/examples/draft_report.py
 RowVane/examples/guide_capacity.py
 RowVane/examples/rehearse_report.py
+RowVane/examples/rehearse_source_delivery.py
 RowVane/examples/report_change_review/
 RowVane/examples/report_change_review/baseline.sql
 RowVane/examples/report_change_review/candidate.sql
@@ -1069,6 +1090,11 @@ RowVane/examples/report_rehearsal/suite.json
 RowVane/examples/revenue_integration.py
 RowVane/examples/review_report_change.py
 RowVane/examples/run_capacity_trials.py
+RowVane/examples/source_delivery_rehearsal/
+RowVane/examples/source_delivery_rehearsal/history.json
+RowVane/examples/source_delivery_rehearsal/report.sql
+RowVane/examples/source_delivery_rehearsal/rule.txt
+RowVane/examples/source_delivery_rehearsal/schema.json
 RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the release layout"
 /usr/bin/tar -tvzf "$copy" | awk 'substr($1,1,1) !~ /^[-d]$/ {exit 1}' ||
   fail "offline bundle contains a non-regular member"
@@ -1080,6 +1106,8 @@ printf '%s\n' "$members"
   fail "missing installed report rehearsal tools"
 [[ -s "$scratch/RowVane/examples/review_report_change.py" && -s "$scratch/RowVane/examples/report_change_review/history.json" ]] ||
   fail "missing installed report change review"
+[[ -s "$scratch/RowVane/examples/rehearse_source_delivery.py" && -s "$scratch/RowVane/examples/source_delivery_rehearsal/history.json" ]] ||
+  fail "missing installed source delivery rehearsal"
 [[ -s "$scratch/RowVane/examples/capacity_rehearsal.py" && -s "$scratch/RowVane/examples/guide_capacity.py" &&
    -s "$scratch/RowVane/examples/revenue_integration.py" && -s "$scratch/RowVane/examples/run_capacity_trials.py" ]] || fail "missing installed capacity tools"
 if [[ "$platform" == 'Linux aarch64' ]]; then

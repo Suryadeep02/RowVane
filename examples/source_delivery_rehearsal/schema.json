@@ -1,0 +1,14 @@
+{
+  "format": "rowvane-report-schema-v1",
+  "tables": [
+    {
+      "name": "deliveries",
+      "primary_key": "id",
+      "columns": [
+        {"name": "id", "type": "int64", "nullable": false},
+        {"name": "warehouse", "type": "text", "nullable": false},
+        {"name": "amount", "type": "int64", "nullable": false}
+      ]
+    }
+  ]
+}

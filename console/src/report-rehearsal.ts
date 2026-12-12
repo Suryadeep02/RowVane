@@ -53,7 +53,35 @@ export type ReportChangeReview = {
   cases: ReportChangeCase[];
   minimization?: { attempts: number; accepted: number; refused: number; completed: boolean };
 };
-export type ReportEvidence = RehearsalReport | ReportChangeReview;
+type SourceOutcome = "applied" | "duplicate" | "stale";
+type RevisionConflict = "SOURCE_REVISION_CONFLICT";
+export type SourceDeliveryStep = Omit<RehearsalCheck, "delta" | "retry_after_restart"> & {
+  partition: number;
+  offset: string;
+  high_water: string;
+  outcomes: SourceOutcome[];
+  expected_outcomes: SourceOutcome[];
+  changed_key_count: string;
+  request_sha256: string | null;
+  rejection: RevisionConflict | null;
+  expected_rejection: RevisionConflict | null;
+  key_states: { state: "unseen" | "live" | "deleted"; revision: string | null }[];
+  delta: NonNullable<RehearsalCheck["delta"]>;
+  retry_after_restart: NonNullable<RehearsalCheck["retry_after_restart"]>;
+};
+export type SourceDeliveryRehearsal = {
+  format: "rowvane-source-delivery-rehearsal-result-v1";
+  outcome: Outcome;
+  expectations: RehearsalReport["expectations"];
+  schema_sha256: string;
+  history_sha256: string;
+  sql_sha256: string;
+  source_table: string;
+  partitions: number;
+  columns: Column[];
+  steps: SourceDeliveryStep[];
+};
+export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal;
 
 function expect(condition: unknown): asserts condition {
   if (!condition) throw new Error(invalid);
@@ -81,10 +109,15 @@ function outcome(value: unknown): value is Outcome {
   return value === "matched" || value === "counterexample";
 }
 
-function validateCommit(commit: unknown, previous: bigint | undefined): asserts commit is string {
+function validateCommit(commit: unknown, previous: bigint | undefined, advancement = 1n): asserts commit is string {
   expect(typeof commit === "string" && /^(?:0|[1-9][0-9]{0,19})$/.exec(commit)?.[0] === commit);
   const at = BigInt(commit);
-  expect(at <= MAX_COMMIT && (previous === undefined || at === previous + 1n));
+  expect(at <= MAX_COMMIT && (previous === undefined || at === previous + advancement));
+}
+
+function freshResult(value: unknown): value is string {
+  return typeof value === "string" && (value === "matched" || value === "result_above_preview_limit" ||
+    /^unavailable:[A-Z_]{1,80}$/.exec(value)?.[0] === value);
 }
 
 function parseColumns(value: unknown): Column[] {
@@ -127,8 +160,7 @@ function parseCase(raw: unknown): RehearsalCase {
     const { name, commit, fresh_calculation, missing, unexpected, delta, retry_after_restart } = object(rawCheck);
     expect(label(name) && !counterexample);
     validateCommit(commit, lastCommit);
-    expect(typeof fresh_calculation === "string" && (fresh_calculation === "matched" ||
-      fresh_calculation === "result_above_preview_limit" || /^unavailable:[A-Z_]{1,80}$/.exec(fresh_calculation)?.[0] === fresh_calculation));
+    expect(freshResult(fresh_calculation));
     const [absent, extra] = disjointBags(missing, unexpected, expectedColumns, columns);
     counterexample = absent.length > 0 || extra.length > 0;
     const check = { name, commit, fresh_calculation, missing: absent, unexpected: extra };
@@ -242,6 +274,85 @@ export function parseReportChangeReview(raw: unknown): ReportChangeReview {
   }
 }
 
+function sourceOutcomes(value: unknown): SourceOutcome[] {
+  return list(value, 0, 16).map((item) => {
+    expect(item === "applied" || item === "duplicate" || item === "stale");
+    return item;
+  });
+}
+
+export function parseSourceDeliveryRehearsal(raw: unknown): SourceDeliveryRehearsal {
+  try {
+    const { format, outcome: result, expectations, schema_sha256, sql_sha256, history_sha256,
+      source_table, partitions, columns: rawColumns, steps: rawSteps } = object(raw);
+    expect(format === "rowvane-source-delivery-rehearsal-result-v1" && outcome(result));
+    expect(expectations === "reviewed" || expectations === "unreviewed");
+    expect(hash(schema_sha256) && hash(sql_sha256) && hash(history_sha256));
+    expect(typeof source_table === "string" && source_table.length > 0 && source_table.length <= 16_384);
+    expect(typeof partitions === "number" && Number.isInteger(partitions) && partitions >= 1 && partitions <= 4);
+    const positions = Array<number>(partitions).fill(0);
+    const columns = parseColumns(rawColumns);
+    const expectedColumns = columns.map((column) => ({ ...column, nullable: true }));
+    const steps: SourceDeliveryStep[] = [];
+    let previous: bigint | undefined;
+    let differed = false;
+    for (const rawStep of list(rawSteps, 1, 8)) {
+      const { name, partition, offset, high_water, commit, outcomes, expected_outcomes, changed_key_count,
+        request_sha256, rejection, expected_rejection, key_states, missing, unexpected, delta,
+        retry_after_restart, fresh_calculation } = object(rawStep);
+      expect(label(name) && !differed && freshResult(fresh_calculation));
+      expect(typeof partition === "number" && Number.isInteger(partition) && partition >= 0 && partition < partitions);
+      expect(rejection === null || rejection === "SOURCE_REVISION_CONFLICT");
+      expect(expected_rejection === null || expected_rejection === "SOURCE_REVISION_CONFLICT");
+      expect(retry_after_restart === "not_requested" || retry_after_restart === "receipt_and_result_matched");
+      const attemptedRefusal = expected_rejection !== null || rejection !== null;
+      const last = positions[partition]!;
+      expect(offset === String(last + 1) && high_water === String(attemptedRefusal ? last : last + 1));
+      validateCommit(commit, previous, attemptedRefusal ? 0n : 1n);
+      const observed = sourceOutcomes(outcomes);
+      const expected = sourceOutcomes(expected_outcomes);
+      const keys: SourceDeliveryStep["key_states"] = list(key_states, 1, 16).map((rawMarker) => {
+        const { state, revision } = object(rawMarker);
+        if (state === "unseen") {
+          expect(revision === null);
+        } else {
+          expect(state === "live" || state === "deleted");
+          validateCommit(revision, undefined);
+        }
+        return { state, revision };
+      });
+      expect(typeof changed_key_count === "string" &&
+        /^(?:0|[1-9][0-9]?)$/.exec(changed_key_count)?.[0] === changed_key_count &&
+        Number(changed_key_count) <= observed.filter((value) => value === "applied").length);
+      if (attemptedRefusal) {
+        expect(request_sha256 === null && observed.length === 0 && retry_after_restart === "not_requested");
+        expect(expected.length === (expected_rejection === null ? keys.length : 0));
+      } else {
+        expect(hash(request_sha256) && observed.length === keys.length && observed.length === expected.length &&
+          keys.every((key) => key.state !== "unseen"));
+        positions[partition] = last + 1;
+      }
+      const [absent, extra] = disjointBags(missing, unexpected, expectedColumns, columns);
+      const changes = object(delta);
+      const [added, removed] = disjointBags(changes.added, changes.removed, columns);
+      expect(changed_key_count !== "0" || (added.length === 0 && removed.length === 0));
+      differed = absent.length > 0 || extra.length > 0 || rejection !== expected_rejection ||
+        observed.some((value, index) => value !== expected[index]);
+      steps.push({ name, partition, offset, high_water, commit, outcomes: observed, expected_outcomes: expected,
+        changed_key_count, request_sha256, rejection, expected_rejection, fresh_calculation, missing: absent, unexpected: extra,
+        key_states: keys,
+        delta: { added, removed }, retry_after_restart });
+      previous = BigInt(commit);
+    }
+    expect(new Set(steps.map((step) => step.name)).size === steps.length);
+    expect(differed === (result === "counterexample"));
+    return { format, outcome: result, expectations, schema_sha256, sql_sha256, history_sha256,
+      source_table, partitions, columns, steps };
+  } catch {
+    throw new Error("Choose a valid RowVane source delivery rehearsal.");
+  }
+}
+
 async function readEvidenceFile(file: Pick<File, "size" | "arrayBuffer">, message: string): Promise<unknown> {
   if (file.size < 1 || file.size > REHEARSAL_REPORT_BYTES) throw new Error("The report evidence file exceeds the allowed size or is empty.");
   try {
@@ -259,7 +370,9 @@ export async function readReportRehearsal(file: Pick<File, "size" | "arrayBuffer
 
 export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer">): Promise<ReportEvidence> {
   const raw = await readEvidenceFile(file, "Choose a valid RowVane report evidence file.");
-  return object(raw).format === "rowvane-report-change-review-v1"
-    ? parseReportChangeReview(raw)
-    : parseReportRehearsal(raw);
+  switch (object(raw).format) {
+    case "rowvane-report-change-review-v1": return parseReportChangeReview(raw);
+    case "rowvane-source-delivery-rehearsal-result-v1": return parseSourceDeliveryRehearsal(raw);
+    default: return parseReportRehearsal(raw);
+  }
 }

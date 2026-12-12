@@ -189,6 +189,34 @@ Open `change-review.json` under **Evidence** → **Report rehearsal** → **Open
 
 You can pass an existing rehearsal suite, including a reviewed AI proposal, as `--suite`. Review uses the synthetic mutations from the suite and compares what both queries actually returned. For example, ask for cases where an upstream field is missing, corrected, or repeated. The review and witness reduction run locally. The optional drafting command uses the schema and rule you previewed.
 
+### Rehearse revision and retry behavior for a source
+
+Use a synthetic versioned source to try late changes, repeated deliveries and conflicting revisions before connecting an upstream feed. The helper starts its own local workspace, registers the selected source and report, and checks each batch against the published result.
+
+```sh
+umask 077
+sample=examples/source_delivery_rehearsal
+python3 -B examples/rehearse_source_delivery.py run --daemon "$DAEMON" \
+  --schema "$sample/schema.json" --sql "$sample/report.sql" \
+  --history "$sample/history.json" --reviewed > source-delivery.json
+```
+
+The example applies revision 2 before revision 1. Revision 1 consumes an offset and leaves the report unchanged. Retrying that same batch after restart returns its original receipt at the same commit. A different value at revision 2 is refused and leaves the next offset available. A newer deletion retracts the report row. A later revision restores it.
+
+Open **Evidence** → **Report rehearsal** → **Open report evidence** and select `source-delivery.json`. Each step shows the attempted offset, the retained offset, event outcomes, and which rows changed. It also shows the retained revision and whether each event key is live, deleted or unseen at the end of the batch. A source can accept a batch with no result change. A revision conflict leaves both the position and the result unchanged.
+
+To adapt the example, choose a table and one to four partitions. Write up to eight steps with one to 16 events per step. Use a whole-row upsert or a primary-key delete. Give each revision as an unsigned decimal string. The runner assigns the next offset for each partition. Give the complete expected report bag and the expected event outcomes in file order. For an expected `SOURCE_REVISION_CONFLICT`, give an empty outcome list and leave retry off. Exit 0 means the recorded expectations matched, 2 means a case differed, and 1 means the helper couldn't finish. Add `--counterexample-output ./source-witness.json` to save the first differing history prefix in a new owner-only file. Use that file as `--history` to repeat the case.
+
+You can ask OpenAI to draft an invented history from a schema and a written business rule. Review the outbound request first.
+
+```sh
+python3 -B examples/rehearse_source_delivery.py draft --daemon "$DAEMON" \
+  --schema "$sample/schema.json" --sql "$sample/report.sql" --source-table deliveries \
+  --rule-file "$sample/rule.txt" --model "$OPENAI_MODEL" --show-request
+```
+
+The request includes the selected schema, source table, partition count, rule and report column definitions. Keep SQL, real events, connection details and upstream positions in your local workspace. To send the reviewed request, load `OPENAI_API_KEY` for that process and replace `--show-request` with `--send --output ./source-proposal.json`. Check the proposed revisions, outcomes and expected tuples before using `--reviewed`. Running a saved history needs no provider access.
+
 ### Check table and report dependencies
 
 Before changing an upstream table, list the saved reports that read it. Use the exact table name or pass `--table TABLE_ID`. The output also reports the table's current schema version and which ordered source owns it, when applicable.

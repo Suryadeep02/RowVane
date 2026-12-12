@@ -230,7 +230,7 @@ def local_workspace(daemon):
         yield workspace
 
 
-def register_catalog(session, tables, sql):
+def register_tables(session, tables):
     table_ids = {}
     for name, table in tables.items():
         identifier = table_ids[name] = str(uuid4())
@@ -239,6 +239,11 @@ def register_catalog(session, tables, sql):
         call(session, "POST", "/catalog/tables", {"table_id": identifier, "definition": {
             "name": name, "primary_key_column_id": key, "columns": columns,
         }})
+    return table_ids
+
+
+def register_catalog(session, tables, sql):
+    table_ids = register_tables(session, tables)
     return table_ids, register_view(session, "Rehearsed report", sql, occupied=table_ids)
 
 

@@ -1,0 +1,64 @@
+{
+  "format": "rowvane-source-delivery-rehearsal-v1",
+  "source_table": "deliveries",
+  "partitions": 1,
+  "steps": [
+    {
+      "name": "Newer revision arrives first",
+      "partition": 0,
+      "events": [{"revision": "2", "op": "upsert", "values": ["7", "north", "120"]}],
+      "expected_outcomes": ["applied"],
+      "expected": [{"values": ["north", "120"], "multiplicity": "1"}],
+      "retry_after_restart": false
+    },
+    {
+      "name": "Late older revision",
+      "partition": 0,
+      "events": [{"revision": "1", "op": "upsert", "values": ["7", "north", "80"]}],
+      "expected_outcomes": ["stale"],
+      "expected": [{"values": ["north", "120"], "multiplicity": "1"}],
+      "retry_after_restart": true
+    },
+    {
+      "name": "Conflicting content at the same revision",
+      "partition": 0,
+      "events": [{"revision": "2", "op": "upsert", "values": ["7", "north", "4"]}],
+      "expected_outcomes": [],
+      "expected_rejection": "SOURCE_REVISION_CONFLICT",
+      "expected": [{"values": ["north", "120"], "multiplicity": "1"}],
+      "retry_after_restart": false
+    },
+    {
+      "name": "Newer revision deletes the delivery",
+      "partition": 0,
+      "events": [{"revision": "3", "op": "delete", "values": ["7"]}],
+      "expected_outcomes": ["applied"],
+      "expected": [],
+      "retry_after_restart": false
+    },
+    {
+      "name": "Older upsert cannot undo the deletion",
+      "partition": 0,
+      "events": [{"revision": "2", "op": "upsert", "values": ["7", "north", "120"]}],
+      "expected_outcomes": ["stale"],
+      "expected": [],
+      "retry_after_restart": false
+    },
+    {
+      "name": "A later revision restores the delivery",
+      "partition": 0,
+      "events": [{"revision": "4", "op": "upsert", "values": ["7", "north", "151"]}],
+      "expected_outcomes": ["applied"],
+      "expected": [{"values": ["north", "151"], "multiplicity": "1"}],
+      "retry_after_restart": false
+    },
+    {
+      "name": "Identical revision at a new offset",
+      "partition": 0,
+      "events": [{"revision": "4", "op": "upsert", "values": ["7", "north", "151"]}],
+      "expected_outcomes": ["duplicate"],
+      "expected": [{"values": ["north", "151"], "multiplicity": "1"}],
+      "retry_after_restart": false
+    }
+  ]
+}
