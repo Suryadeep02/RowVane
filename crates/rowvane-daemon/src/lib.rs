@@ -6,6 +6,7 @@ mod bag_prefix;
 mod boundary;
 mod catalog_apply;
 mod catalog_compare;
+mod checkpoint_profile;
 mod client_submit;
 mod console;
 mod demo;

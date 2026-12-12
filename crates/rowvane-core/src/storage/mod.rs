@@ -13,7 +13,10 @@ mod native;
 mod recover;
 mod segments;
 pub use authority::DirectoryAuthority;
-pub use checkpoint::{CheckpointOutcome, CheckpointPoint, CheckpointReport};
+pub use checkpoint::{
+    CheckpointCandidateProfile, CheckpointOutcome, CheckpointPhases, CheckpointPoint,
+    CheckpointProfile, CheckpointReport, CheckpointTrigger, CheckpointVerification,
+};
 pub use coordinator::{
     CommitOutcome, CommitPoint, CommitSummary, EngineStore, LifecycleCheck, RecoveryReport,
     RollingClockCheck, SourceControlCheck, StoreLifecycle, StoreOptions, TransactionCheck,

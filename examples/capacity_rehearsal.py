@@ -216,7 +216,8 @@ def run_rehearsal(daemon, workspace, profile):
 
             pending = submit_phase(range(2, profile.batches))
             checkpoint_started = monotonic_ns()
-            checkpoint = daemon_command(daemon, "checkpoint", "--runtime-dir", workspace / "runtime")
+            profile_args = ("--profile", "yes") if profile.include_checkpoint_profile else ()
+            checkpoint = daemon_command(daemon, "checkpoint", "--runtime-dir", workspace / "runtime", *profile_args)
             checkpoint_ns = monotonic_ns() - checkpoint_started
             pinned_commit = read_report(session, pinned, initial_rows)
             for task in pending:
@@ -274,7 +275,7 @@ def run_rehearsal(daemon, workspace, profile):
     system = platform.system()
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * (1 if system == "Darwin" else 1024)
     engine_bytes = sum(path.stat().st_size for path in (workspace / "engine").rglob("*") if path.is_file())
-    return {
+    report = {
         "format": "rowvane-capacity-rehearsal-v1", "platform": {"system": system, "architecture": platform.machine()},
         "profile": {"rows": profile.rows, "writers": profile.writers, "batches_per_writer": profile.batches,
                     "changes_per_batch": profile.batch_size, "group_commit": profile.group_commit},
@@ -289,6 +290,14 @@ def run_rehearsal(daemon, workspace, profile):
         "storage": {"pinned_active_wal_bytes": int(before["usage"]["active_wal_bytes"]),
                     "final_active_wal_bytes": int(final["usage"]["active_wal_bytes"]), "engine_bytes": engine_bytes},
     }
+    if profile.include_checkpoint_profile:
+        recorded = checkpoint.get("profile")
+        if (not isinstance(recorded, dict) or recorded.get("cut") != checkpoint["cut"]
+                or recorded.get("trigger") != "manual" or int(recorded["elapsed_nanos"]) > checkpoint_ns):
+            raise RuntimeError("The checkpoint command did not return its exact writer profile.")
+        report["format"] = "rowvane-capacity-rehearsal-v2"
+        report["checkpoint_profile"] = recorded
+    return report
 
 
 def main():
@@ -299,6 +308,7 @@ def main():
     parser.add_argument("--batches", type=int, default=32, help="batches per writer")
     parser.add_argument("--batch-size", type=int, default=16, help="changes per batch")
     parser.add_argument("--group-commit", action="store_true")
+    parser.add_argument("--include-checkpoint-profile", action="store_true", help="emit a v2 report with writer-side checkpoint timings")
     options = parser.parse_args()
     if platform.system() not in ("Darwin", "Linux"):
         parser.error("this rehearsal supports macOS and Linux")

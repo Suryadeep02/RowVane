@@ -104,6 +104,7 @@ pub(crate) enum Route {
     ReleaseSnapshot(Id),
     Gateway(GatewayRoute),
     Checkpoint,
+    CheckpointProfile,
     Diagnostics,
 }
 
@@ -181,7 +182,8 @@ impl Route {
             (&Method::POST, "/api/v1/producer-slots/transactions") => Self::ProducerSlotSubmit,
             (&Method::POST, "/api/v1/transactions") => Self::Submit,
             (&Method::POST, "/api/v1/transactions/fingerprint") => Self::RequestFingerprint,
-            (&Method::POST, "/api/v1/admin/checkpoints") => Self::Checkpoint,
+            (&Method::POST, crate::checkpoint_profile::ROUTE) => Self::Checkpoint,
+            (&Method::GET, crate::checkpoint_profile::ROUTE) => Self::CheckpointProfile,
             (&Method::POST, "/api/v1/diagnostics/export") => Self::Diagnostics,
             (&Method::POST, crate::snapshot_export::REPORT_SNAPSHOTS_ROUTE) => {
                 Self::OpenReportSnapshots
@@ -1538,19 +1540,23 @@ fn execute_inner(
             committed(store, run, id, before, result, fields)
         }
         Route::Checkpoint => {
-            if !body.is_empty() {
-                let _: Empty = decode(body)?;
-            }
+            use crate::checkpoint_profile::{Profile, Request};
+            let input: Request = if body.is_empty() {
+                Request::default()
+            } else {
+                decode(body)?
+            };
             match store.checkpoint() {
-                CheckpointOutcome::Completed(report) => published(
-                    store,
-                    run,
-                    id,
-                    json!({
+                CheckpointOutcome::Completed(report) => {
+                    let mut body = json!({
                         "outcome":"completed","cut":report.cut.to_string(),"generation":report.generation.to_string(),
                         "bytes":report.bytes.to_string(),"already_current":report.already_current,
-                    }),
-                ),
+                    });
+                    if input.include_profile {
+                        body["profile"] = json!(store.last_checkpoint_profile().map(Profile::from));
+                    }
+                    published(store, run, id, body)
+                }
                 CheckpointOutcome::Rejected(e) => engine_error(e),
                 CheckpointOutcome::Unknown(_) => checkpoint_outcome_unknown(),
             }
@@ -1694,6 +1700,7 @@ struct PublishedRead {
     estimated_state_bytes: DecimalU64,
     active_wal_bytes: DecimalU64,
     checkpoint_cut: DecimalU64,
+    checkpoint_profile: Option<rowvane_core::storage::CheckpointProfile>,
     checkpoint_reserve: u64,
     wal_generation: DecimalU64,
     restore_base_commit: Option<DecimalU64>,
@@ -1723,6 +1730,7 @@ impl PublishedRead {
             estimated_state_bytes: DecimalU64::new(store.published_state_budget_bytes_estimate()),
             active_wal_bytes: DecimalU64::new(store.published_active_wal_bytes()),
             checkpoint_cut: checkpoint.checkpoint.commit,
+            checkpoint_profile: store.last_checkpoint_profile().cloned(),
             checkpoint_reserve: store.native_checkpoint_reserve_bytes(),
             wal_generation: checkpoint.wal.generation,
             restore_base_commit: store
@@ -1786,6 +1794,7 @@ impl PublishedRead {
                     crate::snapshot_export::REPORT_PAIR_CAPABILITY,
                     crate::doctor::live::CAPABILITY,
                     "workspace_capacity",
+                    crate::checkpoint_profile::CAPABILITY,
                     catalog_dependencies::CAPABILITY,
                     source_enrollment::CAPABILITY,
                     "left_join",
@@ -1870,6 +1879,10 @@ impl PublishedRead {
                 }
                 self.reply(run, id, document)
             }
+            Route::CheckpointProfile => self.reply(run, id, json!({
+                "checkpoint":{"cut":self.checkpoint_cut,"generation":self.wal_generation},
+                "profile":self.checkpoint_profile.as_ref().map(crate::checkpoint_profile::Profile::from),
+            })),
             Route::Diagnostics => {
                 if !body.is_empty() {
                     let _: Empty = decode(body)?;

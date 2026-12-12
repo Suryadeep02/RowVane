@@ -411,6 +411,7 @@ pub struct EngineStore<F: StorageFs = NativeFs> {
     pub(super) checkpoint_observer: Option<CheckpointObserver>,
     pub(super) checkpoint_size: crate::checkpoint::CheckpointSize,
     pub(super) checkpoint_summary: Option<crate::checkpoint::CheckpointSummary>,
+    pub(super) last_checkpoint_profile: Option<CheckpointProfile>,
     pub(super) observer: Option<Observer>,
     pub(super) capture_commit_summaries: bool,
     pub(super) commit_summary: Option<CommitSummary>,
@@ -519,6 +520,7 @@ impl<F: StorageFs> EngineStore<F> {
             commit_summary: None,
             checkpoint_observer: None,
             checkpoint_summary: Some(checkpoint_summary),
+            last_checkpoint_profile: None,
             directory,
         })
     }

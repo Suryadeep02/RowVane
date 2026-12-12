@@ -9,6 +9,8 @@ mod backup_inventory;
 mod catalog_dependencies;
 #[path = "loopback/check_add_column.rs"]
 mod check_add_column;
+#[path = "loopback/checkpoint_profile.rs"]
+mod checkpoint_profile;
 #[path = "loopback/gateway_receipt.rs"]
 mod gateway_receipt;
 #[path = "loopback/init_workspace.rs"]

@@ -1,12 +1,16 @@
 import type { ProducerObservation, Receipt } from "./write-resolution.ts";
 import type { TraceCursor } from "./trace-stream.ts";
 import { cellSortKey, compareCellKeys, compareTuple } from "./cell-order.ts";
+import { parseCheckpointProfile } from "./checkpoint-profile.ts";
+import type { CheckpointProfile } from "./checkpoint-profile.ts";
 
 export type Cut = {
   instance_id: string;
   run_id: string;
   published_commit: string;
 };
+
+export type CheckpointObservation = Cut & { checkpoint: NonNullable<Status["checkpoint"]>; profile: CheckpointProfile | null };
 
 export type Status = Cut & {
   api_major: 1;
@@ -1312,6 +1316,24 @@ export class LocalClient {
   async sourceInventory(expected: Cut, signal?: AbortSignal): Promise<SourceInventory> {
     const response = await this.#fetch("/sources", signal);
     return checkedSourceInventory(await this.#readJson(response, signal, SOURCE_INVENTORY_BYTES), expected);
+  }
+
+  async checkpointProfile(expected: Cut & Pick<Status, "checkpoint">, signal?: AbortSignal): Promise<CheckpointObservation> {
+    const response = await this.#fetch("/admin/checkpoints", signal);
+    const observed = cut(await this.#readJson(response, signal, 8_192), expected);
+    const published = observed.published_commit as string;
+    const { cut: checkpoint, generation } = object(observed.checkpoint);
+    const minimum = expected.checkpoint;
+    if (!integer(checkpoint, BigInt(minimum?.cut ?? "0"), BigInt(published)) ||
+        !integer(generation, BigInt(minimum?.generation ?? "1"), MAX_U64) || generation === "0") {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const profile = observed.profile === null ? null : parseCheckpointProfile(observed.profile);
+    if (profile === undefined || (profile && (BigInt(profile.cut) > BigInt(checkpoint) || BigInt(profile.generation) > BigInt(generation)))) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    return { instance_id: expected.instance_id, run_id: expected.run_id, published_commit: published,
+      checkpoint: { cut: checkpoint, generation }, profile };
   }
 
   async sourceProgress(expected: Cut, signal?: AbortSignal, includeRolling = false): Promise<SourceProgressInventory> {

@@ -54,6 +54,25 @@ class CapacityModelTest(unittest.TestCase):
 
 
 class NativeCapacityTest(unittest.TestCase):
+    def test_opt_in_report_keeps_the_exact_manual_checkpoint_and_legacy_shape(self):
+        daemon = os.environ.get("ROWVANE_DAEMON")
+        if not daemon:
+            self.skipTest("set ROWVANE_DAEMON to run against a native daemon")
+        process = subprocess.run([
+            sys.executable, "-B", str(EXAMPLES / "capacity_rehearsal.py"), "--daemon", daemon,
+            "--rows", "270", "--writers", "2", "--batches", "5", "--include-checkpoint-profile",
+        ], capture_output=True, text=True, timeout=50)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        report = json.loads(process.stdout)
+        self.assertEqual(report["format"], "rowvane-capacity-rehearsal-v2")
+        profile = report["checkpoint_profile"]
+        self.assertEqual(profile["cut"], report["cuts"]["checkpoint"])
+        self.assertEqual(profile["trigger"], "manual")
+        self.assertEqual(profile["phases"]["candidate"]["verification"], "digest")
+        self.assertLessEqual(int(profile["elapsed_nanos"]) / 1e6, report["milliseconds"]["checkpoint"])
+        self.assertEqual(report["traffic"]["accepted"], 10)
+        self.assertEqual(report["verified"]["recovered_receipts"], 2)
+
     def test_real_daemon_preserves_pinned_results_and_recovers_writer_receipts(self):
         daemon = os.environ.get("ROWVANE_DAEMON")
         if not daemon:
@@ -66,6 +85,8 @@ class NativeCapacityTest(unittest.TestCase):
                 ], capture_output=True, text=True, timeout=50)
                 self.assertEqual(process.returncode, 0, process.stderr + process.stdout)
                 report = json.loads(process.stdout)
+                self.assertEqual(report["format"], "rowvane-capacity-rehearsal-v1")
+                self.assertNotIn("checkpoint_profile", report)
                 self.assertEqual(report["profile"], {"rows": 270, "writers": 3, "batches_per_writer": 5,
                                                    "changes_per_batch": 4, "group_commit": bool(group_commit)})
                 self.assertEqual(report["traffic"]["accepted"], 15)

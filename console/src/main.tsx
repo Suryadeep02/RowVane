@@ -9,6 +9,7 @@ import { WorkspaceChart } from "./workspace-chart.tsx";
 import { CellValue } from "./cell-value.tsx";
 import { WorkspaceWrites } from "./workspace-writes.tsx";
 import { WorkspaceCapacity } from "./workspace-capacity.tsx";
+import { CheckpointProfilePanel } from "./checkpoint-profile-panel.tsx";
 import { WorkspaceStartCard } from "./workspace-start-card.tsx";
 import { workspaceStart } from "./workspace-start.ts";
 import type { WorkspaceStart } from "./workspace-start.ts";
@@ -21,6 +22,7 @@ import type { TraceCursor } from "./trace-stream.ts";
 import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
+import { CapacityEvidence } from "./capacity-evidence.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
 import { cellSortKey, compareCellKeys } from "./cell-order.ts";
@@ -593,6 +595,8 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                 }}>Open workspace</button>
               </section>
               <WorkspaceCapacity status={writerStatus} />
+              {writerStatus.capabilities.includes("checkpoint_profile") &&
+                <CheckpointProfilePanel key={connection + ":" + writerStatus.run_id} client={client} status={writerStatus} />}
               {start && <WorkspaceStartCard step={start} onOpen={() => openStart(start)}>
                 <details>
                   <summary>See an unmatched order example</summary>
@@ -693,6 +697,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
           <div hidden={page !== "Evidence"}>
             <EvidencePanel snapshot={snapshot} latest={evidenceLatest} connected={!busy && !refreshError && !traceUncertain}
               traceUncertain={traceUncertain} />
+            <CapacityEvidence />
           </div>
         </main>
       </div>

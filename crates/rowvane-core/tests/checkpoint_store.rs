@@ -761,6 +761,14 @@ fn valid_owner_readonly_checkpoint_orphan_is_verified_and_reused_after_recovery(
             .unwrap()
             .contains(&CheckpointPoint::CheckpointWritten)
     );
+    let candidate = store
+        .last_checkpoint_profile()
+        .unwrap()
+        .phases
+        .candidate
+        .as_ref()
+        .unwrap();
+    assert_eq!(candidate.write_nanos, None);
     assert_eq!(fs::read(path).unwrap(), before);
     success(store.submit(&id(PRODUCER), 2, request()));
     assert_cut(&store);

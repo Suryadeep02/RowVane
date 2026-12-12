@@ -421,6 +421,10 @@ fn shrinking_space_after_rotation_rejects_the_new_request_before_append() {
         matches!(store.submit(&id(PROD),7,request(vec![])),CommitOutcome::Rejected(error) if error.code=="DISK_BUDGET_EXCEEDED")
     );
     assert_eq!(store.published_commit(), 8);
+    let profile = store.last_checkpoint_profile().unwrap();
+    assert_eq!(profile.trigger, CheckpointTrigger::Automatic);
+    assert_eq!(profile.cut, current.cut);
+    assert_eq!(profile.generation, current.generation);
     assert_eq!(
         store
             .producer_status(&id(PROD))

@@ -471,7 +471,22 @@ python3 examples/capacity_rehearsal.py --daemon ./target/release/rowvane-daemon 
 
 On qualified ARM64 Linux, set `TMPDIR` to a private directory on writable ext4. Add `--group-commit` to repeat the same workload with group synchronization. The report includes accepted write latency percentiles, refused and unattempted batches, checkpoint and restart times, native child peak RSS, and engine disk bytes. The command reports failed checks or refused workload batches with a nonzero exit. Compare runs on the same machine and filesystem.
 
-This profile uses one aggregate report over a memory-backed table, within the current 100,000-row table limit. Run separate experiments for workloads with high-fanout joins, more report readers, or disk-backed storage.
+Open **Evidence → Capacity rehearsal reports** in the console and select `capacity.json`. The browser checks counts and commit relationships locally. Load a second file to compare sync modes when both runs completed the same workload on the same reported OS and architecture. Use the same machine, filesystem and daemon build for a fair timing comparison. Add `--include-checkpoint-profile` to record writer-side phase timing in a v2 report. The default produces the original v1 format.
+
+This profile uses one aggregate report over a memory-backed table, within the current 100,000-row table limit. Each writer changes the same small set of keys across batches. The checkpoint command includes process startup and time waiting for the writer. Restart to ready includes process startup and readiness checks. Native child peak RSS can include CLI processes. Run separate experiments for workloads with high-fanout joins, more report readers, or disk-backed storage.
+
+## Inspect live checkpoint timing
+
+In a running workspace, open **Overview → Checkpoint profile**, or use the read-only command below. It reports the latest completed manual or automatic checkpoint in this daemon run. The profile starts empty on open and resets at restart. Checkpoint failures leave the most recent successful observation available for the run.
+
+```sh
+rowvane-daemon checkpoint-profile --service-config ./orders/config.json
+rowvane-daemon checkpoint --runtime-dir ./orders/runtime --profile yes
+```
+
+The second command performs a checkpoint and includes that operation's exact profile in its receipt. The timers cover preparation, retained history verification, candidate write and verification, publication and retirement where applicable. Publication includes file synchronization and the authority switch. Total writer storage time includes phases and coordinator overhead. A blank phase means that operation did not run. For example, the coordinator can verify and adopt an existing candidate without writing it again. The checkpoint profile carries no source rows or SQL.
+
+Local API clients can check for `checkpoint_profile` in the authenticated status capabilities, then use `GET /api/v1/admin/checkpoints`. The response contains the current checkpoint and the last completed `profile` or `null`, under one instance, run and published commit. A failed cleanup can leave the current checkpoint ahead of the last completed profile. An explicit `POST` to the same path with `{"include_profile":true}` returns that request's timing with the normal receipt. Times use decimal nanosecond strings. Skipped phases are `null`.
 
 ## Measure source correction cost
 

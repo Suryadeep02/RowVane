@@ -42,6 +42,52 @@ fn reference(disk: &ModelFs) -> GenerationReference {
         _ => unreachable!(),
     }
 }
+
+#[test]
+fn checkpoint_profile_is_exact_success_only_and_run_local() {
+    let (disk, mut store) = prepared();
+    assert!(store.last_checkpoint_profile().is_none());
+    let rotated = completed(store.checkpoint());
+    let profile = store.last_checkpoint_profile().unwrap();
+    assert_eq!(profile.trigger, CheckpointTrigger::Manual);
+    assert_eq!(profile.cut, rotated.cut);
+    assert_eq!(profile.generation, rotated.generation);
+    assert_eq!(u128::from(profile.elapsed_nanos), rotated.pause_nanos);
+    assert!(!profile.already_current);
+    let phases = &profile.phases;
+    let candidate = phases.candidate.as_ref().unwrap();
+    assert_eq!(candidate.verification, CheckpointVerification::Digest);
+    let timed = phases.prepare_nanos
+        + phases.retained_verify_nanos.unwrap()
+        + candidate.write_nanos.unwrap()
+        + candidate.verify_nanos
+        + phases.publish_nanos.unwrap();
+    assert!(timed <= profile.elapsed_nanos);
+    assert!(phases.pending_retirement_nanos.is_none() && phases.retire_nanos.is_none());
+
+    let same_cut = completed(store.checkpoint());
+    let profile = store.last_checkpoint_profile().unwrap().clone();
+    assert!(profile.already_current);
+    assert_eq!(profile.generation, rotated.generation);
+    assert_eq!(u128::from(profile.elapsed_nanos), same_cut.pause_nanos);
+    assert!(profile.phases.candidate.is_none() && profile.phases.publish_nanos.is_none());
+    assert!(profile.phases.prepare_nanos <= profile.elapsed_nanos);
+
+    success(store.submit(&id(PRODUCER), 2, request()));
+    disk.free_space(0);
+    assert!(matches!(store.checkpoint(), CheckpointOutcome::Rejected(_)));
+    assert_eq!(store.last_checkpoint_profile(), Some(&profile));
+    disk.free_space(u64::MAX);
+    disk.fail_at(disk.trace().len());
+    assert!(matches!(store.checkpoint(), CheckpointOutcome::Unknown(_)));
+    assert_eq!(store.last_checkpoint_profile(), Some(&profile));
+    drop(store);
+    disk.crash();
+    let reopened = EngineStore::open_with_fs(disk, options()).unwrap();
+    assert!(reopened.last_checkpoint_profile().is_none());
+    assert_cut(&reopened);
+}
+
 #[test]
 fn commit_and_byte_thresholds_rotate_at_exact_boundary_before_the_next_accepted_request() {
     for threshold in ["commits", "bytes", "disabled", "above_bytes"] {
@@ -62,8 +108,13 @@ fn commit_and_byte_thresholds_rotate_at_exact_boundary_before_the_next_accepted_
         if matches!(threshold, "commits" | "bytes") {
             assert_eq!(current.checkpoint.commit.get(), OLD_COMMIT);
             assert_eq!(current.wal.generation.get(), 2);
+            let profile = store.last_checkpoint_profile().unwrap();
+            assert_eq!(profile.trigger, CheckpointTrigger::Automatic);
+            assert_eq!(profile.cut, OLD_COMMIT);
+            assert_eq!(profile.generation, 2);
         } else {
             assert_eq!(current.checkpoint.commit.get(), 0);
+            assert!(store.last_checkpoint_profile().is_none());
         }
     }
 }
@@ -166,6 +217,14 @@ fn later_checkpoints_retire_only_the_bound_old_generation_after_new_manifest_roo
     let before = disk.trace().len();
     let report = completed(store.checkpoint());
     assert_eq!(report.retired_files, 2);
+    assert!(
+        store
+            .last_checkpoint_profile()
+            .unwrap()
+            .phases
+            .retire_nanos
+            .is_some()
+    );
     let files = disk.files();
     assert!(!files.contains_key(&StorageFile::Checkpoint(0).relative()));
     assert!(!files.contains_key(&StorageFile::Wal(1).relative()));
@@ -263,9 +322,15 @@ fn each_retirement_unlink_and_directory_sync_failure_preserves_current_and_previ
     assert_eq!(cuts.len(), 8);
     for cut in cuts {
         let (disk, mut store) = before_retire();
+        let last_success = store.last_checkpoint_profile().unwrap().clone();
         disk.fail_at(disk.trace().len() + cut);
         assert!(matches!(store.checkpoint(), CheckpointOutcome::Unknown(_)));
         assert_eq!(store.lifecycle(), StoreLifecycle::Faulted);
+        assert_eq!(
+            store.checkpoint_generation().checkpoint.commit.get(),
+            NEW_COMMIT
+        );
+        assert_eq!(store.last_checkpoint_profile(), Some(&last_success));
         drop(store);
         disk.crash();
         let mut store = EngineStore::open_with_fs(disk.clone(), options()).unwrap();

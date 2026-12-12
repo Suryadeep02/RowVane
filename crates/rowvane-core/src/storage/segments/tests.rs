@@ -1164,6 +1164,17 @@ fn checkpoint_retirement_case(hold_pin: bool) {
         store.checkpoint(),
         CheckpointOutcome::Completed(_)
     ));
+    assert_eq!(
+        store
+            .last_checkpoint_profile()
+            .unwrap()
+            .phases
+            .candidate
+            .as_ref()
+            .unwrap()
+            .verification,
+        crate::storage::CheckpointVerification::Reconstructed,
+    );
     for sequence in 2..=18 {
         request.expected_commit = Some(DecimalU64::new(sequence + 1));
         request.operations = vec![Mutation::Upsert {

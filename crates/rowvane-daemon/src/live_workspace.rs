@@ -1,5 +1,6 @@
 use crate::{
     api::{CHECKPOINT_UNKNOWN, ReadCut},
+    checkpoint_profile,
     client_submit::{
         Client, check_runtime_path, is_digest, open_private_directory, read_session,
         read_session_if_present, same_live_session,
@@ -98,6 +99,8 @@ pub(crate) struct CheckpointReceipt {
     generation: DecimalU64,
     bytes: DecimalU64,
     already_current: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<checkpoint_profile::Profile>,
 }
 
 #[derive(Default)]
@@ -593,7 +596,10 @@ impl Status {
     }
 }
 
-pub(crate) async fn checkpoint(runtime_path: &Path) -> Result<CheckpointReceipt> {
+pub(crate) async fn checkpoint(
+    runtime_path: &Path,
+    include_profile: bool,
+) -> Result<CheckpointReceipt> {
     let (mut client, status) = connect(runtime_path).await?;
     if status.lifecycle != Availability::Ready || status.view_build.is_some() {
         return Err(Error::new(
@@ -601,9 +607,15 @@ pub(crate) async fn checkpoint(runtime_path: &Path) -> Result<CheckpointReceipt>
             "the workspace cannot currently checkpoint",
         ));
     }
+    if include_profile {
+        require_checkpoint_profile(&status)?;
+    }
     client.write_epoch = status.authority_epoch;
-    let receipt: CheckpointReceipt = client
-        .checked_long_post("/api/v1/admin/checkpoints", &serde_json::json!({}))
+    let mut receipt: CheckpointReceipt = client
+        .checked_long_post(
+            checkpoint_profile::ROUTE,
+            &checkpoint_profile::Request { include_profile },
+        )
         .await
         .map_err(|error| match error.code.as_str() {
             "CLIENT_NETWORK" | "CLIENT_PROTOCOL" => checkpoint_unknown(),
@@ -620,10 +632,72 @@ pub(crate) async fn checkpoint(runtime_path: &Path) -> Result<CheckpointReceipt>
         || receipt.bytes.get() == 0
         || unchanged_generation != (receipt.cut == status.checkpoint.cut)
         || (unchanged_generation && !receipt.already_current)
+        || include_profile
+            && receipt.profile.as_ref().is_none_or(|profile| {
+                !profile.valid()
+                    || profile.trigger != checkpoint_profile::Trigger::Manual
+                    || profile.cut != receipt.cut
+                    || profile.generation != receipt.generation
+                    || profile.already_current != receipt.already_current
+            })
     {
         return Err(checkpoint_unknown());
     }
+    if !include_profile {
+        receipt.profile = None;
+    }
     Ok(receipt)
+}
+
+pub(crate) async fn read_checkpoint_profile(
+    runtime_path: &Path,
+) -> Result<checkpoint_profile::Observation> {
+    let runtime = open_private_directory(runtime_path)?;
+    let (client, status) = connect_current(runtime_path, &runtime).await?;
+    require_checkpoint_profile(&status)?;
+    let observation: checkpoint_profile::Observation =
+        client.checked_get(checkpoint_profile::ROUTE).await?;
+    if observation.instance_id != status.instance_id
+        || observation.run_id != status.run_id
+        || observation.published_commit.get() < status.published_commit.get()
+        || !same_live_session(runtime_path, &runtime, &client)?
+    {
+        return Err(Error::new(
+            "WORKSPACE_CHANGED",
+            "the live session changed while reading the checkpoint profile",
+        ));
+    }
+    let current = &observation.checkpoint;
+    if current.cut.get() < status.checkpoint.cut.get()
+        || current.cut.get() > observation.published_commit.get()
+        || current.generation.get() == 0
+        || current.generation.get() < status.checkpoint.generation.get()
+        || observation.profile.as_ref().is_some_and(|profile| {
+            !profile.valid()
+                || profile.cut.get() > current.cut.get()
+                || profile.generation.get() > current.generation.get()
+        })
+    {
+        return Err(Error::new(
+            "CLIENT_PROTOCOL",
+            "the daemon returned an inconsistent checkpoint profile",
+        ));
+    }
+    Ok(observation)
+}
+
+fn require_checkpoint_profile(status: &Status) -> Result<()> {
+    if !status
+        .capabilities
+        .iter()
+        .any(|name| name == checkpoint_profile::CAPABILITY)
+    {
+        return Err(Error::new(
+            "CHECKPOINT_PROFILE_UNAVAILABLE",
+            "the daemon does not support checkpoint profiles",
+        ));
+    }
+    Ok(())
 }
 
 fn checkpoint_unknown() -> Error {

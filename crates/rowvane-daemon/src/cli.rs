@@ -55,7 +55,8 @@ rowvane-daemon doctor --config PATH
 rowvane-daemon doctor --runtime-dir PATH
 rowvane-daemon status (--runtime-dir PATH | --service-config PATH) [--require-ready yes | --wait-ready SECONDS | --wait-readable SECONDS] [--expect-instance ID] [--min-commit N]
 rowvane-daemon watch-workspace (--runtime-dir PATH | --service-config PATH) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--interval-ms MS] [--count FRAMES]
-rowvane-daemon checkpoint --runtime-dir PATH
+rowvane-daemon checkpoint --runtime-dir PATH [--profile yes]
+rowvane-daemon checkpoint-profile (--runtime-dir PATH | --service-config FILE)
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
 rowvane-daemon inspect-backup --package PATH [--config PATH] [--requirements FILE]
@@ -436,7 +437,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--expect-instance",
             "--min-commit",
         ],
-        "checkpoint" => &["--data-dir", "--config", "--runtime-dir"],
+        "checkpoint" => &["--data-dir", "--config", "--runtime-dir", "--profile"],
+        "checkpoint-profile" => &["--runtime-dir", "--service-config"],
         "init" | "compact-history" | "inspect-log" | "export-diagnostics" => {
             &["--data-dir", "--config"]
         }
@@ -541,11 +543,23 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(serde_json::to_value(report)?)?;
         return Ok(());
     }
+    if command == "checkpoint-profile" {
+        let runtime = required_live_runtime_path(&flags)?;
+        let report =
+            server_runtime()?.block_on(live_workspace::read_checkpoint_profile(&runtime))?;
+        output(serde_json::to_value(report)?)?;
+        return Ok(());
+    }
     if matches!(command, "status" | "checkpoint") {
         let require_ready = match flags.get("--require-ready") {
             None => false,
             Some(value) if value == "yes" => true,
             Some(_) => return Err("use --require-ready yes".into()),
+        };
+        let include_profile = match flags.get("--profile") {
+            None => false,
+            Some(value) if value == "yes" => true,
+            Some(_) => return Err("use --profile yes".into()),
         };
         let wait_option = match (
             flags.contains_key("--wait-ready"),
@@ -571,7 +585,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         if let Some(runtime) = live_runtime_path(&flags)? {
             let executor = server_runtime()?;
             let report = if command == "checkpoint" {
-                serde_json::to_value(executor.block_on(live_workspace::checkpoint(&runtime))?)?
+                serde_json::to_value(
+                    executor.block_on(live_workspace::checkpoint(&runtime, include_profile))?,
+                )?
             } else if let Some((target, wait)) = wait {
                 serde_json::to_value(
                     executor
@@ -586,6 +602,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             };
             output(report)?;
             return Ok(());
+        }
+        if include_profile {
+            return Err("--profile needs --runtime-dir".into());
         }
         if require_ready {
             return Err("--require-ready needs --runtime-dir or --service-config".into());

@@ -19,6 +19,41 @@ const snapshot = {
 
 const reply = (value, options) => Response.json(value, options);
 
+test("checkpoint profile reads are authenticated and check run, cut, and nonoverlapping phases", async () => {
+  const expected = { ...cut, checkpoint: { cut: "24", generation: "4" } };
+  const profile = {
+    cut: "20", generation: "3", trigger: "automatic", already_current: false, elapsed_nanos: "1800",
+    phases: {
+      prepare_nanos: "900", pending_retirement_nanos: null, retained_verify_nanos: "200",
+      candidate: { write_nanos: null, verify_nanos: "100", verification: "digest" },
+      publish_nanos: "100", retire_nanos: null,
+    },
+  };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/admin/checkpoints");
+    assert.equal(init.method, "GET");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    return reply({ ...expected, profile });
+  });
+  assert.deepEqual(await client.checkpointProfile(expected), { ...expected, profile });
+  assert.deepEqual(await new LocalClient(token, async () => reply({ ...expected, profile: null })).checkpointProfile(expected),
+    { ...expected, profile: null });
+  for (const altered of [
+    { ...expected },
+    { ...cut, profile },
+    { ...expected, profile, run_id: view },
+    { ...expected, profile, published_commit: "24" },
+    { ...expected, profile, checkpoint: { cut: "23", generation: "4" } },
+    { ...expected, profile: { ...profile, cut: "25" } },
+    { ...expected, profile: { ...profile, generation: "5" } },
+    { ...expected, profile: { ...profile, already_current: true } },
+    { ...expected, profile: { ...profile, elapsed_nanos: "1000" } },
+    { ...expected, profile: { ...profile, elapsed_nanos: "18446744073709551616" } },
+  ]) {
+    await assert.rejects(new LocalClient(token, async () => reply(altered)).checkpointProfile(expected), { code: "PROTOCOL_ERROR" });
+  }
+});
+
 test("relationship checks require one cut, consistent counts, and distinct typed missing keys", async () => {
   const relationship = {
     fact: { table_id: instance, column_id: run },

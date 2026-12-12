@@ -40,6 +40,54 @@ pub struct CheckpointReport {
     pub retired_files: usize,
     pub already_current: bool,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckpointTrigger {
+    Manual,
+    Automatic,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CheckpointVerification {
+    Digest,
+    Reconstructed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointCandidateProfile {
+    /// Absent when the coordinator verified an existing candidate file.
+    pub write_nanos: Option<u64>,
+    pub verify_nanos: u64,
+    pub verification: CheckpointVerification,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CheckpointPhases {
+    pub prepare_nanos: u64,
+    pub pending_retirement_nanos: Option<u64>,
+    pub retained_verify_nanos: Option<u64>,
+    pub candidate: Option<CheckpointCandidateProfile>,
+    pub publish_nanos: Option<u64>,
+    pub retire_nanos: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointProfile {
+    pub cut: u64,
+    pub generation: u64,
+    pub trigger: CheckpointTrigger,
+    pub already_current: bool,
+    /// Time inside the storage coordinator. Any unclassified work is included.
+    pub elapsed_nanos: u64,
+    pub phases: CheckpointPhases,
+}
+
+struct PublishedCheckpoint {
+    generation: u64,
+    candidate: CheckpointCandidateProfile,
+    publish_nanos: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckpointPoint {
     Frozen,
@@ -184,7 +232,7 @@ impl<F: StorageFs> EngineStore<F> {
         if self.directory.fs.available_space()? < reserve {
             return Err(super::maintenance::capacity().into());
         }
-        let generation = self.publish_checkpoint(
+        let published = self.publish_checkpoint(
             &summary,
             budget,
             CheckpointMode::Replace {
@@ -198,7 +246,7 @@ impl<F: StorageFs> EngineStore<F> {
         self.checkpoint_segments.clone_from(&root);
         self.segment_root = root;
         self.checkpoint_observe(CheckpointPoint::WriterSwitched);
-        let mut report = report(&summary, generation, started, false);
+        let mut report = report(&summary, published.generation, started, false);
         report.bytes = self.directory.checkpoint_bytes;
         report.retired_files = already_retired + self.finish_pending_retirement(budget)?;
         report.retired_files +=
@@ -216,7 +264,7 @@ impl<F: StorageFs> EngineStore<F> {
             return self.replace_history(self.options.workspace_key.clone());
         }
         let started = Instant::now();
-        let mut report = match self.checkpoint() {
+        let mut report = match self.checkpoint_measured(0, None) {
             CheckpointOutcome::Completed(report) => report,
             outcome => return outcome,
         };
@@ -323,13 +371,49 @@ impl<F: StorageFs> EngineStore<F> {
     }
 
     pub fn checkpoint(&mut self) -> CheckpointOutcome {
-        self.checkpoint_reserved(0)
+        self.checkpoint_measured(0, Some(CheckpointTrigger::Manual))
     }
     pub(super) fn checkpoint_reserved(&mut self, reserved: u64) -> CheckpointOutcome {
+        self.checkpoint_measured(reserved, Some(CheckpointTrigger::Automatic))
+    }
+
+    pub fn last_checkpoint_profile(&self) -> Option<&CheckpointProfile> {
+        self.last_checkpoint_profile.as_ref()
+    }
+
+    fn checkpoint_measured(
+        &mut self,
+        reserved: u64,
+        trigger: Option<CheckpointTrigger>,
+    ) -> CheckpointOutcome {
+        let started = Instant::now();
+        let mut phases = CheckpointPhases::default();
+        let mut outcome = self.run_checkpoint(reserved, started, &mut phases);
+        if let CheckpointOutcome::Completed(report) = &mut outcome {
+            report.pause_nanos = started.elapsed().as_nanos();
+            if let Some(trigger) = trigger {
+                self.last_checkpoint_profile = Some(CheckpointProfile {
+                    cut: report.cut,
+                    generation: report.generation,
+                    trigger,
+                    already_current: report.already_current,
+                    elapsed_nanos: u64::try_from(report.pause_nanos).unwrap_or(u64::MAX),
+                    phases,
+                });
+            }
+        }
+        outcome
+    }
+
+    fn run_checkpoint(
+        &mut self,
+        reserved: u64,
+        started: Instant,
+        phases: &mut CheckpointPhases,
+    ) -> CheckpointOutcome {
         if self.restore_status.is_some() {
             return CheckpointOutcome::Rejected(super::restoration::required());
         }
-        let started = Instant::now();
         if self.faulted {
             return CheckpointOutcome::Rejected(Error::new(
                 "WRITER_FAULTED",
@@ -346,11 +430,17 @@ impl<F: StorageFs> EngineStore<F> {
                 .saturating_sub(8192),
         };
         self.faulted = true;
+        let pending_retirement = matches!(self.directory.metadata.manifest.base_manifest(),
+            MetadataRecord::ManifestV3(base) if !base.retiring.is_empty());
+        let pending_started = Instant::now();
         let carried_retirement = match self.finish_pending_retirement(budget) {
             Ok(retired) => retired,
             Err(error) => return CheckpointOutcome::Unknown(error),
         };
+        phases.pending_retirement_nanos =
+            pending_retirement.then(|| elapsed_nanos(pending_started));
         self.faulted = false;
+        let preparing = Instant::now();
         let summary = match self
             .checkpoint_summary
             .as_ref()
@@ -370,18 +460,24 @@ impl<F: StorageFs> EngineStore<F> {
             Err(error) => return CheckpointOutcome::Rejected(error),
         };
         if current.checkpoint.commit.get() == self.state.commit() {
+            phases.prepare_nanos = elapsed_nanos(preparing);
             let mut report = report(&summary, current.wal.generation.get(), started, true);
             report.bytes = self.directory.checkpoint_bytes;
             report.retired_files = carried_retirement;
             if self.segment_root.is_some() && self.directory.metadata.previous().is_some() {
                 self.faulted = true;
+                let verifying = Instant::now();
                 match self
                     .verify_retained_generation(budget)
                     .and_then(|(_, start)| {
-                        self.retire_segments(
+                        phases.retained_verify_nanos = Some(elapsed_nanos(verifying));
+                        let retiring = Instant::now();
+                        let retired = self.retire_segments(
                             &start.ok_or_else(super::authority::corrupt)?,
                             budget.max_staged_bytes,
-                        )
+                        )?;
+                        phases.retire_nanos = Some(elapsed_nanos(retiring));
+                        Ok(retired)
                     }) {
                     Ok(retired) => report.retired_files += retired,
                     Err(error) => return CheckpointOutcome::Unknown(error),
@@ -403,12 +499,15 @@ impl<F: StorageFs> EngineStore<F> {
             }
             Err(error) => return CheckpointOutcome::Rejected(error),
         }
+        phases.prepare_nanos = elapsed_nanos(preparing);
         self.faulted = true;
         self.checkpoint_observe(CheckpointPoint::Frozen);
+        let verifying = Instant::now();
         let seal = match self.verify_retained_generation(budget) {
             Ok((seal, _)) => seal,
             Err(error) => return CheckpointOutcome::Unknown(error),
         };
+        phases.retained_verify_nanos = Some(elapsed_nanos(verifying));
         let reserve = self
             .options
             .checkpoint_disk_reserve(self.stored_checkpoint_bytes(summary.bytes));
@@ -430,11 +529,15 @@ impl<F: StorageFs> EngineStore<F> {
             .cloned()
             .map(|previous| (previous, current.checkpoint.commit.get()));
         match self.publish_checkpoint(&summary, budget, CheckpointMode::Seal(seal)) {
-            Ok(generation) => {
+            Ok(published) => {
+                phases.candidate = Some(published.candidate);
+                phases.publish_nanos = Some(published.publish_nanos);
                 self.checkpoint_summary = Some(summary.clone());
                 let sealed_segments =
                     std::mem::replace(&mut self.checkpoint_segments, self.segment_root.clone());
                 self.checkpoint_observe(CheckpointPoint::WriterSwitched);
+                let retires = retire.is_some() || sealed_segments.is_some();
+                let retiring = Instant::now();
                 let mut retired_files = if let Some((previous, end)) = retire {
                     match self.retire_generation(previous, end, budget.max_staged_bytes) {
                         Ok(count) => count,
@@ -449,8 +552,9 @@ impl<F: StorageFs> EngineStore<F> {
                         Err(error) => return CheckpointOutcome::Unknown(error),
                     }
                 }
+                phases.retire_nanos = retires.then(|| elapsed_nanos(retiring));
                 self.faulted = false;
-                let mut report = report(&summary, generation, started, false);
+                let mut report = report(&summary, published.generation, started, false);
                 report.bytes = self.directory.checkpoint_bytes;
                 report.retired_files = carried_retirement + retired_files;
                 CheckpointOutcome::Completed(report)
@@ -481,7 +585,7 @@ impl<F: StorageFs> EngineStore<F> {
         summary: &CheckpointSummary,
         budget: CheckpointBudget,
         mode: CheckpointMode<'_>,
-    ) -> std::result::Result<u64, CheckpointPublishError> {
+    ) -> std::result::Result<PublishedCheckpoint, CheckpointPublishError> {
         let current = self.directory.metadata.current();
         let cut = self.state.commit();
         let exhausted = cut == u64::MAX;
@@ -514,17 +618,29 @@ impl<F: StorageFs> EngineStore<F> {
                 StorageFile::CheckpointGeneration { cut, generation },
             ),
         };
-        let stored = if self.directory.fs.file_exists(final_path)? {
+        let (stored, candidate, publishing) = if self.directory.fs.file_exists(final_path)? {
             if replacement {
                 return Err(super::authority::corrupt().into());
             }
-            let verified =
+            let verifying = Instant::now();
+            let (verified, verification) =
                 self.verify_checkpoint_candidate(final_path, summary, budget, key, root)?;
+            let verify_nanos = elapsed_nanos(verifying);
             self.checkpoint_observe(CheckpointPoint::CheckpointVerified);
+            let publishing = Instant::now();
             self.directory.fs.sync_existing(final_path)?;
             self.checkpoint_observe(CheckpointPoint::CheckpointSynchronized);
-            verified
+            (
+                verified,
+                CheckpointCandidateProfile {
+                    write_nanos: None,
+                    verify_nanos,
+                    verification,
+                },
+                publishing,
+            )
         } else {
+            let writing = Instant::now();
             let temp = available_slot(&mut self.directory.fs, |slot| {
                 StorageFile::CheckpointAttempt { cut, slot }
             })?;
@@ -567,28 +683,40 @@ impl<F: StorageFs> EngineStore<F> {
             if written != *summary {
                 return Err(super::authority::corrupt().into());
             }
+            let write_nanos = elapsed_nanos(writing);
             self.checkpoint_observe(CheckpointPoint::CheckpointWritten);
-            let verified = match self.verify_checkpoint_candidate(temp, summary, budget, key, root)
-            {
-                Ok(digest) => digest,
-                Err(error) => {
-                    if matches!(error, CheckpointPublishError::ReadbackLimit) {
-                        drop(file);
-                        self.directory.fs.remove_file(temp)?;
+            let verifying = Instant::now();
+            let (verified, verification) =
+                match self.verify_checkpoint_candidate(temp, summary, budget, key, root) {
+                    Ok(digest) => digest,
+                    Err(error) => {
+                        if matches!(error, CheckpointPublishError::ReadbackLimit) {
+                            drop(file);
+                            self.directory.fs.remove_file(temp)?;
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             if verified != disk_digest {
                 return Err(super::authority::corrupt().into());
             }
+            let verify_nanos = elapsed_nanos(verifying);
             self.checkpoint_observe(CheckpointPoint::CheckpointVerified);
+            let publishing = Instant::now();
             file.sync_all().map_err(|_| io_error())?;
             self.checkpoint_observe(CheckpointPoint::CheckpointSynchronized);
             drop(file);
             self.directory.fs.rename(temp, final_path)?;
             self.checkpoint_observe(CheckpointPoint::CheckpointRenamed);
-            verified
+            (
+                verified,
+                CheckpointCandidateProfile {
+                    write_nanos: Some(write_nanos),
+                    verify_nanos,
+                    verification,
+                },
+                publishing,
+            )
         };
         self.directory.fs.sync_dir(StorageDir::Checkpoints)?;
         self.checkpoint_observe(CheckpointPoint::CheckpointsSynchronized);
@@ -659,7 +787,11 @@ impl<F: StorageFs> EngineStore<F> {
         self.directory.checkpoint_bytes = stored.bytes;
         self.published_wal_bytes = writer.position();
         self.writer = writer;
-        Ok(generation)
+        Ok(PublishedCheckpoint {
+            generation,
+            candidate,
+            publish_nanos: elapsed_nanos(publishing),
+        })
     }
 
     fn next_checkpoint_generation(
@@ -737,7 +869,10 @@ impl<F: StorageFs> EngineStore<F> {
         budget: CheckpointBudget,
         key: Option<&crate::privacy::WorkspaceKey>,
         expected_root: Option<&segments::SegmentRoot>,
-    ) -> std::result::Result<crate::privacy::FileDigest, CheckpointPublishError> {
+    ) -> std::result::Result<
+        (crate::privacy::FileDigest, CheckpointVerification),
+        CheckpointPublishError,
+    > {
         let source = self.state.checkpoint_source();
         if key.is_none()
             && expected_root.is_none()
@@ -753,10 +888,13 @@ impl<F: StorageFs> EngineStore<F> {
             if bytes != expected.bytes {
                 return Err(super::authority::corrupt().into());
             }
-            return Ok(crate::privacy::FileDigest {
-                bytes,
-                sha256: expected.file_sha256.clone(),
-            });
+            return Ok((
+                crate::privacy::FileDigest {
+                    bytes,
+                    sha256: expected.file_sha256.clone(),
+                },
+                CheckpointVerification::Digest,
+            ));
         }
         // The private reconstructed root coexists with the current root and any
         // write waiting on maintenance. Its state and decoder workspace both
@@ -799,7 +937,7 @@ impl<F: StorageFs> EngineStore<F> {
         {
             return Err(super::authority::corrupt().into());
         }
-        Ok(stored)
+        Ok((stored, CheckpointVerification::Reconstructed))
     }
     fn verify_retained_generation(
         &mut self,
@@ -889,6 +1027,11 @@ impl<F: StorageFs> EngineStore<F> {
         Ok((seal, retained_start))
     }
 }
+
+fn elapsed_nanos(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn report(
     summary: &CheckpointSummary,
     generation: u64,
