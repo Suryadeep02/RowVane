@@ -41,3 +41,7 @@ python3.12 -m venv .tools/python
 scripts/check
 scripts/dev npm --prefix console test
 ```
+
+## License
+
+RowVane is licensed under the [Apache License 2.0](LICENSE). See the [copyright notice](NOTICE) and [third-party notices](THIRD_PARTY_NOTICES.txt).

@@ -1117,6 +1117,8 @@ copy="$scratch/installer.tar.gz"
 [[ -f "$copy" && ! -L "$copy" ]] || fail "select a regular offline bundle"
 members="$(/usr/bin/tar -tzf "$copy" | LC_ALL=C sort)"
 [[ "$members" == 'RowVane/
+RowVane/LICENSE
+RowVane/NOTICE
 RowVane/THIRD_PARTY_NOTICES.txt
 RowVane/console/
 RowVane/console/index.html
@@ -1159,7 +1161,11 @@ RowVane/rowvane-daemon' ]] || fail "offline bundle file list differs from the re
   fail "offline bundle contains a non-regular member"
 /usr/bin/tar -xzf "$copy" -C "$scratch"
 printf '%s\n' "$members"
-[[ -x "$scratch/RowVane/rowvane-daemon" && -s "$scratch/RowVane/THIRD_PARTY_NOTICES.txt" ]]
+[[ -x "$scratch/RowVane/rowvane-daemon" ]]
+for name in LICENSE NOTICE THIRD_PARTY_NOTICES.txt; do
+  [[ -s "$scratch/RowVane/$name" ]] && /usr/bin/cmp -s "$task_root/$name" "$scratch/RowVane/$name" ||
+    fail "offline bundle $name differs from the source tree"
+done
 [[ -s "$scratch/RowVane/examples/draft_report.py" ]] || fail "missing installed SQL draft helper"
 [[ -s "$scratch/RowVane/examples/ask_rowvane.py" && -s "$scratch/RowVane/examples/help-topics.json" ]] ||
   fail "missing installed help topics and assistant"
