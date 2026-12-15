@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -96,6 +97,25 @@ class RehearsalCliTest(unittest.TestCase):
             code = rehearse_report.main(args)
         return code, out.getvalue(), err.getvalue()
 
+    def test_proposal_schema_constrains_multiplicities_in_seed_and_step_bags(self):
+        maximum = str((1 << 127) - 1)
+        for model in ("example-model", "ft:example-model:example::id"):
+            request = rehearse_report.build_request(model, SCHEMA, [], "An example rule", None)
+            case = request["text"]["format"]["schema"]["properties"]["cases"]["items"]["properties"]
+            step = case["steps"]["items"]["properties"]
+            for label, bag in (("seed", case["expected"]), ("step", step["expected"])):
+                with self.subTest(model=model, bag=label):
+                    count = bag["items"]["properties"]["multiplicity"]
+                    self.assertEqual(count["type"], "string")
+                    self.assertIn(maximum, count["description"])
+                    if model.startswith("ft:"):
+                        self.assertNotIn("pattern", count)
+                        continue
+                    for valid in ("1", "2", maximum):
+                        self.assertIsNotNone(re.search(count["pattern"], valid))
+                    for invalid in ("0", "01", "+2", "2.0", " 2", "٢", "1" * 40):
+                        self.assertIsNone(re.search(count["pattern"], invalid))
+
     @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
     def test_preview_sends_no_requests_and_shows_only_selected_context(self):
         args = self.draft_args()
@@ -149,6 +169,40 @@ class RehearsalCliTest(unittest.TestCase):
             self.assertEqual(provider.call_args.args[1], "private-test-token")
             self.assertEqual(self.invoke(args)[0], 1)
             self.assertEqual(provider.call_count, 4)
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_invalid_proposal_multiplicity_identifies_the_field_without_saving(self):
+        proposal = self.root / "proposal.json"
+        args = self.draft_args() + ["--send", "--output", str(proposal)]
+        limit = (1 << 127) - 1
+        with (patch.object(rehearse_report, "call_openai") as provider,
+              patch.dict(os.environ, {"OPENAI_API_KEY": "private-test-token"})):
+            for field, weight, reason in (
+                ("seed", "02", "leading zeros"),
+                ("seed", "0", "positive"),
+                ("step", "2\n", "ASCII digits"),
+                ("step", 2, "decimal string"),
+                ("step", str(limit + 1), f"no greater than {limit}"),
+                ("step", "private-test-token", "decimal string"),
+            ):
+                with self.subTest(field=field, weight=weight):
+                    case = fixture()["cases"][0]
+                    case["name"] = "private-case-name"
+                    bag = case if field == "seed" else case["steps"][1]
+                    bag["expected"][0]["multiplicity"] = weight
+                    provider.return_value = {"status": "completed", "output": [
+                        {"type": "message", "role": "assistant", "status": "completed",
+                         "content": [{"type": "output_text", "text": json.dumps({"cases": [case]})}]},
+                    ]}
+                    code, out, err = self.invoke(args)
+                    self.assertEqual((code, out), (1, ""))
+                    path = "cases[0]" if field == "seed" else "cases[0].steps[1]"
+                    self.assertIn(f"{path}.expected[0].multiplicity", err)
+                    self.assertIn(reason, err)
+                    self.assertNotIn("private-test-token", err)
+                    self.assertNotIn("private-case-name", err)
+                    self.assertFalse(proposal.exists())
+        self.assertEqual(rehearse_report.multiplicity(str(limit)), limit)
 
     def test_shape_and_limits_are_checked_before_starting_a_daemon(self):
         suite = fixture()

@@ -119,19 +119,22 @@ def mutations(items, tables, *, seed=False):
         values(columns, item["values"])
 
 
-def multiplicity(value):
-    if not isinstance(value, str) or not POSITIVE.fullmatch(value) or int(value) > MAX_MULTIPLICITY:
-        raise DraftError("A multiplicity must be a positive decimal string within the signed 128-bit range.")
-    return int(value)
+def multiplicity(value, *, field="A multiplicity"):
+    if not isinstance(value, str) or not POSITIVE.fullmatch(value):
+        raise DraftError(f"{field} must be a positive decimal string with 1 to 39 ASCII digits and no leading zeros.")
+    count = int(value)
+    if count > MAX_MULTIPLICITY:
+        raise DraftError(f"{field} must be no greater than {MAX_MULTIPLICITY}.")
+    return count
 
 
-def expected_bag(rows, columns=None):
+def expected_bag(rows, columns=None, *, path="expected"):
     bounded_list(rows, MAX_ROWS, "Expected distinct rows")
     if columns is not None:
         # An expectation can require NULL even when the query under test excludes it.
         columns = [{**column, "nullable": True} for column in columns]
     bag = Counter()
-    for row in rows:
+    for index, row in enumerate(rows):
         fields(row, "values multiplicity", "expected row")
         weight, payload = row["multiplicity"], row["values"]
         if columns is not None:
@@ -143,7 +146,7 @@ def expected_bag(rows, columns=None):
         key = tuple(payload)
         if key in bag:
             raise DraftError("Combine equal expected tuples into one row with their total multiplicity.")
-        bag[key] = multiplicity(weight)
+        bag[key] = multiplicity(weight, field=f"{path}[{index}].multiplicity")
     return bag
 
 
@@ -152,21 +155,22 @@ def validate_suite(suite, tables, columns=None):
     if suite["format"] != SUITE_FORMAT:
         raise DraftError("Unsupported report rehearsal format.")
     bounded_list(suite["cases"], MAX_CASES, "Cases", minimum=1)
-    for case in suite["cases"]:
+    for case_index, case in enumerate(suite["cases"]):
         fields(case, "name seed expected steps", "case")
         if not small_text(case["name"], 100) or not case["name"].strip():
             raise DraftError("Give each case a short, nonempty name.")
         mutations(case["seed"], tables, seed=True)
-        expected_bag(case["expected"], columns)
+        case_path = f"cases[{case_index}]"
+        expected_bag(case["expected"], columns, path=f"{case_path}.expected")
         bounded_list(case["steps"], MAX_STEPS, "Steps")
-        for step in case["steps"]:
+        for step_index, step in enumerate(case["steps"]):
             fields(step, "name mutations expected retry_after_restart", "step")
             if not small_text(step["name"], 100) or not step["name"].strip():
                 raise DraftError("Give each step a short, nonempty name.")
             if type(step["retry_after_restart"]) is not bool:
                 raise DraftError("retry_after_restart must be a JSON boolean.")
             mutations(step["mutations"], tables)
-            expected_bag(step["expected"], columns)
+            expected_bag(step["expected"], columns, path=f"{case_path}.steps[{step_index}].expected")
         unique_names(case["steps"])
     unique_names(suite["cases"])
 
@@ -495,7 +499,14 @@ def build_request(model, schema, columns, rule, effort):
     string = {"type": "string"}
     row = array({"type": ["string", "boolean", "null"]})
     mutation = obj(op={"type": "string", "enum": ["upsert", "delete"]}, table=string, values=row)
-    bag = array(obj(values=row, multiplicity=string))
+    count = {
+        "type": "string",
+        "description": f"Positive decimal string from 1 through {MAX_MULTIPLICITY} using ASCII digits and no leading zeros.",
+    }
+    # OpenAI Structured Outputs does not support string patterns on fine-tuned models.
+    if not model.startswith("ft:"):
+        count["pattern"] = f"^{POSITIVE.pattern}$"
+    bag = array(obj(values=row, multiplicity=count))
     step = obj(name=string, mutations=array(mutation), expected=bag, retry_after_restart={"type": "boolean"})
     case = obj(name=string, seed=array(mutation), expected=bag, steps=array(step))
     result = {
@@ -507,7 +518,8 @@ def build_request(model, schema, columns, rule, effort):
             "Use the supplied table name and column order for full upserts, or a one-element values array "
             "for a primary-key delete. The seed can only upsert. After the seed and each change, specify "
             "the entire expected result in report column order, using the rule to calculate expectations. "
-            "Combine identical result tuples into one row with a positive decimal string multiplicity. "
+            'Combine identical result tuples into one row with a quoted count such as "2". '
+            "Use only ASCII digits without leading zeros for multiplicity, and omit rows with zero copies. "
             "Use strings for integers, exact fixed-scale decimals, and UTC microseconds since the epoch. "
             "Use JSON true, false and null for booleans and NULL. Include a meaningful boundary or "
             "a change-and-reversal where the rule supports it. Duplicate transport retries are indicated "
