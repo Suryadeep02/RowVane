@@ -151,7 +151,7 @@ export function MutationComposer({ tables, reports = [], commit, sequence, confi
   }));
 
   return (
-    <section className="panel editor">
+    <section id="workspace-batch-composer" tabIndex={-1} className="panel editor section-target">
       <h2>Batch composer</h2>
       {sample && <div className="editor">
         <label htmlFor="sample-step">Revenue sample batch</label>

@@ -180,7 +180,9 @@ fn invalid_manifest() -> Error {
 
 fn validate_input(manifest: &Manifest, bytes: &[u8], version: &str) -> Result<()> {
     if manifest.file_sha256 != format!("{:x}", Sha256::digest(bytes)) {
-        return Err(reconcile());
+        return Err(reconcile_with(
+            "input file fingerprint differs from the prepared import. Compare the original file's SHA-256 with file_sha256 in the saved plan or manifest",
+        ));
     }
     validate_manifest(manifest, version)
 }
@@ -309,9 +311,12 @@ fn load_progress(
     let first_run = saved.is_none();
     let progress = match saved {
         Some(progress) => {
+            progress
+                .binding
+                .verify_workspace(&binding.instance_id, binding.write_epoch.as_ref())?;
             if progress.binding != binding {
                 if manifest.retention.is_some() {
-                    return Err(reconcile());
+                    return Err(progress::different_plan());
                 }
                 // The first retention-aware importer wrote out the default policy.
                 let mut previous = manifest.clone();
@@ -324,7 +329,7 @@ fn load_progress(
                     ..binding
                 };
                 if progress.binding != previous_binding {
-                    return Err(reconcile());
+                    return Err(progress::different_plan());
                 }
             }
             progress
@@ -416,10 +421,11 @@ fn open_import_file(path: &Path) -> Result<File> {
 }
 
 fn reconcile() -> Error {
-    Error::new(
-        "IMPORT_NEEDS_RECONCILIATION",
-        "file, schema, engine authority or source position differs",
-    )
+    reconcile_with("file, schema, engine authority or source position differs")
+}
+
+fn reconcile_with(message: &'static str) -> Error {
+    Error::new("IMPORT_NEEDS_RECONCILIATION", message)
 }
 
 fn storage() -> Error {

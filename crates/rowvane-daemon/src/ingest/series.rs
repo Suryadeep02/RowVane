@@ -1,6 +1,6 @@
 use super::{
     Manifest,
-    progress::{Binding, Progress},
+    progress::{Binding, Progress, different_plan},
     reconcile,
 };
 use rowvane_core::{
@@ -23,6 +23,12 @@ pub(super) struct Segment {
     pub(super) number: DecimalU64,
     pub(super) previous_offset: DecimalU64,
     pub(super) manifest_sha256: String,
+}
+
+impl Segment {
+    fn same_boundary(&self, other: &Self) -> bool {
+        self.number == other.number && self.previous_offset == other.previous_offset
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -65,22 +71,31 @@ impl SeriesProgress {
     pub(super) fn select(&mut self, binding: &Binding, segment: &Segment) -> Result<SegmentState> {
         let (last_segment, previous_offset) = self.boundary()?;
         let next_segment = last_segment.checked_add(1);
+        self.cursor
+            .binding
+            .verify_workspace(&binding.instance_id, binding.write_epoch.as_ref())?;
         if &self.cursor.binding != binding {
-            return Err(reconcile());
+            return Err(different_plan());
         }
         if let Some(active) = &self.active {
             return if active == segment {
                 Ok(SegmentState::Active)
+            } else if active.same_boundary(segment) {
+                Err(different_plan())
             } else {
                 Err(reconcile())
             };
         }
-        if self
+        if let Some(last) = self
             .completed
             .as_ref()
-            .is_some_and(|last| &last.segment == segment)
+            .filter(|last| last.segment.same_boundary(segment))
         {
-            return Ok(SegmentState::Complete);
+            return if &last.segment == segment {
+                Ok(SegmentState::Complete)
+            } else {
+                Err(different_plan())
+            };
         }
         if Some(segment.number.get()) != next_segment
             || segment.previous_offset.get() != previous_offset
@@ -224,7 +239,11 @@ mod tests {
             progress.select(&binding, &first),
             Ok(SegmentState::Active)
         ));
-        assert!(progress.select(&binding, &segment(1, 0, "c")).is_err());
+        let mismatched = progress
+            .select(&binding, &segment(1, 0, "c"))
+            .err()
+            .unwrap();
+        assert!(mismatched.message.contains("different import plan"));
         progress.cursor.confirmed = Some(Confirmed {
             position: Position {
                 offset: DecimalU64::new(4),
@@ -244,6 +263,11 @@ mod tests {
             progress.select(&binding, &first),
             Ok(SegmentState::Complete)
         ));
+        let mismatched = progress
+            .select(&binding, &segment(1, 0, "c"))
+            .err()
+            .unwrap();
+        assert!(mismatched.message.contains("different import plan"));
         assert!(progress.select(&binding, &segment(2, 3, "b")).is_err());
         assert!(matches!(
             progress.select(&binding, &second),

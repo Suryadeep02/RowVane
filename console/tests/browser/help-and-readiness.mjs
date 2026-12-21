@@ -58,6 +58,9 @@ async (page) => {
   await button("Build report requirements").press("Enter");
 
   const panel = page.getByRole("region", { name: "Report requirements", exact: true });
+  await panel.getByLabel("Source for requirements").waitFor().catch(async () => {
+    throw new Error("The requirements form did not open. " + await panel.innerText());
+  });
   await panel.getByLabel("Source for requirements").selectOption(source);
   await panel.getByRole("checkbox", { name: "Include watermark", exact: true }).press("Space");
   await panel.getByLabel("Minimum watermark (UTC microseconds)").fill("100");

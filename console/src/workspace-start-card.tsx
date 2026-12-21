@@ -15,7 +15,7 @@ const actions: Record<WorkspaceStart["kind"], { label: string; description: stri
 export function WorkspaceStartCard({ step, onOpen, children }: { step: WorkspaceStart; onOpen: () => void; children?: ReactNode }) {
   const action = actions[step.kind];
   const sample = step.kind.startsWith("sample-");
-  return <section className="panel">
+  return <section className="panel workspace-start-card">
     <h2>{sample ? "Revenue sample" : "Next step"}</h2>
     {step.kind === "sample-correct" && <p>Retail totals <strong>20,000 cents</strong> at commit {step.commit}.</p>}
     {step.kind === "sample-result" && <p>Retail totals <strong>21,500 cents</strong> at commit {step.commit}.</p>}

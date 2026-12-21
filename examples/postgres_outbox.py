@@ -568,7 +568,17 @@ def checked_postgres_audit_keys(rows, convert, lower, upper):
     return keys
 
 
-def audit_table_rows(send, catalog, table_id, expected, postgres_rows, max_rows, after=None, through=None):
+def count_audit_match(compared, postgres_row, row, column_counts):
+    if postgres_row == row:
+        compared["equal"] += 1
+        return
+    compared["changed"] += 1
+    if column_counts is not None:
+        for index, (left, right) in enumerate(zip(postgres_row, row)):
+            column_counts[index] += left != right
+
+
+def audit_table_rows(send, catalog, table_id, expected, postgres_rows, max_rows, after=None, through=None, *, column_counts=None):
     definition = next(entry["definition"] for entry in catalog["operations"]
                       if entry["operation"] == "create_table" and entry["catalog_id"] == table_id)
     key_type = definition["columns"][0]["type"]
@@ -622,7 +632,7 @@ def audit_table_rows(send, catalog, table_id, expected, postgres_rows, max_rows,
                 compared["postgres_only"] += 1
                 postgres_index += 1
             if postgres_index < len(postgres_keys) and postgres_keys[postgres_index] == value:
-                compared["equal" if postgres_rows[postgres_index] == row else "changed"] += 1
+                count_audit_match(compared, postgres_rows[postgres_index], row, column_counts)
                 postgres_index += 1
             else:
                 compared["rowvane_only"] += 1
@@ -648,7 +658,8 @@ def read_audit_record(response, limit):
     return data, record
 
 
-def audit_pinned_rows(open_rows, catalog, table_id, expected, binding, postgres_rows, max_rows, after=None, through=None):
+def audit_pinned_rows(open_rows, catalog, table_id, expected, binding, postgres_rows, max_rows, after=None, through=None,
+                      *, column_counts=None):
     definition = next(entry["definition"] for entry in catalog["operations"]
                       if entry["operation"] == "create_table" and entry["catalog_id"] == table_id)
     payload = {"minimum": expected, "max_rows": str(max_rows),
@@ -731,18 +742,22 @@ def audit_pinned_rows(open_rows, catalog, table_id, expected, binding, postgres_
             last = key
             seen += 1
             match = postgres.pop(key, None)
-            compared["rowvane_only" if match is None else "equal" if row == match else "changed"] += 1
+            if match is None:
+                compared["rowvane_only"] += 1
+            else:
+                count_audit_match(compared, match, row, column_counts)
 
 
 def audit_outbox(pg, send, table_id, *, outbox_schema, max_rows=MAX_AUDIT_ROWS, after=None, through=None,
-                 observe_postgres=None, open_rows=None):
+                 observe_postgres=None, open_rows=None, include_columns=False):
     group = audit_group(pg, send, [{"schema": outbox_schema, "table_id": table_id,
                                    "after": after, "through": through}], max_rows=max_rows,
-                        observe_postgres=observe_postgres, open_rows=open_rows)
+                        observe_postgres=observe_postgres, open_rows=open_rows, include_columns=include_columns)
     return group["feeds"][0]
 
 
-def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=None, open_rows=None):
+def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=None, open_rows=None,
+                include_columns=False):
     if type(max_rows) is not int or not 1 <= max_rows <= MAX_AUDIT_ROWS:
         raise ValueError(f"the audit row limit must be between 1 and {MAX_AUDIT_ROWS}")
     feeds = [(target["schema"], target["table_id"]) for target in targets]
@@ -821,7 +836,7 @@ def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=
             try:
                 metrics, used, compared_cut = compare_audit_sample(
                     read_page, catalog, table, expected, binding, columns, sample, available, after, through,
-                    open_rows=pin,
+                    open_rows=pin, include_columns=include_columns,
                 )
             except AuditPageBytesExceeded:
                 reports.append({"state": "limit_exceeded", **report})
@@ -838,7 +853,7 @@ def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=
 
 
 def compare_audit_sample(send, catalog, table_id, expected, binding, columns, sample, available, after, through,
-                         *, open_rows=None):
+                         *, open_rows=None, include_columns=False):
     pg_rows = sample.get("rows")
     if (sample.get("limited") is not False or not isinstance(pg_rows, list)
             or type(sample.get("sample_rows")) is not int
@@ -850,17 +865,25 @@ def compare_audit_sample(send, catalog, table_id, expected, binding, columns, sa
     if pg_rows:
         payload = batch(binding["feed_id"], 1, 1, pg_rows, None, columns)
         typed_rows = [entry["change"]["row"] for entry in payload["events"]]
+    column_counts = [0] * len(columns) if include_columns else None
     if open_rows is None:
-        total, compared = audit_table_rows(send, catalog, table_id, expected, typed_rows, available, after, through)
+        total, compared = audit_table_rows(
+            send, catalog, table_id, expected, typed_rows, available, after, through, column_counts=column_counts,
+        )
     else:
         total, compared, expected = audit_pinned_rows(
             open_rows, catalog, table_id, expected, binding, typed_rows, available, after, through,
+            column_counts=column_counts,
         )
     if compared is None:
         return {"state": "limit_exceeded"}, min(total, available), expected
-    return ({"state": "matched" if compared["equal"] == total == len(typed_rows) else "different",
-             "postgres_rows": str(len(typed_rows)), "rowvane_rows": str(total),
-             "rows": {kind: str(count) for kind, count in compared.items()}}, total, expected)
+    report = {"state": "matched" if compared["equal"] == total == len(typed_rows) else "different",
+              "postgres_rows": str(len(typed_rows)), "rowvane_rows": str(total),
+              "rows": {kind: str(count) for kind, count in compared.items()}}
+    if column_counts is not None:
+        report["column_differences"] = [{"column": column[0], "changed_rows": str(count)}
+                                        for column, count in zip(columns, column_counts) if count]
+    return report, total, expected
 
 
 def audit_read_timeout(deadline, cap):
@@ -1374,6 +1397,7 @@ def main():
     parser.add_argument("--inspect", action="store_true", help="Read the outbox and RowVane positions once")
     parser.add_argument("--audit", action="store_true", help="Compare one caught-up named mapped feed with its RowVane table")
     parser.add_argument("--audit-max-rows", type=int, metavar="N", help=f"Maximum rows per side for --audit (default {MAX_AUDIT_ROWS})")
+    parser.add_argument("--audit-columns", action="store_true", help="Include counts of differing values by mapped column")
     parser.add_argument("--audit-after-key", type=Path, metavar="FILE", help="Start after a typed primary key in a single-feed audit")
     parser.add_argument("--audit-through-key", type=Path, metavar="FILE", help="Include rows through a typed primary key in a single-feed audit")
     parser.add_argument("--audit-wait", type=int, metavar="SECONDS", help="Wait for separate watchers to deliver a checked audit cut")
@@ -1444,6 +1468,8 @@ def main():
     if options.audit_max_rows is not None and (
             not auditing or not 1 <= options.audit_max_rows <= MAX_AUDIT_ROWS):
         parser.error(f"--audit-max-rows requires an audit and a value between 1 and {MAX_AUDIT_ROWS}")
+    if options.audit_columns and not auditing:
+        parser.error("--audit-columns requires --audit or --audit-group")
     if options.audit_wait is not None and (
             not auditing or not 1 <= options.audit_wait <= MAX_AUDIT_WAIT_SECONDS):
         parser.error(f"--audit-wait requires an audit and a duration between 1 and {MAX_AUDIT_WAIT_SECONDS} seconds")
@@ -1528,10 +1554,12 @@ def main():
 
                 def check(observe_postgres=None):
                     if options.audit_group is not None:
-                        return audit_group(pg, send, targets, max_rows=maximum, observe_postgres=observe_postgres)
+                        return audit_group(pg, send, targets, max_rows=maximum, observe_postgres=observe_postgres,
+                                           include_columns=options.audit_columns)
                     return audit_outbox(pg, send, options.table_id, outbox_schema=options.outbox_schema,
                                         max_rows=maximum, after=after, through=through,
-                                        observe_postgres=observe_postgres, open_rows=open_rows)
+                                        observe_postgres=observe_postgres, open_rows=open_rows,
+                                        include_columns=options.audit_columns)
 
                 result = wait_for_audit(check, deadline) if deadline is not None else check()
                 emit(result, options.output, bounded=True)

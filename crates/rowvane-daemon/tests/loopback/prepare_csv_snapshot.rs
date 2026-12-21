@@ -349,7 +349,7 @@ async fn csv_resume_check_matches_a_lost_batch_receipt_after_restart() {
     stop.send(()).unwrap();
     daemon.await.unwrap().unwrap();
 
-    let (_, _, stop, daemon) = start_client_server(&roots).await;
+    let (address, auth, stop, daemon) = start_client_server(&roots).await;
     command[0] = "check-csv-import";
     let checked = submit_receipt(run_cli(&roots.0, &command).await);
     assert_eq!(checked["kind"], "rowvane-csv-import-check-v1");
@@ -380,14 +380,32 @@ async fn csv_resume_check_matches_a_lost_batch_receipt_after_restart() {
     regrouped[4] = "regrouped.plan.json";
     let refused = run_cli(&roots.0, &regrouped).await;
     assert!(!refused.status.success() && refused.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(
+        "IMPORT_NEEDS_RECONCILIATION: saved progress belongs to a different import plan"
+    ));
     fs::write(roots.0.join("altered.csv"), "sku\n009\n002\n003\n").unwrap();
     let mut changed_csv = command;
     changed_csv[6] = "altered.csv";
     let refused = run_cli(&roots.0, &changed_csv).await;
     assert!(!refused.status.success() && refused.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_NEEDS_RECONCILIATION"));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("IMPORT_NEEDS_RECONCILIATION: input file fingerprint differs")
+    );
     assert_eq!(fs::read(&progress).unwrap(), before);
+    let mut different_authority: Value = serde_json::from_slice(&before).unwrap();
+    different_authority["binding"]["write_epoch"] = json!("ed775925-d930-48e9-bdfd-49409784dc51");
+    fs::write(&progress, different_authority.to_string()).unwrap();
+    let refused = run_cli(&roots.0, &command).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("IMPORT_NEEDS_RECONCILIATION: saved progress belongs to a different workspace or write authority"));
+    assert!(!message.contains("ed775925") && !message.contains("resume.csv"));
+    assert_eq!(
+        fs::read_to_string(&progress).unwrap(),
+        different_authority.to_string()
+    );
+    fs::write(&progress, before).unwrap();
     command[0] = "check-import";
     assert_eq!(
         checked["progress"],
@@ -404,6 +422,29 @@ async fn csv_resume_check_matches_a_lost_batch_receipt_after_restart() {
     assert_eq!(done["progress"]["confirmed_offset"], "2");
     assert_eq!(done["progress"]["remaining_records"], 0);
     assert_eq!(done["retained_receipt"]["offset"], "2");
+    let completed = fs::read(&progress).unwrap();
+    let newer = catalog_fixture_post(
+        address,
+        &auth,
+        "source-batches",
+        json!({
+            "source_id":prepared["source_id"],"epoch":"1","partition":0,"offset":"3","events":[
+                {"revision":"1","change":{"op":"upsert","row":[{"type":"text","value":"004"}]}},
+            ],
+        }),
+    )
+    .await;
+    let refused = run_cli(&roots.0, &command).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains(
+        "IMPORT_NEEDS_RECONCILIATION: source has advanced beyond the saved recoverable offset"
+    ));
+    assert!(message.contains("Compare the current source position"));
+    assert!(!message.contains("004") && !message.contains("resume.plan.json"));
+    assert_eq!(fs::read(&progress).unwrap(), completed);
+    let status = submit_receipt(run_cli(&roots.0, &["status", "--runtime-dir", "runtime"]).await);
+    assert_eq!(status["published_commit"], newer["published_commit"]);
     stop.send(()).unwrap();
     daemon.await.unwrap().unwrap();
 }

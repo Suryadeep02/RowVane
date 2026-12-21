@@ -20,6 +20,16 @@
     "reference": {"label": "Load an initial snapshot CSV", "path": "docs/integrate.md#load-an-initial-snapshot-csv"}
   },
   {
+    "id": "import-reconciliation",
+    "question": "Why does a CSV import need reconciliation?",
+    "terms": ["import needs reconciliation", "import stopped", "import fingerprint", "saved plan", "recoverable offset", "resume import"],
+    "answer": "Check the original input, prepared plan, workspace and current source position. The CLI explains which part disagrees with the saved progress.",
+    "steps": ["Open the review made from the original plan and CSV.", "Run the read-only check in the integration guide before continuing."],
+    "destination": "csv-plan",
+    "action": "Open CSV review",
+    "reference": {"label": "Resolve a blocked import", "path": "docs/integrate.md#resolve-a-blocked-import"}
+  },
+  {
     "id": "postgres",
     "question": "Can I read from a hosted PostgreSQL database?",
     "terms": ["postgres", "postgresql", "outbox", "libpq"],
@@ -28,6 +38,16 @@
     "destination": "Sources",
     "action": "Open Sources",
     "reference": {"label": "Connect live PostgreSQL", "path": "docs/integrate.md#connect-live-postgresql"}
+  },
+  {
+    "id": "postgres-audit",
+    "question": "Which columns differ between PostgreSQL and RowVane?",
+    "terms": ["postgres audit", "rowvane audit", "audit results", "changed columns", "which columns differ", "compare a feed", "reconcile rows", "postgresql comparison"],
+    "answer": "Run a mapped audit to compare a caught-up feed with its RowVane table. The optional column counts show which mapped values differed among keys present on both sides.",
+    "steps": ["Run the PostgreSQL adapter with --audit-columns and save the audit report.", "Open the report in Evidence and expand Show changed columns."],
+    "destination": "postgres-audit",
+    "action": "Open audit evidence",
+    "reference": {"label": "Audit a mapped PostgreSQL feed", "path": "docs/integrate.md#compare-a-mapped-feed-with-rowvane"}
   },
   {
     "id": "readiness",

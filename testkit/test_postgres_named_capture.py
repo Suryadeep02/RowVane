@@ -56,7 +56,7 @@ class PinnedAuditStreamTest(unittest.TestCase):
                                "bytes": str(len(payload)), "total_rows": "3", **(footer or {})})
 
     def read(self, stream, *, status=200, content_type="application/x-ndjson", maximum=3, after=None, through=None,
-             postgres_rows=None):
+             postgres_rows=None, column_counts=None):
         class Reply(BytesIO):
             def getheader(self, name):
                 return content_type if name.lower() == "content-type" else None
@@ -78,7 +78,7 @@ class PinnedAuditStreamTest(unittest.TestCase):
             open_rows, self.catalog, self.table, self.expected,
             {"feed_id": self.source, "rowvane_offset": "8"},
             [self.row("-9"), self.row("1"), self.row("5")] if postgres_rows is None else postgres_rows,
-            maximum, after, through,
+            maximum, after, through, column_counts=column_counts,
         )
 
     def test_verified_stream_reports_only_counts_and_the_actual_pin(self):
@@ -162,6 +162,31 @@ class PinnedAuditStreamTest(unittest.TestCase):
                                 rows[1:], {"total_rows": "2"})
         with self.assertRaisesRegex(RuntimeError, "PostgreSQL mapped row falls outside"):
             self.read(subset, after=key("0"), through=key("5"))
+
+    def test_changed_columns_count_only_same_key_rows_and_match_both_readers(self):
+        self.definition["columns"].extend([
+            {"column_id": str(uuid4()), "name": "quantity", "type": "int64", "nullable": False},
+            {"column_id": str(uuid4()), "name": "note", "type": "text", "nullable": True},
+        ])
+
+        def row(key, available, quantity, note):
+            return self.row(key, available) + [{"type": "int64", "value": quantity}, {"type": "text", "value": note}]
+
+        pg_rows = [row("1", True, "4", "a"), row("5", False, "2", "b"), row("9", True, "6", None)]
+        native_rows = [row("1", False, "9", "a"), row("5", False, "2", None), row("7", False, "8", "c")]
+        pinned_counts = [0] * 4
+        total, result, cut = self.read(self.as_stream(self.header, native_rows), postgres_rows=pg_rows,
+                                       column_counts=pinned_counts)
+        self.assertEqual(total, 3)
+        self.assertEqual(result, {"equal": 0, "changed": 2, "postgres_only": 1, "rowvane_only": 1})
+        self.assertEqual(pinned_counts, [0, 1, 1, 1])
+        page = {**cut, "table_id": self.table, "schema_version": "1", "storage": "memory",
+                "definition": self.definition, "total_rows": "3", "truncated": False, "rows": native_rows}
+        paged_counts = [0] * 4
+        self.assertEqual(postgres_outbox.audit_table_rows(
+            lambda *_: page, self.catalog, self.table, cut, pg_rows, 3, column_counts=paged_counts,
+        ), (total, result))
+        self.assertEqual(paged_counts, pinned_counts)
 
 
 class RequirementsOutputTest(unittest.TestCase):
@@ -641,8 +666,22 @@ class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
                 self.assertEqual(different["state"], "different")
                 self.assertEqual(different["postgres_rows"], different["rowvane_rows"])
                 self.assertEqual(different["rows"], {"equal": "26", "changed": "1", "postgres_only": "0", "rowvane_only": "0"})
+                self.assertNotIn("column_differences", different)
+                output = root / "column-audit.json"
+                detailed = subprocess.run([
+                    sys.executable, "-B", str(ROOT / "examples/postgres_outbox.py"), "--audit", "--mapped",
+                    "--outbox-schema", "uuid_feed", "--table-id", table_id, "--runtime-dir", str(runtime),
+                    "--psql", PSQL, "--audit-columns", "--output", str(output),
+                ], text=True, capture_output=True, timeout=20)
+                self.assertEqual(detailed.returncode, 0, detailed.stderr)
+                metrics = json.loads(detailed.stdout)
+                self.assertEqual(metrics["column_differences"], [{"column": "quantity", "changed_rows": "1"}])
+                self.assertEqual(metrics["rows"], different["rows"])
+                self.assertEqual(metrics["published_commit"], different["published_commit"])
+                self.assertEqual(output.read_text(encoding="utf-8"), detailed.stdout)
                 for hidden in ["784739929", "aaaaaaaa-0000-0000-0000-000000000010", "Warehouse Read"]:
                     self.assertNotIn(hidden, json.dumps(different))
+                    self.assertNotIn(hidden, detailed.stdout)
                 sql(PSQL, """
                     BEGIN;
                     SET LOCAL session_replication_role = replica;

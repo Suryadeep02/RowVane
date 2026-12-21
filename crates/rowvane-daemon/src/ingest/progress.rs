@@ -1,4 +1,4 @@
-use super::{SourceStatus, reconcile, series::SeriesProgress, storage};
+use super::{SourceStatus, reconcile, reconcile_with, series::SeriesProgress, storage};
 use crate::{
     api::decode,
     gateway::{GatewayDirectory, contains_directory},
@@ -30,6 +30,27 @@ pub(super) struct Binding {
     pub(super) manifest_sha256: String,
     pub(super) instance_id: Id,
     pub(super) write_epoch: Option<Id>,
+}
+
+impl Binding {
+    pub(super) fn verify_workspace(
+        &self,
+        instance_id: &Id,
+        write_epoch: Option<&Id>,
+    ) -> Result<()> {
+        if &self.instance_id != instance_id || self.write_epoch.as_ref() != write_epoch {
+            return Err(reconcile_with(
+                "saved progress belongs to a different workspace or write authority. Check the workspace originally used with these progress files",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn different_plan() -> Error {
+    reconcile_with(
+        "saved progress belongs to a different import plan. Find the exact plan or manifest used to create the saved progress",
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -113,6 +134,15 @@ impl Progress {
         };
         if engine.epoch != epoch {
             return Err(reconcile());
+        }
+        let recoverable = self
+            .pending
+            .as_ref()
+            .map_or(self.high_water(), |pending| pending.offset.get());
+        if engine.high_water.get() > recoverable {
+            return Err(reconcile_with(
+                "source has advanced beyond the saved recoverable offset. Compare the current source position with the upstream delivery records before continuing",
+            ));
         }
         let engine_hash = engine.latest_request_sha256;
         if engine.high_water.get() == self.high_water() {

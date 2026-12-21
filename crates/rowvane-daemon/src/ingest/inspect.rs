@@ -55,12 +55,12 @@ pub(crate) async fn run(path: &Path, source: &Id, partition: u32) -> Result<Valu
     };
     let client = Client::new(read_session(&runtime)?)?;
     let workspace: Workspace = client.checked_get("/api/v1/status").await?;
-    if workspace.api_major != 1
-        || progress.binding.instance_id != workspace.instance_id
-        || progress.binding.write_epoch != workspace.authority_epoch
-    {
+    if workspace.api_major != 1 {
         return Err(reconcile());
     }
+    progress
+        .binding
+        .verify_workspace(&workspace.instance_id, workspace.authority_epoch.as_ref())?;
     let route = format!("/api/v1/sources/{}/partitions/{partition}", source.as_str());
     let remote = match client.checked_get::<Remote>(&route).await {
         Ok(remote)

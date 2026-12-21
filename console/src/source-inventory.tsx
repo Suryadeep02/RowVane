@@ -157,7 +157,7 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, batchDelivery, reportRequirements, readinessAvailable, diagnosisAvailable, rollingReadiness, watermark, rollingClock }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, batchDelivery, reportRequirements, readinessAvailable, diagnosisAvailable, rollingReadiness, watermark, rollingClock, openHelp }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -170,6 +170,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
   readinessAvailable: boolean;
   diagnosisAvailable: boolean;
   rollingReadiness: boolean;
+  openHelp: () => void;
   watermark?: {
     authority?: string;
     access?: SourceWriteAccess;
@@ -225,10 +226,15 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
   const definitions = new Map(tables.map((table) => [table.catalog_id, table.definition]));
   return <>
     <section className="panel source-inventory" aria-label="Source inventory">
+      <h2>Source inventory</h2>
       {visible && <p role="status">Source inventory at commit <span className="numeric">{visible.published_commit}</span>.</p>}
       {pending && <p role="status">{visible ? "Refreshing source inventory…" : "Loading source inventory…"}</p>}
       {error && <p role="alert" className="error">{error}{visible && " Showing the last checked inventory."}</p>}
-      {visible?.sources.length === 0 && <p>No sources registered.</p>}
+      {visible?.sources.length === 0 && <div className="empty-source">
+        <p>No sources registered.</p>
+        <p>A source feed delivers changes from an application or database into a RowVane table. Open Help to find setup instructions for your data.</p>
+        <button type="button" onClick={openHelp}>Find a connection guide</button>
+      </div>}
     </section>
     {batchDelivery && <PendingSourceBatch client={client} cut={detailsCut} delivery={batchDelivery} />}
     {reportRequirements && <SourceRequirementsPanel client={client} cut={detailsCut} names={names}

@@ -1117,6 +1117,8 @@ python3 examples/postgres_outbox.py --audit --mapped --outbox-schema inventory_f
 
 The audit returns one JSON record with the feed position, RowVane cut and outcome. After comparing, it counts equal rows, keys with different values, and keys present only in PostgreSQL or only in RowVane. It never includes individual keys or row values.
 
+Add `--audit-columns` to include the number of differing values per mapped column for keys present on both sides. A changed row can count toward more than one column. Save the report with `--output ./feed-audit.json`, then choose **Evidence** → **Open a PostgreSQL audit report**. The console displays the recorded commit and keeps the column counts under **Show changed columns**.
+
 | State | Meaning |
 | --- | --- |
 | `matched` | Both sides contain exactly the same mapped rows. |
@@ -1297,6 +1299,19 @@ Open the bound review under **Workspace** → **Review a CSV import plan** → *
 Keep the plan and exact CSV bytes together for retries. Preparing a new plan generates new table and source IDs. Both offline commands print JSON to standard output and can save to a new owner-only path with `--output`. With `--output`, the preparer prints the generated IDs, digest and row count.
 
 Snapshot CSVs accept a UTF-8 byte order mark and either LF or CRLF line endings. Quote a field that contains a comma or a line break, and double any quote inside it. RowVane preserves the line breaks inside quoted text and counts each complete row toward the batch size.
+
+#### Resolve a blocked import
+
+`IMPORT_NEEDS_RECONCILIATION` means the importer needs a read-only check before it can continue.
+
+| What the message says | What to check |
+| --- | --- |
+| The input file fingerprint differs | Compare the original file's SHA-256 with `file_sha256` in the plan or manifest. A standalone CSV review can do this offline. |
+| Saved progress belongs to another plan | Find the exact plan or manifest used to create the saved progress. Preparing the same CSV again creates a different plan. |
+| Saved progress belongs to a different workspace or write authority | Check the original workspace or data directory. For a running workspace, use `status` with its runtime directory. |
+| The source advanced beyond the saved recoverable offset | Compare the current source position with the upstream delivery records. For a running workspace, use `source-status` with its source and partition. |
+
+These messages keep the same error code for scripts. The checks leave the saved progress and source data as they found them.
 
 #### Copy a table from another RowVane workspace
 

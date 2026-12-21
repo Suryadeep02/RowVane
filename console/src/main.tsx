@@ -39,14 +39,14 @@ import { TableBrowser } from "./table-browser.tsx";
 import { FollowResult } from "./follow-result.tsx";
 import { HelpPanel } from "./help-panel.tsx";
 import { CsvImportReviewPanel } from "./csv-import-review-panel.tsx";
+import { PostgresAuditPanel } from "./postgres-audit-panel.tsx";
+import { Brand, pages, pageDescriptions, SectionLinks, WorkspaceNavigation } from "./console-navigation.tsx";
+import type { Page, SectionLink } from "./console-navigation.tsx";
 import type { PendingWatermark, SourceWriteAccess, WatermarkSession } from "./source-watermark.tsx";
 import type { PendingRollingClock, RollingClockSession } from "./source-rolling-clock.tsx";
 import type { PendingTableCreation, TableCreationSession } from "./table-editor.tsx";
 import type { PendingViewOperation, ViewOperationSession } from "./query-editor.tsx";
 import "./style.css";
-
-const pages = ["Overview", "Workspace", "Sources", "Trace", "Recovery lab", "Evidence", "Help"] as const;
-type Page = (typeof pages)[number];
 
 const startTargets: Partial<Record<WorkspaceStart["kind"], string>> = {
   "create-table": "#workspace-table-create",
@@ -253,7 +253,7 @@ function App() {
       <label htmlFor="capability">Session capability</label>
       <input id="capability" name="capability" type="password" autoComplete="off"
         autoFocus={reconnecting} spellCheck={false} required
-        aria-describedby={connectionError ? "connection-error" : undefined} />
+        aria-describedby={connectionError ? "connection-instructions connection-error" : "connection-instructions"} />
       {connectionError && <p id="connection-error" role="alert" className="error">{connectionError}</p>}
       <div className="editor-actions">
         <button className="primary" type="submit" disabled={connecting}>
@@ -299,7 +299,7 @@ function App() {
     return <>
       {reconnecting && <section className="reconnect panel" aria-labelledby="reconnect-title">
         <h2 id="reconnect-title">Reconnect to this engine</h2>
-        <p>Enter the current capability from the runtime directory.</p>
+        <p id="connection-instructions">Open <code>session.json</code> in the daemon’s runtime directory and enter its current <code>bearer_token</code>.</p>
         {connectionForm}
       </section>}
       <WorkspaceApp {...session} tableCreation={tableCreation} columnMigration={columnMigration} viewOperation={viewOperation}
@@ -313,11 +313,23 @@ function App() {
   }
   return (
     <main className="connect">
-      <div className="connect-card">
-        <p className="brand">RowVane</p>
-        <h1>Connect to your local engine</h1>
-        <p>Open the session file in your runtime directory and enter its capability.</p>
-        {connectionForm}
+      <div className="connect-layout">
+        <div className="connect-card">
+          <h1>Connect to your local engine</h1>
+          <p id="connection-instructions">Open <code>session.json</code> in the daemon’s runtime directory and paste its <code>bearer_token</code> value.</p>
+          {connectionForm}
+          <p className="connection-note">The capability is used to authenticate this browser session with the local daemon.</p>
+        </div>
+        <section className="connect-intro" aria-labelledby="connect-intro-title">
+          <Brand />
+          <h2 id="connect-intro-title">Live reports, built on your data.</h2>
+          <p>RowVane maintains saved SQL results as rows arrive, change or disappear. Inspect the current result and follow committed changes in Trace.</p>
+          <ol className="connect-flow">
+            <li><strong>Bring your data</strong><span>Use source tables and feeds to supply changes.</span></li>
+            <li><strong>Define a report</strong><span>Write and validate a SQL query in your workspace.</span></li>
+            <li><strong>Follow the result</strong><span>Review updates, verify exports and rehearse corrections.</span></li>
+          </ol>
+        </section>
       </div>
     </main>
   );
@@ -356,13 +368,21 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const [sourcesRefresh, setSourcesRefresh] = useState(0);
   const active = useRef<AbortController | null>(null);
   const content = useRef<HTMLElement | null>(null);
-  const openCsvReview = useRef(false);
+  const helpFocus = useRef<{ selector?: string } | undefined>(undefined);
   useLayoutEffect(() => {
-    if (page !== "Workspace" || !openCsvReview.current) return;
-    openCsvReview.current = false;
-    const review = content.current?.querySelector<HTMLDetailsElement>("#workspace-csv-review");
-    if (review) review.open = true;
-    (review?.querySelector("summary") ?? content.current)?.focus();
+    const focus = helpFocus.current;
+    if (!focus) return;
+    helpFocus.current = undefined;
+    const target = focus.selector ? content.current?.querySelector<HTMLElement>(focus.selector) : undefined;
+    if (target instanceof HTMLDetailsElement) {
+      target.open = true;
+      (target.querySelector("summary") ?? content.current)?.focus();
+    } else if (target) {
+      target.focus();
+    } else {
+      content.current?.focus({ preventScroll: true });
+      content.current?.scrollIntoView({ block: "start" });
+    }
   }, [page]);
   const observeCommit = useCallback((candidate: Cut) => {
     setObserved((old) => old?.run_id === candidate.run_id &&
@@ -504,6 +524,29 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     ? "Live updates are unconfirmed." : "Connected to the local engine.";
   const start = page === "Overview" ? workspaceStart({ latest: evidenceLatest, lifecycle: writerStatus.lifecycle,
     catalog, snapshot, stale: busy || Boolean(refreshError) || traceUncertain }) : undefined;
+  const showTables = writerStatus.capabilities.includes("table_inspection") &&
+    catalog?.instance_id === cut.instance_id && catalog.run_id === cut.run_id;
+  const gateway = writerStatus.capabilities.includes("delivery_gateway");
+  const retainedGateway = !gateway && hasGatewayHistory(status.instance_id);
+  const writerTools = gateway ? writerStatus.lifecycle !== "reconciliation_required" : !retainedGateway;
+  const sectionLinks: SectionLink[] = page === "Workspace" ? [
+    ...(showTables ? [{ label: "Source tables", id: "workspace-tables" }] : []),
+    ...(views.length ? [{ label: "Saved results", id: "workspace-results" }] : []),
+    { label: "CSV import", id: "workspace-csv-review" },
+    { label: "Build and write", id: "workspace-actions" },
+    ...(writerTools ? [
+      { label: "Create table", id: "workspace-table-create" },
+      { label: "Query editor", id: "workspace-query-editor" },
+      { label: "Batch composer", id: "workspace-batch-composer" },
+    ] : []),
+  ] : page === "Trace" ? [
+    { label: "Live timeline", id: "trace-live" }, { label: "Recorded activity", id: "trace-recorded" },
+  ] : page === "Evidence" ? [
+    { label: "Report rehearsal", id: "evidence-rehearsal" },
+    { label: "Verification", id: "evidence-verification" },
+    { label: "PostgreSQL audit", id: "postgres-audit" },
+    { label: "Capacity", id: "evidence-capacity" },
+  ] : [];
 
   function openStart(step: WorkspaceStart) {
     setPage(step.kind === "recovery" ? "Recovery lab" : "Workspace");
@@ -523,26 +566,33 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   }
 
   function openPage(target: (typeof pages)[number]) {
+    if (page === target) {
+      content.current?.focus({ preventScroll: true });
+      content.current?.scrollIntoView({ block: "start" });
+      return;
+    }
+    helpFocus.current ??= {};
     setPage(target);
-    if ((target === "Evidence" || target === "Sources") && page !== target) void refresh();
+    if (target === "Evidence" || target === "Sources") void refresh();
   }
 
   function openHelpDestination(destination: string) {
     if (destination === "walkthrough") {
+      helpFocus.current = { selector: "#event-time-replay-title" };
       setShowEventExample(true);
       openPage("Evidence");
-      requestAnimationFrame(() => content.current?.querySelector<HTMLElement>("#event-time-replay-title")?.focus());
       return;
     }
-    if (destination === "csv-plan") {
-      openCsvReview.current = true;
-      openPage("Workspace");
+    if (destination === "csv-plan" || destination === "postgres-audit") {
+      const csv = destination === "csv-plan";
+      helpFocus.current = { selector: csv ? "#workspace-csv-review" : "#postgres-audit" };
+      openPage(csv ? "Workspace" : "Evidence");
       return;
     }
     const target = pages.find((candidate) => candidate === destination);
     if (target) {
+      helpFocus.current = {};
       openPage(target);
-      requestAnimationFrame(() => content.current?.focus());
     }
   }
 
@@ -556,7 +606,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       }
       setSourcesRefresh((revision) => revision + 1);
     }
-    return <SourcesPanel client={client} cut={evidenceLatest} refresh={sourcesRefresh}
+    return <SourcesPanel client={client} cut={evidenceLatest} refresh={sourcesRefresh} openHelp={() => openPage("Help")}
       clockDetails={writerStatus.capabilities.includes("source_clock_details")}
       keyInspection={writerStatus.capabilities.includes("source_key_inspection")}
       batchCheck={writerStatus.capabilities.includes("source_batch_check")}
@@ -585,7 +635,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     <div className="application">
       <a className="skip-link" href="#content">Skip to content</a>
       <header className="bar">
-        <span className="brand">RowVane</span>
+        <Brand />
         <p className="connection">
           <span className={refreshError || traceUncertain ? "state warning" : "state"}>{connectionLabel}</span>
           <span>Commit <strong className="numeric">{visibleCommit}</strong></span>
@@ -595,21 +645,19 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
         <button className="disconnect" type="button" onClick={disconnect}>Disconnect</button>
       </header>
       <div className="layout">
-        <nav aria-label="Workspace">
-          {pages.map((item) => (
-            <button key={item} type="button" aria-current={page === item ? "page" : undefined} onClick={() => openPage(item)}>
-              {item}
-            </button>
-          ))}
-        </nav>
+        <WorkspaceNavigation page={page} open={openPage} />
         <main id="content" ref={content} tabIndex={-1} aria-labelledby="page-title">
           <div className="page-header">
-            <h1 id="page-title">{page}</h1>
+            <div>
+              <h1 id="page-title">{page}</h1>
+              <p className="page-description">{pageDescriptions[page]}</p>
+            </div>
             {page !== "Help" && <button type="button" aria-disabled={page !== "Sources" && busy} onClick={() => {
               if (page === "Sources") setSourcesRefresh((revision) => revision + 1);
               else if (!busy) void refresh();
             }}>Refresh</button>}
           </div>
+          <SectionLinks links={sectionLinks} />
           {refreshError && (
             <p role="alert" className="error">
               {refreshError} {snapshot ? "Showing the last complete snapshot." : ""}
@@ -618,39 +666,51 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
 
           {page === "Overview" && (
             <>
-              <section className="panel">
-                <h2>Your workspace</h2>
-                <p>RowVane updates saved reports as your source data arrives or changes.</p>
-                <dl className="metrics">
-                  <div><dt>Write state</dt><dd>{lifecycle}</dd></div>
-                  <div><dt>Source tables</dt><dd>{catalog ? tables.length : "—"}</dd></div>
-                  <div><dt>Saved reports</dt><dd>{catalog ? views.length : "—"}</dd></div>
-                </dl>
-                <div className="editor-actions">
-                  <button type="button" className="primary" onClick={() => {
-                    setPage("Workspace");
-                    requestAnimationFrame(() => content.current?.focus());
-                  }}>Open workspace</button>
-                  <button type="button" onClick={() => openHelpDestination("walkthrough")}>Try a report walkthrough</button>
+              <div className={start ? "overview-grid with-guide" : "overview-grid"}>
+                <section className="panel overview-summary">
+                  <h2>Your workspace</h2>
+                  <p>RowVane updates saved reports as your source data arrives or changes.</p>
+                  <dl className="metrics">
+                    <div><dt>Write state</dt><dd>{lifecycle}</dd></div>
+                    <div><dt>Source tables</dt><dd>{catalog ? tables.length : "—"}</dd></div>
+                    <div><dt>Saved reports</dt><dd>{catalog ? views.length : "—"}</dd></div>
+                  </dl>
+                  <div className="editor-actions">
+                    <button type="button" className={start ? undefined : "primary"} onClick={() => {
+                      setPage("Workspace");
+                      requestAnimationFrame(() => content.current?.focus());
+                    }}>Open workspace</button>
+                    <button type="button" onClick={() => openHelpDestination("walkthrough")}>Try a report walkthrough</button>
+                  </div>
+                </section>
+                {start && <WorkspaceStartCard step={start} onOpen={() => openStart(start)}>
+                  <details>
+                    <summary>See an unmatched order example</summary>
+                    <p>In this fixture, order 101 references customer 7. The order stays in the source table while an inner join omits it whenever the customer is missing.</p>
+                    <div className="table-scroll" tabIndex={0} role="region" aria-label="Unmatched order fixture counts">
+                      <table>
+                        <caption>Fixture counts as customer 7 changes</caption>
+                        <thead><tr><th scope="col">Customer state</th><th scope="col">Base orders</th><th scope="col">Joined orders</th></tr></thead>
+                        <tbody>
+                          <tr><th scope="row">Missing</th><td>1</td><td>0</td></tr>
+                          <tr><th scope="row">Added</th><td>1</td><td>1</td></tr>
+                          <tr><th scope="row">Deleted</th><td>1</td><td>0</td></tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
+                </WorkspaceStartCard>}
+              </div>
+              <section className="panel overview-tools">
+                <h2>Explore your workspace</h2>
+                <div className="overview-actions">
+                  <button type="button" onClick={() => openPage("Sources")}><strong>Source feeds</strong><span>Check delivery, offsets and report readiness.</span></button>
+                  <button type="button" onClick={() => openPage("Evidence")}><strong>Verification evidence</strong><span>Review rehearsals, exports and audits.</span></button>
+                  <button type="button" onClick={() => openPage("Help")}><strong>Integration and help</strong><span>Find answers for CSV, PostgreSQL and SQL reports.</span></button>
                 </div>
               </section>
-              {start && <WorkspaceStartCard step={start} onOpen={() => openStart(start)}>
-                <details>
-                  <summary>See an unmatched order example</summary>
-                  <p>In this fixture, order 101 references customer 7. The order stays in the source table while an inner join omits it whenever the customer is missing.</p>
-                  <div className="table-scroll" tabIndex={0} role="region" aria-label="Unmatched order fixture counts">
-                    <table>
-                      <caption>Fixture counts as customer 7 changes</caption>
-                      <thead><tr><th scope="col">Customer state</th><th scope="col">Base orders</th><th scope="col">Joined orders</th></tr></thead>
-                      <tbody>
-                        <tr><th scope="row">Missing</th><td>1</td><td>0</td></tr>
-                        <tr><th scope="row">Added</th><td>1</td><td>1</td></tr>
-                        <tr><th scope="row">Deleted</th><td>1</td><td>0</td></tr>
-                      </tbody>
-                    </table>
-                  </div>
-                </details>
-              </WorkspaceStartCard>}
+              {["workspace_capacity", "checkpoint_profile", "writer_pressure"].some((capability) =>
+                writerStatus.capabilities.includes(capability)) && <h2 className="section-heading">Engine health</h2>}
               <WorkspaceCapacity status={writerStatus} />
               {writerStatus.capabilities.includes("checkpoint_profile") &&
                 <CheckpointProfilePanel key={"checkpoint:" + connection + ":" + writerStatus.run_id} client={client} status={writerStatus} />}
@@ -661,42 +721,54 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
 
           {page === "Workspace" && (
             <>
-              {writerStatus.capabilities.includes("table_inspection") &&
-                catalog?.instance_id === cut.instance_id && catalog.run_id === cut.run_id &&
-                <TableBrowser key={connection + ":" + cut.run_id} client={client} cut={evidenceLatest} tables={tables}
-                  paging={writerStatus.capabilities.includes("table_paging")}
-                  dependencies={writerStatus.capabilities.includes("catalog_dependencies")}
-                  disk={writerStatus.capabilities.includes("disk_backed_base")}
-                  encrypted={writerStatus.capabilities.includes("encrypted_storage")} />}
-              {catalog && views.length === 0 && <p className="panel">No materialized query yet.</p>}
-              {views.length > 0 && (
-                <div className="view-picker">
-                  <label htmlFor="view">Materialized view</label>
-                  <select id="view" value={inspection.selected} onChange={(event) => void refresh(event.target.value)}>
-                    {views.map((entry) => <option key={entry.view_id} value={entry.view_id}>{entry.name}</option>)}
-                  </select>
+              <div className={showTables && tables.length === 0 && views.length === 0 ? "workspace-read-grid empty-workspace" : "workspace-read-grid"}>
+                {showTables && <div id="workspace-tables" tabIndex={-1} className="section-target">
+                  <TableBrowser key={connection + ":" + cut.run_id} client={client} cut={evidenceLatest} tables={tables}
+                    paging={writerStatus.capabilities.includes("table_paging")}
+                    dependencies={writerStatus.capabilities.includes("catalog_dependencies")}
+                    disk={writerStatus.capabilities.includes("disk_backed_base")}
+                    encrypted={writerStatus.capabilities.includes("encrypted_storage")} />
+                </div>}
+                <div id="workspace-results" tabIndex={-1} className="section-target">
+                  {catalog && views.length === 0 && <section className="panel">
+                    <h2>Saved reports</h2>
+                    <p>No materialized query yet.</p>
+                    <p className="empty-report-note">{writerTools ? "Use the query editor to validate SQL and save your first report."
+                      : writerStatus.lifecycle === "reconciliation_required" ? "Review recovery status before resuming writes."
+                      : "Reconnect with the original delivery gateway to edit reports."}</p>
+                  </section>}
+                  {views.length > 0 && (
+                    <div className="panel result-toolbar">
+                      <div className="view-picker">
+                        <label htmlFor="view">Materialized view</label>
+                        <select id="view" value={inspection.selected} onChange={(event) => void refresh(event.target.value)}>
+                          {views.map((entry) => <option key={entry.view_id} value={entry.view_id}>{entry.name}</option>)}
+                        </select>
+                      </div>
+                      {writerStatus.capabilities.includes("live_commit_trace") && selected && snapshot &&
+                        snapshot.instance_id === cut.instance_id && snapshot.run_id === cut.run_id &&
+                        snapshot.view_id === selected.view_id && snapshot.generation === selected.generation &&
+                        <FollowResult key={connection + ":" + cut.run_id + ":" + selected.view_id + ":" + selected.generation}
+                          client={client} snapshot={snapshot} target={evidenceLatest} traceUncertain={traceUncertain}
+                          busy={busy} wholeLimit={!!inspection.wholeLimit} onSnapshot={acceptFollowSnapshot}
+                          onLimit={followWholeLimit} openTrace={() => {
+                            setPage("Trace");
+                            requestAnimationFrame(() => content.current?.focus());
+                          }} />}
+                    </div>
+                  )}
+                  {selected && <WorkspaceResults key={`${connection}:${status.run_id}:${selected.view_id}`} client={client}
+                    viewId={selected.view_id} cut={cut} snapshot={snapshot} wholeLimit={inspection.wholeLimit}
+                    paging={inspection.status.capabilities.includes("snapshot_paging")}
+                    exporting={inspection.status.capabilities.includes("snapshot_export")} />}
+                  {selected && (
+                    <details className="panel registered-sql" key={selected.view_id}>
+                      <summary>Registered SQL</summary>
+                      <pre><code>{selected.sql}</code></pre>
+                    </details>
+                  )}
                 </div>
-              )}
-              {writerStatus.capabilities.includes("live_commit_trace") && selected && snapshot &&
-                snapshot.instance_id === cut.instance_id && snapshot.run_id === cut.run_id &&
-                snapshot.view_id === selected.view_id && snapshot.generation === selected.generation &&
-                <FollowResult key={connection + ":" + cut.run_id + ":" + selected.view_id + ":" + selected.generation}
-                  client={client} snapshot={snapshot} target={evidenceLatest} traceUncertain={traceUncertain}
-                  busy={busy} wholeLimit={!!inspection.wholeLimit} onSnapshot={acceptFollowSnapshot}
-                  onLimit={followWholeLimit} openTrace={() => {
-                    setPage("Trace");
-                    requestAnimationFrame(() => content.current?.focus());
-                  }} />}
-              {selected && <WorkspaceResults key={`${connection}:${status.run_id}:${selected.view_id}`} client={client}
-                viewId={selected.view_id} cut={cut} snapshot={snapshot} wholeLimit={inspection.wholeLimit}
-                paging={inspection.status.capabilities.includes("snapshot_paging")}
-                exporting={inspection.status.capabilities.includes("snapshot_export")} />}
-              {selected && (
-                <details className="panel registered-sql" key={selected.view_id}>
-                  <summary>Registered SQL</summary>
-                  <pre><code>{selected.sql}</code></pre>
-                </details>
-              )}
+              </div>
               <CsvImportReviewPanel scope={evidenceLatest} />
               {tables.length > 1 && writerStatus.capabilities.includes("relationship_completeness") &&
                 <RelationshipPanel key={status.run_id} client={client} cut={evidenceLatest} tables={tables}
@@ -704,33 +776,37 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
             </>
           )}
 
-          {writerStatus.capabilities.includes("delivery_gateway")
-              ? writerStatus.lifecycle === "reconciliation_required"
-                ? <><div hidden={page !== "Workspace"}><GuardedGatewayWorkspace key={status.run_id} client={client} status={writerStatus} /></div>
-                    {renderSources()}</>
-                : <GatewayWorkspace key={writerStatus.authority_epoch ?? status.instance_id}
-                  client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
-                  tableCreation={tableCreation} onTableCreated={tableCreated}
-                  columnMigration={columnMigration} observedCut={evidenceLatest} onColumnMigrated={refreshCatalog}
-                  viewOperation={viewOperation} onViewChanged={refreshCatalog}
-                  hidden={page !== "Workspace"} sourceControlPending={!!(watermarkSession.pending || rollingClockSession.pending)} sourceActions={renderSources}
-                  onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
-              : hasGatewayHistory(status.instance_id)
-                ? <><section hidden={page !== "Workspace"} className="panel" aria-label="Browser writer">
-                    <h2>Browser writer</h2>
-                    <p role="status">Reconnect with the original delivery gateway to resume writes for this client.</p>
-                  </section>{renderSources()}</>
-                : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
-                  tableCreation={tableCreation} onTableCreated={tableCreated}
-                  columnMigration={columnMigration} observedCut={evidenceLatest} onColumnMigrated={refreshCatalog}
-                  viewOperation={viewOperation} onViewChanged={refreshCatalog}
-                  hidden={page !== "Workspace"} sourceControlPending={!!(watermarkSession.pending || rollingClockSession.pending)} sourceActions={renderSources}
-                  onChanged={(id) => { void refresh(id); }} />}
+          <div id="workspace-actions" tabIndex={-1} className="section-target">
+            {gateway
+                ? writerStatus.lifecycle === "reconciliation_required"
+                  ? <><div hidden={page !== "Workspace"}><GuardedGatewayWorkspace key={status.run_id} client={client} status={writerStatus} /></div>
+                      {renderSources()}</>
+                  : <GatewayWorkspace key={writerStatus.authority_epoch ?? status.instance_id}
+                    client={client} session={status} status={writerStatus} catalog={catalog} cut={cut} selected={selected}
+                    tableCreation={tableCreation} onTableCreated={tableCreated}
+                    columnMigration={columnMigration} observedCut={evidenceLatest} onColumnMigrated={refreshCatalog}
+                    viewOperation={viewOperation} onViewChanged={refreshCatalog}
+                    hidden={page !== "Workspace"} sourceControlPending={!!(watermarkSession.pending || rollingClockSession.pending)} sourceActions={renderSources}
+                    onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
+                : retainedGateway
+                  ? <><section hidden={page !== "Workspace"} className="panel" aria-label="Browser writer">
+                      <h2>Browser writer</h2>
+                      <p role="status">Reconnect with the original delivery gateway to resume writes for this client.</p>
+                    </section>{renderSources()}</>
+                  : <WorkspaceWrites client={client} session={status} status={inspection.status} catalog={catalog} cut={cut} selected={selected}
+                    tableCreation={tableCreation} onTableCreated={tableCreated}
+                    columnMigration={columnMigration} observedCut={evidenceLatest} onColumnMigrated={refreshCatalog}
+                    viewOperation={viewOperation} onViewChanged={refreshCatalog}
+                    hidden={page !== "Workspace"} sourceControlPending={!!(watermarkSession.pending || rollingClockSession.pending)} sourceActions={renderSources}
+                    onChanged={(id) => { void refresh(id); }} />}
+          </div>
 
           <div hidden={page !== "Trace"}>
-            <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status}
-              onCommit={observeCommit} onLive={markTraceLive} onUncertain={markTraceUncertain} onResnapshot={resnapshot} />
-            <RecordedInspector />
+            <div id="trace-live" tabIndex={-1} className="section-target">
+              <TraceTimeline key={status.instance_id + ":" + status.run_id} client={client} session={status}
+                onCommit={observeCommit} onLive={markTraceLive} onUncertain={markTraceUncertain} onResnapshot={resnapshot} />
+            </div>
+            <div id="trace-recorded" tabIndex={-1} className="section-target"><RecordedInspector /></div>
           </div>
 
           <div hidden={page !== "Recovery lab"}>
@@ -738,12 +814,19 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
           </div>
 
           <div hidden={page !== "Evidence"}>
-            <ReportRehearsalPanel showExample={showEventExample} setShowExample={setShowEventExample} />
-            <EvidencePanel snapshot={snapshot} latest={evidenceLatest} connected={!busy && !refreshError && !traceUncertain}
-              traceUncertain={traceUncertain} />
-            <CapacityEvidence />
-            <CapacityTrialsPanel />
-            <InterleavedTrialsPanel />
+            <div id="evidence-rehearsal" tabIndex={-1} className="section-target">
+              <ReportRehearsalPanel showExample={showEventExample} setShowExample={setShowEventExample} />
+            </div>
+            <div id="evidence-verification" tabIndex={-1} className="section-target">
+              <EvidencePanel snapshot={snapshot} latest={evidenceLatest} connected={!busy && !refreshError && !traceUncertain}
+                traceUncertain={traceUncertain} />
+            </div>
+            <PostgresAuditPanel />
+            <div id="evidence-capacity" tabIndex={-1} className="section-target">
+              <CapacityEvidence />
+              <CapacityTrialsPanel />
+              <InterleavedTrialsPanel />
+            </div>
           </div>
           {page === "Help" && <HelpPanel open={openHelpDestination} />}
         </main>
@@ -862,7 +945,8 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
     `Rows ${BigInt(display.offset) + 1n}–${BigInt(display.offset) + BigInt(display.rows.length)} of ${display.total_rows} distinct rows · Total multiplicity ${display.total_multiplicity}`);
   const shown = display ?? snapshot;
   return <>
-    {(paging || wholeLimit) && <section className="panel" aria-label="Snapshot paging">
+    {(paging || wholeLimit) && <section className="panel snapshot-tools" aria-label="Snapshot paging">
+      <h2>Snapshot tools</h2>
       {wholeLimit && <p>This result exceeds the whole snapshot limit.</p>}
       {paging && <div className="editor-actions">
         <button type="button" aria-disabled={pending} onClick={() => { void interact("open"); }}>

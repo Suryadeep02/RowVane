@@ -382,7 +382,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   }
 
   return (
-    <section className="panel editor">
+    <section id="workspace-query-editor" tabIndex={-1} className="panel editor section-target">
       <h2>Query editor</h2>
       {sample && <button id="workspace-revenue-query" type="button" disabled={pending !== null || operation !== null || validating || registering} onClick={loadSample}>
         Use revenue query

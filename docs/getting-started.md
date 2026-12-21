@@ -27,9 +27,11 @@ target/debug/rowvane-daemon serve --config "$sample_dir/config.json"
 
 Open the address printed by the daemon. In a local editor, open `runtime/session.json` inside the sample directory and paste its `bearer_token` into **Session capability**. The capability is private and changes each time the daemon starts.
 
+Start on **Overview** to see the engine state, the tables and reports available, and a suggested next action. Use **Workspace** to inspect tables, create reports or submit batches, and **Sources** to check the progress of an incoming feed. The **On this page** links in longer screens take you directly to the relevant tool. **Trace**, **Recovery lab**, and **Evidence** help you inspect changes and verify results.
+
 ## Find an answer in Help
 
-Choose **Help** in the console. Ask a question about your task or browse common questions. Help finds the closest included answers on this device and links to the corresponding tool or guide. You can ask about a spreadsheet, a hosted PostgreSQL feed, a waiting report, or a restore.
+Choose **Help** in the console. Select a popular topic, ask a question about your task, or browse common questions. Help finds the closest included answers on this device and links to the corresponding tool or guide. You can ask about a spreadsheet, a hosted PostgreSQL feed, a waiting report, or a restore.
 
 For an optional OpenAI match, save a question in `question.txt`. Review the request with the included Python helper.
 

@@ -4,6 +4,12 @@ import { findHelp, helpTopics, readHelpMatch } from "./help-topics.ts";
 import type { HelpTopic } from "./help-topics.ts";
 
 const docs = "https://github.com/Suryadeep02/RowVane/blob/main/";
+const commonTopics = [
+  { id: "start", label: "Getting started" },
+  { id: "spreadsheet", label: "CSV and spreadsheets" },
+  { id: "postgres", label: "Hosted PostgreSQL" },
+  { id: "ai", label: "AI-assisted analysis" },
+];
 
 export function HelpPanel({ open }: { open: (destination: string) => void }) {
   const [question, setQuestion] = useState("");
@@ -57,6 +63,15 @@ export function HelpPanel({ open }: { open: (destination: string) => void }) {
         <button type="submit" className="primary" disabled={!question.trim()}>Ask</button>
       </div>
     </form>
+    {!selected && !matches && <section className="help-suggestions" aria-labelledby="help-topics-heading">
+      <h3 id="help-topics-heading">Popular topics</h3>
+      <div className="help-topic-grid">
+        {commonTopics.map(({ id, label }) => {
+          const topic = helpTopics.find((entry) => entry.id === id);
+          return topic && <button key={id} type="button" onClick={() => choose(topic)}>{label}</button>;
+        })}
+      </div>
+    </section>}
     {matches?.length === 0 && <p role="status">No close match. Try a term such as CSV, PostgreSQL, watermark, or restore.</p>}
     {error && <p role="alert" className="error">{error}</p>}
     {selected && <article className="help-answer" aria-labelledby="help-answer-title">

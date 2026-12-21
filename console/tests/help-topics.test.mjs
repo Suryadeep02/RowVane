@@ -39,6 +39,8 @@ test("the product name does not outrank the task or suggest support for an unkno
     ["Does RowVane support Snowflake?", undefined],
     ["Can I use a hosted MySQL database?", undefined],
     ["Can I connect a cloud Oracle database?", undefined],
+    ["Which columns differ in my PostgreSQL audit?", "postgres-audit"],
+    ["CSV IMPORT_NEEDS_RECONCILIATION after changing the saved plan", "import-reconciliation"],
   ];
   for (const [question, expected] of cases) {
     assert.equal(findHelp(question)[0]?.id, expected, question);
