@@ -3381,6 +3381,81 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
     assert_eq!(metadata["total_multiplicity"], "3");
     assert_eq!(metadata["rows"], json!([]));
     assert_eq!(metadata["columns"], json!([]));
+    assert!(metadata.get("resume_token").is_none());
+    let included = args
+        .into_iter()
+        .chain(["--include-resume-token", "yes"])
+        .collect::<Vec<_>>();
+    let token_frame = submit_receipt(run_cli(&roots.0, &included).await);
+    assert_eq!(
+        token_frame["resume_token"],
+        json!({
+            "format":"rowvane-view-resume-v1", "instance_id":metadata["instance_id"],
+            "write_lineage":{"kind":"original"}, "view_id":view,
+            "generation":"1", "published_commit":"4"
+        })
+    );
+    let path = roots.0.join("resume.json");
+    fs::write(&path, token_frame["resume_token"].to_string()).unwrap();
+    let resume_args = [
+        "watch-view",
+        "--runtime-dir",
+        "runtime",
+        "--view",
+        view.as_str(),
+        "--resume-token",
+        "resume.json",
+        "--count",
+        "1",
+    ];
+    let conflict = resume_args
+        .into_iter()
+        .chain(["--after-commit", "4"])
+        .collect::<Vec<_>>();
+    let refused = run_cli(&roots.0, &conflict).await;
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--after-commit"));
+    // An accepted malformed token would emit the current cut immediately.
+    let malformed_lineage = |lineage: Value| {
+        let mut token = token_frame["resume_token"].clone();
+        token["published_commit"] = json!("3");
+        token["write_lineage"] = lineage;
+        token.to_string()
+    };
+    for malformed in [
+        malformed_lineage(json!({"kind":"original","authority_epoch":view})),
+        malformed_lineage(json!(["original"])),
+        malformed_lineage(Value::Null),
+        format!(
+            "{{\"format\":\"wrong\",{}",
+            &token_frame["resume_token"].to_string()[1..]
+        ),
+        format!("{}{}", token_frame["resume_token"], " ".repeat(4096)),
+    ] {
+        fs::write(&path, malformed).unwrap();
+        let refused = run_cli(&roots.0, &resume_args).await;
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("WATCH_RESUME_TOKEN"));
+    }
+    for commit in ["4", "3"] {
+        let mut wrong = token_frame["resume_token"].clone();
+        wrong["published_commit"] = json!(commit);
+        wrong["write_lineage"] = json!({"kind":"guarded","backup_index_sha256":"a".repeat(64)});
+        fs::write(&path, wrong.to_string()).unwrap();
+        for wait in [false, true] {
+            let mut command = resume_args.to_vec();
+            if wait {
+                command.extend(["--wait-readable", "2"]);
+            }
+            let refused = run_cli(&roots.0, &command).await;
+            assert!(!refused.status.success());
+            assert!(refused.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("WATCH_LINEAGE_CHANGED"));
+        }
+    }
+    fs::write(&path, token_frame["resume_token"].to_string()).unwrap();
     let with_preview = args
         .into_iter()
         .chain(["--preview", "1"])
@@ -3595,6 +3670,15 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
     assert_eq!(resumed["rows"][0]["values"][0]["value"], "2");
     assert_eq!(next_frame(&mut resumed_lines).await, resumed);
     assert!(resumed_watcher.0.wait().unwrap().success());
+    let mut token = token_frame["resume_token"].clone();
+    token["published_commit"] = json!("6");
+    token["generation"] = json!("2");
+    fs::write(&path, token.to_string()).unwrap();
+    let token_resume = submit_receipt(run_cli(&roots.0, &resume_args).await);
+    assert_eq!(token_resume["run_id"], resumed["run_id"]);
+    assert_ne!(token_resume["run_id"], metadata["run_id"]);
+    token["published_commit"] = json!("7");
+    assert_eq!(token_resume["resume_token"], token);
     let ahead = run_cli(
         &roots.0,
         &[
@@ -3694,6 +3778,90 @@ async fn watch_view_cli_follows_loaded_results_through_restart() {
 }
 
 #[tokio::test]
+async fn watch_view_cli_refuses_changed_lineage_before_skipping_or_reading_another_frame() {
+    use serde_json::json;
+    use std::time::Duration;
+    let roots = Roots::new();
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    let id = |number| format!("95d48045-a32f-472e-8ec7-{number:012x}");
+    let (table, key, view) = (id(1), id(2), id(3));
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/tables",
+        json!({"table_id":table,
+        "definition":{"name":"items","primary_key_column_id":key,"columns":[
+            {"column_id":key,"name":"id","type":"int64","nullable":false}]}}),
+    )
+    .await;
+    catalog_fixture_post(
+        address,
+        &auth,
+        "catalog/views",
+        json!({"view_id":view,"name":"items_view","sql":"SELECT id FROM items"}),
+    )
+    .await;
+    let session_path = roots.0.join("runtime/session.json");
+    let live_session = fs::read(&session_path).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relayed: Value = serde_json::from_slice(&live_session).unwrap();
+    relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+    fs::write(&session_path, relayed.to_string()).unwrap();
+    let proxy = tokio::spawn(async move {
+        for (expected, change_lineage) in [
+            ("GET /api/v1/status ", false),
+            ("GET /api/v1/views/", false),
+            ("GET /api/v1/events?", false),
+            ("GET /api/v1/status ", true),
+        ] {
+            let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let (stream, first, forwarded) = relay_request(stream, address).await;
+            assert!(first.starts_with(expected), "{first}");
+            if expected.contains("events?") {
+                relay_reply(stream, 409, r#"{"error":{"code":"RESNAPSHOT_REQUIRED"}}"#).await;
+            } else {
+                let (code, body) = exchange_text(address, &forwarded).await;
+                assert_eq!(code, 200);
+                let mut document: Value = serde_json::from_str(&body).unwrap();
+                if change_lineage {
+                    document["write_lineage"] =
+                        json!({"kind":"guarded","backup_index_sha256":"a".repeat(64)});
+                }
+                relay_reply(stream, 200, &document.to_string()).await;
+            }
+        }
+        // The old watcher issues another summary read despite a changed lineage. Answer it
+        // with a non-retryable refusal so the failing test can exit without hanging.
+        if let Ok(Ok((stream, _))) = timeout(Duration::from_secs(2), listener.accept()).await {
+            let (stream, _, _) = relay_request(stream, address).await;
+            relay_reply(stream, 400, r#"{"error":{"code":"UNEXPECTED_READ"}}"#).await;
+        }
+    });
+    let output = run_cli(
+        &roots.0,
+        &[
+            "watch-view",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            &view,
+            "--count",
+            "2",
+        ],
+    )
+    .await;
+    proxy.await.unwrap();
+    assert!(!output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("WATCH_LINEAGE_CHANGED"));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn watch_view_cli_requires_plaintext_consent_only_for_encrypted_previews() {
     use serde_json::json;
     use std::{
@@ -3760,6 +3928,24 @@ async fn watch_view_cli_requires_plaintext_consent_only_for_encrypted_previews()
     let default = run_cli(&roots.0, &args).await;
     assert!(!String::from_utf8_lossy(&default.stdout).contains("fixture-private-id"));
     assert_eq!(submit_receipt(default)["total_rows"], "1");
+    let token = args
+        .into_iter()
+        .chain(["--include-resume-token", "yes"])
+        .collect::<Vec<_>>();
+    let metadata = submit_receipt(run_cli(&roots.0, &token).await);
+    assert_eq!(metadata["rows"], json!([]));
+    assert_eq!(
+        metadata["resume_token"]["write_lineage"],
+        json!({"kind":"original"})
+    );
+    let token_preview = token
+        .into_iter()
+        .chain(["--preview", "1"])
+        .collect::<Vec<_>>();
+    let refused = run_cli(&roots.0, &token_preview).await;
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("PLAINTEXT_EXPORT_CONFIRMATION"));
     let mut preview = args
         .into_iter()
         .chain(["--preview", "1"])

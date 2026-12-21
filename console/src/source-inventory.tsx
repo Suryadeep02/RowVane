@@ -91,7 +91,7 @@ function ClockDetails({ client, source, cut, refresh, label }: {
   </section>;
 }
 
-function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType, batchCheck, batchDelivery, capacity }: {
+function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType, batchCheck, batchReports, batchDelivery, capacity }: {
   source: SourceSummary;
   name?: string;
   client: LocalClient;
@@ -100,6 +100,7 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   clockDetails: boolean;
   keyType?: TableKey["type"];
   batchCheck: boolean;
+  batchReports?: CatalogView[];
   batchDelivery?: SourceBatchDelivery;
   capacity?: SourceKeyCapacity;
 }) {
@@ -160,12 +161,12 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
       <button className="source-key-toggle" type="button" aria-expanded={showBatch} onClick={() => setShowBatch(!showBatch)}>
         {showBatch ? "Hide batch check" : "Check a source batch"}
       </button>
-      {showBatch && <SourceBatchChecker key={cut.run_id} client={client} source={source} cut={cut} delivery={batchDelivery} />}
+      {showBatch && <SourceBatchChecker key={cut.run_id} client={client} source={source} cut={cut} delivery={batchDelivery} reports={batchReports} />}
     </>}
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, keyCapacity, batchCheck, batchDelivery, reportRequirements, readinessAvailable, diagnosisAvailable, rollingReadiness, watermark, rollingClock, openHelp }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, keyCapacity, batchCheck, batchReports, batchDelivery, reportRequirements, reportsForCoverage, readinessAvailable, diagnosisAvailable, rollingReadiness, watermark, rollingClock, openHelp }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
@@ -174,8 +175,10 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
   keyInspection: boolean;
   keyCapacity: boolean;
   batchCheck: boolean;
+  batchReports?: CatalogView[];
   batchDelivery?: SourceBatchDelivery;
   reportRequirements: boolean;
+  reportsForCoverage?: CatalogView[];
   readinessAvailable: boolean;
   diagnosisAvailable: boolean;
   rollingReadiness: boolean;
@@ -247,7 +250,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
     </section>
     {batchDelivery && <PendingSourceBatch client={client} cut={detailsCut} delivery={batchDelivery} />}
     {reportRequirements && <SourceRequirementsPanel client={client} cut={detailsCut} names={names}
-      readinessAvailable={readinessAvailable} diagnosisAvailable={diagnosisAvailable} rollingAvailable={rollingReadiness} />}
+      readinessAvailable={readinessAvailable} diagnosisAvailable={diagnosisAvailable} rollingAvailable={rollingReadiness} reports={reportsForCoverage} />}
     {watermark && <SourceWatermark client={client} cut={detailsCut} sources={writableSources}
       names={names} {...watermark} />}
     {rollingClock && <SourceRollingClock client={client} cut={detailsCut} sources={writableSources}
@@ -259,7 +262,8 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
       return <SourceDetails key={source.source_id + ":" + source.epoch} source={source} name={names.get(source.table_id)}
         client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} keyType={keyType}
         capacity={keyCapacity ? visible.key_capacity?.find((entry) => entry.source_id === source.source_id) : undefined}
-        batchCheck={batchCheck} batchDelivery={batchDelivery} />;
+        batchCheck={batchCheck} batchDelivery={batchDelivery}
+        batchReports={batchReports?.filter((report) => !report.bound_table_ids || report.bound_table_ids.includes(source.table_id))} />;
     })}
   </>;
 }

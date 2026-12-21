@@ -36,8 +36,17 @@ pub(crate) struct Status {
     pub(crate) capabilities: Vec<String>,
     #[serde(skip_serializing)]
     authority_epoch: Option<Id>,
+    #[serde(default, deserialize_with = "present_lineage", skip_serializing)]
+    pub(crate) write_lineage: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery_gateway: Option<Gateway>,
+}
+
+// An absent field can belong to an older daemon; an explicit null is malformed lineage.
+pub(crate) fn present_lineage<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -455,6 +464,17 @@ pub(crate) async fn wait_for_session(
     target: WaitFor,
     fence: &StatusFence,
 ) -> Result<(Client, Status)> {
+    wait_for_session_checked(runtime_path, runtime, wait, target, fence, |_| Ok(())).await
+}
+
+pub(crate) async fn wait_for_session_checked(
+    runtime_path: &Path,
+    runtime: &GatewayDirectory,
+    wait: Duration,
+    target: WaitFor,
+    fence: &StatusFence,
+    mut inspect: impl FnMut(&Status) -> Result<()>,
+) -> Result<(Client, Status)> {
     let deadline = Instant::now()
         .checked_add(wait)
         .ok_or_else(|| Error::new("INVALID_WAIT", "the requested readiness wait is too long"))?;
@@ -463,6 +483,7 @@ pub(crate) async fn wait_for_session(
         loop {
             if let Some((client, status)) = observe_session(runtime_path, runtime).await? {
                 fence.check_instance(&status.instance_id)?;
+                inspect(&status)?;
                 if observed.as_ref().is_some_and(|(instance, commit)| {
                     status.instance_id != *instance || status.published_commit < *commit
                 }) {

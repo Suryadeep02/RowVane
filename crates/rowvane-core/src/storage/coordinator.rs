@@ -268,6 +268,16 @@ impl StoreOptions {
         state: &DurableState,
         request: SourceBatch,
     ) -> Result<SourceBatchCheck> {
+        self.check_source_batch_with_report(state, request, None)
+            .map(|(checked, _)| checked)
+    }
+
+    pub fn check_source_batch_with_report(
+        &self,
+        state: &DurableState,
+        request: SourceBatch,
+        report: Option<ReportImpactTarget<'_>>,
+    ) -> Result<(SourceBatchCheck, Option<ReportImpact>)> {
         if self.disk_state || state.database().uses_cold_rows() {
             return Err(Error::new(
                 "SOURCE_BATCH_CHECK_UNSUPPORTED",
@@ -275,18 +285,27 @@ impl StoreOptions {
             ));
         }
         let staged_limit = self.limits.max_staged_bytes.min(32 * 1_048_576);
-        match state.prepare_source_check(request, staged_limit)? {
+        let mut summary = ReportImpact::default();
+        let report_check = report.map(|target| ReportImpactCheck {
+            target,
+            summary: &mut summary,
+            rows: None,
+        });
+        match state.prepare_source_check(request, staged_limit, report_check)? {
             DurablePreparation::Pending(candidate) => {
                 let payload = self.frame_payload(&candidate, staged_limit)?;
                 if self.workspace_key.is_some() {
                     Self::check_encrypted_staging(&candidate, payload.capacity(), staged_limit)?;
                 }
                 if let DurableReceipt::Source(receipt) = candidate.receipt() {
-                    return Ok(SourceBatchCheck::WouldApply(receipt.clone()));
+                    return Ok((
+                        SourceBatchCheck::WouldApply(receipt.clone()),
+                        report.map(|_| summary),
+                    ));
                 }
             }
             DurablePreparation::Existing(DurableReceipt::Source(receipt)) => {
-                return Ok(SourceBatchCheck::AlreadyCommitted(receipt));
+                return Ok((SourceBatchCheck::AlreadyCommitted(receipt), None));
             }
             _ => {}
         }

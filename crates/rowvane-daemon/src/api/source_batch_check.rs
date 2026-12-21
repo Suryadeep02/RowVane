@@ -1,5 +1,6 @@
 use super::{
     EngineAccess, Envelope, ReadCut, Reply, StoreLifecycle, decode, encode_reply, published_reply,
+    transaction_check::{ReportObservation, ReportSelector, require_ready_cut},
 };
 use rowvane_core::{
     Error, Result,
@@ -13,6 +14,8 @@ use std::sync::Arc;
 pub(crate) struct Request {
     pub(crate) expected: ReadCut,
     pub(crate) request: SourceBatch,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) report_impact: Option<ReportSelector>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -34,6 +37,8 @@ pub(crate) struct Observation {
     pub(crate) outcomes: Vec<SourceOutcome>,
     pub(crate) changed_key_count: DecimalU64,
     pub(crate) receipt_commit: Option<DecimalU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) report_impact: Option<ReportObservation>,
 }
 
 impl EngineAccess {
@@ -44,7 +49,20 @@ impl EngineAccess {
                 "another bounded evaluation is running",
             )
         })?;
-        let Request { expected, request } = decode(&command.body)?;
+        let Request {
+            expected,
+            request,
+            report_impact,
+        } = decode(&command.body)?;
+        if report_impact
+            .as_ref()
+            .is_some_and(|report| report.generation.get() == 0)
+        {
+            return Err(Error::new(
+                "INVALID_BODY",
+                "report generation must be positive",
+            ));
+        }
         let (state, options) = {
             let published = self.published.read().expect("published read root");
             let (root, events) = published.as_ref().expect("initialized published read root");
@@ -75,17 +93,30 @@ impl EngineAccess {
         let epoch = request.epoch;
         let partition = request.partition;
         let request_sha256 = request.fingerprint()?;
-        let observation =
-            options
-                .check_source_batch(&state, request)
-                .map_err(|error| match error.code.as_str() {
-                    "WORK_LIMIT" | "MEMORY_LIMIT" | "GROUP_LIMIT" | "DELTA_LIMIT" => Error::new(
-                        "SOURCE_BATCH_CHECK_LIMIT",
-                        "source batch exceeded its check budget",
-                    ),
-                    _ => error,
-                })?;
+        let selected = report_impact.as_ref().map(ReportSelector::target);
+        let (observation, summary) = options
+            .check_source_batch_with_report(&state, request, selected)
+            .map_err(|error| match error.code.as_str() {
+                "WORK_LIMIT" | "MEMORY_LIMIT" | "GROUP_LIMIT" | "DELTA_LIMIT" => Error::new(
+                    "SOURCE_BATCH_CHECK_LIMIT",
+                    "source batch exceeded its check budget",
+                ),
+                _ => error,
+            })?;
         drop(state);
+        let published = report_impact
+            .as_ref()
+            .map(|_| self.published.read().expect("published read root"));
+        if let Some(published) = &published {
+            let (root, events) = published.as_ref().expect("initialized published read root");
+            require_ready_cut(&expected, root, events.run_id(), "SOURCE_BATCH_CUT_CHANGED")?;
+            if self.active.lock().expect("writer admission").is_some() {
+                return Ok(super::view_building());
+            }
+        }
+        let report_impact = report_impact
+            .zip(summary)
+            .map(|(report, summary)| ReportObservation::capture(report, summary));
         let (state, receipt) = match observation {
             SourceBatchCheck::WouldApply(receipt) => (CheckState::WouldApply, receipt),
             SourceBatchCheck::AlreadyCommitted(receipt) => (CheckState::AlreadyCommitted, receipt),
@@ -106,6 +137,7 @@ impl EngineAccess {
                 outcomes: receipt.outcomes,
                 changed_key_count: receipt.changed_key_count,
                 receipt_commit,
+                report_impact,
             },
         )))
     }

@@ -1,7 +1,9 @@
 use super::{
-    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TRANSACTION_ROWS, Manifest, Records,
-    Transactions, live, manifest_document, new_snapshot_manifest, open_import_file, read_file,
-    records::snapshot_header, storage, validate_input, validate_manifest,
+    Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TRANSACTION_BYTES, MAX_TRANSACTION_ROWS,
+    Manifest, Records, Transactions, live, manifest_document, new_snapshot_manifest,
+    open_import_file, read_file,
+    records::{invalid, read_csv_fields, snapshot_header, typed_csv_value},
+    storage, validate_input, validate_manifest,
 };
 use crate::{
     api::decode, catalog_apply, session::random_id, snapshot_export::ResultFile,
@@ -202,6 +204,85 @@ pub(crate) fn profile_csv_snapshot(
         publish_json(&sheet_schema(name, &suggested)?, path)?;
     }
     Ok(document)
+}
+
+pub(crate) fn diagnose_csv_snapshot(schema_path: &Path, input: &Path) -> Result<Value> {
+    const MAX_ISSUES: usize = 20;
+    let schema_bytes = read_file(schema_path, MAX_MANIFEST_BYTES)?;
+    let sheet: SheetSchema = decode(&schema_bytes).map_err(|_| invalid_schema())?;
+    TableDefinition::validate_name(&sheet.name)?;
+    let primary = sheet
+        .columns
+        .iter()
+        .position(|column| column.name == sheet.primary_key)
+        .ok_or_else(invalid_schema)?;
+    let columns = sheet
+        .columns
+        .iter()
+        .map(|column| {
+            TableDefinition::validate_name(&column.name)?;
+            Ok(Column {
+                name: column.name.clone(),
+                data_type: column.data_type,
+                nullable: column.nullable,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let layout = Schema::new(columns, primary)?;
+    let bytes = read_file(input, MAX_FILE_BYTES)?;
+    let mut records = Records::new(&bytes, Encoding::CsvSnapshot, layout.clone())?;
+    let mut counts = vec![0_u64; layout.columns().len()];
+    let mut issues = Vec::new();
+    let (mut rows, mut invalid_rows, mut invalid_cells) = (0_u64, 0_u64, 0_u64);
+    let decimal = DecimalU64::new;
+    while !records.done() {
+        let (line, byte) = (records.line, records.byte);
+        if rows >= MAX_SOURCE_KEYS as u64 {
+            return Err(invalid(line, byte, "snapshot exceeds the source key limit"));
+        }
+        let record = records
+            .next()?
+            .ok_or_else(|| invalid(line, byte, "incomplete snapshot record"))?;
+        if records.byte - byte > MAX_TRANSACTION_BYTES {
+            return Err(invalid(line, byte, "transaction exceeds the byte limit"));
+        }
+        let fields = read_csv_fields(record, layout.columns().len(), true)
+            .map_err(|error| invalid(line, byte, &error.message))?;
+        rows += 1;
+        let mut affected = false;
+        for (index, (field, column)) in fields.iter().zip(layout.columns()).enumerate() {
+            if let Err(kind) = typed_csv_value(field, column) {
+                affected = true;
+                invalid_cells += 1;
+                counts[index] += 1;
+                if issues.len() < MAX_ISSUES {
+                    issues.push(
+                        json!({"line":decimal(line as u64),"byte_offset":decimal(byte as u64),
+                        "column":column.name,"kind":kind}),
+                    );
+                }
+            }
+        }
+        invalid_rows += u64::from(affected);
+    }
+    let columns = sheet.columns.iter().zip(counts).map(|(column, count)| json!({
+        "name":column.name,"type":column.data_type,"nullable":column.nullable,"invalid_cells":decimal(count),
+    })).collect::<Vec<_>>();
+    let report = json!({
+        "kind":"rowvane-csv-snapshot-diagnostics-v1",
+        "file_sha256":format!("{:x}", Sha256::digest(&bytes)),"file_bytes":decimal(bytes.len() as u64),
+        "schema_sha256":format!("{:x}", Sha256::digest(&schema_bytes)),"schema_bytes":decimal(schema_bytes.len() as u64),
+        "table_name":sheet.name,"primary_key":sheet.primary_key,"columns":columns,
+        "total_rows":decimal(rows),"invalid_rows":decimal(invalid_rows),"invalid_cells":decimal(invalid_cells),
+        "issues":issues,"issues_truncated":invalid_cells > MAX_ISSUES as u64,
+    });
+    crate::json_size::wire_size(&report, MAX_PLAN_BYTES as usize - 1).ok_or_else(|| {
+        Error::new(
+            "SNAPSHOT_PLAN_LIMIT",
+            "the snapshot diagnostics exceed the report byte limit",
+        )
+    })?;
+    Ok(report)
 }
 
 pub(crate) fn prepare_csv_snapshot(

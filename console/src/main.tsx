@@ -614,7 +614,11 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
       keyInspection={writerStatus.capabilities.includes("source_key_inspection")}
       keyCapacity={writerStatus.capabilities.includes("source_key_capacity")}
       batchCheck={writerStatus.capabilities.includes("source_batch_check")}
+      batchReports={writerStatus.capabilities.includes("source_batch_report_impact") &&
+        catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? views : undefined}
       reportRequirements={writerStatus.capabilities.includes("source_progress")}
+      reportsForCoverage={writerStatus.capabilities.includes("catalog_dependencies") &&
+        catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? views : undefined}
       readinessAvailable={writerStatus.capabilities.includes("source_progress_check")}
       diagnosisAvailable={writerStatus.capabilities.includes("source_progress_details")}
       rollingReadiness={writerStatus.capabilities.includes("rolling_source_requirements")}

@@ -3,6 +3,8 @@ import type { ChangeEvent } from "react";
 import type { CsvReview } from "./csv-import-review.ts";
 import type { CsvColumnChoice, CsvProfile } from "./csv-import-wizard.ts";
 import { buildCsvSchema, csvReportMeasures, firstCsvReport, readCsvProfile, suggestedCsvColumns } from "./csv-import-wizard.ts";
+import { checkCsvDiagnosticFiles, readCsvDiagnostics } from "./csv-import-diagnostics.ts";
+import type { CsvDiagnostics } from "./csv-import-diagnostics.ts";
 import { downloadJson } from "./download-json.ts";
 import { downloadDraftBlob, sqlDraftBlob } from "./sql-draft-file.ts";
 
@@ -10,6 +12,106 @@ const exampleCsv = "sku,category,quantity\r\n0012,A,4\r\n0013,A,7\r\n0014,null,3
 const profileCommand = "rowvane-daemon profile-csv-snapshot --input ./inventory.csv --table-name inventory --primary-key sku --key-issues yes > inventory.profile.json";
 const prepareCommand = "rowvane-daemon prepare-csv-snapshot --schema ./inventory.schema.json --input ./inventory.csv --batch-rows 200 --output ./inventory.plan.json";
 const reviewCommand = "rowvane-daemon review-csv-snapshot --plan ./inventory.plan.json --input ./inventory.csv --bind-plan yes > inventory.review.json";
+const diagnosticsCommand = "rowvane-daemon diagnose-csv-snapshot --schema ./inventory.schema.json --input ./inventory.csv > inventory.diagnostics.json";
+
+function CsvDiagnosticsPanel({ wizard }: { wizard: ReturnType<typeof useCsvImportWizard> }) {
+  const [files, setFiles] = useState<{ report?: File; csv?: File; schema?: File }>({});
+  const [verified, setVerified] = useState<{ report: CsvDiagnostics; profile?: CsvProfile }>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const generation = useRef(0);
+  const form = useRef<HTMLFormElement>(null);
+  // Profiles have no CSV digest. A replacement needs a fresh check even if the schema still matches.
+  const report = verified && (!wizard.profile || verified.profile === wizard.profile) && wizard.matchesDraft(verified.report)
+    ? verified.report : undefined;
+
+  function invalidate() {
+    generation.current += 1;
+    setVerified(undefined);
+    setError("");
+    setPending(false);
+  }
+
+  function choose(kind: keyof typeof files, event: ChangeEvent<HTMLInputElement>) {
+    const selected = event.currentTarget.files?.item(0) ?? undefined;
+    invalidate();
+    setFiles((prior) => ({ ...prior, [kind]: selected }));
+  }
+
+  async function check() {
+    if (!files.report || !files.csv || !files.schema) return;
+    invalidate();
+    const request = generation.current;
+    setPending(true);
+    try {
+      const document = await readCsvDiagnostics(files.report);
+      const matches = await checkCsvDiagnosticFiles(document, files.csv, files.schema);
+      if (request !== generation.current) return;
+      if (matches) setVerified({ report: document, profile: wizard.profile });
+      else setError("The selected CSV or schema files do not match the diagnostic.");
+    } catch (problem) {
+      if (request === generation.current) setError(problem instanceof Error ? problem.message : "Could not verify the diagnosis.");
+    } finally {
+      if (request === generation.current) setPending(false);
+    }
+  }
+
+  return <details>
+    <summary>Diagnose cells against your chosen schema</summary>
+    <section aria-label="CSV cell diagnostics">
+      <p>If preparation fails because a cell does not fit your chosen type, run this read-only scan against the saved schema and original CSV. It counts incompatible cells and locates up to 20 without revealing their values.</p>
+      <pre>{diagnosticsCommand}</pre>
+      <form ref={form} onSubmit={(event) => { event.preventDefault(); void check(); }}>
+        <div className="typed-field">
+          <label htmlFor="csv-diagnostic-report">CSV diagnostic report</label>
+          <input id="csv-diagnostic-report" type="file" accept=".json,application/json" onChange={(event) => choose("report", event)} />
+          <label htmlFor="csv-diagnostic-csv">Diagnostic CSV to verify</label>
+          <input id="csv-diagnostic-csv" type="file" accept=".csv,text/csv" onChange={(event) => choose("csv", event)} />
+          <label htmlFor="csv-diagnostic-schema">Chosen schema to verify</label>
+          <input id="csv-diagnostic-schema" type="file" accept=".json,application/json" onChange={(event) => choose("schema", event)} />
+        </div>
+        <div className="editor-actions">
+          <button type="submit" disabled={pending || !files.report || !files.csv || !files.schema}>Verify diagnostic files</button>
+          <button type="button" disabled={!files.report && !files.csv && !files.schema} onClick={() => {
+            invalidate();
+            setFiles({});
+            form.current?.reset();
+          }}>Clear diagnostics</button>
+        </div>
+      </form>
+      {pending && <p role="status">Checking original file and schema fingerprints…</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      {verified && !report && !wizard.reading && <p role="status">Verify diagnostic files that match the current CSV profile and schema choices. Clear the profile to check a saved schema separately.</p>}
+      {report && <>
+        <p role="status">Both files match the diagnostic for <bdi>{report.table_name}</bdi>. {report.invalid_cells} invalid cells in {report.invalid_rows} of {report.total_rows} data records.</p>
+        {report.invalid_cells === "0" ? <p>All scanned cells are compatible with the selected types. Prepare the snapshot plan to check key uniqueness and transaction limits.</p> : <>
+          <p>Use the physical starting line and byte offset to locate each record in your original CSV. Lines are one-based and include the header and multiline fields. Byte offsets are zero-based. Correct the cells or revise the schema, then run the scan again.</p>
+          <div className="table-scroll" role="region" aria-label="Affected columns" tabIndex={0}>
+            <table>
+              <caption>Affected columns</caption>
+              <thead><tr><th scope="col">Column</th><th scope="col">Type</th><th scope="col">Invalid cells</th></tr></thead>
+              <tbody>{report.columns.filter((column) => column.invalid_cells !== "0").map((column) => <tr key={column.name}>
+                <th scope="row"><bdi>{column.name}</bdi></th><td>{column.type}</td><td>{column.invalid_cells}</td>
+              </tr>)}</tbody>
+            </table>
+          </div>
+          <div className="table-scroll" role="region" aria-label="Invalid cell locations" tabIndex={0}>
+            <table>
+              <caption>{report.issues_truncated ? "First 20 invalid cell locations" : "Invalid cell locations"}</caption>
+              <thead><tr><th scope="col">Column</th><th scope="col">Line</th><th scope="col">Byte offset</th><th scope="col">Problem</th></tr></thead>
+              <tbody>{report.issues.map((entry) => <tr key={`${entry.line}:${entry.column}`}>
+                <th scope="row"><bdi>{entry.column}</bdi></th><td>{entry.line}</td><td>{entry.byte_offset}</td>
+                <td>{entry.kind === "null_not_allowed" ? "NULL not allowed" : entry.kind === "value_limit" ? "Value exceeds its type limit"
+                  : `Invalid ${report.columns.find((column) => column.name === entry.column)?.type} value`}</td>
+              </tr>)}</tbody>
+            </table>
+          </div>
+          {report.issues_truncated && <p>More invalid cells remain. Correct the listed records and scan again to locate additional issues.</p>}
+        </>}
+      </>}
+    </section>
+  </details>;
+}
 
 export function useCsvImportWizard(review?: CsvReview) {
   const [profile, setProfile] = useState<CsvProfile>();
@@ -63,14 +165,17 @@ export function useCsvImportWizard(review?: CsvReview) {
     }
   }
 
-  const matchesReview = !reading && !error && (!profile || Boolean(schema && review &&
-    profile.total_rows === review.total_rows && schema.name === review.table_name &&
-    schema.primary_key === review.primary_key && schema.columns.length === review.columns.length &&
-    schema.columns.every((column, index) => {
-      const reviewed = review.columns[index];
-      return reviewed?.name === column.name && reviewed.type === column.type && reviewed.nullable === column.nullable;
-    })));
-  return { profile, key, setKey, columns, reading, error, reset, openProfile, editColumn, schema, issue, matchesReview };
+  function matchesDraft(document?: CsvReview | CsvDiagnostics) {
+    return !reading && !error && (!profile || Boolean(schema && document &&
+      profile.total_rows === document.total_rows && schema.name === document.table_name &&
+      schema.primary_key === document.primary_key && schema.columns.length === document.columns.length &&
+      schema.columns.every((column, index) => {
+        const checked = document.columns[index];
+        return checked?.name === column.name && checked.type === column.type && checked.nullable === column.nullable;
+      })));
+  }
+  return { profile, key, setKey, columns, reading, error, reset, openProfile, editColumn, schema, issue,
+    matchesDraft, matchesReview: matchesDraft(review) };
 }
 
 export function CsvImportWizard({ wizard }: { wizard: ReturnType<typeof useCsvImportWizard> }) {
@@ -142,6 +247,7 @@ export function CsvImportWizard({ wizard }: { wizard: ReturnType<typeof useCsvIm
       <pre>{reviewCommand}</pre>
       <p>Open the review below, then verify your original CSV and prepared plan.</p>
     </section>}
+    <CsvDiagnosticsPanel wizard={wizard} />
   </details>;
 }
 

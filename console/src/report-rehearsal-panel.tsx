@@ -7,7 +7,7 @@ import { parseEventTimeRehearsal, parseMetricDecision, readReportEvidence } from
 import { downloadDraftBlob, sqlDraftBlob } from "./sql-draft-file.ts";
 import type {
   EventTimeRehearsal, MetricDecision, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
-  SourceDeliveryRehearsal,
+  SourceDeliveryOrders, SourceDeliveryRehearsal,
 } from "./report-rehearsal.ts";
 
 const timeExample = parseEventTimeRehearsal(sampleEvidence);
@@ -226,6 +226,54 @@ function SourceResults({ report }: { report: SourceDeliveryRehearsal }) {
   </>;
 }
 
+function DeliveryOrderResults({ report }: { report: SourceDeliveryOrders }) {
+  const summary = {
+    single_order: "Only one delivery order was possible.",
+    converged: "The recorded orders reached the same final state.",
+    divergent: "The recorded orders reached different final states.",
+    conflict: report.schedules.length === 1 ? "The only recorded order had revision conflicts."
+      : "The final state matched, but revision conflicts prevented some deliveries.",
+    refused: "The final state matched, but the engine refused some deliveries.",
+  };
+  const comparison = report.comparison;
+  return <>
+    <h3>Delivery orders</h3>
+    <p role="status">{summary[report.outcome]}</p>
+    <p className="result-instance">Source <code>{report.source_table}</code> · {report.schedules.length} recorded {report.schedules.length === 1 ? "order" : "orders"}.
+      {" "}Only the original order used reviewed expectations.</p>
+    {report.schedules.length > 1 && <>
+      <dl className="rehearsal-requirements">
+        <div><dt>Final report rows and copies</dt><dd>{comparison.report_equal ? "Matched" : "Differed"}</dd></div>
+        <div><dt>Retained key revisions</dt><dd>{comparison.retained_keys_equal ? "Matched" : "Differed"}</dd></div>
+        <div><dt>Partition offsets</dt><dd>{comparison.confirmed_offsets_equal ? "Matched" : "Differed"}</dd></div>
+      </dl>
+      {comparison.intermediate_reports_differ && <p>Intermediate report rows differed between orders.</p>}
+      {comparison.outcomes_differ && <p>At least one delivery had different outcomes across orders.</p>}
+    </>}
+    {(comparison.revision_conflicts > 0 || comparison.numeric_overflows > 0) &&
+      <p>Revision conflicts {comparison.revision_conflicts} · Numeric overflows {comparison.numeric_overflows}. Refused batches kept their offsets available.</p>}
+    {report.schedules.map(({ steps, order, final }, index) => {
+      const title = index ? `Alternate ${index}` : "Original";
+      return <details className="result-instance" key={index} open={index === 0}>
+        <summary>{title} · {order.join(" → ")}</summary>
+        <ol>{steps.map((step) => <li key={step.step} value={step.step}>
+          <strong>{step.name}</strong> · Partition {step.partition}, offset {step.offset} · {step.rejection
+            ? <>Refused with <code>{step.rejection}</code></> : step.outcomes.join(", ")}
+          {step.retry_after_restart === "receipt_and_result_matched" && " · Retry matched after restart"}
+          {step.retry_after_restart === "not_applicable_refused" && " · No receipt to retry"}
+        </li>)}</ol>
+        <p>{final.confirmed_offsets.map((offset, partition) => `Partition ${partition} at offset ${offset}`).join(" · ")}</p>
+        {final.rows.length > 0 ? <Rows label={`${title} final rows`} columns={report.columns} rows={final.rows} /> : <p>No final report rows.</p>}
+        <details><summary>Retained key revisions</summary>
+          <ul>{final.retained_keys.map(({ key, revision, state }) => <li key={key.value}>
+            <CellValue cell={key} /> · {revision === null ? "Unseen" : `Revision ${revision} · ${state}`}
+          </li>)}</ul>
+        </details>
+      </details>;
+    })}
+  </>;
+}
+
 function TimeResults({ report, example = false }: { report: EventTimeRehearsal; example?: boolean }) {
   const [selected, select] = useState(report.outcome === "counterexample" ? report.steps.length - 1 : 0);
   const step = report.steps[selected]!;
@@ -293,6 +341,7 @@ function ReportResults({ report }: { report: ReportEvidence }) {
     case "rowvane-report-rehearsal-result-v1": return <Results report={report} />;
     case "rowvane-report-change-review-v1": return <ChangeResults report={report} />;
     case "rowvane-source-delivery-rehearsal-result-v1": return <SourceResults report={report} />;
+    case "rowvane-source-delivery-orders-v1": return <DeliveryOrderResults report={report} />;
     case "rowvane-event-time-rehearsal-result-v1": return <TimeResults report={report} />;
     case "rowvane-metric-decision-v1": return <MetricDecisionResults key={report.binding_sha256} report={report} />;
   }

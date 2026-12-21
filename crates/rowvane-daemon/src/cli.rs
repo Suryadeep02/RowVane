@@ -81,7 +81,7 @@ rowvane-daemon export-live-report-pair (--runtime-dir PATH | --service-config PA
 rowvane-daemon export-table-csv (--runtime-dir PATH | --service-config PATH) --table ID --name NEW_DIR [--expect-instance ID] [--min-commit N] [--confirm-plaintext yes]
 rowvane-daemon wait-source (--runtime-dir PATH | --service-config PATH) --requirements FILE --timeout SECONDS [--output NEW_PATH]
 rowvane-daemon check-source-progress (--runtime-dir PATH | --service-config PATH) --requirements FILE
-rowvane-daemon watch-view (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after-commit N] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
+rowvane-daemon watch-view (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after-commit N | --resume-token FILE] [--include-resume-token yes] [--preview ROWS] [--count FRAMES] [--confirm-plaintext yes]
 rowvane-daemon convert-results --input FILE --output NEW_PATH [--format csv_snapshot --primary-key NAME [--table-id ID --table-name NAME --source ID [--batch-rows N]]]
 rowvane-daemon verify-results --input FILE [--sha256 DIGEST] [--expect-instance ID] [--expect-view ID] [--expect-generation N] [--min-commit N] [--output NEW_PATH]
 rowvane-daemon verify-report-pair --input DIRECTORY [--expect-request FILE]
@@ -112,6 +112,7 @@ rowvane-daemon ingest-live-file --runtime-dir PATH (--manifest FILE | --plan FIL
 rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes] [--output NEW_PATH]
 rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
 rowvane-daemon profile-csv-snapshot --input CSV --table-name NAME --primary-key COLUMN [--schema-output NEW_PATH] [--key-issues yes]
+rowvane-daemon diagnose-csv-snapshot --schema FILE --input CSV
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
 rowvane-daemon review-csv-snapshot --plan FILE --input CSV [--bind-plan yes]
 rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
@@ -240,6 +241,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--min-commit",
             "--expect-generation",
             "--after-commit",
+            "--resume-token",
+            "--include-resume-token",
             "--preview",
             "--count",
             "--confirm-plaintext",
@@ -335,6 +338,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--schema-output",
             "--key-issues",
         ],
+        "diagnose-csv-snapshot" => &["--schema", "--input"],
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
         "review-csv-snapshot" => &["--plan", "--input", "--bind-plan"],
         "list-sources" => &["--runtime-dir", "--watermarks", "--rolling-clocks"],
@@ -797,6 +801,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 include_key_issues,
             )?
         })?;
+        return Ok(());
+    }
+    if command == "diagnose-csv-snapshot" {
+        output(ingest::diagnose_csv_snapshot(
+            Path::new(get("--schema")?),
+            Path::new(get("--input")?),
+        )?)?;
         return Ok(());
     }
     if command == "prepare-csv-snapshot" {
@@ -1270,6 +1281,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .transpose()?
             .unwrap_or(0);
         let runtime = required_live_runtime_path(&flags)?;
+        let include_resume_token = match flags.get("--include-resume-token") {
+            None => false,
+            Some(value) if value == "yes" => true,
+            Some(_) => return Err("use --include-resume-token yes to include resume tokens".into()),
+        };
         server_runtime()?.block_on(watch_view::watch(
             &runtime,
             &view,
@@ -1288,6 +1304,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                     .get("--after-commit")
                     .map(|value| unsigned_decimal(value, "--after-commit"))
                     .transpose()?,
+                resume_token: flags
+                    .get("--resume-token")
+                    .map(|path| watch_view::ResumeToken::read(Path::new(path)))
+                    .transpose()?,
+                include_resume_token,
             },
         ))?;
         return Ok(());

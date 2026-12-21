@@ -63,6 +63,135 @@ class LoopbackEndpointTests(unittest.TestCase):
 
 
 class OutputTests(unittest.TestCase):
+    def test_ambiguous_http_lineage_cannot_be_interpreted_as_original(self):
+        session = {"address": "127.0.0.1:80", "api_major": 1, "bearer_token": "test-token"}
+        for body in (
+            b'{"write_lineage":{"kind":"guarded","kind":"original"}}',
+            b'{"write_lineage":null,"write_lineage":{"kind":"original"}}',
+        ):
+            with patch("revenue_integration.http.client.HTTPConnection") as connect:
+                response = io.BytesIO(body)
+                response.status = 200
+                connect.return_value.getresponse.return_value = response
+                with self.assertRaisesRegex(RuntimeError, "WATCH_PROTOCOL"):
+                    dashboard.json_response(session, "GET", "/status")
+
+    def test_interrupted_first_snapshot_cannot_switch_workspaces_before_emitting_a_token(self):
+        view, instance, replacement, run = (str(uuid4()) for _ in range(4))
+        first = {"instance_id": instance, "capabilities": [], "published_commit": "4",
+                 "write_lineage": {"kind": "original"}, "event_cursor": {"run_id": run, "sequence": "4"}}
+        second = {**first, "instance_id": replacement}
+        frame = {"instance_id": replacement, "view_id": view, "run_id": run, "generation": "1",
+                 "published_commit": "4", "columns": [], "rows": []}
+        with (patch.object(Path, "read_text", return_value="{}"),
+              patch.object(dashboard, "json_response", side_effect=[first, second]),
+              patch.object(dashboard, "read_snapshot", side_effect=[dashboard.RefreshNeeded, frame]),
+              patch.object(dashboard.time, "sleep"),
+              contextlib.closing(dashboard.watch(Path("session.json"), view, 1, include_resume_token=True)) as frames,
+              self.assertRaisesRegex(RuntimeError, "WATCH_INSTANCE_CHANGED")):
+            next(frames)
+
+    def test_checkpoint_skip_requires_a_well_formed_snapshot_cut_from_the_status_run(self):
+        view, instance, run = (str(uuid4()) for _ in range(3))
+        status = {"instance_id": instance, "run_id": run, "published_commit": "4",
+                  "event_cursor": {"run_id": run, "sequence": "4"}}
+        snapshot = {"handle": str(uuid4()), "instance_id": instance, "view_id": view, "run_id": run,
+                    "generation": "1", "published_commit": "4"}
+        with patch.object(dashboard, "json_response", side_effect=[snapshot, {}]):
+            cut = dashboard.read_snapshot({"run_id": run}, view, 1, status, expected_generation="1", after_commit=4)
+            self.assertEqual(cut["generation"], "1")
+        for observed, pinned in (
+            (status, {**snapshot, "published_commit": "04"}),
+            (status, {**snapshot, "published_commit": 4.5}),
+            (status, {**snapshot, "generation": "5"}),
+            ({**status, "run_id": str(uuid4())}, snapshot),
+        ):
+            with (self.subTest(status=observed, snapshot=pinned),
+                  patch.object(dashboard, "json_response", side_effect=[pinned, {}]),
+                  self.assertRaisesRegex(RuntimeError, "WATCH_PROTOCOL")):
+                dashboard.read_snapshot({"run_id": run}, view, 1, observed, after_commit=4)
+
+    def test_following_with_tokens_never_skips_a_generation_change_at_the_same_cut(self):
+        view, instance, run = (str(uuid4()) for _ in range(3))
+        status = {"instance_id": instance, "capabilities": [], "published_commit": "4",
+                  "write_lineage": {"kind": "original"}, "event_cursor": {"run_id": run, "sequence": "4"}}
+        frame = {"instance_id": instance, "view_id": view, "run_id": run, "generation": "2",
+                 "published_commit": "4", "columns": [], "rows": []}
+        for commit, generation in (("4", "3"), ("5", "1")):
+            changed = {**frame, "generation": generation, "published_commit": commit}
+            with (self.subTest(commit=commit, generation=generation),
+                  patch.object(Path, "read_text", return_value="{}"),
+                  patch.object(dashboard, "json_response", return_value=status),
+                  patch.object(dashboard, "read_snapshot", side_effect=[dict(frame), changed]),
+                  patch.object(dashboard, "wait_for_change", side_effect=[None, AssertionError("skipped")]),
+                  contextlib.closing(dashboard.watch(Path("session.json"), view, 1, include_resume_token=True)) as frames):
+                self.assertEqual(next(frames)["resume_token"]["generation"], "2")
+                with self.assertRaisesRegex(RuntimeError, "WATCH_CUT_REGRESSION"):
+                    next(frames)
+
+    def test_resume_token_requires_bounded_strict_typed_evidence(self):
+        token = {"format": "rowvane-view-resume-v1", "instance_id": str(uuid4()),
+                 "write_lineage": {"kind": "original"}, "view_id": str(uuid4()),
+                 "generation": "1", "published_commit": "4"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "resume.json"
+            for valid in ({"kind": "original"}, {"kind": "guarded", "backup_index_sha256": "a" * 64},
+                          {"kind": "released", "authority_epoch": str(uuid4())}):
+                expected = {**token, "write_lineage": valid}
+                path.write_text(json.dumps(expected), encoding="utf-8")
+                self.assertEqual(dashboard.read_resume_token(path), expected)
+            for invalid in (
+                {**token, "format": "v2"}, {**token, "generation": "0"},
+                {**token, "generation": "5"}, {**token, "published_commit": "04"},
+                {**token, "view_id": token["view_id"].upper()}, {**token, "write_lineage": None},
+                {**token, "write_lineage": {"kind": "guarded", "backup_index_sha256": "A" * 64}},
+                {**token, "write_lineage": {"kind": "original", "authority_epoch": str(uuid4())}},
+            ):
+                path.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "WATCH_RESUME_TOKEN"):
+                    dashboard.read_resume_token(path)
+            for invalid in ('{"format":"wrong",' + json.dumps(token)[1:], json.dumps(token) + " " * 4096):
+                path.write_text(invalid, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "WATCH_RESUME_TOKEN"):
+                    dashboard.read_resume_token(path)
+
+    def test_changed_lineage_is_refused_before_skipping_or_emitting(self):
+        instance, view, run = (str(uuid4()) for _ in range(3))
+        epoch = str(uuid4())
+        lineages = ({"kind": "original"}, {"kind": "guarded", "backup_index_sha256": "a" * 64})
+        token = {"format": "rowvane-view-resume-v1", "instance_id": instance, "write_lineage": lineages[0],
+                 "view_id": view, "generation": "1", "published_commit": "4"}
+        current = {"instance_id": instance, "view_id": view, "run_id": run, "generation": "1",
+                   "published_commit": "4", "columns": [], "rows": []}
+        for start, changed in ((lineages[0], lineages[1]), (lineages[1], {"kind": "released", "authority_epoch": epoch}),
+                               (lineages[0], None)):
+            for commit in ("4", "5"):
+                with self.subTest(start=start, changed=changed, commit=commit):
+                    first = {"write_lineage": start, "capabilities": [], "instance_id": instance,
+                             "published_commit": "4", "event_cursor": {"run_id": run, "sequence": "4"}}
+                    later = {**first, "published_commit": commit}
+                    if changed is None:
+                        later.pop("write_lineage")
+                    else:
+                        later["write_lineage"] = changed
+                    with (patch.object(Path, "read_text", return_value="{}"),
+                          patch.object(dashboard, "json_response", side_effect=[first, later]),
+                          patch.object(dashboard, "read_snapshot", return_value=current) as read,
+                          patch.object(dashboard, "wait_for_change"),
+                          contextlib.closing(dashboard.watch(Path("session.json"), view, 1)) as frames):
+                        self.assertEqual(next(frames), current)
+                        with self.assertRaisesRegex(RuntimeError, "WATCH_LINEAGE_CHANGED"):
+                            next(frames)
+                        self.assertEqual(read.call_count, 1)
+                    with (patch.object(Path, "read_text", return_value="{}"),
+                          patch.object(dashboard, "json_response", return_value=later),
+                          patch.object(dashboard, "read_snapshot") as read,
+                          contextlib.closing(dashboard.watch(Path("session.json"), view, 1,
+                              resume_token={**token, "write_lineage": start})) as frames):
+                        with self.assertRaisesRegex(RuntimeError, "WATCH_LINEAGE_(CHANGED|REQUIRED)"):
+                            next(frames)
+                        read.assert_not_called()
+
     def test_terminal_escapes_quoted_column_names(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -387,6 +516,22 @@ class LiveDashboardTests(unittest.TestCase):
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertEqual(refused.stdout, b"")
                 self.assertIn(message, refused.stderr)
+
+    def test_resume_token_survives_unchanged_lineage_restart_and_emits_next_checkpoint(self):
+        with self.stream(include_resume_token=True) as frames:
+            before = next(frames)
+        token = before["resume_token"]
+        self.assertEqual(token, {"format": "rowvane-view-resume-v1", "instance_id": before["instance_id"],
+                                 "write_lineage": {"kind": "original"}, "view_id": self.view,
+                                 "generation": before["generation"], "published_commit": before["published_commit"]})
+        self.stop(self.process)
+        self.start()
+        self.commit(2, [(1, 11)])
+        with self.stream(resume_token=token, expected_generation=token["generation"]) as frames:
+            next_frame = next(frames)
+        self.assert_amounts(next_frame, ["11", "20"])
+        self.assertEqual(next_frame["resume_token"], {**token, "published_commit": next_frame["published_commit"]})
+        self.assertNotEqual(next_frame["run_id"], before["run_id"])
 
 
 if __name__ == "__main__":

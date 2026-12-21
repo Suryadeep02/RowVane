@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Error, Result, Row, Schema, Value,
-    database::{Batch, Database, Mutation},
+    database::{Batch, Database, Mutation, ReportImpactCheck},
     operators::WorkBudget,
     paged_map::PagedMap,
 };
@@ -650,13 +650,14 @@ impl DurableState {
         } else {
             self.limits.clone()
         };
-        self.prepare_source_batch_with_limits(request, recovery, limits)
+        self.prepare_source_batch_with_limits(request, recovery, limits, None)
     }
 
     pub(crate) fn prepare_source_check(
         &self,
         request: SourceBatch,
         max_staged_bytes: u64,
+        report: Option<ReportImpactCheck<'_>>,
     ) -> Result<DurablePreparation> {
         let mut limits = self.limits.clone();
         const MAX_EVENTS: usize = 1_000;
@@ -668,7 +669,7 @@ impl DurableState {
         }
         limits.max_work = limits.max_work.min(250_000);
         limits.max_staged_bytes = limits.max_staged_bytes.min(max_staged_bytes);
-        self.prepare_source_batch_with_limits(request, false, limits)
+        self.prepare_source_batch_with_limits(request, false, limits, report)
     }
 
     fn prepare_source_batch_with_limits(
@@ -676,6 +677,7 @@ impl DurableState {
         request: SourceBatch,
         recovery: bool,
         limits: crate::limits::Limits,
+        report: Option<ReportImpactCheck<'_>>,
     ) -> Result<DurablePreparation> {
         let source = self.get_source(&request.source_id)?;
         if request.epoch != source.registration.epoch {
@@ -774,14 +776,17 @@ impl DurableState {
             operations,
             outcomes,
         } = source.stage_events(&request, &schema, &self.database, &additions, &mut budget)?;
-        let candidate = self.database.prepare_policy(
-            &Batch {
-                expected_commit: None,
-                operations,
-            },
-            &Self::remaining_limits(&budget, limits),
-            recovery,
-        )?;
+        let batch = Batch {
+            expected_commit: None,
+            operations,
+        };
+        let remaining = Self::remaining_limits(&budget, limits);
+        let candidate = match report {
+            Some(report) => self
+                .database
+                .prepare_report_impact(&batch, &remaining, report),
+            None => self.database.prepare_policy(&batch, &remaining, recovery),
+        }?;
         budget.reserve_bytes(candidate.receipt().staged_bytes_estimate)?;
         budget.charge(candidate.receipt().work_units)?;
         budget.reserve_bytes(memory::changes(candidate.changes()))?;

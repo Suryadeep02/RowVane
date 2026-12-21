@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 pub(crate) use series::SeriesBoundary;
 use sha2::{Digest, Sha256};
 pub(crate) use snapshot_plan::{
-    csv_snapshot_schema, draft_csv_schema, prepare_csv_snapshot, profile_csv_snapshot,
-    read_csv_snapshot_plan, review_csv_snapshot,
+    csv_snapshot_schema, diagnose_csv_snapshot, draft_csv_schema, prepare_csv_snapshot,
+    profile_csv_snapshot, read_csv_snapshot_plan, review_csv_snapshot,
 };
 use std::{
     fs::{File, OpenOptions},

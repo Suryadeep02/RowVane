@@ -109,6 +109,259 @@ class SourceDeliveryTest(unittest.TestCase):
             text=True, capture_output=True, timeout=45,
         )
 
+    def run_orders(self, daemon, *args):
+        output = self.root / "orders.json"
+        result = subprocess.run(
+            [sys.executable, "-B", HELPER, "alternate-orders", "--daemon", daemon, "--schema", self.schema,
+             "--sql", self.sql, "--history", self.history, "--output", output, *args],
+            text=True, capture_output=True, timeout=60,
+        )
+        return result, output
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_alternate_older_upsert_and_newer_delete_have_equal_final_state(self):
+        example = history()
+        example["partitions"] = 2
+        example["steps"] = [
+            step("Older upsert", upsert("2", "120"), "applied", amount("120")),
+            step("Newer delete", {"revision": "3", "op": "delete", "values": ["7"]},
+                 "applied", [], partition=1, retry=True),
+        ]
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, output = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["format"], "rowvane-source-delivery-orders-v1")
+        self.assertEqual(report["outcome"], "converged")
+        self.assertEqual(report["comparison"], {
+            "report_equal": True, "retained_keys_equal": True, "confirmed_offsets_equal": True,
+            "intermediate_reports_differ": True, "outcomes_differ": True, "revision_conflicts": 0, "numeric_overflows": 0,
+        })
+        self.assertEqual(report["history_sha256"], rehearse_source_delivery.rehearsal.digest(example))
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([trial["order"] for trial in report["schedules"]], [[1, 2], [2, 1]])
+        for trial in report["schedules"]:
+            self.assertEqual(trial["final"]["rows"], [])
+            self.assertEqual(trial["final"]["retained_keys"], [{
+                "key": {"type": "int64", "value": "7"}, "state": "deleted", "revision": "3",
+            }])
+            self.assertEqual(trial["final"]["confirmed_offsets"], ["1", "1"])
+        alternate = report["schedules"][1]["steps"]
+        self.assertEqual([item["outcomes"] for item in alternate], [["applied"], ["stale"]])
+        self.assertEqual(alternate[0]["retry_after_restart"], "receipt_and_result_matched")
+        denied, _ = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(denied.returncode, 1, denied.stderr)
+        self.assertEqual(json.loads(output.read_text(encoding="utf-8")), report)
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_equal_revision_conflicts_and_divergent_bags_are_distinct(self):
+        example = history()
+        example["partitions"] = 2
+        refused = step("Different body", upsert("2", "80"), "stale", amount("120"), partition=1)
+        refused.update(expected_outcomes=[], expected_rejection="SOURCE_REVISION_CONFLICT")
+        example["steps"] = [example["steps"][0], refused]
+        example["steps"][0]["retry_after_restart"] = True
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, output = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["outcome"], "divergent")
+        self.assertFalse(report["comparison"]["report_equal"])
+        self.assertTrue(report["comparison"]["retained_keys_equal"])
+        self.assertFalse(report["comparison"]["confirmed_offsets_equal"])
+        self.assertEqual(report["comparison"]["revision_conflicts"], 2)
+        self.assertEqual([trial["final"]["rows"] for trial in report["schedules"]], [amount("120"), amount("80")])
+        self.assertEqual([trial["final"]["confirmed_offsets"] for trial in report["schedules"]], [["1", "0"], ["0", "1"]])
+        self.assertEqual(report["schedules"][1]["steps"][1]["retry_after_restart"], "not_applicable_refused")
+        for trial in report["schedules"]:
+            self.assertEqual(trial["steps"][1]["rejection"], "SOURCE_REVISION_CONFLICT")
+            self.assertEqual(trial["steps"][1]["high_water"], "0")
+
+    def decimal_report(self):
+        schema = json.loads(self.schema.read_text(encoding="utf-8"))
+        schema["tables"][0]["columns"][-1]["type"] = "decimal(1,0)"
+        self.schema.write_text(json.dumps(schema), encoding="utf-8")
+        self.sql.write_text("SELECT amount + amount AS total FROM deliveries", encoding="utf-8")
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_alternate_overflow_is_confirmed_without_consuming_an_offset(self):
+        self.decimal_report()
+        rows = [{"values": ["4"], "multiplicity": "1"}]
+        example = history()
+        example.update(partitions=2, steps=[
+            step("Newer amount", upsert("2", "2"), "applied", rows),
+            step("Older amount", upsert("1", "8"), "stale", rows, partition=1, retry=True),
+        ])
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, output = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["outcome"], "divergent")
+        self.assertEqual(report["comparison"], {
+            "report_equal": True, "retained_keys_equal": True, "confirmed_offsets_equal": False,
+            "intermediate_reports_differ": True, "outcomes_differ": True, "revision_conflicts": 0, "numeric_overflows": 1,
+        })
+        original, alternate = report["schedules"]
+        self.assertEqual(original["final"]["confirmed_offsets"], ["1", "1"])
+        self.assertEqual(alternate["final"]["confirmed_offsets"], ["1", "0"])
+        self.assertEqual(alternate["final"]["rows"], rows)
+        refused = alternate["steps"][0]
+        self.assertEqual(refused["rejection"], "NUMERIC_OVERFLOW")
+        self.assertEqual(refused["retry_after_restart"], "not_applicable_refused")
+        self.assertEqual((refused["high_water"], refused["outcomes"], refused["changed_key_count"]), ("0", [], "0"))
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_equal_final_rows_with_multiplicity_still_report_both_kinds_of_refusal(self):
+        self.decimal_report()
+        rows = [{"values": ["4"], "multiplicity": "2"}]
+        first = step("Newer amounts", upsert("2", "2"), "applied", rows)
+        first["events"].append({**upsert("2", "2"), "values": ["8", "north", "2"]})
+        first["expected_outcomes"].append("applied")
+        refused = step("Earlier amount and conflicting amount", upsert("1", "8"), "stale", rows, partition=1)
+        refused["events"].append({**upsert("2", "1"), "values": ["8", "north", "1"]})
+        refused.update(expected_outcomes=[], expected_rejection="SOURCE_REVISION_CONFLICT")
+        self.history.write_text(json.dumps({**history(), "partitions": 2, "steps": [first, refused]}), encoding="utf-8")
+        result, output = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["outcome"], "refused")
+        self.assertEqual(report["comparison"]["revision_conflicts"], 1)
+        self.assertEqual(report["comparison"]["numeric_overflows"], 1)
+        original, alternate = report["schedules"]
+        self.assertEqual(original["final"], alternate["final"])
+        self.assertEqual(original["final"]["rows"], rows)
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_alternate_orders_abort_on_unconfirmed_refusals_and_check_failures(self):
+        example = history()
+        example["partitions"] = 2
+        example["steps"] = example["steps"][:2]
+        example["steps"][1].update(partition=1, retry_after_restart=False)
+        request = rehearse_source_delivery.rehearsal.request
+
+        def check(session, method, route, body, **kwargs):
+            if (route == "/source-batches/check" and body["request"]["partition"] == 1
+                    and body["expected"]["published_commit"] == "3"):
+                return status, {"error": {"code": code}}
+            return request(session, method, route, body, **kwargs)
+
+        for status, code in [(400, "NUMERIC_OVERFLOW"), (413, "SOURCE_BATCH_CHECK_LIMIT"), (503, "SOURCE_BATCH_CHECK_BUSY"),
+                             (503, "NUMERIC_OVERFLOW")]:
+            expected = "did not reproduce" if status == 400 else code
+            with (self.subTest(code=code), patch.object(rehearse_source_delivery.rehearsal, "request", side_effect=check),
+                  self.assertRaisesRegex(rehearse_source_delivery.rehearsal.DraftError, expected)):
+                rehearse_source_delivery.alternate_orders(DAEMON, SCHEMA, SQL, example)
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_identical_revision_duplicates_keep_offsets_and_report_equal(self):
+        example = history()
+        example["partitions"] = 2
+        example["steps"] = [example["steps"][0],
+                            step("Identical body", upsert("2", "120"), "duplicate", amount("120"), partition=1)]
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, output = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["outcome"], "converged")
+        self.assertTrue(report["comparison"]["outcomes_differ"])
+        self.assertFalse(report["comparison"]["intermediate_reports_differ"])
+        self.assertEqual(report["comparison"]["revision_conflicts"], 0)
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_equal_final_state_does_not_hide_native_revision_conflicts(self):
+        example = history()
+        example["partitions"] = 2
+        denied = step("Conflicting content", upsert("2", "80"), "duplicate", amount("120"))
+        denied.update(expected_outcomes=[], expected_rejection="SOURCE_REVISION_CONFLICT")
+        other = step("Independent key", {"revision": "1", "op": "upsert", "values": ["8", "north", "5"]},
+                     "applied", amount("125"), partition=1)
+        example["steps"] = [example["steps"][0], denied, other]
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, output = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["outcome"], "conflict")
+        self.assertTrue(report["comparison"]["report_equal"])
+        self.assertTrue(report["comparison"]["retained_keys_equal"])
+        self.assertTrue(report["comparison"]["confirmed_offsets_equal"])
+        self.assertEqual(report["comparison"]["revision_conflicts"], len(report["schedules"]))
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_single_partition_returns_one_schedule_without_claiming_convergence(self):
+        result, output = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["outcome"], "single_order")
+        trial, = report["schedules"]
+        self.assertEqual(trial["order"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(trial["final"]["confirmed_offsets"], ["6"])
+
+    def test_order_check_requires_review_and_rejects_invalid_histories_before_starting(self):
+        result, output = self.run_orders(self.root / "unused-daemon")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("reviewed", result.stderr)
+        self.assertFalse(output.exists())
+        result, _ = self.run_orders(self.root / "unused-daemon", "--rev")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Invalid options", result.stderr)
+        self.assertFalse(output.exists())
+        example = history()
+        example["steps"][0]["rolling_clock"] = "1"
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, _ = self.run_orders(self.root / "unused-daemon", "--reviewed")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Invalid fields", result.stderr)
+        self.assertFalse(output.exists())
+        example = history()
+        example["steps"] *= 2
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, _ = self.run_orders(self.root / "unused-daemon", "--reviewed")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Source delivery steps", result.stderr)
+        self.assertFalse(output.exists())
+        self.history.write_text(" " * (rehearse_source_delivery.rehearsal.SUITE_LIMIT + 1), encoding="utf-8")
+        result, _ = self.run_orders(self.root / "unused-daemon", "--reviewed")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_alternate_evidence_size_limit_precedes_private_publication(self):
+        output = self.root / "orders.json"
+        with patch.object(rehearse_source_delivery.rehearsal, "RESULT_LIMIT", 100):
+            code, stdout, error = self.invoke([
+                "alternate-orders", "--daemon", str(DAEMON), "--schema", str(self.schema),
+                "--sql", str(self.sql), "--history", str(self.history), "--output", str(output), "--reviewed",
+            ])
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("evidence exceeds", error)
+        self.assertFalse(output.exists())
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_alternate_orders_require_original_expectations_to_match_and_bound_schedules(self):
+        example = history()
+        example["steps"][0]["expected"] = amount("5")
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, output = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("reviewed", result.stderr)
+        self.assertFalse(output.exists())
+        example = history()
+        example["partitions"] = 3
+        example["steps"][1]["partition"] = 1
+        example["steps"][3]["partition"] = 2
+        self.history.write_text(json.dumps(example), encoding="utf-8")
+        result, _ = self.run_orders(DAEMON, "--reviewed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        orders = [trial["order"] for trial in report["schedules"]]
+        self.assertEqual(len(orders), 4)
+        self.assertEqual(len({tuple(order) for order in orders}), 4)
+        for order in orders:
+            self.assertEqual(sorted(order), list(range(1, 7)))
+            for partition in range(3):
+                members = [index for index in order if example["steps"][index - 1]["partition"] == partition]
+                self.assertEqual(members, sorted(members))
+
     def test_input_is_validated_before_starting_the_daemon(self):
         case = history()
         case["steps"][0]["events"][0]["revision"] = "01"

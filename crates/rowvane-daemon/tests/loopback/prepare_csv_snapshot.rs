@@ -4,6 +4,170 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 
 #[tokio::test]
+async fn csv_schema_diagnostics_locate_invalid_cells_and_bind_exact_files() {
+    let roots = Roots::new();
+    let schema = r#"{"name":"Stock","primary_key":"id","columns":[{"name":"id","type":"int64","nullable":false},{"name":"qty","type":"int64","nullable":false},{"name":"price","type":"decimal(4,2)","nullable":true},{"name":"note","type":"text","nullable":true},{"name":"flag","type":"bool","nullable":false}]}"#;
+    let long = format!("5,9,10.00,{},true\r\n", "x".repeat(16_385));
+    let records = [
+        "\u{feff}id,qty,price,note,flag\r\n",
+        "001,7,1.00,\"private marker\r\nsecond line\",true\r\n",
+        "2,null,1.234,\"null\",TRUE\r\n",
+        "3,\"null\",null,null,false\r\n",
+        "4,8,9.99,good,false\r\n",
+        &long,
+    ];
+    let csv = records.concat();
+    let csv_path = roots.0.join("sheet.csv");
+    let schema_path = roots.0.join("schema.json");
+    fs::write(&csv_path, &csv).unwrap();
+    fs::write(&schema_path, schema).unwrap();
+    let args = [
+        "diagnose-csv-snapshot",
+        "--schema",
+        "schema.json",
+        "--input",
+        "sheet.csv",
+    ];
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["kind"], "rowvane-csv-snapshot-diagnostics-v1");
+    assert_eq!(
+        report["file_sha256"],
+        format!("{:x}", Sha256::digest(csv.as_bytes()))
+    );
+    assert_eq!(
+        report["schema_sha256"],
+        format!("{:x}", Sha256::digest(schema.as_bytes()))
+    );
+    assert_eq!(report["file_bytes"], csv.len().to_string());
+    assert_eq!(report["schema_bytes"], schema.len().to_string());
+    assert_eq!(report["total_rows"], "5");
+    assert_eq!(report["invalid_rows"], "4");
+    assert_eq!(report["invalid_cells"], "6");
+    assert_eq!(report["table_name"], "Stock");
+    assert_eq!(report["primary_key"], "id");
+    let counts = report["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|column| column["invalid_cells"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(counts, ["1", "2", "1", "1", "1"]);
+    let issue = |index: usize, line: usize, column: &str, kind: &str| {
+        json!({
+            "line":line.to_string(),
+            "byte_offset":records[..index].iter().map(|row| row.len()).sum::<usize>().to_string(),
+            "column":column,"kind":kind,
+        })
+    };
+    assert_eq!(
+        report["issues"],
+        json!([
+            issue(1, 2, "id", "invalid_type"),
+            issue(2, 4, "qty", "null_not_allowed"),
+            issue(2, 4, "price", "invalid_type"),
+            issue(2, 4, "flag", "invalid_type"),
+            issue(3, 5, "qty", "invalid_type"),
+            issue(5, 7, "note", "value_limit"),
+        ])
+    );
+    assert_eq!(report["issues_truncated"], false);
+    assert!(!report.to_string().contains("private marker"));
+    assert!(!report.to_string().contains("second line"));
+    assert_eq!(fs::read(&csv_path).unwrap(), csv.as_bytes());
+    assert_eq!(fs::read(&schema_path).unwrap(), schema.as_bytes());
+    assert!(!roots.0.join("runtime/session.json").exists());
+    let changed = csv.replacen("001,", "101,", 1);
+    fs::write(&csv_path, &changed).unwrap();
+    let next = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(next["file_bytes"], report["file_bytes"]);
+    assert_ne!(next["file_sha256"], report["file_sha256"]);
+    assert_eq!(next["invalid_cells"], "5");
+}
+
+#[tokio::test]
+async fn csv_schema_diagnostics_count_all_cells_after_the_location_limit() {
+    let roots = Roots::new();
+    fs::write(roots.0.join("schema.json"), r#"{"name":"Stock","primary_key":"id","columns":[{"name":"id","type":"int64","nullable":false},{"name":"qty","type":"int64","nullable":false}]}"#).unwrap();
+    let path = roots.0.join("sheet.csv");
+    fs::write(&path, format!("id,qty\n{}", "bad,null\n".repeat(25))).unwrap();
+    let args = [
+        "diagnose-csv-snapshot",
+        "--schema",
+        "schema.json",
+        "--input",
+        "sheet.csv",
+    ];
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["invalid_rows"], "25");
+    assert_eq!(report["invalid_cells"], "50");
+    assert_eq!(report["columns"][0]["invalid_cells"], "25");
+    assert_eq!(report["columns"][1]["invalid_cells"], "25");
+    assert_eq!(report["issues_truncated"], true);
+    let issues = report["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 20);
+    assert_eq!(
+        issues[19],
+        json!({"line":"11","byte_offset":"88","column":"qty","kind":"null_not_allowed"})
+    );
+
+    fs::write(&path, "id,qty\n1,8\n").unwrap();
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["invalid_cells"], "0");
+    assert_eq!(report["invalid_rows"], "0");
+    assert_eq!(report["issues"], json!([]));
+    assert_eq!(report["issues_truncated"], false);
+    for malformed in [
+        "id,wrong\n1,2\n",
+        "id,qty\n1,2,3\n",
+        "id,qty\n1,\"unterminated",
+    ] {
+        fs::write(&path, malformed).unwrap();
+        let result = run_cli(&roots.0, &args).await;
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("IMPORT_RECORD"));
+    }
+}
+
+#[tokio::test]
+async fn csv_schema_diagnostics_refuse_inputs_beyond_existing_bounds() {
+    let roots = Roots::new();
+    fs::write(
+        roots.0.join("schema.json"),
+        r#"{"name":"Stock","primary_key":"id","columns":[{"name":"id","type":"int64","nullable":false}]}"#,
+    )
+    .unwrap();
+    let path = roots.0.join("sheet.csv");
+    let args = [
+        "diagnose-csv-snapshot",
+        "--schema",
+        "schema.json",
+        "--input",
+        "sheet.csv",
+    ];
+    fs::write(&path, format!("id\n{}", "0\n".repeat(100_001))).unwrap();
+    let refused = run_cli(&roots.0, &args).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("snapshot exceeds the source key limit")
+    );
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    let refused = run_cli(&roots.0, &args).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_LIMIT"));
+    fs::write(&path, "id\n0\n").unwrap();
+    fs::File::create(roots.0.join("schema.json"))
+        .unwrap()
+        .set_len(64 * 1024 + 1)
+        .unwrap();
+    let refused = run_cli(&roots.0, &args).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_LIMIT"));
+}
+
+#[tokio::test]
 async fn csv_profile_infers_exact_types_and_reports_key_problems_without_cells() {
     let roots = Roots::new();
     let csv = concat!(

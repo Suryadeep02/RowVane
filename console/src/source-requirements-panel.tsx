@@ -1,11 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure, sourceReadinessContinues, validInt64 } from "./client.ts";
-import type { Cut, LocalClient, SourceProgressInventory, SourceReadiness, SourceReadinessDetails, SourceSummary } from "./client.ts";
+import type { CatalogView, Cut, LocalClient, SourceProgressInventory, SourceReadiness, SourceReadinessDetails, SourceSummary, ViewDependencies } from "./client.ts";
 import { diagnoseReadiness } from "./readiness-diagnosis.ts";
 import type { Diagnosis } from "./readiness-diagnosis.ts";
 import { ReadinessDiagnosisPanel } from "./readiness-diagnosis-panel.tsx";
 import {
-  draftFromSourceRequirements, makeSourceRequirements, readSourceRequirementsFile, requirementsBindingMatches, validSourceOffset,
+  draftFromSourceRequirements, makeSourceRequirements, readSourceRequirementsFile, reportRequirementCoverage, requirementsBindingMatches, validSourceOffset,
 } from "./source-requirements.ts";
 import type { RequirementsDraft } from "./source-requirements.ts";
 
@@ -15,13 +15,14 @@ function sameSession(left: Cut, right: Cut): boolean {
   return left.instance_id === right.instance_id && left.run_id === right.run_id;
 }
 
-export function SourceRequirementsPanel({ client, cut, names, readinessAvailable, diagnosisAvailable, rollingAvailable }: {
+export function SourceRequirementsPanel({ client, cut, names, readinessAvailable, diagnosisAvailable, rollingAvailable, reports }: {
   client: LocalClient;
   cut: Cut;
   names: ReadonlyMap<string, string>;
   readinessAvailable: boolean;
   diagnosisAvailable: boolean;
   rollingAvailable: boolean;
+  reports?: CatalogView[];
 }) {
   const [open, setOpen] = useState(false);
   const [inventory, setInventory] = useState<SourceProgressInventory>();
@@ -33,6 +34,9 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
   const [readiness, setReadiness] = useState<SourceReadiness>();
   const [diagnosis, setDiagnosis] = useState<{ observed: SourceReadiness; result: Diagnosis }>();
   const [bindingMoved, setBindingMoved] = useState(false);
+  const [reportId, setReportId] = useState("");
+  const [coverage, setCoverage] = useState<{ dependencies: ViewDependencies; inventory: SourceProgressInventory }>();
+  const selectedReport = reports?.find((report) => report.view_id === reportId);
   const selected = inventory?.sources.find((source) => source.source_id === sourceId);
   const clock = inventory?.clocks.find((entry) => entry.source_id === sourceId)?.clock;
   const rolling = rollingAvailable ? inventory?.rolling_clocks?.find((entry) => entry.source_id === sourceId) : undefined;
@@ -41,17 +45,23 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
   const lastReadiness = useRef<SourceReadiness | undefined>(undefined);
   const lastDiagnosis = useRef<SourceReadinessDetails | undefined>(undefined);
   const fileInput = useRef<HTMLInputElement>(null);
-  const current = useRef({ client, cut });
-  current.current = { client, cut };
+  const current = useRef({ client, cut, selectedReport });
+  current.current = { client, cut, selectedReport };
   const stale = bindingMoved || (inventory !== undefined && !sameSession(inventory, cut));
   const rollingTargets = draft.rolling ?? [];
   const count = draft.offsets.length + draft.watermarks.length + rollingTargets.length;
   const valid = count > 0 && draft.offsets.every((target) => validSourceOffset(target.minimum)) &&
     draft.watermarks.every((target) => validInt64(target.minimum)) &&
     (!rollingTargets.length || rollingAvailable && rollingTargets.every((target) => validInt64(target.minimum)));
-  const shownReadiness = readiness && sameSession(readiness, cut) &&
+  const shownReadiness = readiness && !stale && sameSession(readiness, cut) &&
     BigInt(readiness.published_commit) >= BigInt(cut.published_commit) ? readiness : undefined;
   const shownDiagnosis = diagnosis && sameSession(diagnosis.observed, cut) && !stale ? diagnosis.result : undefined;
+  const lastAccepted = latestAccepted.current;
+  const shownCoverage = coverage && selectedReport && inventory && !stale &&
+    coverage.dependencies.view.view_id === selectedReport.view_id && coverage.dependencies.view.generation === selectedReport.generation &&
+    sameSession(coverage.inventory, cut) && BigInt(coverage.inventory.published_commit) >= BigInt(cut.published_commit) &&
+    (!lastAccepted || !sameSession(lastAccepted, coverage.inventory) || BigInt(coverage.inventory.published_commit) >= BigInt(lastAccepted.published_commit)) &&
+    requirementsBindingMatches(inventory, coverage.inventory, draft) ? coverage : undefined;
 
   useLayoutEffect(() => {
     setPending(false);
@@ -61,13 +71,15 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
     };
   }, [client, cut.instance_id, cut.run_id]);
 
-  async function read(action: "start" | "download" | "open" | "check" | "diagnose", file?: File) {
+  async function read(action: "start" | "download" | "open" | "check" | "diagnose" | "coverage", file?: File) {
     if (request.current || ((action === "download" || action === "check" || action === "diagnose") && (!inventory || stale || !valid))) return;
+    if (action === "coverage" && (!inventory || stale || !selectedReport)) return;
     const controller = new AbortController();
     request.current = controller;
     setPending(true);
     setError("");
     setMessage("");
+    if (action === "coverage") setCoverage(undefined);
     setReadiness(undefined);
     setDiagnosis(undefined);
     const expected = inventory && sameSession(inventory, cut) &&
@@ -110,6 +122,19 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
       const checked = await client.sourceProgress(expected, controller.signal, rollingAvailable);
       if (!accept(checked)) return;
       latestAccepted.current = checked;
+      if (action === "coverage" && inventory && selectedReport) {
+        if (!requirementsBindingMatches(inventory, checked, draft)) {
+          setBindingMoved(true);
+          return;
+        }
+        const dependencies = await client.describeView(selectedReport, checked, controller.signal);
+        if (accept(dependencies) && current.current.selectedReport?.view_id === selectedReport.view_id &&
+            current.current.selectedReport.generation === selectedReport.generation) {
+          reportRequirementCoverage(dependencies, checked, draft);
+          setCoverage({ dependencies, inventory: checked });
+        }
+        return;
+      }
       if (action !== "download") {
         const reopened = action === "open" ? draftFromSourceRequirements(checked, imported) : emptyDraft;
         if (reopened.rolling?.length && !rollingAvailable) throw new ApiFailure("SOURCE_WAIT_ROLLING_UNAVAILABLE");
@@ -117,6 +142,7 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
         setSourceId(reopened.offsets[0]?.sourceId ?? reopened.watermarks[0]?.sourceId ??
           reopened.rolling?.[0]?.sourceId ?? checked.sources[0]?.source_id ?? "");
         setDraft(reopened);
+        setCoverage(undefined);
         setBindingMoved(false);
         lastReadiness.current = undefined;
         lastDiagnosis.current = undefined;
@@ -150,6 +176,8 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
           SOURCE_READINESS_MISMATCH: "The observed source values disagree with the last readiness check.",
           SOURCE_DIAGNOSIS_MISMATCH: "The source values disagree with the previous observation. Reopen the requirements to start again.",
           SOURCE_WAIT_ROLLING_UNAVAILABLE: "This workspace does not provide rolling-time readiness.",
+          CATALOG_DEPENDENCIES_CUT_CHANGED: "The workspace advanced while checking report inputs. Read the inputs again.",
+          VIEW_GENERATION_STALE: "The selected report definition changed. Refresh the workspace and check its inputs again.",
         };
         setError(errors[code] ?? "Could not check the current source requirements.");
       }
@@ -216,6 +244,22 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
         </button>}
       </div>
       {inventory?.sources.length === 0 && <p>No sources registered.</p>}
+      {inventory && !stale && reports && reports.length > 0 && <section aria-label="Report input coverage">
+        <h3>Which report inputs are covered?</h3>
+        <label className="typed-field">Saved report
+          <select value={reportId} disabled={pending} onChange={(event) => {
+            setReportId(event.currentTarget.value);
+            setCoverage(undefined);
+            setError("");
+          }}>
+            <option value="">Select a report</option>
+            {reports.map((report) => <option key={report.view_id} value={report.view_id}>{report.name}</option>)}
+          </select>
+        </label>
+        <button type="button" disabled={pending || !selectedReport} onClick={() => void read("coverage")}>Check report inputs</button>
+        {coverage && !shownCoverage && <p role="status">Report inputs or their checked cut changed. Check report inputs again.</p>}
+        {shownCoverage && <CoverageTable dependencies={shownCoverage.dependencies} inventory={shownCoverage.inventory} draft={draft} names={names} />}
+      </section>}
       {inventory && selected && !stale && <form onSubmit={(event) => {
         event.preventDefault();
         void read("download");
@@ -287,6 +331,33 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
       {shownDiagnosis && <ReadinessDiagnosisPanel diagnosis={shownDiagnosis} names={names} />}
     </>}
   </section>;
+}
+
+function CoverageTable({ dependencies, inventory, draft, names }: {
+  dependencies: ViewDependencies; inventory: SourceProgressInventory; draft: RequirementsDraft; names: ReadonlyMap<string, string>;
+}) {
+  const coverage = reportRequirementCoverage(dependencies, inventory, draft);
+  return <>
+    <p role="status">Report inputs for {dependencies.view.name}, generation {dependencies.view.generation}, at commit {dependencies.published_commit}.</p>
+    <div className="table-scroll" tabIndex={0} role="region" aria-label="Checked report input coverage">
+      <table>
+        <caption>Selected requirement coverage</caption>
+        <thead><tr><th scope="col">Input table</th><th scope="col">Offset targets</th><th scope="col">Uncovered partitions</th><th scope="col">Clock targets</th></tr></thead>
+        <tbody>{coverage.inputs.map((input) => <tr key={input.tableId}>
+          <th scope="row">{input.name}</th>
+          <td>{input.sourceId ? `${input.selectedOffsets.length} of ${input.selectedOffsets.length + input.uncoveredPartitions.length}` : "Direct writes"}</td>
+          <td>{input.sourceId ? input.uncoveredPartitions.join(", ") || "None" : "—"}</td>
+          <td>{input.sourceId ? [input.watermark ? "Watermark" : "", input.rolling ? "Rolling time" : ""].filter(Boolean).join(", ") || "None" : "—"}
+            {input.sourceId && input.selectedOffsets.length === 0 && (input.watermark || input.rolling) ? " (clock targets only)" : ""}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+    {coverage.unrelatedSources.length > 0 && <p>Other sources in these requirements: {coverage.unrelatedSources.map((sourceId) => {
+      const source = inventory.sources.find((entry) => entry.source_id === sourceId);
+      return source ? names.get(source.table_id) ?? sourceId : sourceId;
+    }).join(", ")}.</p>}
+    <p>Readiness follows the thresholds you selected. Direct writes and uncovered partitions need their own freshness checks.</p>
+  </>;
 }
 
 function ReadinessTable({ report, names }: { report: SourceReadiness; names: ReadonlyMap<string, string> }) {

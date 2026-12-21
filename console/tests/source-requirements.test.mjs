@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { draftFromSourceRequirements, makeSourceRequirements, readSourceRequirementsFile, requirementsBindingMatches } from "../src/source-requirements.ts";
+import { draftFromSourceRequirements, makeSourceRequirements, readSourceRequirementsFile, requirementsBindingMatches, reportRequirementCoverage } from "../src/source-requirements.ts";
 
 const id = (number) => "f91b40a7-5d91-4e90-9de7-" + String(number).padStart(12, "0");
 const source = (number) => ({
@@ -16,6 +16,30 @@ const inventory = {
 const offsets = [{ sourceId: id(1), partition: 0, minimum: "18446744073709551615" }];
 const watermarks = [{ sourceId: id(2), minimum: "-9223372036854775808" }];
 const draft = { offsets, watermarks };
+
+test("report requirement coverage distinguishes uncovered partitions, clock-only targets and unrelated inputs", () => {
+  const firstSource = { ...source(1), partitions: [source(1).partitions[0], { ...source(1).partitions[0], partition: 1 }] };
+  const checked = { ...inventory, sources: [firstSource, source(2), source(3)] };
+  const dependency = (item) => ({ table_id: item.table_id, name: item.table_id, schema_version: item.schema_version,
+    source: { source_id: item.source_id, mode: item.mode, partitions: item.partitions.length } });
+  const view = { ...checked, kind: "view", view: { view_id: id(50), name: "Joined report", generation: "4" },
+    tables: [dependency(firstSource), dependency(source(2))] };
+  const result = reportRequirementCoverage(view, checked, { ...draft, offsets: [...offsets, { sourceId: id(3), partition: 0, minimum: "0" }] });
+  assert.deepEqual(result.inputs.map(({ selectedOffsets, uncoveredPartitions, watermark, rolling }) =>
+    ({ selectedOffsets, uncoveredPartitions, watermark, rolling })), [
+    { selectedOffsets: [0], uncoveredPartitions: [1], watermark: false, rolling: false },
+    { selectedOffsets: [], uncoveredPartitions: [0], watermark: true, rolling: false },
+  ]);
+  assert.deepEqual(result.unrelatedSources, [id(3)]);
+  const mixed = { ...view, tables: [dependency(firstSource), { table_id: id(60), name: "Direct", schema_version: "1", source: null }] };
+  assert.equal(reportRequirementCoverage(mixed, checked, draft).inputs[1].sourceId, undefined);
+  for (const invalid of [
+    { ...view, published_commit: "9007199254740993" }, { ...view, run_id: id(99) },
+    { ...view, tables: [{ ...dependency(firstSource), schema_version: "2" }] },
+    { ...view, tables: [{ ...dependency(firstSource), source: null }] },
+    { ...view, tables: [{ ...dependency(firstSource), source: { ...dependency(firstSource).source, partitions: 1 } }] },
+  ]) assert.throws(() => reportRequirementCoverage(invalid, checked, draft));
+});
 
 test("a source requirements download preserves exact values and omits the v2 field from v1", () => {
   const offsetOnly = makeSourceRequirements(inventory, { offsets, watermarks: [] });

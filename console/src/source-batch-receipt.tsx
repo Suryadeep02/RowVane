@@ -14,6 +14,7 @@ export function sourceBatchProblem(error: unknown, fallback = "Could not check t
       case "SOURCE_BATCH_CHECK_LIMIT": case "FRAME_LIMIT": return "The batch exceeds the check or journal size limit.";
       case "SOURCE_BATCH_CUT_CHANGED": case "SOURCE_BATCH_CHECK_CUT_CHANGED":
         return "The workspace advanced. Check this file again at the current commit.";
+      case "VIEW_GENERATION_STALE": case "UNKNOWN_VIEW": return "Refresh the saved report and check the source batch again.";
       case "SOURCE_BATCH_WORKSPACE_CHANGED": return "Reconnect to the workspace branch that submitted the batch.";
       case "SOURCE_BATCH_FILE_CHANGED": return "Check the batch file you originally submitted.";
       case "SOURCE_BATCH_TRACKING_UNAVAILABLE": return "The tab could not save receipt tracking. Enable session storage before submitting.";

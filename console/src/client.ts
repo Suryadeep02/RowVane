@@ -87,6 +87,11 @@ export type TableDependencies = Cut & {
   };
   views: { view_id: string; name: string; generation: string }[];
 };
+export type ViewDependencies = Cut & {
+  kind: "view";
+  view: TableDependencies["views"][number];
+  tables: TableDependencies["table"][];
+};
 export type TableKey = { type: "int64" | "text"; value: string };
 export type TableQuery = { kind: "preview" } | { kind: "lookup"; key: TableKey } | { kind: "page"; after?: TableKey };
 export type TableInspection = Cut & {
@@ -116,6 +121,7 @@ export type SourceBatchCheck = Cut & {
   changed_key_count: string;
   receipt_commit: string | null;
   request_sha256?: string;
+  report_impact?: ReportImpact;
 };
 export type SourceBatchIntent = Pick<SourceBatchCheck,
   "instance_id" | "published_commit" | "source_id" | "epoch" | "partition" | "offset"> & {
@@ -1124,13 +1130,9 @@ function checkedDependencyViews(raw: unknown, limit: bigint): TableDependencies[
   return views;
 }
 
-function checkedTableDependencies(raw: unknown, tableId: string, expected: Cut): TableDependencies {
-  const value = cut(raw, expected);
-  const limit = BigInt(expected.published_commit);
-  const table = object(value.table);
-  if (value.kind !== "table" || value.published_commit !== expected.published_commit ||
-      !integer(value.request_id, 1n, MAX_U64) || table.table_id !== tableId ||
-      !dependencyName(table.name) || !integer(table.schema_version, 1n, limit)) throw new ApiFailure("PROTOCOL_ERROR");
+function checkedDependencyTable(raw: unknown, limit: bigint): TableDependencies["table"] {
+  const table = object(raw);
+  if (!id(table.table_id) || !dependencyName(table.name) || !integer(table.schema_version, 1n, limit)) throw new ApiFailure("PROTOCOL_ERROR");
   let source: TableDependencies["table"]["source"] = null;
   if (table.source !== null) {
     const { source_id, mode, partitions } = object(table.source);
@@ -1140,12 +1142,43 @@ function checkedTableDependencies(raw: unknown, tableId: string, expected: Cut):
     }
     source = { source_id, mode, partitions };
   }
+  return { table_id: table.table_id, name: table.name, schema_version: table.schema_version, source };
+}
+
+function checkedTableDependencies(raw: unknown, tableId: string, expected: Cut): TableDependencies {
+  const value = cut(raw, expected);
+  const limit = BigInt(expected.published_commit);
+  const table = checkedDependencyTable(value.table, limit);
+  if (value.kind !== "table" || value.published_commit !== expected.published_commit ||
+      !integer(value.request_id, 1n, MAX_U64) || table.table_id !== tableId) throw new ApiFailure("PROTOCOL_ERROR");
   const views = checkedDependencyViews(value.views, limit);
   const { instance_id, run_id, published_commit } = expected;
   return {
     instance_id, run_id, published_commit, kind: "table", views,
-    table: { table_id: tableId, name: table.name, schema_version: table.schema_version, source },
+    table,
   };
+}
+
+type ViewDependencyTarget = ReportImpactTarget & Partial<Pick<CatalogView, "name" | "bound_table_ids">>;
+
+function checkedViewDependencies(raw: unknown, selected: ViewDependencyTarget, expected: Cut): ViewDependencies {
+  const value = cut(raw, expected);
+  const limit = BigInt(expected.published_commit);
+  if (value.kind !== "view" || value.published_commit !== expected.published_commit || Object.keys(value).length !== 7 ||
+      !integer(value.request_id, 1n, MAX_U64) || !Array.isArray(value.tables) ||
+      value.tables.length < 1 || value.tables.length > 2) throw new ApiFailure("PROTOCOL_ERROR");
+  const view = checkedDependencyViews([value.view], limit)[0]!;
+  if (view.view_id !== selected.view_id || (selected.name !== undefined && view.name !== selected.name)) throw new ApiFailure("PROTOCOL_ERROR");
+  if (view.generation !== selected.generation) throw new ApiFailure("VIEW_GENERATION_STALE");
+  const tables = value.tables.map((rawTable) => checkedDependencyTable(rawTable, limit));
+  const sources = tables.flatMap((table) => table.source ? [table.source.source_id] : []);
+  const expectedTables = selected.bound_table_ids;
+  if (new Set(tables.map((table) => table.table_id)).size !== tables.length || new Set(sources).size !== sources.length ||
+      (expectedTables && (expectedTables.length !== tables.length || tables.some((table) => !expectedTables.includes(table.table_id))))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return { instance_id: expected.instance_id, run_id: expected.run_id, published_commit: expected.published_commit,
+    kind: "view", view, tables };
 }
 
 function checkedSourceKey(reply: unknown, source: SourceSummary, key: TableKey, expected: Cut): SourceKeyInspection {
@@ -1828,6 +1861,15 @@ export class LocalClient {
     return checkedTableDependencies(await this.#readJson(reply, signal, CATALOG_DEPENDENCIES_BYTES), table, expected);
   }
 
+  async describeView(view: ViewDependencyTarget, expected: Cut, signal?: AbortSignal): Promise<ViewDependencies> {
+    if (!id(view.view_id) || !integer(view.generation, 1n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+    const { instance_id, run_id, published_commit } = expected;
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit },
+      target: { kind: "view", selector: { by: "id", id: view.view_id } } });
+    const reply = await this.#fetch("/catalog/dependencies", signal, body);
+    return checkedViewDependencies(await this.#readJson(reply, signal, CATALOG_DEPENDENCIES_BYTES), view, expected);
+  }
+
   async inspectSourceKey(source: SourceSummary, key: TableKey, expected: Cut, signal?: AbortSignal): Promise<SourceKeyInspection> {
     if (!id(source.source_id)) throw new ApiFailure("PROTOCOL_ERROR");
     if (source.mode !== "versioned") throw new ApiFailure("SOURCE_REVISIONS_UNAVAILABLE");
@@ -1838,7 +1880,7 @@ export class LocalClient {
     return checkedSourceKey(await this.#readJson(response, signal, SOURCE_KEY_BYTES), source, key, expected);
   }
 
-  async checkSourceBatch(source: string, savedJson: string, expected: Cut, signal?: AbortSignal): Promise<SourceBatchCheck> {
+  async checkSourceBatch(source: string, savedJson: string, expected: Cut, signal?: AbortSignal, report?: ReportImpactTarget): Promise<SourceBatchCheck> {
     if (savedJson.length > 1_048_576) throw new ApiFailure("SOURCE_BATCH_CHECK_LIMIT");
     let input: Record<string, unknown>;
     try {
@@ -1853,9 +1895,11 @@ export class LocalClient {
         typeof partition !== "number" || !Number.isSafeInteger(partition) || partition < 0 || partition >= 32 ||
         !Array.isArray(events) || !events.length) throw new ApiFailure("SOURCE_BATCH_CHECK_INPUT");
     if (source_id !== source) throw new ApiFailure("SOURCE_BATCH_CHECK_SCOPE");
+    if (report && (!id(report.view_id) || !integer(report.generation, 1n, MAX_U64))) throw new ApiFailure("PROTOCOL_ERROR");
+    const selector = report && { view_id: report.view_id, generation: report.generation };
     const { instance_id, run_id, published_commit } = expected;
     // Keep the file's exact JSON so the daemon can reject duplicate fields and validate all typed values.
-    const body = `{"expected":${JSON.stringify({ instance_id, run_id, published_commit })},"request":${savedJson}}`;
+    const body = `{"expected":${JSON.stringify({ instance_id, run_id, published_commit })},"request":${savedJson}${selector ? `,"report_impact":${JSON.stringify(selector)}` : ""}}`;
     if (events.length > 1_000 || new TextEncoder().encode(body).length > 1_048_576) {
       throw new ApiFailure("SOURCE_BATCH_CHECK_LIMIT");
     }
@@ -1870,9 +1914,13 @@ export class LocalClient {
           : state !== "already_committed" || !integer(receipt_commit, 1n, BigInt(published_commit)))) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
+    let report_impact: ReportImpact | undefined;
+    if (selector && state === "would_apply") report_impact = checkedReportImpact(result.report_impact, selector);
+    else if (result.report_impact !== undefined) throw new ApiFailure("PROTOCOL_ERROR");
     const review = Object.freeze({ instance_id, run_id, published_commit, source_id, epoch, partition, offset, state,
       outcomes: Object.freeze(outcomes), changed_key_count, receipt_commit,
       ...(request_sha256 === undefined ? {} : { request_sha256 }),
+      ...(report_impact ? { report_impact: Object.freeze(report_impact) } : {}),
     }) as SourceBatchCheck;
     if (request_sha256 !== undefined && state === "would_apply") {
       this.#checkedSourceRequests.set(review, { body: savedJson, schema_version });

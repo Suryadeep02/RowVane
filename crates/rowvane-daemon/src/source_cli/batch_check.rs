@@ -47,7 +47,11 @@ pub(crate) async fn check_source_batch(runtime_path: &Path, input: &Path) -> Res
         run_id: client.run_id.clone(),
         published_commit: status.published_commit,
     };
-    let request = Request { expected, request };
+    let request = Request {
+        expected,
+        request,
+        report_impact: None,
+    };
     let report: Report = client
         .checked_post("/api/v1/source-batches/check", &request)
         .await?;
@@ -91,6 +95,7 @@ impl Report {
             || result.outcomes.len() != batch.events.len()
             || result.changed_key_count.get() > applied as u64
             || !valid_receipt
+            || result.report_impact.is_some()
         {
             return Err(Error::new(
                 "SOURCE_BATCH_CHECK_MISMATCH",

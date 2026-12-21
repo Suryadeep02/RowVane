@@ -60,3 +60,25 @@ test("dependency inspection refuses oversized authenticated response bodies", as
   const client = new LocalClient(token, async () => response(oversized));
   await assert.rejects(client.describeTable(table.table_id, expected), { code: "PROTOCOL_ERROR" });
 });
+
+test("report dependency inspection binds the selected generation and all sources to an exact cut", async () => {
+  const direct = { table_id: id(6), name: "Direct table", schema_version: "1", source: null };
+  const document = { ...expected, kind: "view", view: report, tables: [table, direct] };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/catalog/dependencies");
+    assert.deepEqual(JSON.parse(init.body), { expected, target: { kind: "view", selector: { by: "id", id: report.view_id } } });
+    return response(document);
+  });
+  assert.deepEqual(await client.describeView(report, expected), document);
+  const selected = { ...report, bound_table_ids: [table.table_id, direct.table_id] };
+  assert.deepEqual(await client.describeView(selected, expected), document);
+  for (const invalid of [{ ...document, tables: [table] }, { ...document, view: { ...report, name: "Different report" } }]) {
+    await assert.rejects(new LocalClient(token, async () => response(invalid)).describeView(selected, expected), { code: "PROTOCOL_ERROR" });
+  }
+  for (const invalid of [
+    { ...document, published_commit: "9007199254740994" }, { ...document, view: { ...report, generation: "2" } },
+    { ...document, tables: [] }, { ...document, tables: [table, table] },
+    { ...document, tables: [table, { ...direct, source: table.source }] },
+    { ...document, tables: [{ ...table, source: { ...table.source, partitions: 33 } }] },
+  ]) await assert.rejects(new LocalClient(token, async () => response(invalid)).describeView(report, expected));
+});

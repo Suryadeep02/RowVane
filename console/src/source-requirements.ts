@@ -1,5 +1,5 @@
 import { ApiFailure, validInt64 } from "./client.ts";
-import type { SourceLineage, SourceProgressInventory, SourceRequirementsDocument, SourceSummary } from "./client.ts";
+import type { SourceLineage, SourceProgressInventory, SourceRequirementsDocument, SourceSummary, ViewDependencies } from "./client.ts";
 
 const MAX_OFFSET = (1n << 64n) - 1n;
 const MAX_POSITIONS = 32 * 32;
@@ -170,4 +170,35 @@ export function requirementsBindingMatches(
     draft.watermarks.every((target) => boundSource(target.sourceId) !== undefined) &&
     (draft.rolling ?? []).every((target) => boundSource(target.sourceId)?.retention === "keep_rows" &&
       current.rolling_clocks?.some((clock) => clock.source_id === target.sourceId));
+}
+
+export function reportRequirementCoverage(dependencies: ViewDependencies, inventory: SourceProgressInventory, draft: RequirementsDraft) {
+  if (dependencies.instance_id !== inventory.instance_id || dependencies.run_id !== inventory.run_id ||
+      dependencies.published_commit !== inventory.published_commit) throw new ApiFailure("SOURCE_REQUIREMENTS_STALE");
+  const related = new Set<string>();
+  const inputs = dependencies.tables.map((table) => {
+    const owner = inventory.sources.find((source) => source.table_id === table.table_id);
+    if (!table.source) {
+      if (owner) throw new ApiFailure("PROTOCOL_ERROR");
+      return { tableId: table.table_id, name: table.name, sourceId: undefined, selectedOffsets: [] as number[],
+        uncoveredPartitions: [] as number[], watermark: false, rolling: false };
+    }
+    if (!owner || owner.source_id !== table.source.source_id || owner.mode !== table.source.mode ||
+        owner.schema_version !== table.schema_version || owner.partitions.length !== table.source.partitions) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    related.add(owner.source_id);
+    const partitionNumbers = owner.partitions.map(({ partition }) => partition);
+    const selectedOffsets = partitionNumbers.filter((partition) => draft.offsets.some((target) =>
+      target.sourceId === owner.source_id && target.partition === partition && validSourceOffset(target.minimum)));
+    const uncoveredPartitions = partitionNumbers.filter((partition) => !selectedOffsets.includes(partition));
+    const watermark = draft.watermarks.some((target) => target.sourceId === owner.source_id && validInt64(target.minimum));
+    const rolling = !!inventory.rolling_clocks?.some((clock) => clock.source_id === owner.source_id) &&
+      (draft.rolling ?? []).some((target) => target.sourceId === owner.source_id && validInt64(target.minimum));
+    return { tableId: table.table_id, name: table.name, sourceId: owner.source_id,
+      selectedOffsets, uncoveredPartitions, watermark, rolling };
+  });
+  const unrelatedSources = [...new Set([...draft.offsets, ...draft.watermarks, ...(draft.rolling ?? [])].map((target) => target.sourceId))]
+    .filter((id) => !related.has(id)).sort();
+  return { inputs, unrelatedSources };
 }

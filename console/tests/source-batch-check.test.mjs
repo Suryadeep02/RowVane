@@ -58,3 +58,25 @@ test("checks the exact batch result and distinguishes retained receipts from a p
   const client = new LocalClient(token, async () => Response.json({ ...committed, original_payload: batch }));
   assert.deepEqual(await client.checkSourceBatch(source, raw, cut), committed);
 });
+
+test("source batch impact is scoped to the selected report and fresh checked batch", async () => {
+  const saved = JSON.stringify(batch, null, 2);
+  const selected = { view_id: id(4), generation: "3" };
+  const impact = { ...selected, changed_distinct_rows: "2", added_multiplicity: "9007199254740993", removed_multiplicity: "1" };
+  const client = new LocalClient(token, async (path, options) => {
+    assert.equal(path, "/api/v1/source-batches/check");
+    assert.ok(options.body.includes(saved));
+    assert.deepEqual(JSON.parse(options.body), { expected: cut, request: batch, report_impact: selected });
+    return Response.json({ ...reply, report_impact: impact });
+  });
+  assert.deepEqual(await client.checkSourceBatch(source, saved, cut, undefined, selected), { ...reply, report_impact: impact });
+  const observe = (document) => new LocalClient(token, async () => Response.json(document));
+  await assert.rejects(observe({ ...reply, report_impact: impact }).checkSourceBatch(source, saved, cut), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(observe(reply).checkSourceBatch(source, saved, cut, undefined, selected), { code: "PROTOCOL_ERROR" });
+  for (const changed of [{ generation: "2" }, { view_id: id(5) }, { added_multiplicity: "01" }, { changed_distinct_rows: "0" }]) {
+    await assert.rejects(observe({ ...reply, report_impact: { ...impact, ...changed } }).checkSourceBatch(source, saved, cut, undefined, selected), { code: "PROTOCOL_ERROR" });
+  }
+  const retained = { ...reply, state: "already_committed", receipt_commit: "5" };
+  assert.deepEqual(await observe(retained).checkSourceBatch(source, saved, cut, undefined, selected), retained);
+  await assert.rejects(observe({ ...retained, report_impact: impact }).checkSourceBatch(source, saved, cut, undefined, selected), { code: "PROTOCOL_ERROR" });
+});

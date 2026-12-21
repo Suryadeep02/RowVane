@@ -310,14 +310,32 @@ fn csv_fields_at_most(
 fn csv_value(field: &(String, bool), column: &Column) -> Result<Value> {
     let name = column.name.as_str();
     let kind = column.data_type;
-    let value = scalar(field, kind)
-        .ok_or_else(|| csv_problem(format!("column {name:?} expects {kind}")))?;
+    typed_csv_value(field, column).map_err(|issue| {
+        csv_problem(match issue {
+            CellIssue::InvalidType => format!("column {name:?} expects {kind}"),
+            CellIssue::NullNotAllowed => format!("column {name:?} does not allow NULL"),
+            CellIssue::ValueLimit => format!("column {name:?} exceeds the {kind} limit"),
+        })
+    })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CellIssue {
+    InvalidType,
+    NullNotAllowed,
+    ValueLimit,
+}
+
+pub(super) fn typed_csv_value(
+    field: &(String, bool),
+    column: &Column,
+) -> std::result::Result<Value, CellIssue> {
+    let value = scalar(field, column.data_type).ok_or(CellIssue::InvalidType)?;
     if value.is_null() && !column.nullable {
-        return Err(csv_problem(format!("column {name:?} does not allow NULL")));
+        return Err(CellIssue::NullNotAllowed);
     }
-    value
-        .validate()
-        .map_err(|_| csv_problem(format!("column {name:?} exceeds the {kind} limit")))?;
+    value.validate().map_err(|_| CellIssue::ValueLimit)?;
     Ok(value)
 }
 

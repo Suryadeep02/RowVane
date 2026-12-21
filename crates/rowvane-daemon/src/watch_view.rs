@@ -1,5 +1,8 @@
 use crate::bag_prefix::{self, PreviewRow};
-use crate::client_submit::{Client, open_private_directory, read_session, same_live_session};
+use crate::catalog_apply::SourceLineage;
+use crate::client_submit::{
+    Client, input_bytes, open_private_directory, read_session, same_live_session,
+};
 use crate::live_workspace::{self, StatusFence, WaitFor};
 use crate::view_cli::{Selector, check_expected_generation};
 use crate::watch_output;
@@ -14,6 +17,8 @@ use std::{path::Path, time::Duration};
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_EVENT_BYTES: usize = 4 * 1024;
+const MAX_RESUME_BYTES: usize = 4 * 1024;
+const RESUME_FORMAT: &str = "rowvane-view-resume-v1";
 
 #[derive(Deserialize)]
 struct Status {
@@ -21,6 +26,8 @@ struct Status {
     instance_id: Id,
     published_commit: DecimalU64,
     capabilities: Vec<String>,
+    #[serde(default, deserialize_with = "live_workspace::present_lineage")]
+    write_lineage: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -36,6 +43,104 @@ struct Frame {
     rows: Vec<PreviewRow>,
     #[serde(skip_serializing)]
     event_cursor: Cursor,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    resume_token: Option<ResumeToken>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResumeToken {
+    format: String,
+    instance_id: Id,
+    write_lineage: SourceLineage,
+    view_id: Id,
+    generation: DecimalU64,
+    published_commit: DecimalU64,
+}
+
+impl ResumeToken {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        let bytes = input_bytes(path, MAX_RESUME_BYTES).map_err(|_| resume_error())?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| resume_error())?;
+        let document = canonical::parse_json(text).map_err(|_| resume_error())?;
+        if !document.is_object() {
+            return Err(resume_error());
+        }
+        let token = Self::deserialize(&document).map_err(|_| resume_error())?;
+        if token.format != RESUME_FORMAT
+            || token.generation.get() == 0
+            || token.generation > token.published_commit
+            || !valid_lineage(&document["write_lineage"], &token.write_lineage)
+        {
+            return Err(resume_error());
+        }
+        Ok(token)
+    }
+
+    fn from_frame(frame: &Frame, write_lineage: SourceLineage) -> Self {
+        Self {
+            format: RESUME_FORMAT.to_owned(),
+            instance_id: frame.instance_id.clone(),
+            write_lineage,
+            view_id: frame.view_id.clone(),
+            generation: frame.generation,
+            published_commit: frame.published_commit,
+        }
+    }
+}
+
+fn resume_error() -> Error {
+    Error::new(
+        "WATCH_RESUME_TOKEN",
+        "provide a valid bounded versioned view resume token",
+    )
+}
+
+fn valid_lineage(value: &serde_json::Value, lineage: &SourceLineage) -> bool {
+    // Serde accepts extra fields on internally tagged unit variants such as Original.
+    lineage.valid() && serde_json::to_value(lineage).is_ok_and(|expected| expected == *value)
+}
+
+struct LineageFence {
+    required: bool,
+    observed: Option<Option<SourceLineage>>,
+}
+
+impl LineageFence {
+    fn check(&mut self, value: &Option<serde_json::Value>) -> Result<()> {
+        let lineage = value
+            .as_ref()
+            .map(|value| {
+                SourceLineage::deserialize(value)
+                    .ok()
+                    .filter(|lineage| valid_lineage(value, lineage))
+                    .ok_or_else(|| {
+                        Error::new(
+                            "WATCH_LINEAGE_PROTOCOL",
+                            "the daemon returned an invalid write lineage",
+                        )
+                    })
+            })
+            .transpose()?;
+        if self.required && lineage.is_none() {
+            return Err(Error::new(
+                "WATCH_LINEAGE_REQUIRED",
+                "resume tokens need an explicit write lineage",
+            ));
+        }
+        if self
+            .observed
+            .as_ref()
+            .is_some_and(|previous| previous != &lineage)
+        {
+            return Err(Error::new(
+                "WATCH_LINEAGE_CHANGED",
+                "the session belongs to a different write lineage",
+            ));
+        }
+        self.observed = Some(lineage);
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -61,6 +166,8 @@ pub(crate) struct WatchOptions {
     pub(crate) after_commit: Option<DecimalU64>,
     pub(crate) wait_readable: Option<Duration>,
     pub(crate) minimum_commit: Option<DecimalU64>,
+    pub(crate) resume_token: Option<ResumeToken>,
+    pub(crate) include_resume_token: bool,
 }
 
 pub(crate) async fn watch(
@@ -79,12 +186,43 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
         preview,
         limit,
         consent,
-        expected_instance,
-        expected_generation,
-        after_commit,
+        mut expected_instance,
+        mut expected_generation,
+        mut after_commit,
         wait_readable,
         minimum_commit,
+        resume_token,
+        mut include_resume_token,
     } = options;
+    let mut lineage = LineageFence {
+        required: include_resume_token || resume_token.is_some(),
+        observed: resume_token
+            .as_ref()
+            .map(|token| Some(token.write_lineage.clone())),
+    };
+    if let Some(token) = &resume_token {
+        if after_commit.is_some() {
+            return Err(Error::new(
+                "WATCH_RESUME_TOKEN",
+                "--resume-token conflicts with --after-commit",
+            ));
+        }
+        if expected_instance
+            .as_ref()
+            .is_some_and(|instance| instance != &token.instance_id)
+            || expected_generation.is_some_and(|generation| generation != token.generation)
+            || matches!(selector, Selector::Id(id) if id != &token.view_id)
+        {
+            return Err(Error::new(
+                "WATCH_RESUME_TOKEN",
+                "the requested workspace or view differs from the token",
+            ));
+        }
+        expected_instance = Some(token.instance_id.clone());
+        expected_generation = Some(token.generation);
+        after_commit = Some(token.published_commit);
+        include_resume_token = true;
+    }
     let runtime = open_private_directory(runtime_path)?;
     let fence = StatusFence {
         instance: expected_instance.clone(),
@@ -96,8 +234,15 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
     };
     let mut startup = if let Some(wait) = wait_readable {
         Some(
-            live_workspace::wait_for_session(runtime_path, &runtime, wait, WaitFor::Read, &fence)
-                .await?,
+            live_workspace::wait_for_session_checked(
+                runtime_path,
+                &runtime,
+                wait,
+                WaitFor::Read,
+                &fence,
+                |status| lineage.check(&status.write_lineage),
+            )
+            .await?,
         )
     } else {
         None
@@ -115,6 +260,7 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
                     instance_id: status.instance_id,
                     published_commit: status.published_commit,
                     capabilities: status.capabilities,
+                    write_lineage: status.write_lineage,
                 },
             ))
         } else {
@@ -145,6 +291,7 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
                 "the session belongs to a different workspace",
             ));
         }
+        lineage.check(&status.write_lineage)?;
         fence.check(&status.instance_id, status.published_commit)?;
         if status.api_major != 1
             || !status
@@ -189,9 +336,18 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
                 Err(error) => return Err(error),
             },
         };
+        if resume_token
+            .as_ref()
+            .is_some_and(|token| token.view_id != view.id)
+        {
+            return Err(Error::new(
+                "WATCH_RESUME_TOKEN",
+                "the requested workspace or view differs from the token",
+            ));
+        }
         let route = format!("/api/v1/views/{}/summary/{preview}", view.id.as_str());
         let received = client.checked_get_large::<Frame>(&route).await;
-        let frame = match received {
+        let mut frame = match received {
             Ok(frame) => frame,
             Err(error) if retryable(&error) => {
                 tokio::time::sleep(RETRY_DELAY).await;
@@ -230,6 +386,15 @@ async fn follow(runtime_path: &Path, selector: &Selector, options: WatchOptions)
             ));
         }
         if previous != Some(position) && after_commit != Some(position.0) {
+            if include_resume_token {
+                let value = lineage
+                    .observed
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .expect("checked resume lineage")
+                    .clone();
+                frame.resume_token = Some(ResumeToken::from_frame(&frame, value));
+            }
             if !watch_output::write_frame(&frame)? {
                 return Ok(());
             }
@@ -342,6 +507,36 @@ fn protocol() -> Error {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn watch_view_requires_an_exact_status_lineage_before_comparison() {
+        let epoch = "95d48045-a32f-472e-8ec7-000000000001";
+        let mut fence = LineageFence {
+            required: false,
+            observed: None,
+        };
+        fence.check(&Some(json!({"kind":"original"}))).unwrap();
+        for invalid in [
+            json!({"kind":"original","authority_epoch":epoch}),
+            json!(["original"]),
+            json!(null),
+            json!({"kind":"guarded","backup_index_sha256":"A".repeat(64)}),
+        ] {
+            assert_eq!(
+                fence.check(&Some(invalid)).unwrap_err().code,
+                "WATCH_LINEAGE_PROTOCOL"
+            );
+        }
+        assert_eq!(
+            fence.check(&None).unwrap_err().code,
+            "WATCH_LINEAGE_CHANGED"
+        );
+        let released = Some(json!({"kind":"released","authority_epoch":epoch}));
+        assert_eq!(
+            fence.check(&released).unwrap_err().code,
+            "WATCH_LINEAGE_CHANGED"
+        );
+    }
 
     #[test]
     fn watcher_only_accepts_an_adjacent_event_from_its_current_run() {

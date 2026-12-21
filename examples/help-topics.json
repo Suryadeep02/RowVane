@@ -14,7 +14,7 @@
     "question": "How do I load a spreadsheet or CSV?",
     "terms": ["csv", "spreadsheet", "excel", "file import", "column type", "initial snapshot", "leading zeros"],
     "answer": "Save the sheet as a CSV. Profile it to check the column types and the key, then prepare and load a typed snapshot.",
-    "steps": ["Open Prepare a CSV import in Workspace. Profile the original file and choose a key and column types.", "Download the schema and follow the native prepare and review steps. Verify both files to unlock the import instructions and first report draft."],
+    "steps": ["Open Prepare a CSV import in Workspace. Profile the original file and choose a key and column types.", "Download the schema and diagnose any incompatible cells. Then prepare and verify the original files to unlock the import instructions and first report draft."],
     "destination": "csv-plan",
     "action": "Review a CSV plan",
     "reference": {"label": "Load an initial snapshot CSV", "path": "docs/integrate.md#load-an-initial-snapshot-csv"}
@@ -54,7 +54,7 @@
     "question": "Why is a report waiting even though some feeds caught up?",
     "terms": ["watermark", "rolling clock", "stale dashboard", "waiting", "readiness", "partition", "hold back", "late feed"],
     "answer": "A report can require several partition offsets, an effective watermark and a separate rolling clock. One requirement can still be waiting after the others reach their targets.",
-    "steps": ["Go to Sources and open Build report requirements.", "Choose Explain what’s waiting to identify the partitions or clocks below target."],
+    "steps": ["Go to Sources and open Build report requirements. Select a report and check which inputs have offset or clock targets.", "Choose Explain what’s waiting to identify the partitions or clocks below target."],
     "destination": "Sources",
     "action": "Open Sources",
     "reference": {"label": "Wait for a rolling report", "path": "docs/integrate.md#wait-for-a-rolling-report"}
@@ -64,7 +64,7 @@
     "question": "Why did an older revision fail to update the report?",
     "terms": ["revision", "older change", "duplicate", "out of order", "receipt", "deleted row", "retry", "tombstone", "conflict"],
     "answer": "A versioned source keeps the newest revision for each key. An older revision can be stale even if the delivery advances its offset. Retrying the same accepted batch returns its receipt while that batch is still the latest offset for its partition.",
-    "steps": ["Read the source partition status or check the original batch receipt.", "Use a synthetic source delivery rehearsal to test what happens after a conflicting revision or restart."],
+    "steps": ["Read the source partition status or check the original batch receipt.", "Rehearse synthetic delivery histories and alternate partition orders to inspect conflicting revisions, final results and restart retries."],
     "destination": "Sources",
     "action": "Open Sources",
     "reference": {"label": "Rehearse revision and retry behavior", "path": "docs/integrate.md#rehearse-revision-and-retry-behavior-for-a-source"}

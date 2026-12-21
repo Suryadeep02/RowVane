@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { Cut, LocalClient, SourceBatchCheck, SourceBatchIntent, SourceSummary } from "./client.ts";
+import type { CatalogView, Cut, LocalClient, SourceBatchCheck, SourceBatchIntent, SourceSummary } from "./client.ts";
 import { SourceBatchOutcomes, SourceBatchReceiptDisplay, sourceBatchProblem, sourceReceiptDocument } from "./source-batch-receipt.tsx";
 import type { SourceBatchDelivery } from "./source-batch-tracking.ts";
+import { TransactionReportImpact, TransactionReportPicker } from "./transaction-report-impact.tsx";
 
 function sameBatch(pending: SourceBatchIntent, report: SourceBatchCheck) {
   return pending.instance_id === report.instance_id && pending.source_id === report.source_id &&
@@ -10,16 +11,18 @@ function sameBatch(pending: SourceBatchIntent, report: SourceBatchCheck) {
     pending.request_sha256 === report.request_sha256 && pending.event_count === report.outcomes.length;
 }
 
-export function SourceBatchChecker({ client, source, cut, delivery }: {
+export function SourceBatchChecker({ client, source, cut, delivery, reports = [] }: {
   client: LocalClient;
   source: SourceSummary;
   cut: Cut;
   delivery?: SourceBatchDelivery;
+  reports?: CatalogView[];
 }) {
   const [file, setFile] = useState<File>();
   const [pending, setPending] = useState(false);
   const [problem, setProblem] = useState("");
   const [report, setReport] = useState<SourceBatchCheck>();
+  const [reportId, setReportId] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [settled, setSettled] = useState<ReturnType<typeof sourceReceiptDocument>>();
   const active = useRef<AbortController | undefined>(undefined);
@@ -27,8 +30,13 @@ export function SourceBatchChecker({ client, source, cut, delivery }: {
   latest.current = cut;
   const tracked = delivery?.session.pending;
   const outstanding = tracked?.source_id === source.source_id ? tracked : undefined;
+  const selectedReport = reports.find((item) => item.view_id === reportId);
+  const matchingReport = !report || report.state === "already_committed" || (selectedReport
+    ? report.report_impact?.view_id === selectedReport.view_id && report.report_impact.generation === selectedReport.generation
+    : report.report_impact === undefined);
+  const visible = matchingReport ? report : undefined;
   const submitReady = delivery?.access?.ready && !delivery.access.busy && !delivery.session.active &&
-    !pending && !submitting && report?.state === "would_apply" && !!report.request_sha256 &&
+    !pending && !submitting && matchingReport && report?.state === "would_apply" && !!report.request_sha256 &&
     BigInt(report.published_commit) >= BigInt(cut.published_commit) && (!tracked || sameBatch(tracked, report));
 
   useLayoutEffect(() => {
@@ -42,6 +50,15 @@ export function SourceBatchChecker({ client, source, cut, delivery }: {
       active.current = undefined;
     };
   }, [client, source.source_id, source.epoch, cut.instance_id, cut.run_id]);
+
+  useLayoutEffect(() => {
+    if (submitting) return;
+    active.current?.abort();
+    active.current = undefined;
+    setPending(false);
+    setReport(undefined);
+    setProblem("");
+  }, [selectedReport?.view_id, selectedReport?.generation]);
 
   function selectFile(next: File | undefined) {
     if (submitting) return;
@@ -77,7 +94,7 @@ export function SourceBatchChecker({ client, source, cut, delivery }: {
       if (expected.instance_id !== cut.instance_id || expected.run_id !== cut.run_id) {
         throw new ApiFailure("SOURCE_BATCH_CUT_CHANGED");
       }
-      const checked = await client.checkSourceBatch(source.source_id, data, expected, request.signal);
+      const checked = await client.checkSourceBatch(source.source_id, data, expected, request.signal, selectedReport);
       if (active.current === request) {
         if (BigInt(checked.published_commit) < BigInt(latest.current.published_commit)) {
           throw new ApiFailure("SOURCE_BATCH_CUT_CHANGED");
@@ -153,24 +170,26 @@ export function SourceBatchChecker({ client, source, cut, delivery }: {
     <label className="typed-field">Batch JSON file
       <input type="file" accept=".json,application/json" disabled={submitting} onChange={(event) => selectFile(event.target.files?.[0])} />
     </label>
+    <TransactionReportPicker reports={reports} selected={selectedReport} onSelect={setReportId} disabled={submitting} />
     <div className="editor-actions">
       <button type="button" aria-disabled={!file || pending || submitting} onClick={() => void check()}>Check batch</button>
-      {delivery && report?.request_sha256 && report.state === "would_apply" && <button type="button"
+      {delivery && visible?.request_sha256 && visible.state === "would_apply" && <button type="button"
         disabled={!submitReady} onClick={() => void submit()}>{tracked ? "Retry checked batch" : "Submit checked batch"}</button>}
     </div>
     {pending && <p role="status">Checking the batch…</p>}
     {submitting && <p role="status">Submitting the checked batch…</p>}
-    {delivery && report?.state === "would_apply" && !delivery.access?.ready && <p>Enable or resume writes in Workspace to submit the batch.</p>}
-    {outstanding && report?.state === "would_apply" && !sameBatch(outstanding, report) && <p>Check the original saved file before retrying.</p>}
+    {delivery && visible?.state === "would_apply" && !delivery.access?.ready && <p>Enable or resume writes in Workspace to submit the batch.</p>}
+    {outstanding && visible?.state === "would_apply" && !sameBatch(outstanding, visible) && <p>Check the original saved file before retrying.</p>}
     {settled && <SourceBatchReceiptDisplay document={settled} />}
     {problem && <p role="alert" className="error">{problem}</p>}
-    {report && <>
+    {visible && <>
       <div role="status">
-        <p>{report.state === "would_apply" ? "Proposed batch" : `Already committed at ${report.receipt_commit}`} · Checked commit {report.published_commit}</p>
-        <p>Partition {report.partition} · Offset {report.offset} · Changed keys {report.changed_key_count}</p>
-        {BigInt(report.published_commit) < BigInt(cut.published_commit) && <p>A newer commit is available.</p>}
+        <p>{visible.state === "would_apply" ? "Proposed batch" : `Already committed at ${visible.receipt_commit}`} · Checked commit {visible.published_commit}</p>
+        <p>Partition {visible.partition} · Offset {visible.offset} · Changed keys {visible.changed_key_count}</p>
+        {BigInt(visible.published_commit) < BigInt(cut.published_commit) && <p>A newer commit is available.</p>}
       </div>
-      <SourceBatchOutcomes label="Event outcomes" events={report.outcomes} />
+      <SourceBatchOutcomes label="Event outcomes" events={visible.outcomes} />
+      <TransactionReportImpact report={selectedReport} impact={BigInt(visible.published_commit) >= BigInt(cut.published_commit) ? visible.report_impact : undefined} />
     </>}
   </section>;
 }

@@ -243,6 +243,16 @@ Open **Evidence** → **Report rehearsal** → **Open report evidence** and sele
 
 To adapt the example, choose a table and one to four partitions. Write up to eight steps with one to 16 events per step. Use a whole-row upsert or a primary-key delete. Give each revision as an unsigned decimal string. The runner assigns the next offset for each partition. Give the complete expected report bag and the expected event outcomes in file order. For an expected `SOURCE_REVISION_CONFLICT`, give an empty outcome list and leave retry off. Exit 0 means the recorded expectations matched, 2 means a case differed, and 1 means the helper couldn't finish. Add `--counterexample-output ./source-witness.json` to save the first differing history prefix in a new owner-only file. Use that file as `--history` to repeat the case.
 
+To check whether different cross-partition arrival orders change the result, run the reviewed history through the offline alternate-order rehearsal.
+
+```sh
+python3 -B examples/rehearse_source_delivery.py alternate-orders --daemon "$DAEMON" \
+  --schema "$sample/schema.json" --sql "$sample/report.sql" --history "$sample/history.json" \
+  --reviewed --output source-orders.json
+```
+
+The helper reproduces the original expectations before checking up to four deterministic orders. It preserves event order within each partition, reads the exact final report bags, retained key revisions and confirmed offsets, and records intermediate report differences separately. Exit 2 reports final divergence or a verified domain refusal or revision conflict. Exit 0 means the checked orders converged or only one order was possible, and exit 1 means the check could not complete. Open the saved file in **Evidence** → **Report rehearsal** to review **Delivery orders**. These results cover the supplied synthetic history.
+
 You can ask OpenAI to draft an invented history from a schema and a written business rule. Review the outbound request first.
 
 ```sh
@@ -424,6 +434,8 @@ For API clients, status advertises `source_control_check`. Send an authenticated
 For a scheduled report, record the source offsets the report needs. Read `list-sources` and copy its workspace instance ID, `lineage` object, and the target source IDs, epochs and partitions. Each source and partition pair can appear once in the requirements file.
 
 In the console, open **Sources** and choose **Build report requirements**. Select partitions and enter their minimum offsets. You can also include an effective watermark for any selected source. **Download source requirements** saves a file for the commands below. Use **Open source requirements** to continue editing a file that matches the current workspace, lineage and source epochs.
+
+Under **Which report inputs are covered?**, select a saved report and choose **Check report inputs**. The console reads its dependencies and the source inventory at the same commit, then shows missing partition offset targets, clock-only targets, directly written tables and requirements for other sources. Partial requirements remain usable. Set thresholds that reflect the data your report needs from each upstream feed, then check readiness.
 
 Choose **Check readiness** to see the current status of every entered target at one published cut. For an integration, send the same requirements document as JSON to authenticated `POST /api/v1/source-progress/check`. Use the resulting observations to diagnose readiness. Export still uses a completed `wait-source` proof.
 
@@ -891,7 +903,9 @@ rowvane-daemon watch-view --runtime-dir ./runtime --view "$REPORT_VIEW_ID" \
   --after-commit "$LAST_ACCEPTED_COMMIT" --preview 5
 ```
 
-Use `--after-commit` when resuming in the same workspace and view after your app accepted a result. Keep the instance, view, generation and published commit from that result. The watcher skips that published commit and emits a newer live cut. If the workspace is behind the supplied commit, the watcher stops with `WATCH_CHECKPOINT_AHEAD`. With `--wait-readable` it waits up to the startup deadline to reach the checkpoint, then follows the view. On a first run, omit the checkpoint to receive the current result. The watcher can skip intermediate commits as writes arrive.
+Use `--after-commit` when resuming in the same workspace history and view after your app accepted a result. Keep the instance, view, generation and published commit from that result. The watcher skips that published commit and emits a newer live cut. If the workspace is behind the supplied commit, the watcher stops with `WATCH_CHECKPOINT_AHEAD`. With `--wait-readable` it waits up to the startup deadline to reach the checkpoint, then follows the view. On a first run, omit the checkpoint to receive the current result. The watcher can skip intermediate commits as writes arrive.
+
+For a checkpoint that also identifies the workspace's write history after a restore, start with `--include-resume-token yes`. Each JSON frame includes a `resume_token` object binding its instance, write lineage, view, generation and published commit. Save that bare object in a private JSON file of at most 4 KiB after your application accepts the frame. Restart with `--resume-token ./resume.json` and the same view selection. Use the token in place of `--after-commit`. A different write lineage or report generation requires a fresh read, including when a restored branch reaches the old commit number. The watcher checks lineage during reconnects, and encrypted previews retain the existing plaintext confirmation requirement.
 
 The Python example below fetches a complete verified result for each refresh.
 
@@ -904,7 +918,7 @@ python3 examples/live_dashboard.py --runtime-dir SAMPLE_DIR/runtime \
 
 Load the sample rows and correct order 102 in the console. The dashboard displays the view at the new commit, including its generation and row multiplicities. For your own workspace, use the view ID from `/api/v1/catalog`. Add `--json` to emit one complete result per line for your app to consume.
 
-The Python example accepts the same instance, generation and checkpoint flags. It checks the generation and checkpoint on the pinned result before fetching the remaining pages.
+The Python example accepts the same instance, generation and checkpoint flags. It checks the generation and checkpoint on the pinned result before fetching the remaining pages. Use `--json --include-resume-token yes` or `--json --resume-token ./resume.json` for the same lineage-bound resume workflow.
 
 The example opens a pinned read and checks the export against its pages before displaying the result. It keeps the last displayed result while it fetches a new snapshot after a connection loss, cursor gap, or daemon restart. Use an unencrypted workspace on numeric loopback and a view whose result fits the snapshot export limit. [Dashboard source](../examples/live_dashboard.py)
 
@@ -959,6 +973,8 @@ To commit from the console, enable writes in **Workspace**, check the file at th
 If the submission reply is interrupted, return to **Sources** and choose **Check batch receipt**. A matching retained receipt is recovered with reads alone. The tab keeps only the pending metadata through reloads on the same address and port. If the daemon restarts on another port, reselect and check the original file to find an exact retained result. If receipt evidence conflicts or has expired, reconcile the source before sending another batch.
 
 From an integration, look for `source_batch_check` in status. Send an authenticated `POST /api/v1/source-batches/check` with two fields. `expected` contains `instance_id`, `run_id` and `published_commit` from status. `request` contains the original source batch. When status also advertises `checked_source_submission`, the check returns the canonical `request_sha256`. Use the regular session bearer. On `SOURCE_BATCH_CUT_CHANGED`, read status again and repeat the check against the new cut. Use the normal submission route and its durable receipt to confirm publication.
+
+When status advertises `source_batch_report_impact`, include `"report_impact":{"view_id":"VIEW_UUID","generation":"1"}` alongside `expected` and `request` to see the net change in a saved report before applying a source batch. The fresh check returns the exact distinct changed rows and added/removed multiplicities. Revisions that apply and then cancel within the batch can leave these counts at zero. Exact retained replays return the original receipt. In the console, select **Report for this check** under **Check a source batch** before checking the file. The report selector stays outside the source request, preserving its fingerprint and receipt.
 
 Checks support memory-backed sources, including encrypted workspaces. They use at most 1,000 events, 250,000 work units, 32 MiB of estimated staging, and a 1 MiB HTTP request that includes the outer JSON. Smaller configured work, staging or journal limits also apply. The event limit covers exact retained checks as well. Use source partition status to confirm a retained receipt for a larger batch. The check covers deterministic validation and journal sizing at the selected cut. Publication also depends on write admission, storage and any changes before submission.
 
@@ -1322,6 +1338,15 @@ Review the suggestions and fix any key problems before preparing the import. Zer
 ```
 
 The primary key must be non-null INT64 or TEXT. Other column types include `bool`, `decimal(18,2)` and `timestamp_utc`. Use unquoted `null` for a NULL in a nullable column and quote `"null"` for that literal text.
+
+Check the actual cells against the reviewed schema before preparing an import.
+
+```sh
+rowvane-daemon diagnose-csv-snapshot --schema ./inventory.schema.json \
+  --input ./inventory.csv > inventory.diagnostics.json
+```
+
+Open **Diagnose cells against your chosen schema** in the CSV wizard. Select the diagnostic report and original CSV and schema files to confirm their fingerprints. The report shows invalid cells per column and the first 20 physical record locations with a safe explanation, without printing cell values. Repair the CSV or review the schema, then generate a new report. A clean diagnostic covers typed cell compatibility. Preparation also checks key uniqueness and transaction limits.
 
 Prepare the table and import plan offline. The planner checks all rows and duplicate keys and binds the generated manifests to the original file's SHA-256. A CSV can contain up to 100,000 rows and 16 MiB. Without `--batch-rows`, each row is one transaction.
 

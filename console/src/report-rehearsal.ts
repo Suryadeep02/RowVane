@@ -90,6 +90,38 @@ export type SourceDeliveryRehearsal = {
   columns: Column[];
   steps: SourceDeliveryStep[];
 };
+type OrderStep = Pick<SourceDeliveryStep, "name" | "partition" | "offset" | "high_water" | "outcomes" |
+  "changed_key_count" | "commit" | "fresh_calculation"> & {
+  step: number;
+  report_sha256: string;
+  distinct_rows: number;
+  rejection: RevisionConflict | "NUMERIC_OVERFLOW" | null;
+  retry_after_restart: SourceDeliveryStep["retry_after_restart"] | "not_applicable_refused";
+};
+type DeliverySchedule = {
+  order: number[];
+  steps: OrderStep[];
+  final: {
+    rows: Row[];
+    confirmed_offsets: string[];
+    retained_keys: (SourceDeliveryStep["key_states"][number] & { key: { type: "int64" | "text"; value: string } })[];
+  };
+};
+export type SourceDeliveryOrders = Omit<SourceDeliveryRehearsal, "format" | "outcome" | "steps" | "expectations"> & {
+  format: "rowvane-source-delivery-orders-v1";
+  expectations: "reviewed";
+  outcome: "converged" | "single_order" | "conflict" | "refused" | "divergent";
+  comparison: {
+    report_equal: boolean;
+    retained_keys_equal: boolean;
+    confirmed_offsets_equal: boolean;
+    intermediate_reports_differ: boolean;
+    outcomes_differ: boolean;
+    revision_conflicts: number;
+    numeric_overflows: number;
+  };
+  schedules: DeliverySchedule[];
+};
 type Readiness = "ready" | "waiting";
 type TimeGate = { observed: string | null; status: Readiness };
 type TimingRefusal = "WINDOW_EXPIRED" | "WINDOW_FUTURE_LIMIT" | "SOURCE_REVISION_CONFLICT";
@@ -134,7 +166,7 @@ export type MetricDecision = {
   observation: { case_index: number; step_count: number; commit: string; first: Row[]; second: Row[] };
   binding_sha256: string;
 };
-export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | EventTimeRehearsal | MetricDecision;
+export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | SourceDeliveryOrders | EventTimeRehearsal | MetricDecision;
 
 function expect(condition: unknown): asserts condition {
   if (!condition) throw new Error(invalid);
@@ -391,7 +423,7 @@ function canonicalMetric(value: unknown): string {
 }
 
 // JSON.parse collapses repeated keys and rounds numbers. Count properties in the
-// original and parsed JSON, checking the only numeric tokens (case and step).
+// original and parsed JSON, checking for exact unsigned integer tokens.
 function metricFieldCount(text: string): number {
   let fields = 0;
   for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"[ \t\r\n]*(:)?|(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/gs)) {
@@ -552,6 +584,157 @@ function sourceOutcomes(value: unknown): SourceOutcome[] {
     expect(item === "applied" || item === "duplicate" || item === "stale");
     return item;
   });
+}
+
+// Reconstruct the bounded schedules from the original partition assignments.
+function deliveryOrders(steps: OrderStep[], partitions: number): number[][] {
+  const orders = [steps.map((_, index) => index + 1)];
+  const groups = Array.from({ length: partitions }, (_, p) => steps.filter((s) => s.partition === p).map((s) => s.step));
+  for (const direction of [groups, groups.toReversed()]) {
+    const interleaved = steps.flatMap((_, i) => direction.flatMap((group) => group.slice(i, i + 1)));
+    for (const order of [direction.flat(), interleaved]) {
+      if (!orders.some((other) => other.join() === order.join())) orders.push(order);
+    }
+  }
+  return orders.slice(0, 4);
+}
+
+// The helper sorts the canonical UTF-8 bytes, including for non-BMP keys.
+function checkDeliveryOrder(values: unknown[]) {
+  let previous = new Uint8Array();
+  for (const value of values) {
+    const current = encoder.encode(canonicalMetric(value));
+    const index = previous.findIndex((byte, i) => byte !== current[i]);
+    expect(index === -1 ? previous.length < current.length : previous[index]! < current[index]!);
+    previous = current;
+  }
+}
+
+function deliveryMarkers(raw: unknown): DeliverySchedule["final"]["retained_keys"] {
+  const markers: DeliverySchedule["final"]["retained_keys"] = list(raw, 1, 128).map((entry) => {
+    const { key, state, revision } = exactObject(entry, "key state revision");
+    const { type, value } = exactObject(key, "type value");
+    if (type === "int64") expect(validInt64(value));
+    else {
+      expect(type === "text" && typeof value === "string");
+      metricText(value, 1024, false);
+    }
+    if (state === "unseen") expect(revision === null);
+    else {
+      expect(state === "live" || state === "deleted");
+      validateCommit(revision, undefined);
+    }
+    return { key: { type, value }, state, revision };
+  });
+  expect(markers.every((m) => m.key.type === markers[0]!.key.type));
+  checkDeliveryOrder(markers.map((m) => m.key));
+  return markers;
+}
+
+async function parseDeliveryOrders(raw: unknown, text: string): Promise<SourceDeliveryOrders> {
+  try {
+    const { format, expectations, schema_sha256, sql_sha256, history_sha256, source_table, partitions,
+      columns: rawColumns, schedules: rawSchedules } = exactObject(raw,
+      "format expectations outcome schema_sha256 sql_sha256 history_sha256 source_table partitions columns schedules comparison");
+    expect(format === "rowvane-source-delivery-orders-v1" && expectations === "reviewed");
+    expect(hash(schema_sha256) && hash(sql_sha256) && hash(history_sha256) && attemptCount(partitions, 4) && partitions > 0);
+    const columns = parseColumns(rawColumns);
+    columns.forEach((column) => metricIdentifier(column.name));
+    const schedules: DeliverySchedule[] = [];
+    const eventCounts = new Map<number, number>();
+    const rowCounts = new Map([[await metricDigest("[]"), 0]]);
+    let initialCommit: bigint | undefined;
+    for (const schedule of list(rawSchedules, 1, 4)) {
+      const { steps: rawSteps, final } = exactObject(schedule, "order steps final");
+      const positions = Array<number>(partitions).fill(0);
+      const steps: OrderStep[] = [];
+      let previous = initialCommit;
+      for (const rawStep of list(rawSteps, 1, 8)) {
+        const { step, name, partition, offset, high_water, commit, outcomes: rawOutcomes, changed_key_count,
+          rejection, retry_after_restart, fresh_calculation, distinct_rows, report_sha256 } = exactObject(rawStep,
+          "step name partition offset high_water commit outcomes changed_key_count rejection retry_after_restart fresh_calculation distinct_rows report_sha256");
+        expect(attemptCount(step, 8) && step > 0 && attemptCount(partition, partitions - 1));
+        const original = schedules[0]?.steps[step - 1];
+        if (original) expect(original.name === name && original.partition === partition);
+        else expect(schedules.length === 0 && step === steps.length + 1 && !steps.some((s) => s.name === name));
+        expect(rejection === null || rejection === "SOURCE_REVISION_CONFLICT" || (original && rejection === "NUMERIC_OVERFLOW"));
+        const outcomes = sourceOutcomes(rawOutcomes);
+        expect((outcomes.length === 0) === (rejection !== null));
+        if (outcomes.length) {
+          expect(!eventCounts.has(step) || eventCounts.get(step) === outcomes.length);
+          eventCounts.set(step, outcomes.length);
+        }
+        expect(typeof changed_key_count === "string" && String(Number(changed_key_count)) === changed_key_count &&
+          attemptCount(Number(changed_key_count), outcomes.filter((event) => event === "applied").length));
+        expect(retry_after_restart === "not_requested" || (rejection && retry_after_restart === "not_applicable_refused") ||
+          (!rejection && retry_after_restart === "receipt_and_result_matched"));
+        if (original) expect((original.retry_after_restart === "not_requested") === (retry_after_restart === "not_requested"));
+        else if (rejection) expect(retry_after_restart === "not_requested");
+        expect(offset === String(positions[partition]! + 1));
+        const advance = rejection ? 0n : 1n;
+        validateCommit(commit, previous, advance);
+        initialCommit ??= BigInt(commit) - advance;
+        // One to eight tables, one source and one view are registered first.
+        expect(initialCommit >= 3n && initialCommit <= 10n);
+        previous = BigInt(commit);
+        positions[partition] = positions[partition]! + Number(advance);
+        expect(high_water === String(positions[partition]));
+        expect(attemptCount(distinct_rows, 128) && hash(report_sha256) && (
+          fresh_calculation === "result_above_preview_limit" || (distinct_rows <= 20 && (fresh_calculation === "matched" ||
+            fresh_calculation === "unavailable:QUERY_PREVIEW_UNSUPPORTED" || fresh_calculation === "unavailable:QUERY_PREVIEW_LIMIT"))));
+        expect(!rowCounts.has(report_sha256) || rowCounts.get(report_sha256) === distinct_rows);
+        if (!distinct_rows) expect(rowCounts.has(report_sha256));
+        rowCounts.set(report_sha256, distinct_rows);
+        if (changed_key_count === "0" && steps.length) expect(steps.at(-1)!.report_sha256 === report_sha256);
+        steps.push({ step, name: metricText(name, 100), partition, offset, high_water, commit, outcomes, changed_key_count,
+          rejection, retry_after_restart, fresh_calculation, distinct_rows, report_sha256 });
+      }
+      const result = exactObject(final, "rows retained_keys confirmed_offsets");
+      const rows = observedBag(result.rows, columns);
+      checkDeliveryOrder(rows.map((row) => row.values));
+      const last = steps.at(-1)!;
+      expect(last.distinct_rows === rows.length && last.report_sha256 === await metricDigest(canonicalMetric(rows)));
+      const retained_keys = deliveryMarkers(result.retained_keys);
+      const reference = schedules[0];
+      if (reference) expect(canonicalMetric(retained_keys.map((m) => m.key)) === canonicalMetric(reference.final.retained_keys.map((m) => m.key)));
+      schedules.push({ order: steps.map((s) => s.step), steps, final: { rows, retained_keys, confirmed_offsets: positions.map(String) } });
+    }
+    const original = schedules[0]!;
+    expect(canonicalMetric(schedules.map((s) => s.order)) === canonicalMetric(deliveryOrders(original.steps, partitions)));
+    // Each trial starts empty. Applied tombstones retain a marker even when no row changes.
+    for (const { steps, final: { retained_keys } } of schedules) {
+      const outcomes = steps.flatMap((s) => s.outcomes);
+      const seen = retained_keys.filter((m) => m.state !== "unseen").length;
+      const live = retained_keys.filter((m) => m.state === "live").length;
+      if (outcomes.length) expect(outcomes[0] === "applied" && seen > 0);
+      expect(seen <= outcomes.filter((event) => event === "applied").length);
+      expect(steps.every((s) => Number(s.changed_key_count) <= seen));
+      expect(live <= steps.reduce((sum, s) => sum + Number(s.changed_key_count), 0));
+      // Only rejected batches can introduce unseen keys. Use the history limit if every order refused a step.
+      const refusedEvents = steps.filter((s) => s.rejection).reduce((sum, s) => sum + (eventCounts.get(s.step) ?? 16), 0);
+      expect(retained_keys.length - seen <= refusedEvents);
+    }
+    const same = (select: (s: DeliverySchedule) => unknown) => new Set(schedules.map((s) => canonicalMetric(select(s)))).size === 1;
+    const events = schedules.flatMap((s) => s.steps);
+    const comparison = {
+      report_equal: same((s) => s.final.rows), retained_keys_equal: same((s) => s.final.retained_keys),
+      confirmed_offsets_equal: same((s) => s.final.confirmed_offsets),
+      intermediate_reports_differ: !same((s) => s.steps.slice(0, -1).map((item) => item.report_sha256)),
+      outcomes_differ: !same((s) => s.steps.toSorted((a, b) => a.step - b.step).map((item) => [item.outcomes, item.rejection])),
+      revision_conflicts: events.filter((event) => event.rejection === "SOURCE_REVISION_CONFLICT").length,
+      numeric_overflows: events.filter((event) => event.rejection === "NUMERIC_OVERFLOW").length,
+    };
+    const outcome = !comparison.report_equal || !comparison.retained_keys_equal || !comparison.confirmed_offsets_equal
+      ? "divergent" : comparison.numeric_overflows ? "refused" : comparison.revision_conflicts ? "conflict"
+        : schedules.length === 1 ? "single_order" : "converged";
+    const report: SourceDeliveryOrders = { format, expectations, outcome, schema_sha256, sql_sha256, history_sha256,
+      source_table: metricIdentifier(source_table), partitions, columns, schedules, comparison };
+    const canonical = canonicalMetric(report);
+    expect(canonicalMetric(raw) === canonical && metricFieldCount(text) === metricFieldCount(canonical));
+    return report;
+  } catch {
+    throw new Error("Choose valid RowVane delivery orders with matching results and offsets.");
+  }
 }
 
 export function parseSourceDeliveryRehearsal(raw: unknown): SourceDeliveryRehearsal {
@@ -750,6 +933,7 @@ export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer"
       return parseMetricDecision(raw, text);
     case "rowvane-report-change-review-v1": return parseReportChangeReview(raw);
     case "rowvane-source-delivery-rehearsal-result-v1": return parseSourceDeliveryRehearsal(raw);
+    case "rowvane-source-delivery-orders-v1": return parseDeliveryOrders(raw, text);
     case "rowvane-event-time-rehearsal-result-v1": return parseEventTimeRehearsal(raw);
     default: return parseReportRehearsal(raw);
   }
