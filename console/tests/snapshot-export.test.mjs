@@ -33,6 +33,67 @@ function stream(value) {
   } });
 }
 
+async function verifiedSeries(values, type = "decimal(38,2)") {
+  const columns = [{ name: "time", data_type: "timestamp_utc", nullable: true }, { name: "measure", data_type: type, nullable: true }];
+  const seriesRows = values.map(([time, amount, multiplicity = "1"]) => ({ kind: "row", values: [
+    { type: "timestamp_utc", value: time }, { type, value: amount },
+  ], multiplicity }));
+  const seriesCut = { ...cut, total_rows: String(seriesRows.length),
+    total_multiplicity: String(seriesRows.reduce((total, entry) => total + BigInt(entry.multiplicity), 0n)) };
+  const body = encode({ ...seriesCut, format, kind: "header", columns }) + seriesRows.map(encode).join("");
+  const manifest = { ...completion(body), ...seriesCut };
+  return collectSnapshotExport(stream(body + encode(manifest)), { ...page, ...seriesCut, columns, rows: seriesRows.slice(0, 2) });
+}
+
+test("the verified overview retains endpoints and exact extrema from every occupied time bucket", async () => {
+  const values = Array.from({ length: 100 }, (_, index) => [String(index - 50), "1.00"]);
+  values[3][1] = "9007199254740993.01";
+  values[94][1] = "-9007199254740993.02";
+  const verified = await verifiedSeries(values);
+  const before = await verified.data.text();
+  const result = await snapshots.inspectSnapshotTimeSeries(verified, 1);
+  assert.equal(result.scannedRows, "100");
+  assert.equal(result.chart.kind, "time");
+  assert.ok(result.chart.points.length <= 48);
+  assert.equal(result.chart.points[0].dimension, "-50");
+  assert.equal(result.chart.points.at(-1).dimension, "49");
+  assert.equal(result.chart.minimum, "-9007199254740993.02");
+  assert.equal(result.chart.maximum, "9007199254740993.01");
+  for (let index = 0; index < 23; index++) {
+    const bucket = values.filter(([time]) => Math.min(22, Math.floor((Number(time) + 50) * 23 / 99)) === index);
+    const minimum = bucket.reduce((prior, row) => prior === undefined || BigInt(row[1].replace(".", "")) < BigInt(prior[1].replace(".", "")) ? row : prior, undefined);
+    const maximum = bucket.reduce((prior, row) => prior === undefined || BigInt(row[1].replace(".", "")) > BigInt(prior[1].replace(".", "")) ? row : prior, undefined);
+    assert.ok(result.chart.points.some((point) => point.dimension === minimum[0]));
+    assert.ok(result.chart.points.some((point) => point.dimension === maximum[0]));
+  }
+  assert.equal(await verified.data.text(), before);
+});
+
+test("the overview handles exact extreme timestamps, sparse buckets and one-point results", async () => {
+  const values = [["-9223372036854775808", "-2"], ["0", "2"], ["9223372036854775807", "-1"]];
+  const overview = await snapshots.inspectSnapshotTimeSeries(await verifiedSeries(values, "int128"), 1);
+  assert.deepEqual(overview.chart.points.map((point) => point.dimension), values.map(([time]) => time));
+  assert.equal(overview.chart.points[0].time, 0);
+  assert.equal(overview.chart.points.at(-1).time, 100);
+  const single = await snapshots.inspectSnapshotTimeSeries(await verifiedSeries([["-1", "0.00"]]), 1);
+  assert.equal(single.chart.points[0].time, 50);
+  assert.equal(single.chart.points[0].position, 50);
+  assert.equal(single.chart.points[0].label, "1969-12-31T23:59:59.999999Z");
+});
+
+test("a pinned time overview refuses NULLs, repeated time, non-unit rows, wrong axes and forged export provenance", async () => {
+  for (const [values, expected] of [
+    [[], "empty"], [[[null, "1.00"]], "dimension"], [[["0", null]], "metric"],
+    [[["0", "1.00"], ["0", "2.00"]], "duplicate"], [[["0", "1.00", "2"]], "multiplicity"],
+  ]) assert.deepEqual(await snapshots.inspectSnapshotTimeSeries(await verifiedSeries(values), 1), { error: expected });
+  const verified = await verifiedSeries([["0", "1.00"]]);
+  assert.deepEqual(await snapshots.inspectSnapshotTimeSeries(verified, 0), { error: "axes" });
+  await assert.rejects(snapshots.inspectSnapshotTimeSeries({ ...verified, data: new Blob([await verified.data.text()]) }, 1), { code: "EXPORT_INCOMPLETE" });
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(snapshots.inspectSnapshotTimeSeries(verified, 1, controller.signal));
+});
+
 test("exports original UTF-8 bytes after checking the pinned identity, length, count and digest", async () => {
   const manifest = completion(data);
   const client = new LocalClient("a".repeat(64), async (path, init) => {

@@ -128,6 +128,8 @@ In the console, open a paged snapshot and select **Prepare export**. Once the ve
 
 The prepared export also supports **Inspect highest or lowest rows**. Choose a column and direction to scan the complete verified export locally. The result keeps exact typed values and multiplicities for up to 20 distinct tuples at its pinned commit. NULL rows are counted separately and ties use the original engine order. Closing or replacing the pinned export clears that inspection.
 
+For a unique leading UTC timestamp, use **Inspect a time series overview** with a numeric measure and multiplicity one. It scans the verified file locally and plots up to 48 original observations, including both endpoints and the extremes in each occupied time bucket. Repeated timestamps or NULL timestamps and values are refused. The whole-result chart and the prepared download stay available.
+
 Keep the NDJSON and its sibling `.manifest.json` file together. The converter checks both files and creates an owner-only CSV at a new path. Use exports from either the running daemon or the stopped export command.
 
 ```sh
@@ -556,6 +558,8 @@ rowvane-daemon writer-pressure --runtime-dir ./runtime --sources yes \
 ```
 
 The monitor writes an initial `baseline` and subsequent `interval` JSON lines with exact counter differences, wait buckets, waiting depths, source counts and measured elapsed milliseconds. A verified restart in the same workspace emits `reset` with a new baseline. Use 100–60,000 milliseconds and 1–3,600 emitted frames, including baselines and resets. A missing session, changed workspace or inconsistent response ends the command. Omit `--sources yes` when monitoring direct and slot traffic only.
+
+Open `pressure.ndjson` under **Evidence** → **Recorded writer pressure**. The console checks the recorded frames, summarizes admissions and refusals by queue and daemon run, and calculates the p95 wait bucket using all recorded interval samples. Select the busiest interval to see its exact counts and commits. The file contains recorded observations, so an intact final line does not establish command completion.
 
 ## Measure source correction cost
 

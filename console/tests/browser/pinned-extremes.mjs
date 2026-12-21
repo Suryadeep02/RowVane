@@ -10,7 +10,7 @@ async (page) => {
   const authorization = await status.request().headerValue("authorization");
   const limits = (await status.json()).limits;
   const id = (number) => "1a7e94d0-0238-49a0-a80c-" + String(number).padStart(12, "0");
-  const table = id(1), source = id(2), view = id(3);
+  const table = id(1), source = id(2), view = id(3), series = id(9);
   const post = async (path, data) => {
     const reply = await page.request.post(origin + "/api/v1/" + path, { headers: { authorization }, data });
     if (!reply.ok()) throw new Error("Fixture request failed: " + path + " " + reply.status());
@@ -21,13 +21,17 @@ async (page) => {
     { column_id: id(5), name: "bucket", type: "int64", nullable: false },
     { column_id: id(6), name: "amount", type: "decimal(28,4)", nullable: true },
     { column_id: id(7), name: "points", type: "int64", nullable: false },
+    { column_id: id(8), name: "moment", type: "timestamp_utc", nullable: false },
   ] } });
   await post("catalog/views", { view_id: view, name: "Extreme readings", sql: "SELECT bucket, amount, points FROM extreme_readings" });
+  await post("catalog/views", { view_id: series, name: "Long time series", sql: "SELECT moment, points, amount FROM extreme_readings" });
+  await post("catalog/views", { view_id: id(10), name: "Timestamps only", sql: "SELECT moment FROM extreme_readings" });
   await post("sources", { source_id: source, definition: { table_id: table, partitions: 1, mode: "versioned" } });
   let offset = 0;
   const upsert = (physical, bucket, amount, points, revision = "1") => ({ revision, change: { op: "upsert", row: [
     { type: "int64", value: String(physical) }, { type: "int64", value: String(bucket) },
     { type: "decimal(28,4)", value: amount }, { type: "int64", value: String(points) },
+    { type: "timestamp_utc", value: String(physical - 5001) },
   ] } });
   const deliver = (events) => post("source-batches", { source_id: source, epoch: "1", partition: 0, offset: String(++offset), events });
   const high = "9007199254740993.0001", low = "-9007199254740993.0001";
@@ -179,5 +183,74 @@ async (page) => {
   if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)) throw new Error("Inspection overflows narrow workspace.");
   await button("Close snapshot").press("Enter");
   await inspector.waitFor({ state: "detached" });
-  return "Verified 10,001 pinned tuples, exact decimal and wide integer rankings, duplicate multiplicity, NULL counts, rehashed overlap rejection, stale read cancellation and unchanged export.";
+
+  await button("Refresh").click();
+  await page.getByLabel("Materialized view").selectOption({ label: "Long time series" });
+  await button("Open paged snapshot").press("Enter");
+  await page.getByText(`Pinned snapshot at commit ${changed.published_commit}, generation 1.`, { exact: true }).waitFor();
+  await button("Prepare export").press("Enter");
+  await download.waitFor();
+  const seriesOriginal = await compareDigest();
+  const seriesHref = await download.getAttribute("href");
+  const overview = page.getByRole("region", { name: "Inspect prepared time series" });
+  await page.getByText("Inspect a time series overview", { exact: true }).press("Enter");
+  const metric = overview.getByLabel("Time series metric");
+  const inspect = overview.getByRole("button", { name: "Build complete export overview" });
+  const selectedPoint = overview.getByLabel("Inspect overview point");
+  newReads = 0;
+  page.on("request", monitor);
+  await deliver([upsert(10001, 10001, "10000000000000001.0000", "1", "3")]);
+  await inspect.press("Enter");
+  await overview.locator("figcaption").waitFor();
+  if (!/Sampled UTC time series · [1-9][0-9]? of 10002 original observations/.test(await overview.locator("figcaption").textContent()))
+    throw new Error("The overview did not identify the complete pinned source.");
+  const sampleCount = await selectedPoint.locator("option").count();
+  if (sampleCount > 48 || sampleCount < 20) throw new Error("Unexpected overview point count.");
+  await selectedPoint.selectOption("5000");
+  await overview.locator("output").getByText(/9223372036854775807/).waitFor();
+  await selectedPoint.selectOption("4997");
+  await overview.locator("output").getByText(/-9007199254740993/).waitFor();
+  await selectedPoint.selectOption("-5000");
+  await overview.locator("output").getByText(/-5000 µs since Unix epoch/).waitFor();
+
+  // Interrupt the second local pass and ensure a newly selected NULL-bearing metric does not display the old plot.
+  await page.evaluate(() => {
+    const original = Blob.prototype.stream;
+    let scans = 0;
+    Blob.prototype.stream = function () {
+      const source = original.call(this);
+      if (this.type !== "application/x-ndjson" || ++scans !== 2) return source;
+      Blob.prototype.stream = original;
+      const reader = source.getReader();
+      let canceled = false;
+      const release = new Promise((resolve) => { window.releaseOverviewRead = resolve; });
+      return new ReadableStream({ async pull(controller) {
+        await release;
+        if (canceled) return;
+        const value = await reader.read();
+        if (value.done) controller.close(); else controller.enqueue(value.value);
+      }, cancel() { canceled = true; return reader.cancel(); } });
+    };
+  });
+  await inspect.press("Enter");
+  await page.waitForFunction(() => Boolean(window.releaseOverviewRead));
+  await metric.selectOption({ label: "amount (decimal(28,4))" });
+  await page.evaluate(() => { window.releaseOverviewRead(); delete window.releaseOverviewRead; });
+  await inspect.press("Enter");
+  await overview.getByText("The selected metric contains NULL. Choose a complete numeric series.").waitFor();
+  if (await overview.locator("figure").count()) throw new Error("A stale overview survived a selection change.");
+  if (newReads || await download.getAttribute("href") !== seriesHref || JSON.stringify(await compareDigest()) !== JSON.stringify(seriesOriginal))
+    throw new Error("Overview changed or reread the pinned export.");
+  page.off("request", monitor);
+  if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)) throw new Error("Overview overflows narrow workspace.");
+  await button("Close snapshot").press("Enter");
+  await button("Refresh").click();
+  await page.getByLabel("Materialized view").selectOption({ label: "Timestamps only" });
+  await button("Open paged snapshot").press("Enter");
+  await button("Prepare export").press("Enter");
+  await download.waitFor();
+  await page.getByText("Inspect a time series overview", { exact: true }).press("Enter");
+  await overview.getByText("This report needs a separate numeric column for a time series overview.", { exact: true }).waitFor();
+  await button("Close snapshot").press("Enter");
+  return "Verified 10,001 pinned tuples and 10,002 time-series observations, exact extrema and spikes beyond the first page, cancellation, NULL refusal, narrow layout and unchanged exports.";
 }

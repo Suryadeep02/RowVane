@@ -102,7 +102,7 @@ def recover_pair(session, targets, prior, transaction, original, fingerprint):
     for before, after in zip(prior, recovered):
         rehearsal.verify_recovery(before, after)
     replay = rehearsal.call(session, "POST", "/transactions", transaction)
-    if (not replay["replayed_receipt"] or rehearsal.cut(replay) != at or replay["receipt"] != original
+    if (not rehearsal.receipt_matches(replay, at, transaction, replay=True) or replay["receipt"] != original
             or paired_at(session, targets, at) != recovered):
         raise rehearsal.DraftError("Retry did not preserve both reports and the exact receipt.")
     rehearsal.verify_producer(session, at, transaction, original, fingerprint)

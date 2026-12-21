@@ -262,6 +262,40 @@ test("window count drafts quote names and convert whole seconds to exact microse
   }
 });
 
+test("window SUM drafts support exact numeric measures and optional categories", () => {
+  const query = { kind: "window_sum", column: "recorded", measure: "qty", width: "3600", lateness: "5", retention: "7200" };
+  const key = 'TUMBLE_START("Recorded ""UTC""", 3600000000, 0, 5000000, 7200000000)';
+  const from = ' FROM "Warehouse ""Stock""" GROUP BY ' + key;
+  assert.equal(reportSql(eventTable, query), `SELECT ${key} AS "window_start", SUM("On ""Hand""") AS "total"${from}`);
+  assert.equal(reportSql(eventTable, { ...query, group: "category" }),
+    `SELECT ${key} AS "window_start", "total", SUM("On ""Hand""") AS "total_value"${from}, "total"`);
+  assert.equal(reportSql(eventTable, { ...query, measure: "sku", group: "available" }),
+    `SELECT ${key} AS "window_start", "row_count", SUM("Item ID") AS "total"${from}, "row_count"`);
+  for (const change of [
+    { measure: "category" }, { measure: "available" }, { measure: "recorded" }, { measure: "missing" },
+    { group: "missing" }, { column: "optional" }, { width: "0" }, { retention: "4" },
+  ]) {
+    assert.equal(reportSql(eventTable, { ...query, ...change }), undefined);
+  }
+  assert.equal(reportSql(eventTable, query, [{ column: "qty", operator: "is_not_null" }]), undefined);
+});
+
+test("a category named like a window or count output keeps all output names unique", () => {
+  const aliasTable = { ...eventTable, definition: { ...eventTable.definition, columns: [
+    ...eventTable.definition.columns, { column_id: "bucket", name: "window_start", type: "text", nullable: true },
+  ] } };
+  const settings = { column: "recorded", width: "1", lateness: "0", retention: "5" };
+  const key = 'TUMBLE_START("Recorded ""UTC""", 1000000, 0, 0, 5000000)';
+  const from = ' FROM "Warehouse ""Stock""" GROUP BY ' + key;
+  assert.equal(reportSql(aliasTable, { ...settings, kind: "window_count", group: "bucket" }),
+    `SELECT ${key} AS "window_start_value", "window_start", COUNT(*) AS "row_count"${from}, "window_start"`);
+  assert.equal(reportSql(aliasTable, { ...settings, kind: "window_count", group: "available" }),
+    `SELECT ${key} AS "window_start", "row_count", COUNT(*) AS "row_count_value"${from}, "row_count"`);
+  assert.equal(reportSql(aliasTable, { ...settings, kind: "window_sum", measure: "qty", group: "bucket" }),
+    `SELECT ${key} AS "window_start_value", "window_start", SUM("On ""Hand""") AS "total"${from}, "window_start"`);
+  assert.equal(reportSql(aliasTable, { ...settings, kind: "window_count", group: "retired" }), undefined);
+});
+
 test("rolling count drafts keep required timestamps, exact durations and optional typed filters", () => {
   const query = { kind: "rolling_count", column: "recorded", horizon: "10", future: "5" };
   const base = 'SELECT COUNT(*) AS "row_count" FROM "Warehouse ""Stock""" WHERE ';

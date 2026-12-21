@@ -235,6 +235,43 @@ class RehearsalCliTest(unittest.TestCase):
         self.assertLess(int(arrival["commit"]), int(deletion["commit"]))
 
     @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
+    def test_rehearsal_rejects_contradictory_native_receipt_identity(self):
+        native_call = rehearse_report.call
+        alterations = [
+            ("/transactions/check", "receipt_commit", "100", False),
+            ("/transactions", "outcome", "refused", False),
+            ("/transactions", "producer_id", "22222222-2222-4222-8222-222222222222", False),
+            ("/transactions", "sequence", "99", False),
+            ("/transactions", "commit_id", "321", False),
+            ("/transactions", "replayed_receipt", 0, False),
+            ("producer status", "producer_id", "22222222-2222-4222-8222-222222222222", False),
+            ("/transactions", "outcome", "refused", True),
+            ("/transactions", "producer_id", "22222222-2222-4222-8222-222222222222", True),
+            ("/transactions", "sequence", "99", True),
+            ("/transactions", "commit_id", "321", True),
+            ("/transactions", "replayed_receipt", 1, True),
+        ]
+        for route, field, value, during_replay in alterations:
+            with self.subTest(route=route, field=field, replay=during_replay):
+                altered = False
+
+                def call(session, method, path, payload=None):
+                    nonlocal altered
+                    result = native_call(session, method, path, payload)
+                    selected = path == route or (route == "producer status" and path.startswith("/producers/") and path.endswith("/status"))
+                    if selected and (path != "/transactions" or result["replayed_receipt"] is during_replay) and not altered:
+                        altered = True
+                        result = {**result, field: value}
+                    return result
+
+                with patch.object(rehearse_report, "call", side_effect=call):
+                    code, stdout, stderr = self.invoke(["run", "--daemon", str(DAEMON), "--schema", str(self.schema),
+                                                        "--sql", str(self.sql), "--suite", str(self.suite), "--reviewed"])
+                self.assertTrue(altered)
+                self.assertEqual(code, 1, stderr + stdout)
+                self.assertEqual(stdout, "")
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon or set ROWVANE_DAEMON")
     def test_inner_join_regression_produces_first_reproducible_counterexample(self):
         schema = copy.deepcopy(SCHEMA)
         schema["tables"][1]["columns"][1]["nullable"] = False

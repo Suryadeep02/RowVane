@@ -2,6 +2,8 @@ import { ApiFailure, checkResultRow } from "./client.ts";
 import type { Cell, SnapshotPage } from "./client.ts";
 import { cellSortKey, compareCellKeys, compareTuple } from "./cell-order.ts";
 import type { ComparisonRows } from "./snapshot-comparison.ts";
+import { chartAxes, chartNumber, makeResultChart, MAX_CHART_ROWS } from "./result-chart.ts";
+import type { ChartError } from "./result-chart.ts";
 
 const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
 const MAX_CSV_BYTES = 64 * 1024 * 1024;
@@ -270,6 +272,62 @@ export async function inspectSnapshotExtremes(
   }, signal);
   return { rows: candidates.map(({ row }) => row), scannedRows: String(scannedRows),
     nullRows: String(nullRows), nullMultiplicity: String(nullMultiplicity) };
+}
+
+export async function inspectSnapshotTimeSeries(
+  verified: Awaited<ReturnType<typeof collectSnapshotExport>>,
+  metric: number,
+  signal?: AbortSignal,
+) {
+  if (verified.columns[0]?.data_type !== "timestamp_utc" || !chartAxes(verified.columns).metrics.includes(metric)) {
+    return { error: "axes" as const };
+  }
+  type Row = SnapshotPage["rows"][number];
+  type Point = { row: Row; time: bigint; amount: bigint };
+  let first: Point | undefined, last: Point | undefined, issue: ChartError | undefined;
+  let scannedRows = 0n;
+  function point(row: Row): Point {
+    return { row, time: BigInt(row.values[0]!.value as string), amount: chartNumber(row.values[metric]!.value as string) };
+  }
+  await visitVerifiedRows(verified, (row) => {
+    scannedRows++;
+    if (issue) return;
+    if (row.multiplicity !== "1") { issue = "multiplicity"; return; }
+    if (row.values[0]!.value === null) { issue = "dimension"; return; }
+    if (row.values[metric]!.value === null) { issue = "metric"; return; }
+    const entry = point(row);
+    if (last && entry.time <= last.time) { issue = "duplicate"; return; }
+    first ??= entry;
+    last = entry;
+  }, signal);
+  if (issue) return { error: issue };
+  if (!first || !last) return { error: "empty" as const };
+  const start = first.time, end = last.time, span = end - start;
+  const bucketCount = Math.floor((MAX_CHART_ROWS - 2) / 2);
+  const buckets: ({ minimum: Point; maximum: Point } | undefined)[] = Array(bucketCount).fill(undefined);
+  await visitVerifiedRows(verified, (row) => {
+    const entry = point(row);
+    const index = span === 0n ? 0 : Math.min(bucketCount - 1, Number((entry.time - start) * BigInt(bucketCount) / span));
+    const bucket = buckets[index];
+    if (!bucket) buckets[index] = { minimum: entry, maximum: entry };
+    else {
+      if (entry.amount < bucket.minimum.amount) bucket.minimum = entry;
+      if (entry.amount > bucket.maximum.amount) bucket.maximum = entry;
+    }
+  }, signal);
+  // Retain original endpoint rows and earliest exact extrema for each bucket.
+  const chosen = new Map<bigint, Row>([[first.time, first.row], [last.time, last.row]]);
+  for (const bucket of buckets) if (bucket) {
+    chosen.set(bucket.minimum.time, bucket.minimum.row);
+    chosen.set(bucket.maximum.time, bucket.maximum.row);
+  }
+  const rows = [...chosen.values()];
+  const chart = makeResultChart({ instance_id: String(verified.manifest.instance_id), run_id: String(verified.manifest.run_id),
+    view_id: String(verified.manifest.view_id), published_commit: String(verified.manifest.published_commit),
+    generation: String(verified.manifest.generation), columns: verified.columns, rows }, 0, metric);
+  if ("error" in chart) return chart;
+  if (chart.kind !== "time") throw new ApiFailure("EXPORT_INCOMPLETE");
+  return { scannedRows: String(scannedRows), chart };
 }
 
 async function visitVerifiedRows(

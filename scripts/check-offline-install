@@ -928,6 +928,40 @@ JSON
   printf '%s\n' 'Installed metric reconciliation matched the shipment headline and grouped sums across corrections and restart.'
 }
 
+check_jsonl_snapshot_example() {
+  local bundle="$1"
+  /bin/cat > jsonl-schema.json <<'JSON'
+{"name":"stock","primary_key":"id","columns":[{"name":"id","type":"int64","nullable":false},{"name":"quantity","type":"int64","nullable":true}]}
+JSON
+  /usr/bin/python3 -B -c 'import gzip; open("stock.jsonl.gz", "wb").write(gzip.compress(b"{\"id\":1,\"quantity\":9007199254740993}\n{\"id\":2,\"quantity\":null}\n"))'
+  /usr/bin/python3 -B "$bundle/examples/jsonl_snapshot.py" --schema jsonl-schema.json --input stock.jsonl.gz \
+    --output jsonl-extract > jsonl-extract.json
+  [[ $(field rows jsonl-extract.json) == 2 ]]
+  /usr/bin/cmp jsonl-schema.json jsonl-extract/schema.json
+  "$daemon" prepare-csv-snapshot --schema jsonl-extract/schema.json --input jsonl-extract/snapshot.csv \
+    --output jsonl-plan.json > jsonl-plan-summary.json
+  [[ $(field total_rows jsonl-plan.json) == 2 ]]
+  printf '%s\n' 'Installed JSON Lines adapter prepared a compressed typed snapshot for native import.'
+}
+
+check_threshold_example() {
+  local bundle="$1" sample="$1/examples/report_change_review" status=0
+  /bin/cat > threshold-options.json <<'JSON'
+{"format":"rowvane-threshold-options-v1","table":"shipments","column":"quantity","pivot":"10","row":["1","east","0"]}
+JSON
+  /bin/cat > threshold.sql <<'SQL'
+SELECT COUNT(*) AS qualifying FROM shipments WHERE quantity > 10
+SQL
+  local tool=(/usr/bin/python3 -B "$bundle/examples/rehearse_threshold.py")
+  local input=(--schema "$sample/schema.json" --sql threshold.sql --options threshold-options.json)
+  "${tool[@]}" select "${input[@]}" --operator '>=' --output threshold-proposal.json
+  "${tool[@]}" check "${input[@]}" --proposal threshold-proposal.json --daemon "$daemon" --reviewed \
+    --counterexample-output threshold-witness.json > threshold-result.json || status=$?
+  [[ "$status" -eq 2 && $(field outcome threshold-result.json) == different ]]
+  [[ $(field format threshold-witness.json) == rowvane-report-rehearsal-v1 ]]
+  printf '%s\n' 'Installed threshold rehearsal reproduced the inclusive boundary disagreement with a native report.'
+}
+
 check_source_delivery_example() {
   local bundle="$1" sample="$1/examples/source_delivery_rehearsal"
   /usr/bin/python3 -B "$bundle/examples/rehearse_source_delivery.py" run --daemon "$daemon" \
@@ -1126,6 +1160,8 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
     check_report_change_example "$2"
     check_metric_invariant_example "$2"
     check_metric_reconciliation_example "$2"
+    check_jsonl_snapshot_example "$2"
+    check_threshold_example "$2"
     check_source_delivery_example "$2"
     check_event_time_example "$2"
   fi
@@ -1167,11 +1203,13 @@ RowVane/examples/event_time_rehearsal/scenario.json
 RowVane/examples/event_time_rehearsal/schema.json
 RowVane/examples/guide_capacity.py
 RowVane/examples/help-topics.json
+RowVane/examples/jsonl_snapshot.py
 RowVane/examples/reconcile_metric_totals.py
 RowVane/examples/rehearse_event_time.py
 RowVane/examples/rehearse_metric_invariant.py
 RowVane/examples/rehearse_report.py
 RowVane/examples/rehearse_source_delivery.py
+RowVane/examples/rehearse_threshold.py
 RowVane/examples/report_change_review/
 RowVane/examples/report_change_review/baseline.sql
 RowVane/examples/report_change_review/candidate.sql
@@ -1210,6 +1248,7 @@ done
 [[ -s "$scratch/RowVane/examples/compare_metric_choices.py" ]] || fail "missing installed metric comparison helper"
 [[ -s "$scratch/RowVane/examples/rehearse_metric_invariant.py" ]] || fail "missing installed metric invariant helper"
 [[ -s "$scratch/RowVane/examples/reconcile_metric_totals.py" ]] || fail "missing installed metric reconciliation helper"
+[[ -s "$scratch/RowVane/examples/jsonl_snapshot.py" && -s "$scratch/RowVane/examples/rehearse_threshold.py" ]] || fail "missing installed JSON Lines and threshold helpers"
 [[ -s "$scratch/RowVane/examples/rehearse_source_delivery.py" && -s "$scratch/RowVane/examples/source_delivery_rehearsal/history.json" ]] ||
   fail "missing installed source delivery rehearsal"
 [[ -s "$scratch/RowVane/examples/rehearse_event_time.py" && -s "$scratch/RowVane/examples/event_time_rehearsal/scenario.json" ]] ||

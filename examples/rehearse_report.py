@@ -390,18 +390,32 @@ def check_step(session, target, before, transaction):
     check = call(session, "POST", "/transactions/check", {
         "expected": before.at, "request": transaction, "report_impact": target,
     })
+    fingerprint = check.get("request_sha256")
     if (cut(check) != before.at or check["state"] != "would_commit"
-            or any(check[field] != transaction[field] for field in ("producer_id", "sequence"))):
+            or "receipt_commit" not in check or check["receipt_commit"] is not None
+            or any(check[field] != transaction[field] for field in ("producer_id", "sequence"))
+            or not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)):
         raise DraftError("The staged change did not match the expected report cut or producer.")
     return check
 
 
+def receipt_matches(reply, at, submitted, *, replay):
+    if not isinstance(reply, dict):
+        return False
+    receipt = reply.get("receipt")
+    return (isinstance(receipt, dict) and set(receipt) == {"commit", "operation_count", "changed_key_count"}
+            and all(reply.get(key) == value for key, value in at.items())
+            and reply.get("outcome") == "committed" and reply.get("replayed_receipt") is replay
+            and all(isinstance(submitted.get(field), str) and reply.get(field) == submitted[field]
+                    for field in ("producer_id", "sequence"))
+            and reply.get("commit_id") == receipt["commit"] == at["published_commit"])
+
+
 def verify_step(target, before, after, receipt, check):
-    if (receipt["replayed_receipt"] or after.at != cut(receipt) or after.generation != before.generation
+    if (not receipt_matches(receipt, after.at, check, replay=False) or after.generation != before.generation
             or after.columns != before.columns
             or any(after.at[field] != before.at[field] for field in ("instance_id", "run_id"))
             or int(after.at["published_commit"]) != int(before.at["published_commit"]) + 1
-            or receipt["receipt"]["commit"] != after.at["published_commit"]
             or any(check[field] != receipt["receipt"][field] for field in ("operation_count", "changed_key_count"))):
         raise DraftError("The committed result did not match the staged change.")
     added, removed = after.bag - before.bag, before.bag - after.bag
@@ -423,7 +437,8 @@ def commit_step(session, view_id, before, transaction):
 
 def verify_producer(session, at, transaction, receipt, fingerprint):
     producer = call(session, "GET", f"/producers/{transaction['producer_id']}/status")
-    if (cut(producer) != at or producer["high_water_sequence"] != transaction["sequence"]
+    if (cut(producer) != at or producer.get("producer_id") != transaction["producer_id"]
+            or producer["high_water_sequence"] != transaction["sequence"]
             or producer["latest_receipt"] != receipt or producer["latest_request_sha256"] != fingerprint):
         raise DraftError("The durable producer receipt or request fingerprint did not match.")
 
@@ -440,20 +455,22 @@ def check_replay(session, view_id, prior, transaction, original, fingerprint):
     restarted = snapshot(session, view_id)
     verify_recovery(prior, restarted)
     replay = call(session, "POST", "/transactions", transaction)
-    if (not replay["replayed_receipt"] or cut(replay) != restarted.at
+    if (not receipt_matches(replay, restarted.at, transaction, replay=True)
             or replay["receipt"] != original or snapshot(session, view_id) != restarted):
         raise DraftError("The repeated delivery did not recover the exact receipt and result.")
     verify_producer(session, restarted.at, transaction, original, fingerprint)
     return restarted
 
 
-def execute_case(daemon, tables, sql, suite, case):
+def execute_case(daemon, tables, sql, suite, case, *, validate_initial=None):
     with local_workspace(daemon) as workspace, ExitStack() as server:
         session = server.enter_context(serve(daemon, workspace))
         table_ids, view_id = register_catalog(session, tables, sql)
         producer = str(uuid4())
         call(session, "POST", "/producers", {"producer_id": producer, "definition": {"label": "Rehearsal"}})
         observed = snapshot(session, view_id)
+        if validate_initial is not None:
+            validate_initial(session, table_ids, view_id, observed)
         validate_suite(suite, tables, observed.columns)
         sequence = 0
         if case["seed"]:

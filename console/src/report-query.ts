@@ -6,7 +6,8 @@ export type ReportQuery =
   | { kind: "count"; group?: string }
   | { kind: ReportAggregateKind; column: string; group?: string }
   | { kind: "rolling_count"; column: string; horizon: string; future: string }
-  | { kind: "window_count"; column: string; width: string; lateness: string; retention: string };
+  | ({ column: string; width: string; lateness: string; retention: string; group?: string } & (
+    { kind: "window_count" } | { kind: "window_sum"; measure: string }));
 
 const FILTER_OPERATORS = {
   eq: { label: "Equals", sql: "=", takesValue: true },
@@ -184,7 +185,7 @@ function secondsToMicros(seconds: string) {
 
 export function reportSql(table: CatalogTable, query: ReportQuery, filters: readonly ReportFilter[] = []): string | undefined {
   const { name, columns } = table.definition;
-  if (query.kind === "window_count" && filters.length) return;
+  if ((query.kind === "window_count" || query.kind === "window_sum") && filters.length) return;
   const where = reportWhere(filters, (id) => {
     const column = columns.find((candidate) => candidate.column_id === id);
     if (column) return { column };
@@ -199,7 +200,7 @@ export function reportSql(table: CatalogTable, query: ReportQuery, filters: read
       + projected.map((column) => quoteIdentifier(column.name)).join(", ") + from);
   }
 
-  if (query.kind === "window_count" || query.kind === "rolling_count") {
+  if (query.kind === "window_count" || query.kind === "window_sum" || query.kind === "rolling_count") {
     const timestamp = columns.find((column) => column.column_id === query.column);
     if (!timestamp || !isWindowTimestamp(timestamp)) return;
     if (query.kind === "rolling_count") {
@@ -215,7 +216,21 @@ export function reportSql(table: CatalogTable, query: ReportQuery, filters: read
     if (width === undefined || width === 0n || width > 9_223_372_036_854_775_807n ||
         lateness === undefined || retention === undefined || retention < lateness) return;
     const key = "TUMBLE_START(" + quoteIdentifier(timestamp.name) + ", " + width + ", 0, " + lateness + ", " + retention + ")";
-    return draftWithinLimit('SELECT ' + key + ' AS "window_start", COUNT(*) AS "row_count"' + from + " GROUP BY " + key);
+    const group = columns.find((column) => column.column_id === query.group);
+    if (query.group !== undefined && !group) return;
+    let expression = "COUNT(*)";
+    let alias = "row_count";
+    if (query.kind === "window_sum") {
+      const measure = columns.find((column) => column.column_id === query.measure);
+      if (!measure || !isReportMeasure(measure)) return;
+      expression = "SUM(" + quoteIdentifier(measure.name) + ")";
+      alias = "total";
+    }
+    const windowAlias = group?.name === "window_start" ? "window_start_value" : "window_start";
+    if (group?.name === alias) alias += "_value";
+    const dimension = group ? ", " + quoteIdentifier(group.name) : "";
+    return draftWithinLimit("SELECT " + key + " AS " + quoteIdentifier(windowAlias) + dimension
+      + ", " + expression + " AS " + quoteIdentifier(alias) + from + " GROUP BY " + key + dimension);
   }
 
   const group = columns.find((column) => column.column_id === query.group);

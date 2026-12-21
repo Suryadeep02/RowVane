@@ -588,6 +588,56 @@ function cut(value: unknown, expected?: Cut): Record<string, unknown> {
   return document;
 }
 
+export function checkWriterPressure(value: unknown, expected?: Cut, includeSources = false): WriterPressure {
+  const observed = cut(value, expected);
+  const widths = observed.wal_data_syncs_by_width;
+  if (!Array.isArray(widths) || widths.length !== 16 || !widths.every((value) => integer(value, 0n, MAX_U64))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  function checkedQueue(raw: unknown): WriterQueue {
+    const queue = object(raw);
+    const bounds = WRITER_WAIT_BOUNDS;
+    const counts = [queue.admitted, queue.refused_full, queue.waiting, queue.peak_waiting];
+    const maximum = queue.max_wait_micros;
+    if (!counts.every((value) => integer(value, 0n, MAX_U64)) ||
+        (maximum !== null && !integer(maximum, 0n, MAX_U64)) || !Array.isArray(queue.waits) || queue.waits.length !== bounds.length) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    let total = 0n;
+    let highest = -1;
+    const waits = queue.waits.map((raw, index) => {
+      const { upper_micros, count } = object(raw);
+      if (upper_micros !== bounds[index] || !integer(count, 0n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+      total += BigInt(count);
+      if (count !== "0") highest = index;
+      return { upper_micros: upper_micros as number | null, count };
+    });
+    const [admitted, refused_full, waiting, peak_waiting] = counts as [string, string, string, string];
+    const maxBucket = maximum === null ? -1 : bounds.findIndex((bound) => bound === null || BigInt(maximum) <= BigInt(bound));
+    if (total + BigInt(waiting) !== BigInt(admitted) || BigInt(waiting) > BigInt(peak_waiting) ||
+        BigInt(peak_waiting) > BigInt(admitted) || (admitted !== "0" && peak_waiting === "0") ||
+        maxBucket !== highest) throw new ApiFailure("PROTOCOL_ERROR");
+    return { admitted, refused_full, waiting, peak_waiting, max_wait_micros: maximum, waits };
+  }
+  const result: WriterPressure = {
+    instance_id: observed.instance_id as string, run_id: observed.run_id as string, published_commit: observed.published_commit as string,
+    direct_queue: checkedQueue(observed.direct_queue),
+    wal_data_syncs_by_width: widths,
+  };
+  if (includeSources) {
+    const raw = object(observed.source_queue);
+    const queue = checkedQueue(raw);
+    const { attempted, began } = raw;
+    if (Object.keys(raw).length !== 8 || !integer(attempted, 0n, 2n * MAX_U64) || !integer(began, 0n, MAX_U64) ||
+        BigInt(attempted) !== BigInt(queue.admitted) + BigInt(queue.refused_full) ||
+        BigInt(began) !== BigInt(queue.admitted) - BigInt(queue.waiting)) throw new ApiFailure("PROTOCOL_ERROR");
+    result.source_queue = { ...queue, attempted, began };
+  } else if (observed.source_queue !== undefined) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  return result;
+}
+
 function checkedSourceInventory(document: unknown, expected: Cut): SourceInventory {
   const value = cut(document, expected);
   const { instance_id, run_id, published_commit } = value as Cut;
@@ -1548,53 +1598,7 @@ export class LocalClient {
 
   async writerPressure(expected: Cut, signal?: AbortSignal, includeSources = false): Promise<WriterPressure> {
     const response = await this.#fetch(includeSources ? "/admin/writer-pressure?sources=yes" : "/admin/writer-pressure", signal);
-    const observed = cut(await this.#readJson(response, signal, 8_192), expected);
-    const widths = observed.wal_data_syncs_by_width;
-    if (!Array.isArray(widths) || widths.length !== 16 || !widths.every((value) => integer(value, 0n, MAX_U64))) {
-      throw new ApiFailure("PROTOCOL_ERROR");
-    }
-    function checkedQueue(raw: unknown): WriterQueue {
-      const queue = object(raw);
-      const bounds = WRITER_WAIT_BOUNDS;
-      const counts = [queue.admitted, queue.refused_full, queue.waiting, queue.peak_waiting];
-      const maximum = queue.max_wait_micros;
-      if (!counts.every((value) => integer(value, 0n, MAX_U64)) ||
-          (maximum !== null && !integer(maximum, 0n, MAX_U64)) || !Array.isArray(queue.waits) || queue.waits.length !== bounds.length) {
-        throw new ApiFailure("PROTOCOL_ERROR");
-      }
-      let total = 0n;
-      let highest = -1;
-      const waits = queue.waits.map((raw, index) => {
-        const { upper_micros, count } = object(raw);
-        if (upper_micros !== bounds[index] || !integer(count, 0n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
-        total += BigInt(count);
-        if (count !== "0") highest = index;
-        return { upper_micros: upper_micros as number | null, count };
-      });
-      const [admitted, refused_full, waiting, peak_waiting] = counts as [string, string, string, string];
-      const maxBucket = maximum === null ? -1 : bounds.findIndex((bound) => bound === null || BigInt(maximum) <= BigInt(bound));
-      if (total + BigInt(waiting) !== BigInt(admitted) || BigInt(waiting) > BigInt(peak_waiting) ||
-          BigInt(peak_waiting) > BigInt(admitted) || (admitted !== "0" && peak_waiting === "0") ||
-          maxBucket !== highest) throw new ApiFailure("PROTOCOL_ERROR");
-      return { admitted, refused_full, waiting, peak_waiting, max_wait_micros: maximum, waits };
-    }
-    const result: WriterPressure = {
-      instance_id: expected.instance_id, run_id: expected.run_id, published_commit: observed.published_commit as string,
-      direct_queue: checkedQueue(observed.direct_queue),
-      wal_data_syncs_by_width: widths,
-    };
-    if (includeSources) {
-      const raw = object(observed.source_queue);
-      const queue = checkedQueue(raw);
-      const { attempted, began } = raw;
-      if (Object.keys(raw).length !== 8 || !integer(attempted, 0n, 2n * MAX_U64) || !integer(began, 0n, MAX_U64) ||
-          BigInt(attempted) !== BigInt(queue.admitted) + BigInt(queue.refused_full) ||
-          BigInt(began) !== BigInt(queue.admitted) - BigInt(queue.waiting)) throw new ApiFailure("PROTOCOL_ERROR");
-      result.source_queue = { ...queue, attempted, began };
-    } else if (observed.source_queue !== undefined) {
-      throw new ApiFailure("PROTOCOL_ERROR");
-    }
-    return result;
+    return checkWriterPressure(await this.#readJson(response, signal, 8_192), expected, includeSources);
   }
 
   async sourceProgress(expected: Cut, signal?: AbortSignal, includeRolling = false): Promise<SourceProgressInventory> {

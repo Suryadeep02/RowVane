@@ -213,3 +213,64 @@ test("metric invariant evidence separates equal, different, and incomplete check
     await assert.rejects(readReportEvidence(new Blob([JSON.stringify(bind(invalid))])), /rehearsal/);
   }
 });
+
+test("threshold evidence binds exact synthetic cuts, expected counts and first discrepancy", async () => {
+  const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
+    : value !== null && typeof value === "object"
+      ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
+      : JSON.stringify(value);
+  function bind(record) {
+    const { binding_sha256: _ignored, ...payload } = record;
+    return { ...payload, binding_sha256: createHash("sha256").update(canonical(payload)).digest("hex") };
+  }
+  const count = (value) => [{ values: [value], multiplicity: "1" }];
+  const makeCase = (name, names, expected, actual = expected) => ({
+    name, outcome: expected.some((value, i) => actual[i] !== value) ? "counterexample" : "matched",
+    columns: [{ name: "total", type: "int128", nullable: false }],
+    checks: names.map((name, i) => ({ name, commit: String(4 + i), fresh_calculation: "matched",
+      missing: expected[i] === actual[i] ? [] : count(expected[i]), unexpected: expected[i] === actual[i] ? [] : count(actual[i]),
+      ...(i === 0 ? {} : { retry_after_restart: "not_requested", delta: { added: actual[i] === actual[i - 1] ? [] : count(actual[i]),
+        removed: actual[i] === actual[i - 1] ? [] : count(actual[i - 1]) } }),
+    })),
+  });
+  const boundary = ["Seed", "At threshold", "Across threshold", "Return across threshold", "Delete row"];
+  const nullable = ["Seed", "Qualifying value", "Clear to NULL", "Restore qualifying value", "Delete row"];
+  const wrap = (outcome, cases) => ({ format: "rowvane-threshold-result-v1", outcome,
+    reason: outcome === "incomplete" ? "incompatible_report" : null,
+    proposal_sha256: "c".repeat(64), table_count: 1, operator: ">", native_operator: outcome === "incomplete" ? null : outcome === "matched" ? ">" : ">=",
+    pivot: "9223372036854775806", target: { table: "shipments", column: "quantity" }, nullable: true,
+    witness_sha256: outcome === "different" ? "b".repeat(64) : null,
+    rehearsal: outcome === "incomplete" ? null : { ...report,
+      outcome: outcome === "different" ? "counterexample" : "matched", cases },
+  });
+  const matched = bind(wrap("matched", [makeCase("Threshold boundary", boundary, ["1", "0", "0", "1", "0"]),
+    makeCase("Nullable threshold", nullable, ["0", "1", "0", "1", "0"])]));
+  const different = bind(wrap("different", [makeCase("Threshold boundary", boundary.slice(0, 2), ["1", "0"], ["1", "1"])]));
+  const incomplete = bind(wrap("incomplete", []));
+  for (const result of [matched, different, incomplete]) {
+    assert.deepEqual(await readReportEvidence(new Blob([JSON.stringify(result)])), result);
+  }
+  const changes = [
+    (result) => { result.rehearsal.cases[0].checks.pop(); },
+    (result) => { result.rehearsal.cases.pop(); },
+    (result) => { result.rehearsal.cases[0].checks[1].delta.added = []; },
+    (result) => { result.rehearsal.cases[0].checks[1].name = "Away from boundary"; },
+    (result) => { result.rehearsal.cases[0].checks[1].fresh_calculation = "unavailable:QUERY_PREVIEW_LIMIT"; },
+    (result) => { result.rehearsal.cases[0].columns[0].type = "int64"; },
+    (result) => { result.pivot = "9223372036854775807"; },
+    (result) => { result.operator = ">="; },
+    (result) => { result.native_operator = "="; },
+    (result) => { result.witness_sha256 = "c".repeat(64); },
+  ];
+  for (const change of changes) {
+    const result = structuredClone(matched);
+    change(result);
+    await assert.rejects(readReportEvidence(new Blob([JSON.stringify(bind(result))])), /rehearsal/);
+  }
+  const forged = structuredClone(different);
+  forged.rehearsal.cases[0].checks[1].missing = count("1");
+  forged.rehearsal.cases[0].checks[1].unexpected = count("0");
+  await assert.rejects(readReportEvidence(new Blob([JSON.stringify(bind(forged))])), /rehearsal/);
+  const duplicate = JSON.stringify(matched).replace('"nullable":true', '"nullable":false,"nullable":true');
+  await assert.rejects(readReportEvidence(new Blob([duplicate])), /rehearsal/);
+});

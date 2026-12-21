@@ -207,7 +207,23 @@ export type MetricReconciliation = {
   cases: ReconciliationCase[];
   binding_sha256: string;
 };
-export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | SourceDeliveryOrders | EventTimeRehearsal | MetricDecision | MetricInvariant | MetricReconciliation;
+type ThresholdOperator = ">" | ">=" | "<" | "<=";
+export type ThresholdRehearsal = {
+  format: "rowvane-threshold-result-v1";
+  outcome: "matched" | "different" | "incomplete";
+  reason: "incompatible_report" | "native_refusal" | "native_validation_failed" | "evidence_limit" | null;
+  proposal_sha256: string;
+  table_count: number;
+  operator: ThresholdOperator;
+  native_operator: ThresholdOperator | null;
+  pivot: string;
+  target: { table: string; column: string };
+  nullable: boolean;
+  witness_sha256: string | null;
+  rehearsal: RehearsalReport | null;
+  binding_sha256: string;
+};
+export type ReportEvidence = ThresholdRehearsal | RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | SourceDeliveryOrders | EventTimeRehearsal | MetricDecision | MetricInvariant | MetricReconciliation;
 
 function expect(condition: unknown): asserts condition {
   if (!condition) throw new Error(invalid);
@@ -1140,6 +1156,81 @@ async function parseMetricReconciliation(raw: unknown, text: string): Promise<Me
   return result;
 }
 
+function thresholdOperator(value: unknown): value is ThresholdOperator {
+  return value === ">" || value === ">=" || value === "<" || value === "<=";
+}
+
+function thresholdCount(rows: Row[]): string {
+  expect(rows.length === 1 && rows[0]!.multiplicity === "1" && rows[0]!.values.length === 1);
+  const count = rows[0]!.values[0];
+  expect(typeof count === "string" && BigInt(count) >= 0n);
+  return count;
+}
+
+function validateThresholdCase(entry: RehearsalCase, index: number, operator: ThresholdOperator, tableCount: number) {
+  const boundary = index === 0;
+  const names = boundary ? ["Seed", "At threshold", "Across threshold", "Return across threshold", "Delete row"]
+    : ["Seed", "Qualifying value", "Clear to NULL", "Restore qualifying value", "Delete row"];
+  const expected = boundary ? ["1", operator.length === 2 ? "1" : "0", "0", "1", "0"] : ["0", "1", "0", "1", "0"];
+  expect(entry.name === (boundary ? "Threshold boundary" : "Nullable threshold") &&
+    entry.columns.length === 1 && entry.columns[0]!.type === "int128" && entry.columns[0]!.nullable === false);
+  metricIdentifier(entry.columns[0]!.name);
+  expect(entry.outcome === "counterexample" || entry.checks.length === names.length);
+  let previous: string | undefined;
+  entry.checks.forEach((check, i) => {
+    expect(check.name === names[i] && check.commit === String(tableCount + 3 + i) && check.fresh_calculation === "matched");
+    const count = expected[i]!;
+    let actual = count;
+    if (check.missing.length || check.unexpected.length) {
+      expect(thresholdCount(check.missing) === count);
+      actual = thresholdCount(check.unexpected);
+      expect(actual !== count);
+    }
+    if (previous !== undefined) {
+      expect(check.retry_after_restart === "not_requested" && check.delta);
+      if (previous === actual) expect(check.delta.added.length === 0 && check.delta.removed.length === 0);
+      else expect(thresholdCount(check.delta.added) === actual && thresholdCount(check.delta.removed) === previous);
+    }
+    previous = actual;
+  });
+}
+
+async function parseThreshold(raw: unknown, text: string): Promise<ThresholdRehearsal> {
+  const { format, outcome, reason, proposal_sha256, table_count, operator, native_operator, pivot, target, nullable,
+    witness_sha256, rehearsal: report, binding_sha256 } = exactObject(raw,
+    "format outcome reason proposal_sha256 table_count operator native_operator pivot target nullable witness_sha256 rehearsal binding_sha256");
+  expect(format === "rowvane-threshold-result-v1" && hash(proposal_sha256) && hash(binding_sha256) &&
+    typeof table_count === "number" && Number.isInteger(table_count) && table_count >= 1 && table_count <= 8 &&
+    thresholdOperator(operator) && validInt64(pivot) && BigInt(pivot) > -(1n << 63n) && BigInt(pivot) < (1n << 63n) - 1n &&
+    typeof nullable === "boolean");
+  expect(outcome === "matched" || outcome === "different" || outcome === "incomplete");
+  expect(reason === null || reason === "incompatible_report" || reason === "native_refusal" || reason === "native_validation_failed" || reason === "evidence_limit");
+  const fields = exactObject(target, "table column");
+  const selected = { table: metricIdentifier(fields.table), column: metricIdentifier(fields.column) };
+  const rehearsal = report === null ? null : parseReportRehearsal(report);
+  expect(native_operator === null || thresholdOperator(native_operator));
+  expect(witness_sha256 === null || hash(witness_sha256));
+  if (outcome === "incomplete") {
+    expect(reason !== null && rehearsal === null && native_operator === null && witness_sha256 === null);
+  } else {
+    expect(reason === null && rehearsal?.expectations === "reviewed" && native_operator !== null);
+    const expectedCases = nullable ? 2 : 1;
+    expect(rehearsal.cases.length <= expectedCases && rehearsal.cases.every((entry, i) =>
+      canonicalMetric(entry.columns) === canonicalMetric(rehearsal.cases[0]!.columns) &&
+      (entry.outcome === "matched" || i === rehearsal.cases.length - 1)));
+    rehearsal.cases.forEach((entry, index) => validateThresholdCase(entry, index, operator, table_count));
+    if (outcome === "matched") expect(native_operator === operator && witness_sha256 === null &&
+      rehearsal.outcome === "matched" && rehearsal.cases.length === expectedCases);
+    else expect(witness_sha256 !== null && rehearsal.outcome === "counterexample");
+  }
+  const payload = { format, outcome, reason, proposal_sha256, table_count, operator, native_operator, pivot,
+    target: selected, nullable, witness_sha256, rehearsal } as const;
+  expect(await metricDigest(canonicalMetric(payload)) === binding_sha256);
+  const result: ThresholdRehearsal = { ...payload, binding_sha256 };
+  expect(canonicalMetric(raw) === canonicalMetric(result) && metricFieldCount(text) === metricFieldCount(canonicalMetric(result)));
+  return result;
+}
+
 export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer">): Promise<ReportEvidence> {
   const { raw, text } = await readEvidenceFile(file, "Choose a valid RowVane report evidence file.");
   switch (object(raw).format) {
@@ -1147,6 +1238,7 @@ export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer"
       if (file.size > METRIC_DECISION_BYTES) throw new Error("The metric decision file exceeds 1 MiB.");
       return parseMetricDecision(raw, text);
     case "rowvane-metric-invariant-result-v1": return parseMetricInvariant(raw, text);
+    case "rowvane-threshold-result-v1": return parseThreshold(raw, text);
     case "rowvane-metric-reconciliation-result-v1": return parseMetricReconciliation(raw, text);
     case "rowvane-report-change-review-v1": return parseReportChangeReview(raw);
     case "rowvane-source-delivery-rehearsal-result-v1": return parseSourceDeliveryRehearsal(raw);

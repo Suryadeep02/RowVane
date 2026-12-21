@@ -62,12 +62,15 @@ class PairedTransportTest(unittest.TestCase):
         before = review.rehearsal.Snapshot(at, "1", [], Counter())
         receipt = {"commit": "6", "operation_count": "1", "changed_key_count": "1"}
         report_impact = {**target, "added_multiplicity": "0", "removed_multiplicity": "0", "changed_distinct_rows": "0"}
-        check = {**receipt, "report_impact": report_impact}
+        identity = {"producer_id": "producer", "sequence": "1"}
+        check = {**receipt, **identity, "report_impact": report_impact}
+        valid = {**next_cut, **identity, "outcome": "committed", "commit_id": "6", "replayed_receipt": False, "receipt": receipt}
+        review.rehearsal.verify_step(target, before, review.rehearsal.Snapshot(next_cut, "1", [], Counter()), valid, check)
         for changed_cut, stable in [(next_cut, {**receipt, "commit": "5"}),
                                     ({**next_cut, "run_id": "next-run"}, receipt),
                                     ({**next_cut, "instance_id": "other-store"}, receipt)]:
             after = review.rehearsal.Snapshot(changed_cut, "1", [], Counter())
-            reply = {**changed_cut, "replayed_receipt": False, "receipt": stable}
+            reply = {**valid, **changed_cut, "receipt": stable}
             with self.subTest(after=changed_cut, stable=stable), self.assertRaisesRegex(
                     review.rehearsal.DraftError, "did not match the staged change"):
                 review.rehearsal.verify_step(target, before, after, reply, check)
@@ -424,6 +427,27 @@ class ReportChangeReviewTest(unittest.TestCase):
         case, = report["cases"]
         self.assertEqual(len(case["checks"]), 3)
         self.assertFalse(witness.exists())
+
+    def test_paired_restart_rejects_a_contradictory_native_replay_receipt(self):
+        native_call = review.rehearsal.call
+        tables = {table["name"]: table for table in SCHEMA["tables"]}
+        case = suite()["cases"][0]
+        for field, value in (("outcome", "refused"), ("sequence", "99"), ("commit_id", "321"), ("replayed_receipt", 1)):
+            with self.subTest(field=field):
+                altered = False
+
+                def call(session, method, route, payload=None):
+                    nonlocal altered
+                    reply = native_call(session, method, route, payload)
+                    if route == "/transactions" and reply["replayed_receipt"] is True:
+                        altered = True
+                        return {**reply, field: value}
+                    return reply
+
+                with patch.object(review.rehearsal, "call", side_effect=call), self.assertRaisesRegex(
+                        review.rehearsal.DraftError, "Retry did not preserve"):
+                    review.evaluate_case(DAEMON, tables, BASELINE, BASELINE, case)
+                self.assertTrue(altered)
 
     def test_existing_witness_is_preserved_and_minimize_requires_an_output(self):
         witness = self.root / "witness.json"

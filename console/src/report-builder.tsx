@@ -29,7 +29,8 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, lef
   const [groupId, setGroupId] = useState("");
   const [filters, setFilters] = useState<DraftReportFilter[]>([]);
   if (!tables.length) return null;
-  const windowReport = kind === "window_count" ? windows : kind === "rolling_count" ? rolling : undefined;
+  const tumbling = kind === "window_count" || kind === "window_sum";
+  const windowReport = tumbling ? windows : kind === "rolling_count" ? rolling : undefined;
   const table = tableId ? tables.find((item) => item.catalog_id === tableId) : tables[0];
 
   const available = table?.definition.columns ?? [];
@@ -70,7 +71,7 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, lef
         </div>}
         <div className="typed-field">
           <label htmlFor="report-kind">Report calculation</label>
-          <select id="report-kind" value={(kind === "window_count" || kind === "rolling_count") && !windowReport ? "rows" : kind} onChange={(event) => {
+          <select id="report-kind" value={(tumbling || kind === "rolling_count") && !windowReport ? "rows" : kind} onChange={(event) => {
             setKind(event.target.value as ReportKind);
             setMeasureId("");
           }}>
@@ -79,6 +80,7 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, lef
             {offeredAggregates.map((choice) => <option value={choice} key={choice}>{REPORT_AGGREGATES[choice].label}</option>)}
             {unavailable && <option value={kind} disabled>{aggregate?.label} unavailable</option>}
             {windows && <option value="window_count">Count rows per time window</option>}
+            {windows && <option value="window_sum">Sum a column per time window</option>}
             {rolling && <option value="rolling_count">Count rows in a rolling window</option>}
             {(tables.length >= 2 || kind === "join") && <option value="join">Join two tables</option>}
           </select>
@@ -86,7 +88,7 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, lef
       </div>
       {kind === "join" ? <JoinReportBuilder tables={tables} leftJoin={leftJoin} fixedDecimal={fixedDecimal} fanout={joinFanout} onDraft={onDraft} />
         : windowReport ? <WindowReportBuilder key={kind} tables={tables} open={open} onDraft={onDraft}
-          rolling={kind === "rolling_count"} {...windowReport} />
+          rolling={kind === "rolling_count"} sum={kind === "window_sum"} fixedDecimal={fixedDecimal} {...windowReport} />
         : <>{query.kind === "rows" ? <fieldset className="report-columns">
         <legend>Columns to show</legend>
         {available.map((column) => <label className="checkbox" key={column.column_id}>

@@ -25,12 +25,14 @@ import { RecoveryLab } from "./recovery-lab.tsx";
 import { RecordedInspector } from "./recorded-inspector.tsx";
 import { EvidencePanel } from "./evidence-panel.tsx";
 import { CapacityEvidence } from "./capacity-evidence.tsx";
+import { WriterPressureRecordingPanel } from "./writer-pressure-recording-panel.tsx";
 import { CapacityTrialsPanel } from "./capacity-trials-panel.tsx";
 import { InterleavedTrialsPanel } from "./interleaved-trials-panel.tsx";
 import { ReportRehearsalPanel } from "./report-rehearsal-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
 import { SnapshotExtremes } from "./snapshot-extremes.tsx";
+import { SnapshotTimeSeries } from "./snapshot-time-series.tsx";
 import { cellSortKey, compareCellKeys } from "./cell-order.ts";
 import { comparePinnedKey, comparePinnedSnapshot, comparisonKey } from "./snapshot-comparison.ts";
 import type { ComparisonRows, KeyedChange, PinnedKeyComparison, SnapshotComparison } from "./snapshot-comparison.ts";
@@ -865,6 +867,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
             <PostgresAuditPanel />
             <div id="evidence-capacity" tabIndex={-1} className="section-target">
               <CapacityEvidence />
+              <WriterPressureRecordingPanel />
               <CapacityTrialsPanel />
               <InterleavedTrialsPanel />
             </div>
@@ -1194,6 +1197,7 @@ function ExportDownloads({ download }: { download: VerifiedDownload }) {
     </div>
     {csv.error && <p role="alert">{csv.error}</p>}
     <SnapshotExtremes verified={download} />
+    <SnapshotTimeSeries verified={download} />
   </>;
 }
 

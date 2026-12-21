@@ -259,6 +259,28 @@ The check evaluates both reports at the same native synthetic cuts and compares 
 
 To let AI suggest one of your approved pairings, replace the select options with `draft --model "$OPENAI_MODEL" --rule-file synthetic-rule.txt --show-request`, review the exact preview, then send explicitly with `--send --output pairing.json`. The provider sees only share-approved synthetic labels and rule text plus option IDs. The candidate SQL and synthetic results stay local, and the native engine performs the reconciliation.
 
+### Test a threshold rule
+
+Check a boundary such as “at least ten items” in a one-table `COUNT(*)` report. Use a reviewed synthetic schema, choose a non-key INT64 column, and supply an example row in schema order. For the bundled shipment schema, save the options below as `threshold-options.json` and put the report SQL in `report.sql`.
+
+```json
+{"format":"rowvane-threshold-options-v1","table":"shipments","column":"quantity","pivot":"10","row":["1","east","0"]}
+```
+
+```sh
+umask 077
+sample=examples/report_change_review
+python3 -B examples/rehearse_threshold.py select --schema "$sample/schema.json" \
+  --sql report.sql --options threshold-options.json --operator '>=' --output threshold.json
+python3 -B examples/rehearse_threshold.py check --schema "$sample/schema.json" \
+  --sql report.sql --options threshold-options.json --proposal threshold.json --daemon "$DAEMON" \
+  --reviewed --counterexample-output witness.json > threshold-evidence.json
+```
+
+The helper checks the native plan and runs synthetic values just below, at, and above the boundary, then corrections, deletion and NULL when the column allows it. A `WHERE quantity > 10` report disagrees with the selected inclusive rule at 10. Open `threshold-evidence.json` in **Evidence** → **Report rehearsal** to review the actual discrepancy. Exit 0 means matched, 2 different, 3 incomplete and 1 refused. A difference can save a native replay suite to a new file.
+
+To ask OpenAI to interpret a share-approved synthetic rule, use `draft --model "$OPENAI_MODEL" --rule-file synthetic-rule.txt --show-request` on the first command in place of the selection options. Review the exact rule preview before using `--send --output threshold.json`. The local schema, SQL, pivot and row remain local; the provider suggests only a threshold operator for your review.
+
 ### Review a report change before replacing it
 
 Use the same synthetic history to run the saved SQL and a candidate. The helper registers both reports in one disposable workspace and reads both results at the exact same commits. It reports changes to names, types and nullability separately from rows that appear more often on either side. A review that finds no differences covers the recorded cases.
@@ -1412,6 +1434,30 @@ CSV starts with `op,revision` followed by the table columns in order. Use `upser
 The file limit is 16 MiB. Each transaction can contain up to 1,000 records and 1 MiB of input. Before registering the source, the live command checks each batch it still needs to send against the running daemon's request and batch limits. Keep the input, manifest and progress directory together when resuming.
 
 CSV record errors give the starting line and byte offset. A typed field error names the column and its expected type or NULL rule. For a quoted multiline spreadsheet row, count physical lines in the original file.
+
+### Load a JSON Lines snapshot
+
+Convert a local `.jsonl` or `.jsonl.gz` snapshot with one flat object per line using a reviewed CSV snapshot schema. For these records:
+
+```jsonl
+{"id":1,"quantity":9007199254740993}
+{"id":2,"quantity":null}
+```
+
+Save the corresponding schema as `stock.schema.json`.
+
+```json
+{"name":"stock","primary_key":"id","columns":[{"name":"id","type":"int64","nullable":false},{"name":"quantity","type":"int64","nullable":true}]}
+```
+
+```sh
+python3 -B examples/jsonl_snapshot.py --schema stock.schema.json \
+  --input stock.jsonl.gz --output stock-snapshot
+rowvane-daemon prepare-csv-snapshot --schema stock-snapshot/schema.json \
+  --input stock-snapshot/snapshot.csv --output stock.plan.json
+```
+
+The adapter checks each field and key, preserves exact JSON numeric tokens and writes an owner-only new directory. Numeric inputs must be JSON numbers with exact decimal scale; booleans and text use their JSON types. UTC timestamps accept exact integer microseconds or an explicit-offset timestamp string. Missing or extra fields, nested data, duplicate keys and damaged gzip are refused. Limits are 100,000 rows, 16 MiB of input and output CSV, 64 MiB after decompression and 1 MiB per line. Native preparation verifies the result. Continue with the live catalog and import checks in the CSV guide below.
 
 ### Load an initial snapshot CSV
 

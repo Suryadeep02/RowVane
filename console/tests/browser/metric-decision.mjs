@@ -126,6 +126,34 @@ async (page) => {
   await open(forged);
   await page.getByRole("alert").getByText(/valid RowVane report rehearsal result/).waitFor();
   await reconciled.waitFor({ state: "hidden" });
+  const threshold = {
+    format: "rowvane-threshold-result-v1", outcome: "different", reason: null,
+    proposal_sha256: "e".repeat(64), table_count: 1, operator: ">", native_operator: ">=", pivot: "10",
+    target: { table: "shipments", column: "quantity" }, nullable: true, witness_sha256: "f".repeat(64),
+    rehearsal: { format: "rowvane-report-rehearsal-result-v1", outcome: "counterexample", expectations: "reviewed",
+      schema_sha256: "a".repeat(64), suite_sha256: "b".repeat(64), sql_sha256: "c".repeat(64),
+      cases: [{ name: "Threshold boundary", outcome: "counterexample", columns: [{ name: "item_count", type: "int128", nullable: false }],
+        checks: [baseline, { name: "At threshold", commit: "5", fresh_calculation: "matched",
+          missing: [{ values: ["0"], multiplicity: "1" }], unexpected: [{ values: ["1"], multiplicity: "1" }],
+          delta: { added: [], removed: [] }, retry_after_restart: "not_requested" }] }] },
+  };
+  await open(threshold);
+  const thresholdHeading = page.getByRole("heading", { name: "Threshold rehearsal", exact: true });
+  await thresholdHeading.waitFor();
+  await page.getByText("The native report differed at the first recorded threshold failure.", { exact: true }).waitFor();
+  await page.getByText("At threshold · Commit 5 · Result differed", { exact: true }).waitFor();
+  await page.getByRole("table", { name: "Missing from observed result" }).getByText("0", { exact: true }).waitFor();
+  await page.getByRole("table", { name: "Unexpected in observed result" }).getByText("1", { exact: true }).first().waitFor();
+  if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)) {
+    throw new Error("Threshold evidence overflowed the narrow viewport.");
+  }
+  await open({ ...threshold, outcome: "incomplete", reason: "incompatible_report", native_operator: null,
+    witness_sha256: null, rehearsal: null });
+  await page.getByText("The native report must be one ungrouped COUNT(*) with the reviewed integer threshold.", { exact: true }).waitFor();
+  if (await page.getByRole("table", { name: "Missing from observed result" }).count()) throw new Error("Incomplete threshold retained old results.");
+  await open({ ...threshold, pivot: "9223372036854775807" });
+  await page.getByRole("alert").getByText(/valid RowVane report rehearsal result/).waitFor();
+  await thresholdHeading.waitFor({ state: "hidden" });
   if (calls.length) throw new Error("Metric review sent a write or external request.");
-  return "Reviewed native synthetic choices, downloaded both frozen regressions, and inspected invariant and reconciliation evidence without writes or external requests.";
+  return "Reviewed native synthetic choices, downloaded both frozen regressions, and inspected invariant, reconciliation, and threshold evidence without writes or external requests.";
 }

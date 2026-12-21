@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiFailure } from "./client.ts";
 import type { CatalogTable, Cut, LocalClient, SourceInventory } from "./client.ts";
-import { isWindowTimestamp, reportSql, windowReportTables } from "./report-query.ts";
+import { isReportMeasure, isWindowTimestamp, reportSql, windowReportTables } from "./report-query.ts";
 import { useSourceClock } from "./use-source-clock.ts";
 
 type InventoryRead = {
@@ -10,18 +10,22 @@ type InventoryRead = {
   result: { inventory: SourceInventory } | { error: string };
 };
 
-export function WindowReportBuilder({ tables, client, cut, open, onDraft, rolling = false }: {
+export function WindowReportBuilder({ tables, client, cut, open, onDraft, fixedDecimal, rolling = false, sum = false }: {
   tables: CatalogTable[];
   client: LocalClient;
   cut: Cut;
   open: boolean;
   onDraft: (sql: string) => void;
+  fixedDecimal: boolean;
   rolling?: boolean;
+  sum?: boolean;
 }) {
   const [read, setRead] = useState<InventoryRead>();
   const [retry, setRetry] = useState(0);
   const [tableId, setTableId] = useState("");
   const [columnId, setColumnId] = useState("");
+  const [measureId, setMeasureId] = useState("");
+  const [groupId, setGroupId] = useState("");
   const [width, setWidth] = useState("60");
   const [lateness, setLateness] = useState("0");
   const [retention, setRetention] = useState("3600");
@@ -72,10 +76,19 @@ export function WindowReportBuilder({ tables, client, cut, open, onDraft, rollin
     <button type="button" onClick={refresh}>Refresh sources</button>
   </>;
 
-  const timestamps = table?.definition.columns.filter(isWindowTimestamp) ?? [];
+  const columns = table?.definition.columns ?? [];
+  const timestamps = columns.filter(isWindowTimestamp);
+  const measures = columns.filter((item) => isReportMeasure(item) && (fixedDecimal || item.type === "int64"));
+  const categories = columns.filter((item) => fixedDecimal || !item.type.startsWith("decimal("));
   const column = columnId || timestamps[0]?.column_id || "";
-  const sql = table && reportSql(table, rolling ? { kind: "rolling_count", column, horizon: width, future }
-    : { kind: "window_count", column, width, lateness, retention });
+  const measure = measureId || measures[0]?.column_id || "";
+  const group = groupId || undefined;
+  const validMeasure = !sum || measures.some((item) => item.column_id === measure);
+  const validGroup = rolling || !group || categories.some((item) => item.column_id === group);
+  const sql = table && validMeasure && validGroup && reportSql(table,
+    rolling ? { kind: "rolling_count", column, horizon: width, future }
+    : sum ? { kind: "window_sum", column, measure, group, width, lateness, retention }
+    : { kind: "window_count", column, group, width, lateness, retention });
   const clockConfirmed = !rolling || !!clock.clocks?.rolling_clock;
   const validColumn = timestamps.some((item) => item.column_id === column);
   return <>
@@ -85,11 +98,29 @@ export function WindowReportBuilder({ tables, client, cut, open, onDraft, rollin
         <select id="report-table" value={table?.catalog_id ?? tableId} onChange={(event) => {
           setTableId(event.target.value);
           setColumnId("");
+          setMeasureId("");
+          setGroupId("");
         }}>
           {!table && <option value={tableId} disabled>Table unavailable</option>}
           {eligible.map((item) => <option value={item.catalog_id} key={item.catalog_id}>{item.definition.name}</option>)}
         </select>
       </div>
+      {sum && <div className="typed-field">
+        <label htmlFor="report-window-measure">Sum column</label>
+        <select id="report-window-measure" value={measure} disabled={!measures.length}
+          onChange={(event) => setMeasureId(event.target.value)}>
+          {!validMeasure && <option value={measure} disabled>{measure ? "Column unavailable" : "No numeric columns"}</option>}
+          {measures.map((item) => <option value={item.column_id} key={item.column_id}>{item.name}</option>)}
+        </select>
+      </div>}
+      {!rolling && <div className="typed-field">
+        <label htmlFor="report-window-group">Group by</label>
+        <select id="report-window-group" value={groupId} disabled={!table} onChange={(event) => setGroupId(event.target.value)}>
+          <option value="">All rows in each window</option>
+          {!validGroup && <option value={groupId} disabled>Column unavailable</option>}
+          {categories.map((item) => <option value={item.column_id} key={item.column_id}>{item.name}</option>)}
+        </select>
+      </div>}
       <div className="typed-field">
         <label htmlFor="report-timestamp">UTC timestamp column</label>
         <select id="report-timestamp" value={column} disabled={!table} onChange={(event) => setColumnId(event.target.value)}>
@@ -121,7 +152,7 @@ export function WindowReportBuilder({ tables, client, cut, open, onDraft, rollin
       {clock.clocks && !clockConfirmed && <p>Set the rolling clock for this source in Sources.</p>}
       {clock.clocks?.rolling_clock && <p>Rolling time: {clock.clocks.rolling_clock.time.value} UTC microseconds.</p>}
     </> : <p>Windows align to the Unix epoch. Lateness and retention run from each window’s end as the source watermark advances.</p>}
-    {table && validColumn && !sql && <p className="error" role="status">
+    {table && validColumn && validMeasure && validGroup && !sql && <p className="error" role="status">
       {rolling ? "Enter whole seconds within the supported range. The rolling horizon must be positive."
         : "Enter whole seconds within the supported range. Width must be positive and retention must cover allowed lateness."}
     </p>}

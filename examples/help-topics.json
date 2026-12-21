@@ -20,6 +20,16 @@
     "reference": {"label": "Load an initial snapshot CSV", "path": "docs/integrate.md#load-an-initial-snapshot-csv"}
   },
   {
+    "id": "jsonl-snapshot",
+    "question": "How do I import a JSON Lines file?",
+    "terms": ["jsonl", "json lines", "jsonl.gz", "gzip", "flat json", "warehouse export", "named records"],
+    "answer": "Convert a flat named-row JSON Lines snapshot with a reviewed CSV schema. The local helper preserves exact typed values and writes a private CSV and schema for native preparation.",
+    "steps": ["Run examples/jsonl_snapshot.py with the reviewed schema, input file, and a new output directory.", "Prepare the native CSV snapshot plan and follow the catalog and import checks in Workspace."],
+    "destination": "Workspace",
+    "action": "Open Workspace",
+    "reference": {"label": "Load a JSON Lines snapshot", "path": "docs/integrate.md#load-a-json-lines-snapshot"}
+  },
+  {
     "id": "import-reconciliation",
     "question": "Why does a CSV import need reconciliation?",
     "terms": ["import needs reconciliation", "import stopped", "import fingerprint", "saved plan", "recoverable offset", "resume import", "import key capacity", "retained key limit"],
@@ -80,11 +90,21 @@
     "reference": {"label": "Review a report change", "path": "docs/integrate.md#review-a-report-change-before-replacing-it"}
   },
   {
+    "id": "threshold-rule",
+    "question": "Does my report include the exact threshold boundary?",
+    "terms": ["threshold", "at least", "at most", "above", "below", "inclusive", "exclusive", "boundary check"],
+    "answer": "Review a synthetic integer threshold rule and run the native report with values below, at and above the boundary. The helper can save a failing input prefix for replay.",
+    "steps": ["Choose a non-key INT64 column, a synthetic row and one of the four comparison operators. Optional AI can suggest an operator from a reviewed synthetic rule.", "Run the threshold rehearsal with the reviewed COUNT(*) query and open the results in Evidence."],
+    "destination": "Evidence",
+    "action": "Open Evidence",
+    "reference": {"label": "Test a threshold rule", "path": "docs/integrate.md#test-a-threshold-rule"}
+  },
+  {
     "id": "pinned-extremes",
     "question": "How do I find the highest or lowest values in a large report?",
-    "terms": ["highest values", "lowest values", "largest rows", "smallest rows", "top rows", "bottom rows", "extreme values", "complete report export"],
+    "terms": ["highest values", "lowest values", "largest rows", "smallest rows", "top rows", "bottom rows", "extreme values", "complete report export", "time series overview", "spikes", "long time series"],
     "answer": "Prepare the complete verified export of a pinned report, then inspect the highest or lowest values in a chosen column. The browser keeps the first twenty distinct tuples in exact order and shows multiplicities and skipped NULLs.",
-    "steps": ["In Workspace, open a paged snapshot and choose Prepare export in Snapshot tools.", "Open Inspect highest or lowest rows, choose the column and direction, then inspect the complete export."],
+    "steps": ["In Workspace, open a paged snapshot and choose Prepare export in Snapshot tools.", "Open Inspect highest or lowest rows to rank a column. For a unique UTC timestamp, use Inspect a time series overview to plot original extremes across time buckets."],
     "destination": "Workspace",
     "action": "Open Workspace",
     "reference": {"label": "Inspect a complete report export", "path": "docs/operate.md#convert-a-verified-export-to-csv"}
@@ -102,9 +122,9 @@
   {
     "id": "capacity",
     "question": "How can I test write traffic before going live?",
-    "terms": ["capacity", "scale", "large data", "latency", "slow", "throughput", "load test", "concurrent writes", "group commit", "monitor writer pressure", "source queue", "traffic burst"],
+    "terms": ["capacity", "scale", "large data", "latency", "slow", "throughput", "load test", "concurrent writes", "group commit", "monitor writer pressure", "source queue", "traffic burst", "recorded writer pressure", "pressure ndjson"],
     "answer": "Use a synthetic capacity run at a representative row count and arrival rate. Compare accepted work, refusals, missed arrivals and latency at the same load before changing settings.",
-    "steps": ["Run a capacity rehearsal. Use interleaved trials to compare single and grouped sync.", "Open the results in Evidence, or monitor actual direct and ordered-source queue pressure with the writer-pressure interval command."],
+    "steps": ["Run a capacity rehearsal. Use interleaved trials to compare single and grouped sync.", "Open capacity results in Evidence, or save the writer-pressure interval command output and inspect it in Recorded writer pressure."],
     "destination": "Evidence",
     "action": "Open Evidence",
     "reference": {"label": "Rehearse concurrent writes and recovery", "path": "docs/operate.md#rehearse-concurrent-writes-and-recovery"}

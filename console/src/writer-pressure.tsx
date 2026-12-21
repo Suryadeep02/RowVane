@@ -6,7 +6,7 @@ type Read = { kind: "loading" } | { kind: "error"; message: string } | { kind: "
 const integers = new Intl.NumberFormat();
 const millis = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 
-function waitLabel(boundary: number | null | undefined) {
+export function waitLabel(boundary: number | null | undefined) {
   return boundary === undefined ? "—" : boundary === null ? ">2,000 ms" : `≤${millis.format(boundary / 1_000)} ms`;
 }
 

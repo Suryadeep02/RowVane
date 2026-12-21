@@ -189,7 +189,7 @@ function CategoryBars({ chart, palette, selected }: {
   </ul>;
 }
 
-function TimePlot({ chart, palette, selected }: {
+export function TimePlot({ chart, palette, selected }: {
   chart: Extract<ChartData, { kind: "time" }>; palette: number[]; selected?: ChartPoint;
 }) {
   const first = chart.points[0]!;

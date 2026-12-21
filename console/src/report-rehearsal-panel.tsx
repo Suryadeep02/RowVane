@@ -7,7 +7,7 @@ import { metricRegressionBlob, parseEventTimeRehearsal, parseMetricDecision, rea
 import { downloadDraftBlob, sqlDraftBlob } from "./sql-draft-file.ts";
 import type {
   EventTimeRehearsal, MetricDecision, MetricInvariant, MetricReconciliation, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
-  SourceDeliveryOrders, SourceDeliveryRehearsal,
+  SourceDeliveryOrders, SourceDeliveryRehearsal, ThresholdRehearsal,
 } from "./report-rehearsal.ts";
 
 const timeExample = parseEventTimeRehearsal(sampleEvidence);
@@ -400,6 +400,29 @@ function MetricReconciliationResults({ report }: { report: MetricReconciliation 
   </>;
 }
 
+function ThresholdResults({ report }: { report: ThresholdRehearsal }) {
+  const message = report.outcome === "matched" ? "The native report matched every reviewed threshold boundary."
+    : report.outcome === "different" ? "The native report differed at the first recorded threshold failure."
+    : report.reason === "incompatible_report" ? "The native report must be one ungrouped COUNT(*) with the reviewed integer threshold."
+    : "The threshold check did not complete with verified evidence.";
+  return <>
+    <h3>Threshold rehearsal</h3>
+    <p role="status">{message}</p>
+    <dl>
+      <div><dt>Reviewed rule</dt><dd className="result-instance"><bdi>{report.target.table}.{report.target.column}</bdi> {report.operator} <bdi>{report.pivot}</bdi></dd></div>
+      {report.native_operator !== null && <div><dt>Bound native operator</dt><dd>{report.native_operator}</dd></div>}
+    </dl>
+    {report.rehearsal?.cases.map((entry) => <div key={entry.name}>
+      <h4>{entry.name}</h4>
+      {entry.checks.map((check, index) => <CaseCheck key={index} check={check} columns={entry.columns} />)}
+    </div>)}
+    <details><summary>Threshold identifiers</summary>
+      <p className="result-instance">Proposal SHA-256 <code>{report.proposal_sha256}</code></p>
+      {report.witness_sha256 && <p className="result-instance">Replay suite SHA-256 <code>{report.witness_sha256}</code></p>}
+    </details>
+  </>;
+}
+
 function ReportResults({ report }: { report: ReportEvidence }) {
   switch (report.format) {
     case "rowvane-report-rehearsal-result-v1": return <Results report={report} />;
@@ -409,6 +432,7 @@ function ReportResults({ report }: { report: ReportEvidence }) {
     case "rowvane-event-time-rehearsal-result-v1": return <TimeResults report={report} />;
     case "rowvane-metric-decision-v1": return <MetricDecisionResults key={report.binding_sha256} report={report} />;
     case "rowvane-metric-invariant-result-v1": return <MetricInvariantResults report={report} />;
+    case "rowvane-threshold-result-v1": return <ThresholdResults report={report} />;
     case "rowvane-metric-reconciliation-result-v1": return <MetricReconciliationResults report={report} />;
   }
 }

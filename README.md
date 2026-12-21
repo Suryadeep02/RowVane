@@ -6,7 +6,7 @@ It’s for developers building dashboards alongside an app, analysts who need re
 
 - **Sales and inventory reports.** When an order is corrected from 3,000 to 4,500 cents, the matching revenue total changes by 1,500 cents. You can inspect the change in the console and export the result at that commit.
 - **Live dashboards.** Send changes from a PostgreSQL orders table or an app that submits batches, then follow a saved view as new results are published.
-- **Repeatable imports.** Follow the guided CSV setup, or replay an ordered series of Debezium changes into a local workspace and hand a fixed result to another tool.
+- **Repeatable imports.** Load CSV or JSON Lines exports, or replay an ordered series of Debezium changes into a local workspace and hand a fixed result to another tool.
 - **Checked corrections.** Preview exact additions and removals in a saved report before committing a batch.
 
 The daemon runs as a single local process and listens on loopback. The browser console, CLI, and local HTTP API share that workspace.
@@ -22,8 +22,10 @@ flowchart LR
 
 - Run the revenue sample, correct an order, and export the result. [Getting started](docs/getting-started.md)
 - Run a Python example, follow a live report, or send changes from PostgreSQL. [Integration guide](docs/integrate.md)
+- Load a flat JSON Lines export from a file or a cloud warehouse. [JSON Lines import](docs/integrate.md#load-a-json-lines-snapshot)
 - Rehearse late arrivals, cancellations, and duplicate delivery against a report with synthetic cases, or check that an allowed field edit preserves a metric. [Report rehearsal](docs/integrate.md#rehearse-a-report-with-synthetic-events) · [Metric invariants](docs/integrate.md#test-a-metric-invariant)
 - Compare different interpretations of a business metric using optional AI drafts and locally executed synthetic examples, then save the chosen rule for future SQL regression checks. [Metric comparison](docs/integrate.md#compare-an-ambiguous-metric)
+- Check whether an integer threshold includes the exact boundary, using a reviewed rule and a native synthetic test. [Threshold rehearsal](docs/integrate.md#test-a-threshold-rule)
 - Try out-of-order source revisions, conflicts, and retries before connecting an upstream feed. [Source delivery rehearsal](docs/integrate.md#rehearse-revision-and-retry-behavior-for-a-source)
 - Follow a built-in walkthrough to see when a delayed feed is ready to report. [Event-time walkthrough](docs/integrate.md#rehearse-when-a-time-based-report-is-ready)
 - Find common answers and direct links to the right screen under **Help**. [Help guide](docs/getting-started.md#find-an-answer-in-help)
