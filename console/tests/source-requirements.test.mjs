@@ -74,6 +74,23 @@ test("rolling requirements preserve a clock-only target and mix with offsets and
   }
 });
 
+test("UTC date drafts save canonical wire values while imported files retain strict integer validation", () => {
+  const supporting = { ...inventory, rolling_clocks: [{ source_id: id(2), rolling_clock: null }] };
+  const input = { offsets: [], watermarks: [{ sourceId: id(2), minimum: "1969-12-31T23:59:59.999999Z" }],
+    rolling: [{ sourceId: id(2), minimum: "1970-01-01T00:00:00.000001Z" }] };
+  const saved = makeSourceRequirements(supporting, input);
+  assert.equal(saved.watermarks[0].min_watermark.value, "-1");
+  assert.equal(saved.rolling_clocks[0].min_rolling_time.value, "1");
+  const reopened = draftFromSourceRequirements(supporting, saved);
+  assert.equal(reopened.watermarks[0].minimum, "-1");
+  assert.equal(reopened.rolling[0].minimum, "1");
+  const malformed = structuredClone(saved);
+  malformed.watermarks[0].min_watermark.value = input.watermarks[0].minimum;
+  assert.throws(() => draftFromSourceRequirements(supporting, malformed), { code: "SOURCE_REQUIREMENTS_INPUT" });
+  assert.throws(() => makeSourceRequirements(supporting, { ...input, rolling: [{ ...input.rolling[0], minimum: "2024-02-30T00:00:00Z" }] }),
+    { code: "SOURCE_REQUIREMENTS_INPUT" });
+});
+
 test("requirements reject duplicate, absent, malformed, and out-of-range targets", () => {
   for (const invalid of [
     { offsets: [], watermarks: [] },

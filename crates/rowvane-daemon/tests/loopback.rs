@@ -7511,6 +7511,160 @@ async fn spreadsheet_snapshot_starts_a_replayable_live_file_series() {
     assert_eq!(preflight["remaining_records"], 3);
     assert_eq!(preflight["remaining_transactions"], 2);
     assert_eq!(preflight["planned_offset"], "2");
+    assert!(preflight.get("key_capacity").is_none());
+    let check_capacity = |manifest, input| async move {
+        run_cli(
+            root,
+            &[
+                "check-import",
+                "--runtime-dir",
+                "runtime",
+                "--manifest",
+                manifest,
+                "--input",
+                input,
+                "--include-key-capacity",
+                "yes",
+            ],
+        )
+        .await
+    };
+    let projected = submit_receipt(check_capacity("first.json", "snapshot.csv").await);
+    assert_eq!(
+        projected["key_capacity"],
+        json!({
+            "retained_keys":"0", "key_limit":"100000", "remaining_keys":"100000",
+            "remaining_distinct_keys":"3", "unseen_keys":"3", "projected_retained_keys":"3",
+            "first_exceeding_offset":null,
+        })
+    );
+    let session_file = root.join("runtime/session.json");
+    let original_session = fs::read(&session_file).unwrap();
+    for scenario in [
+        "old",
+        "moved",
+        "status_missing",
+        "status_null",
+        "status_extra",
+        "status_guarded",
+        "status_authority",
+        "inventory_missing",
+        "inventory_extra",
+        "inventory_mismatch",
+        "final_missing",
+        "final_mismatch",
+        "runtime_alias",
+        "legacy",
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut relayed: Value = serde_json::from_slice(&original_session).unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&session_file, relayed.to_string()).unwrap();
+        let alias = root.join("selected-runtime-parent");
+        let other = root.join("different-runtime-parent");
+        if scenario == "runtime_alias" {
+            fs::create_dir_all(other.join("runtime")).unwrap();
+            std::os::unix::fs::symlink(root, &alias).unwrap();
+        }
+        let relay = tokio::spawn(async move {
+            let mut status_reads = 0;
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, method, request) = relay_request(socket, address).await;
+                let (code, mut reply) = exchange(address, &request).await;
+                if method == "GET /api/v1/status HTTP/1.1\r\n" {
+                    status_reads += 1;
+                    match (scenario, status_reads) {
+                        ("old", 1) => reply["capabilities"]
+                            .as_array_mut()
+                            .unwrap()
+                            .retain(|capability| capability != "source_key_capacity_projection"),
+                        ("moved", 2) => reply["published_commit"] = json!("3"),
+                        ("status_missing", 1) | ("legacy", _) | ("final_missing", 2) => {
+                            reply.as_object_mut().unwrap().remove("write_lineage");
+                        }
+                        ("status_null", 1) => reply["write_lineage"] = Value::Null,
+                        ("status_extra", 1) => {
+                            reply["write_lineage"] = json!({"kind":"original","unexpected":true})
+                        }
+                        ("status_guarded", 1) => {
+                            reply["write_lineage"] =
+                                json!({"kind":"guarded","backup_index_sha256":"a".repeat(64)})
+                        }
+                        ("status_authority", 1) => {
+                            reply["authority_epoch"] = json!("89f93988-8e04-4dcb-aa90-000000000099")
+                        }
+                        ("final_mismatch", 2) => {
+                            reply["write_lineage"] = json!({"kind":"released","authority_epoch":"89f93988-8e04-4dcb-aa90-000000000099"})
+                        }
+                        ("runtime_alias", 2) => {
+                            fs::remove_file(&alias).unwrap();
+                            std::os::unix::fs::symlink(&other, &alias).unwrap();
+                        }
+                        _ => {}
+                    }
+                } else if method == "GET /api/v1/sources HTTP/1.1\r\n" {
+                    match scenario {
+                        "inventory_missing" | "legacy" => {
+                            reply.as_object_mut().unwrap().remove("lineage");
+                        }
+                        "inventory_extra" => {
+                            reply["lineage"] = json!({"kind":"original","unexpected":true})
+                        }
+                        "inventory_mismatch" => {
+                            reply["lineage"] = json!({"kind":"released","authority_epoch":"89f93988-8e04-4dcb-aa90-000000000099"})
+                        }
+                        _ => {}
+                    }
+                }
+                relay_reply(socket, code, &reply.to_string()).await;
+            }
+        });
+        let checked = if scenario == "runtime_alias" {
+            run_cli(
+                root,
+                &[
+                    "check-import",
+                    "--runtime-dir",
+                    "selected-runtime-parent/runtime",
+                    "--manifest",
+                    "first.json",
+                    "--input",
+                    "snapshot.csv",
+                    "--include-key-capacity",
+                    "yes",
+                ],
+            )
+            .await
+        } else if scenario == "legacy" {
+            run("check-import", "first.json", "snapshot.csv").await
+        } else {
+            check_capacity("first.json", "snapshot.csv").await
+        };
+        relay.abort();
+        let _ = relay.await;
+        fs::write(&session_file, &original_session).unwrap();
+        if scenario == "legacy" {
+            assert!(submit_receipt(checked).get("key_capacity").is_none());
+        } else {
+            let expected = if scenario == "runtime_alias" {
+                "WORKSPACE_CHANGED"
+            } else if scenario == "old" || scenario.starts_with("status_") {
+                "IMPORT_KEY_CAPACITY_UNAVAILABLE"
+            } else {
+                "IMPORT_CUT_CHANGED"
+            };
+            assert!(
+                !checked.status.success() && checked.stdout.is_empty(),
+                "{scenario}"
+            );
+            assert!(
+                String::from_utf8_lossy(&checked.stderr).contains(expected),
+                "{scenario}: {}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+    }
 
     let duplicates = snapshot.to_owned() + "1,duplicate\r\n";
     fs::write(root.join("duplicate.csv"), &duplicates).unwrap();
@@ -7555,6 +7709,11 @@ async fn spreadsheet_snapshot_starts_a_replayable_live_file_series() {
     assert_eq!(preflight["remaining_transactions"], 1);
     assert_eq!(preflight["remaining_records"], 1);
     assert_eq!(preflight["planned_offset"], "2");
+    let projected = submit_receipt(check_capacity("first.json", "snapshot.csv").await);
+    assert_eq!(projected["key_capacity"]["retained_keys"], "2");
+    assert_eq!(projected["key_capacity"]["remaining_distinct_keys"], "1");
+    assert_eq!(projected["key_capacity"]["unseen_keys"], "1");
+    assert_eq!(projected["key_capacity"]["projected_retained_keys"], "3");
     assert_eq!(fs::read(&progress).unwrap(), saved);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -7570,6 +7729,10 @@ async fn spreadsheet_snapshot_starts_a_replayable_live_file_series() {
     let concluded = submit_receipt(run("check-import", "first.json", "snapshot.csv").await);
     assert_eq!(concluded["state"], "complete");
     assert_eq!(concluded["remaining_transactions"], 0);
+    let projected = submit_receipt(check_capacity("first.json", "snapshot.csv").await);
+    assert_eq!(projected["key_capacity"]["retained_keys"], "3");
+    assert_eq!(projected["key_capacity"]["remaining_distinct_keys"], "0");
+    assert_eq!(projected["key_capacity"]["unseen_keys"], "0");
     let saved = fs::read(&progress).unwrap();
     for flags in [
         &["--segment", "2", "--previous-offset", "2"][..],
@@ -7616,6 +7779,14 @@ async fn spreadsheet_snapshot_starts_a_replayable_live_file_series() {
     assert_eq!(checked["confirmed_offset"], "2");
     assert_eq!(checked["planned_offset"], "3");
     assert_eq!(checked["remaining_records"], 2);
+    let projected = submit_receipt(check_capacity("second.json", "changes.csv").await);
+    assert_eq!(projected["key_capacity"]["remaining_distinct_keys"], "2");
+    assert_eq!(projected["key_capacity"]["unseen_keys"], "0");
+    assert_eq!(projected["key_capacity"]["projected_retained_keys"], "3");
+    let changed = "op,revision,id,label\nupsert,2,1,Changed\ndelete,2,2,\n";
+    fs::write(root.join("wrong.csv"), changed).unwrap();
+    let rejected = check_capacity("second.json", "wrong.csv").await;
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
     assert_eq!(fs::read(&progress).unwrap(), saved);
     let applied = submit_receipt(run("ingest-live-file", "second.json", "changes.csv").await);
     assert_eq!(applied["high_water"], "3");
@@ -7624,6 +7795,78 @@ async fn spreadsheet_snapshot_starts_a_replayable_live_file_series() {
         submit_receipt(run("ingest-live-file", "second.json", "changes.csv").await),
         applied
     );
+    let mut many = String::from("op,revision,id,label\nupsert,3,1,Repeat known\ndelete,3,2,\n");
+    for id in (9007199254740993u64..9007199254741293).rev() {
+        many.push_str(&format!("delete,1,{id},\n"));
+    }
+    many.push_str("upsert,2,9007199254740993,Repeated new\n");
+    fs::write(root.join("many.csv"), many).unwrap();
+    let next = prepare("csv", "many.csv", &["--next-segment", "yes"]).await;
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    fs::write(root.join("many.json"), next.stdout).unwrap();
+    let progress_before = fs::read(&progress).unwrap();
+    let projected = submit_receipt(check_capacity("many.json", "many.csv").await);
+    assert_eq!(projected["key_capacity"]["retained_keys"], "3");
+    assert_eq!(projected["key_capacity"]["remaining_distinct_keys"], "302");
+    assert_eq!(projected["key_capacity"]["unseen_keys"], "300");
+    assert_eq!(projected["key_capacity"]["projected_retained_keys"], "303");
+    assert_eq!(
+        projected["key_capacity"]["first_exceeding_offset"],
+        Value::Null
+    );
+    assert!(!projected.to_string().contains("9007199254740993"));
+    assert_eq!(fs::read(&progress).unwrap(), progress_before);
+    let original_session = fs::read(&session_file).unwrap();
+    for near_limit in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut relayed: Value = serde_json::from_slice(&original_session).unwrap();
+        relayed["address"] = json!(listener.local_addr().unwrap().to_string());
+        fs::write(&session_file, relayed.to_string()).unwrap();
+        let relay = tokio::spawn(async move {
+            let mut chunks = 0;
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (socket, method, request) = relay_request(socket, address).await;
+                let (code, mut reply) = exchange(address, &request).await;
+                if method.contains("/keys/capacity ") {
+                    chunks += 1;
+                    if near_limit {
+                        reply["retained_keys"] = json!("99997");
+                        reply["remaining_keys"] = json!("3");
+                    } else {
+                        reply["retained_keys"] = json!("2");
+                        reply["remaining_keys"] = json!("99998");
+                        if chunks == 2 {
+                            reply["unseen"][0] = json!(false);
+                        }
+                    }
+                }
+                relay_reply(socket, code, &reply.to_string()).await;
+            }
+        });
+        let checked = check_capacity("many.json", "many.csv").await;
+        relay.abort();
+        let _ = relay.await;
+        fs::write(&session_file, &original_session).unwrap();
+        assert_eq!(fs::read(&progress).unwrap(), progress_before);
+        if near_limit {
+            let projection = submit_receipt(checked);
+            assert_eq!(
+                projection["key_capacity"]["projected_retained_keys"],
+                "100297"
+            );
+            assert_eq!(projection["key_capacity"]["first_exceeding_offset"], "6");
+        } else {
+            assert!(!checked.status.success() && checked.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&checked.stderr).contains("IMPORT_SOURCE_INCONSISTENT")
+            );
+        }
+    }
     let report =
         format!("GET /api/v1/views/{view}/snapshot HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
     assert_eq!(

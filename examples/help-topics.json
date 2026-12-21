@@ -22,9 +22,9 @@
   {
     "id": "import-reconciliation",
     "question": "Why does a CSV import need reconciliation?",
-    "terms": ["import needs reconciliation", "import stopped", "import fingerprint", "saved plan", "recoverable offset", "resume import"],
+    "terms": ["import needs reconciliation", "import stopped", "import fingerprint", "saved plan", "recoverable offset", "resume import", "import key capacity", "retained key limit"],
     "answer": "Check the original input, prepared plan, workspace and current source position. The CLI explains which part disagrees with the saved progress.",
-    "steps": ["Open the review made from the original plan and CSV.", "Run the read-only check in the integration guide before continuing."],
+    "steps": ["Open the review made from the original plan and CSV.", "Run the read-only check before continuing. For versioned sources, add --include-key-capacity yes to estimate the retained keys needed by the remaining file."],
     "destination": "csv-plan",
     "action": "Open CSV review",
     "reference": {"label": "Resolve a blocked import", "path": "docs/integrate.md#resolve-a-blocked-import"}
@@ -42,9 +42,9 @@
   {
     "id": "postgres-audit",
     "question": "Which columns differ between PostgreSQL and RowVane?",
-    "terms": ["postgres audit", "rowvane audit", "audit results", "changed columns", "which columns differ", "compare a feed", "reconcile rows", "postgresql comparison"],
-    "answer": "Run a mapped audit to compare a caught-up feed with its RowVane table. The optional column counts show which mapped values differed among keys present on both sides.",
-    "steps": ["Run the PostgreSQL adapter with --audit-columns and save the audit report.", "Open the report in Evidence and expand Show changed columns."],
+    "terms": ["postgres audit", "rowvane audit", "audit results", "changed columns", "which columns differ", "compare a feed", "reconcile rows", "postgresql comparison", "adjacent key ranges", "large table audit"],
+    "answer": "Run a mapped audit to compare a caught-up feed with its RowVane table. Use key ranges for larger tables and column counts to see which mapped values differed among shared keys.",
+    "steps": ["Run the PostgreSQL adapter with --audit-columns and save the report. For adjacent range checks, supply a private --audit-split-points file.", "Open the report in Evidence and expand a range or Show changed columns as needed."],
     "destination": "postgres-audit",
     "action": "Open audit evidence",
     "reference": {"label": "Audit a mapped PostgreSQL feed", "path": "docs/integrate.md#compare-a-mapped-feed-with-rowvane"}
@@ -72,9 +72,9 @@
   {
     "id": "report-change",
     "question": "How can I check new SQL before replacing a report?",
-    "terms": ["new sql", "replace", "compare sql", "counterexample", "rehearsal", "regression", "missing join", "count changes", "safe sql"],
+    "terms": ["new sql", "replace", "compare sql", "counterexample", "rehearsal", "regression", "metric regression", "business rule", "missing join", "count changes", "safe sql"],
     "answer": "Run both versions on the same synthetic history. Change review compares complete result bags at the same commits and can save the first difference as a replay file.",
-    "steps": ["Put the two SQL definitions in local files and choose a compatible synthetic scenario.", "Run the change review helper and open its result in Evidence. Keep the failing case for future tests."],
+    "steps": ["Put the two SQL definitions in local files and choose a compatible synthetic scenario.", "Run the change review helper and open its result in Evidence. Keep the failing case for future tests, or download a metric regression from an explicitly selected business interpretation."],
     "destination": "Evidence",
     "action": "Open Evidence",
     "reference": {"label": "Review a report change", "path": "docs/integrate.md#review-a-report-change-before-replacing-it"}

@@ -50,7 +50,10 @@ pub use source_control::{
     RetirementSummary, SourceClock, SourceClockDetails, SourceControl, SourceControlAction,
     SourceControlPayload, SourceControlProjection,
 };
-pub use source_key::{SourceKeyInspection, SourceKeyRetirement, SourceKeyState};
+pub use source_key::{
+    MAX_SOURCE_KEY_PROJECTION_KEYS, SourceKeyCapacityProjection, SourceKeyInspection,
+    SourceKeyRetirement, SourceKeyState,
+};
 pub use state::{DurablePreparation, DurableReceipt, DurableState, PreparedTransition};
 pub use submit::TRANSACTION_CHECK_MAX_OPS;
 pub use view_lifecycle::{

@@ -76,7 +76,7 @@ rowvane-daemon inspect-workspace-reapplication --runtime-dir PATH --review N
 rowvane-daemon check-gateway-receipt --runtime-dir PATH --receipt FILE
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
-rowvane-daemon export-live-results (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes]
+rowvane-daemon export-live-results (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes] [--include-lineage yes]
 rowvane-daemon export-live-report-pair (--runtime-dir PATH | --service-config PATH) --request FILE --name NEW_DIR [--expect-instance ID] [--min-commit N] [--after PROOF | --after-write PROOF] [--confirm-plaintext yes]
 rowvane-daemon export-table-csv (--runtime-dir PATH | --service-config PATH) --table ID --name NEW_DIR [--expect-instance ID] [--min-commit N] [--confirm-plaintext yes]
 rowvane-daemon wait-source (--runtime-dir PATH | --service-config PATH) --requirements FILE --timeout SECONDS [--output NEW_PATH]
@@ -115,7 +115,7 @@ rowvane-daemon profile-csv-snapshot --input CSV --table-name NAME --primary-key 
 rowvane-daemon diagnose-csv-snapshot --schema FILE --input CSV
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
 rowvane-daemon review-csv-snapshot --plan FILE --input CSV [--bind-plan yes]
-rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
+rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH [--include-key-capacity yes]
 rowvane-daemon check-csv-import --runtime-dir PATH --plan FILE --input CSV
 rowvane-daemon list-sources --runtime-dir PATH [--watermarks yes] [--rolling-clocks yes]
 rowvane-daemon source-status --runtime-dir PATH --source ID --partition N
@@ -193,6 +193,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--wait-for",
             "--timeout",
             "--confirm-plaintext",
+            "--include-lineage",
         ],
         "export-live-report-pair" => &[
             "--runtime-dir",
@@ -312,9 +313,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         "prepare-source-batch" => &["--runtime-dir", "--request", "--output"],
         "submit-source-batch" => &["--runtime-dir", "--request", "--binding"],
         "export-catalog" => &["--runtime-dir", "--output", "--confirm-plaintext"],
-        "ingest-live-file" | "check-import" => {
-            &["--runtime-dir", "--manifest", "--plan", "--input"]
-        }
+        "ingest-live-file" => &["--runtime-dir", "--manifest", "--plan", "--input"],
+        "check-import" => &[
+            "--runtime-dir",
+            "--manifest",
+            "--plan",
+            "--input",
+            "--include-key-capacity",
+        ],
         "check-csv-import" => &["--runtime-dir", "--plan", "--input"],
         "prepare-import" => &[
             "--runtime-dir",
@@ -1132,7 +1138,16 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let input = Path::new(get("--input")?);
         let executor = server_runtime()?;
         let report = if command == "check-import" {
-            executor.block_on(ingest::check_import(runtime, manifest, input))?
+            let capacity = match flags.get("--include-key-capacity") {
+                None => false,
+                Some(value) if value == "yes" => true,
+                Some(_) => {
+                    return Err(
+                        "use --include-key-capacity yes to check retained key capacity".into(),
+                    );
+                }
+            };
+            executor.block_on(ingest::check_import(runtime, manifest, input, capacity))?
         } else {
             executor.block_on(ingest::run_live(runtime, manifest, input))?
         };
@@ -1318,7 +1333,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         let fence = status_fence(&flags)?;
         let runtime = required_live_runtime_path(&flags)?;
         let name = get("--name")?;
-        let consent = plaintext_consent(flags.get("--confirm-plaintext"))?;
+        let options = snapshot_export::ExportOptions {
+            consent: plaintext_consent(flags.get("--confirm-plaintext"))?,
+            include_lineage: match flags.get("--include-lineage") {
+                None => false,
+                Some(value) if value == "yes" => true,
+                Some(_) => return Err("use --include-lineage yes to include write lineage".into()),
+            },
+        };
         let expected_generation = expected_generation(&flags)?;
         let after = flags.get("--after").map(Path::new);
         let after_write = flags.get("--after-write").map(Path::new);
@@ -1338,7 +1360,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                         requirements,
                         duration,
                         name,
-                        consent,
+                        options,
                         &mut view,
                         expected_generation,
                     )
@@ -1355,7 +1377,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 &runtime,
                 &view,
                 name,
-                consent,
+                options,
                 guard,
                 expected_generation,
                 &fence,

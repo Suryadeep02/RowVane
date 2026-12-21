@@ -454,6 +454,10 @@ impl SourceProof {
         (&self.instance_id, self.published_commit)
     }
 
+    pub(crate) fn lineage(&self) -> &SourceLineage {
+        &self.lineage
+    }
+
     fn ended_below_threshold(&self) -> Option<Error> {
         if let Some(item) = self
             .positions

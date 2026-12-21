@@ -41,11 +41,13 @@ async (page) => {
   await settings.getByText(/Current time: Not set/).waitFor();
   await time.fill("01");
   if (!(await scopeButton("Initialize rolling clock").isDisabled()) || writes.length) throw new Error("The clock accepted a malformed time.");
-  await time.fill("20000000");
+  await time.fill("1970-01-01T00:00:20Z");
+  await settings.getByText("UTC microseconds 20000000", { exact: true }).waitFor();
   const initializing = page.waitForResponse((response) => response.url() === controlled && response.ok());
   await scopeButton("Initialize rolling clock").click();
   const initialized = await initializing;
   const initialReceipt = await initialized.json();
+  if (writes[0]?.time.value !== "20000000") throw new Error("A rolling UTC date reached the wire without canonicalization.");
   await settings.getByText(`Rolling clock confirmed at commit ${initialReceipt.commit_id}.`, { exact: true }).waitFor();
   const authorization = await initialized.request().headerValue("authorization");
   const headers = { authorization };
@@ -183,7 +185,8 @@ async (page) => {
   await includeTime.check();
   const minimum = requirements.getByLabel("Minimum rolling time (UTC microseconds)");
   if (await minimum.inputValue() !== "22000000") throw new Error("The rolling target ignored the checked source time.");
-  await minimum.fill("23000000");
+  await minimum.fill("1970-01-01T00:00:23Z");
+  await requirements.getByText("UTC microseconds 23000000", { exact: true }).waitFor();
   const readiness = requirements.getByRole("region", { name: "Checked source readiness" });
   await button("Check readiness").click();
   await readiness.getByText(`Waiting at commit ${ended.published_commit}`, { exact: true }).waitFor();

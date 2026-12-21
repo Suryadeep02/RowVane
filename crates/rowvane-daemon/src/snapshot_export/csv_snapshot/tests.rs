@@ -33,6 +33,7 @@ impl Fixture {
             view_id: Id::new(&random_id().unwrap()).unwrap(),
             published_commit: DecimalU64::new(17),
             generation: DecimalU64::new(1),
+            write_lineage: None,
         };
         let mut file = fs::File::create(&input).unwrap();
         let (mut encoder, header) =

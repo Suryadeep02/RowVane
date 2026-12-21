@@ -150,6 +150,7 @@ pub(crate) async fn export_report_pair(
                 || found.cut.published_commit != opened.cut.published_commit
                 || found.cut.view_id != view.view_id
                 || found.cut.generation != view.generation
+                || found.cut.write_lineage.is_some()
             {
                 return Err(incomplete());
             }

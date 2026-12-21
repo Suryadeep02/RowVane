@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ApiFailure, validInt64 } from "./client.ts";
+import { ApiFailure } from "./client.ts";
 import type { Cut, LocalClient, SourceControlCheck, SourceControlFence, SourceControlRequest, SourceSummary } from "./client.ts";
+import { utcInputHint, utcMicroseconds } from "./utc-time.ts";
 
 const lastSequence = (1n << 64n) - 1n;
 
@@ -68,13 +69,15 @@ export function SourceWatermark({ client, cut, authority, sources, names, access
   const partition = source?.partitions.find((value) => String(value.partition) === partitionId);
   const nextSequence = partition && BigInt(partition.control_sequence) < lastSequence
     ? (BigInt(partition.control_sequence) + 1n).toString() : undefined;
-  const valid = source && partition && !partition.partition_ended && nextSequence && (ending ? checkAvailable : validInt64(time));
+  const micros = utcMicroseconds(time);
+  const valid = source && partition && !partition.partition_ended && nextSequence && (ending ? checkAvailable : micros !== undefined);
   const available = access?.ready && !access.busy && !active;
   const sameWorkspace = !pending || (pending.instance === cut.instance_id && pending.authority === authority);
-  const request: SourceControlRequest | undefined = valid ? {
+  const action: SourceControlRequest["action"] | undefined = ending ? { op: "end_partition" } : micros !== undefined ?
+    { op: "advance_watermark", watermark: { type: "timestamp_utc", value: micros } } : undefined;
+  const request: SourceControlRequest | undefined = valid && action ? {
     source_id: source.source_id, epoch: source.epoch, partition: partition.partition,
-    sequence: nextSequence, expected_offset: partition.high_water, action: ending ? { op: "end_partition" } :
-      { op: "advance_watermark", watermark: { type: "timestamp_utc", value: time } },
+    sequence: nextSequence, expected_offset: partition.high_water, action,
   } : undefined;
   const checkScope = ending && !pending && available && request ?
     [cut.instance_id, cut.run_id, cut.published_commit, authority, request.source_id,
@@ -220,9 +223,9 @@ export function SourceWatermark({ client, cut, authority, sources, names, access
         </div>}
         {!ending && <div className="typed-field">
           <label htmlFor="watermark-time">Watermark (UTC microseconds)</label>
-          <input id="watermark-time" inputMode="numeric" value={time} onChange={(event) => setTime(event.target.value)}
-            aria-invalid={time !== "" && !validInt64(time) || undefined} aria-describedby="watermark-time-help" />
-          <small id="watermark-time-help">Enter signed microseconds since the Unix epoch.</small>
+          <input id="watermark-time" value={time} onChange={(event) => setTime(event.target.value)}
+            aria-invalid={time !== "" && micros === undefined || undefined} aria-describedby="watermark-time-help" />
+          <small id="watermark-time-help">{utcInputHint(time)}</small>
         </div>}
       </fieldset>}
       {!pending && partition && <p>Data offset {partition.high_water}. {nextSequence

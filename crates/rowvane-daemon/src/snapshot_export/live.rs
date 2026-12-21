@@ -1,8 +1,9 @@
 use super::{
-    Completion, ExportCut, MAX_EXPORT_BYTES, incomplete,
+    Completion, ExportCut, LINEAGE_CAPABILITY, MAX_EXPORT_BYTES, incomplete,
     spool::Publication,
     verification::{FOOTER_LIMIT, Verification, parse},
 };
+use crate::catalog_apply::SourceLineage;
 use crate::client_submit::{
     Client, check_runtime_path, open_private_directory, read_session, same_live_session,
 };
@@ -10,6 +11,7 @@ use crate::gateway::GatewayDirectory;
 use crate::live_workspace::StatusFence;
 use crate::source_handoff::{self, SourceProof};
 use crate::view_cli::{Selector, check_expected_generation};
+use crate::watch_view::valid_lineage;
 use crate::write_proof::{self, WriteProof};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes};
@@ -33,6 +35,62 @@ pub(crate) enum ExportGuard<'a> {
     Write(&'a WriteProof),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ExportOptions {
+    pub(crate) consent: bool,
+    pub(crate) include_lineage: bool,
+}
+
+impl ExportOptions {
+    fn check(&self, status: &Status) -> Result<bool> {
+        let encrypted = check_export_status(status, self.consent)?;
+        if self.include_lineage
+            && !status
+                .capabilities
+                .iter()
+                .any(|name| name == LINEAGE_CAPABILITY)
+        {
+            return Err(Error::new(
+                "EXPORT_UNSUPPORTED",
+                "the daemon does not support lineage-aware result export",
+            ));
+        }
+        Ok(encrypted)
+    }
+
+    fn expected_lineage(
+        &self,
+        status: &Status,
+        guard: Option<ExportGuard<'_>>,
+    ) -> Result<Option<SourceLineage>> {
+        if !self.include_lineage {
+            return Ok(None);
+        }
+        let claimed = status.write_lineage.as_ref().ok_or_else(lineage_mismatch)?;
+        let lineage = SourceLineage::deserialize(claimed)
+            .ok()
+            .filter(|lineage| valid_lineage(claimed, lineage))
+            .ok_or_else(lineage_mismatch)?;
+        if guard.is_some_and(|guard| {
+            let expected = match guard {
+                ExportGuard::Source(proof) => proof.lineage(),
+                ExportGuard::Write(proof) => &proof.lineage,
+            };
+            expected != &lineage
+        }) {
+            return Err(lineage_mismatch());
+        }
+        Ok(Some(lineage))
+    }
+}
+
+fn lineage_mismatch() -> Error {
+    Error::new(
+        "EXPORT_LINEAGE_MISMATCH",
+        "the live result requires a valid write lineage matching the status and any supplied proof",
+    )
+}
+
 #[derive(Deserialize)]
 pub(super) struct Status {
     api_major: u16,
@@ -40,6 +98,8 @@ pub(super) struct Status {
     pub(super) published_commit: DecimalU64,
     pub(super) capabilities: Vec<String>,
     limits: Limits,
+    #[serde(default, deserialize_with = "crate::live_workspace::present_lineage")]
+    write_lineage: Option<serde_json::Value>,
 }
 
 impl Status {
@@ -79,7 +139,7 @@ pub(crate) async fn wait_for_export(
     requirements: &Path,
     duration: Duration,
     name: &OsStr,
-    consent: bool,
+    options: ExportOptions,
     selector: &mut Selector,
     expected_generation: Option<DecimalU64>,
 ) -> Result<SourceProof> {
@@ -94,7 +154,8 @@ pub(crate) async fn wait_for_export(
         async |client, proof| {
             let (verified_instance, source_commit) = proof.observed_cut();
             let status: Status = client.checked_get("/api/v1/status").await?;
-            check_export_status(&status, consent)?;
+            options.check(&status)?;
+            options.expected_lineage(&status, Some(ExportGuard::Source(proof)))?;
             if &status.instance_id != verified_instance || status.published_commit < source_commit {
                 return Err(Error::new(
                     "WORKSPACE_CHANGED",
@@ -173,7 +234,7 @@ pub(crate) async fn export_live(
     runtime_path: &Path,
     selector: &Selector,
     name: &OsStr,
-    consent: bool,
+    options: ExportOptions,
     guard: Option<ExportGuard<'_>>,
     expected_generation: Option<DecimalU64>,
     fence: &StatusFence,
@@ -182,7 +243,8 @@ pub(crate) async fn export_live(
     let client = Client::new(read_session(&runtime)?)?;
     let status: Status = client.checked_get("/api/v1/status").await?;
     fence.check(&status.instance_id, status.published_commit)?;
-    let encrypted = check_export_status(&status, consent)?;
+    let encrypted = options.check(&status)?;
+    let expected_lineage = options.expected_lineage(&status, guard)?;
     let max_bytes = status.max_bytes();
     let minimum = checked_minimum(&client, &status, guard).await?;
     let view = selector
@@ -204,13 +266,30 @@ pub(crate) async fn export_live(
         .open_snapshot(
             &format!("/api/v1/views/{}/snapshot-handles", view.id.as_str()),
             after_write,
+            options.include_lineage,
         )
         .await?;
     let handle: Id =
         serde_json::from_value(snapshot["handle"].clone()).map_err(|_| incomplete())?;
     let route = format!("/api/v1/snapshot-handles/{}", handle.as_str());
     let receive = async {
+        let claimed_lineage = snapshot.get("write_lineage").cloned();
         let snapshot: Snapshot = serde_json::from_value(snapshot).map_err(|_| incomplete())?;
+        let lineage_matches = if let Some(expected) = expected_lineage.as_ref() {
+            snapshot.cut.write_lineage.as_ref() == Some(expected)
+                && claimed_lineage
+                    .as_ref()
+                    .is_some_and(|value| valid_lineage(value, expected))
+        } else {
+            claimed_lineage.is_none()
+        };
+        if !lineage_matches {
+            return Err(if options.include_lineage {
+                lineage_mismatch()
+            } else {
+                incomplete()
+            });
+        }
         if snapshot.cut.run_id.as_deref() != Some(client.run_id.as_str())
             || snapshot.cut.instance_id != status.instance_id
             || snapshot.cut.view_id != view.id
@@ -223,7 +302,7 @@ pub(crate) async fn export_live(
             return Err(incomplete());
         }
         let (body, _connection) = client
-            .get_ndjson(&format!("{route}/export"), consent)
+            .get_ndjson(&format!("{route}/export"), options.consent)
             .await?;
         let mut publication =
             Publication::in_runtime(&runtime.folder, name).map_err(destination)?;
@@ -367,6 +446,7 @@ mod tests {
                 view_id: Id::new("2d933afa-55d6-4ed0-a1ee-d5d3364dd4e2").unwrap(),
                 published_commit: DecimalU64::new(4),
                 generation: DecimalU64::new(1),
+                write_lineage: None,
             },
             columns: vec![Column {
                 name: Identifier::new("v", false).unwrap(),

@@ -322,6 +322,31 @@ async fn write_export_refuses_an_original_receipt_on_the_guarded_and_released_re
     .unwrap();
     let write = submit_receipt(run_submit(root, true).await);
     let original = submit_receipt(prepare(root, "original.json").await);
+    let archive = submit_receipt(
+        export(
+            root,
+            "original.json",
+            "trusted.ndjson",
+            &["--include-lineage", "yes"],
+        )
+        .await,
+    );
+    assert_eq!(archive["format"], "rowvane-results-v2");
+    assert_eq!(archive["write_lineage"], original["lineage"]);
+    let legacy = submit_receipt(export(root, "original.json", "legacy.ndjson", &[]).await);
+    assert_eq!(legacy["format"], "rowvane-results-v1");
+    assert!(legacy.get("write_lineage").is_none());
+    let header: Value = serde_json::from_str(
+        fs::read_to_string(root.join("runtime/exports/trusted.ndjson"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["write_lineage"], archive["write_lineage"]);
+    assert_eq!(header["format"], archive["format"]);
+    fs::rename(root.join("runtime/exports"), root.join("original-archives")).unwrap();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     submit_receipt(
@@ -379,10 +404,65 @@ async fn write_export_refuses_an_original_receipt_on_the_guarded_and_released_re
     let guarded = submit_receipt(prepare(root, "guarded.json").await);
     assert_eq!(guarded["lineage"]["kind"], "guarded");
     assert_eq!(guarded["receipt"], original["receipt"]);
-    let guarded_export = submit_receipt(export(root, "guarded.json", "guarded.ndjson", &[]).await);
+    let guarded_export = submit_receipt(
+        export(
+            root,
+            "guarded.json",
+            "guarded.ndjson",
+            &["--include-lineage", "yes"],
+        )
+        .await,
+    );
     assert_eq!(
         guarded_export["published_commit"],
         original["published_commit"]
+    );
+    assert_eq!(guarded_export["write_lineage"], guarded["lineage"]);
+    let compare = async |before: &str, after: &str, output: &str| {
+        run_cli(
+            root,
+            &[
+                "compare-results",
+                "--before",
+                before,
+                "--after",
+                after,
+                "--output",
+                output,
+            ],
+        )
+        .await
+    };
+    refused(
+        compare(
+            "original-archives/trusted.ndjson",
+            "runtime/exports/guarded.ndjson",
+            "refused.ndjson",
+        )
+        .await,
+        "COMPARE_LINEAGE_MISMATCH",
+    );
+    assert!(!root.join("refused.ndjson").exists());
+    refused(
+        compare(
+            "original-archives/legacy.ndjson",
+            "original-archives/trusted.ndjson",
+            "refused.ndjson",
+        )
+        .await,
+        "COMPARE_LINEAGE_MISMATCH",
+    );
+    assert!(!root.join("refused.ndjson").exists());
+    assert_eq!(
+        submit_receipt(
+            compare(
+                "original-archives/legacy.ndjson",
+                "original-archives/legacy.ndjson",
+                "legacy-diff.ndjson"
+            )
+            .await
+        )["added_rows"],
+        "0"
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -413,7 +493,7 @@ async fn write_export_refuses_an_original_receipt_on_the_guarded_and_released_re
         )
         .await,
     );
-    submit_receipt(
+    let released = submit_receipt(
         run_cli(
             root,
             &[
@@ -441,6 +521,172 @@ async fn write_export_refuses_an_original_receipt_on_the_guarded_and_released_re
             .join("runtime/exports/released.ndjson.manifest.json")
             .exists()
     );
+    let export_branch = async |name: &str| {
+        submit_receipt(
+            run_cli(
+                root,
+                &[
+                    "export-live-results",
+                    "--runtime-dir",
+                    "runtime",
+                    "--view",
+                    VIEW,
+                    "--name",
+                    name,
+                    "--include-lineage",
+                    "yes",
+                ],
+            )
+            .await,
+        )
+    };
+    let equal = export_branch("released-trusted.ndjson").await;
+    assert_eq!(equal["instance_id"], archive["instance_id"]);
+    assert_eq!(equal["published_commit"], archive["published_commit"]);
+    assert_eq!(
+        equal["write_lineage"],
+        json!({"kind":"released","authority_epoch":released["authority_epoch"]})
+    );
+    for before in [
+        "original-archives/trusted.ndjson",
+        "runtime/exports/guarded.ndjson",
+    ] {
+        refused(
+            compare(
+                before,
+                "runtime/exports/released-trusted.ndjson",
+                "refused.ndjson",
+            )
+            .await,
+            "COMPARE_LINEAGE_MISMATCH",
+        );
+        assert!(!root.join("refused.ndjson").exists());
+    }
+    let auth = format!(
+        "{auth}X-RowVane-Write-Epoch: {}\r\n",
+        released["authority_epoch"].as_str().unwrap()
+    );
+    catalog_fixture_post(
+        address,
+        &auth,
+        "transactions",
+        json!({
+            "producer_id":original["producer_id"],"sequence":"2","mutations":[insert("32")],
+        }),
+    )
+    .await;
+    let higher = export_branch("higher.ndjson").await;
+    assert!(
+        higher["published_commit"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > archive["published_commit"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+    );
+    refused(
+        compare(
+            "original-archives/trusted.ndjson",
+            "runtime/exports/higher.ndjson",
+            "refused.ndjson",
+        )
+        .await,
+        "COMPARE_LINEAGE_MISMATCH",
+    );
+    assert!(!root.join("refused.ndjson").exists());
+    let changed = submit_receipt(
+        compare(
+            "runtime/exports/released-trusted.ndjson",
+            "runtime/exports/higher.ndjson",
+            "same-branch-changes.ndjson",
+        )
+        .await,
+    );
+    assert_eq!(changed["added_rows"], "1");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, _, stop, task) = start("restored/engine", "restored/gateway").await;
+    let restarted = export_branch("restarted.ndjson").await;
+    assert_ne!(restarted["run_id"], higher["run_id"]);
+    assert_eq!(restarted["write_lineage"], higher["write_lineage"]);
+    let diff = submit_receipt(
+        compare(
+            "runtime/exports/higher.ndjson",
+            "runtime/exports/restarted.ndjson",
+            "same-history.ndjson",
+        )
+        .await,
+    );
+    assert_eq!(diff["write_lineage"], higher["write_lineage"]);
+    assert_eq!(diff["added_rows"], "0");
+    assert_eq!(diff["removed_rows"], "0");
+    assert_eq!(
+        submit_receipt(
+            run_cli(
+                root,
+                &[
+                    "verify-results",
+                    "--input",
+                    "runtime/exports/restarted.ndjson"
+                ]
+            )
+            .await
+        ),
+        restarted,
+    );
+    fs::copy(
+        root.join("runtime/exports/restarted.ndjson"),
+        root.join("tampered.ndjson"),
+    )
+    .unwrap();
+    let mut tampered = restarted.clone();
+    tampered["write_lineage"] = json!({"kind":"original"});
+    fs::write(
+        root.join("tampered.ndjson.manifest.json"),
+        tampered.to_string(),
+    )
+    .unwrap();
+    refused(
+        run_cli(
+            root,
+            &[
+                "verify-results",
+                "--input",
+                "tampered.ndjson",
+                "--output",
+                "refused-proof.json",
+            ],
+        )
+        .await,
+        "EXPORT_INCOMPLETE",
+    );
+    assert!(!root.join("refused-proof.json").exists());
+    refused(
+        compare(
+            "runtime/exports/higher.ndjson",
+            "tampered.ndjson",
+            "refused.ndjson",
+        )
+        .await,
+        "EXPORT_INCOMPLETE",
+    );
+    assert!(!root.join("refused.ndjson").exists());
+    let bytes = fs::read(root.join("same-history.ndjson")).unwrap();
+    assert!(
+        !compare(
+            "runtime/exports/higher.ndjson",
+            "runtime/exports/restarted.ndjson",
+            "same-history.ndjson"
+        )
+        .await
+        .status
+        .success()
+    );
+    assert_eq!(fs::read(root.join("same-history.ndjson")).unwrap(), bytes);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -471,6 +717,171 @@ async fn write_export_rejects_malformed_documents_and_conflicting_handoff_flags(
         );
     }
     assert!(!root.join("runtime/exports").exists());
+}
+
+#[tokio::test]
+async fn lineage_export_refuses_inconsistent_status_before_downloading_or_publishing() {
+    let roots = Roots::new();
+    let root = &roots.0;
+    prepare_batch(&roots);
+    let (address, auth, stop, task) = start_client_server(&roots).await;
+    catalog(address, &auth).await;
+    submit_receipt(run_client(root, "register-client", false).await);
+    fs::write(
+        root.join("batch.json"),
+        json!({"mutations":[insert("51")]}).to_string(),
+    )
+    .unwrap();
+    submit_receipt(run_submit(root, true).await);
+    let proof = submit_receipt(prepare(root, "proof.json").await);
+    let source_table = "065bbec2-c08a-4615-b58d-0be824d8b6e5";
+    let source = "065bbec2-c08a-4615-b58d-0be824d8b6e6";
+    let source_key = "065bbec2-c08a-4615-b58d-0be824d8b6e7";
+    catalog_fixture_post(address, &auth, "catalog/tables", json!({
+        "table_id":source_table,"definition":{"name":"progress_items","primary_key_column_id":source_key,"columns":[
+            {"column_id":source_key,"name":"id","type":"int64","nullable":false},
+        ]},
+    })).await;
+    catalog_fixture_post(address, &auth, "sources", json!({
+        "source_id":source,"definition":{"table_id":source_table,"mode":"versioned","partitions":1},
+    })).await;
+    fs::write(
+        root.join("requirements.json"),
+        json!({
+            "format_version":"1","instance_id":proof["instance_id"],"lineage":proof["lineage"],
+            "positions":[{"source_id":source,"epoch":"1","partition":0,"min_offset":"0"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    submit_receipt(
+        run_cli(
+            root,
+            &[
+                "wait-source",
+                "--runtime-dir",
+                "runtime",
+                "--requirements",
+                "requirements.json",
+                "--timeout",
+                "3",
+                "--output",
+                "source-proof.json",
+            ],
+        )
+        .await,
+    );
+    let released =
+        json!({"kind":"released","authority_epoch":"065bbec2-c08a-4615-b58d-0be824d8b6e8"});
+    let guarded = json!({"kind":"guarded","backup_index_sha256":"a".repeat(64)});
+    for (name, lineage, guard, include, expect_open) in [
+        ("different.ndjson", Some(released), &[][..], true, true),
+        ("missing.ndjson", None, &[][..], true, false),
+        ("null.ndjson", Some(Value::Null), &[][..], true, false),
+        (
+            "extra.ndjson",
+            Some(json!({"kind":"original","unexpected":true})),
+            &[][..],
+            true,
+            false,
+        ),
+        (
+            "digest.ndjson",
+            Some(json!({"kind":"guarded","backup_index_sha256":"bad"})),
+            &[][..],
+            true,
+            false,
+        ),
+        (
+            "write-proof.ndjson",
+            Some(guarded.clone()),
+            &["--after-write", "proof.json"][..],
+            true,
+            false,
+        ),
+        (
+            "source-proof.ndjson",
+            Some(guarded.clone()),
+            &["--after", "source-proof.json"][..],
+            true,
+            false,
+        ),
+        (
+            "wait-proof.ndjson",
+            Some(guarded),
+            &["--wait-for", "requirements.json", "--timeout", "3"][..],
+            true,
+            false,
+        ),
+        ("legacy.ndjson", None, &[][..], false, true),
+    ] {
+        let (listener, session) = relay_session(root).await;
+        let (done, mut finished) = oneshot::channel();
+        let relay = tokio::spawn(async move {
+            let (mut opened, mut downloaded, mut released) = (false, false, false);
+            loop {
+                let stream = tokio::select! {
+                    _ = &mut finished => return (opened, downloaded, released),
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let (mut stream, first, request) = relay_request(stream, address).await;
+                if first.starts_with("GET /api/v1/status ") {
+                    let (code, mut reply) = exchange(address, &request).await;
+                    assert_eq!(code, 200);
+                    if let Some(lineage) = &lineage {
+                        reply["write_lineage"] = lineage.clone();
+                    } else {
+                        reply.as_object_mut().unwrap().remove("write_lineage");
+                    }
+                    relay_reply(stream, code, &reply.to_string()).await;
+                } else {
+                    opened |= first.starts_with("POST /api/v1/views/")
+                        && first.contains("/snapshot-handles ");
+                    downloaded |= first.starts_with("GET /api/v1/snapshot-handles/")
+                        && first.contains("/export ");
+                    released |= first.starts_with("DELETE /api/v1/snapshot-handles/");
+                    let mut target = TcpStream::connect(address).await.unwrap();
+                    target.write_all(request.as_bytes()).await.unwrap();
+                    tokio::io::copy(&mut target, &mut stream).await.unwrap();
+                }
+            }
+        });
+        let mut args = vec![
+            "export-live-results",
+            "--runtime-dir",
+            "runtime",
+            "--view",
+            VIEW,
+            "--name",
+            name,
+        ];
+        if include {
+            args.extend(["--include-lineage", "yes"]);
+        }
+        args.extend_from_slice(guard);
+        let output = run_cli(root, &args).await;
+        let _ = done.send(());
+        let (opened, downloaded, released) = relay.await.unwrap();
+        fs::write(root.join("runtime/session.json"), session).unwrap();
+        if include {
+            assert!(
+                !output.status.success(),
+                "lineage-aware export accepted contradictory or absent status for {name}"
+            );
+            refused(output, "EXPORT_LINEAGE_MISMATCH");
+            assert!(!root.join("runtime/exports").exists());
+            assert!(!downloaded);
+        } else {
+            let legacy = submit_receipt(output);
+            assert_eq!(legacy["format"], "rowvane-results-v1");
+            assert!(legacy.get("write_lineage").is_none());
+            assert!(downloaded);
+        }
+        assert_eq!(opened, expect_open, "unexpected lease opening for {name}");
+        assert_eq!(released, expect_open, "unexpected lease release for {name}");
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -507,6 +918,16 @@ async fn write_export_keeps_consent_and_accepts_a_later_cut_from_other_writers()
     assert_eq!(proof["receipt"], first["receipt"]);
     refused(
         export(root, "proof.json", "report.ndjson", &[]).await,
+        "PLAINTEXT_EXPORT_CONFIRMATION",
+    );
+    refused(
+        export(
+            root,
+            "proof.json",
+            "trusted.ndjson",
+            &["--include-lineage", "yes"],
+        )
+        .await,
         "PLAINTEXT_EXPORT_CONFIRMATION",
     );
     assert!(!root.join("runtime/exports").exists());
@@ -547,6 +968,26 @@ async fn write_export_keeps_consent_and_accepts_a_later_cut_from_other_writers()
         "EXPORT_DESTINATION",
     );
     assert_eq!(fs::read(data).unwrap(), before);
+    let trusted = submit_receipt(
+        export(
+            root,
+            "proof.json",
+            "trusted.ndjson",
+            &["--confirm-plaintext", "yes", "--include-lineage", "yes"],
+        )
+        .await,
+    );
+    assert_eq!(trusted["format"], "rowvane-results-v2");
+    assert_eq!(trusted["write_lineage"], proof["lineage"]);
+    assert_eq!(trusted["published_commit"], manifest["published_commit"]);
+    assert_eq!(
+        fs::metadata(root.join("runtime/exports/trusted.ndjson"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

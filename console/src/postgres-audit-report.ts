@@ -2,6 +2,7 @@ import { validId } from "./client.ts";
 import type { Cut } from "./client.ts";
 
 const MAX_BYTES = 64 * 1024;
+const MAX_RANGE_BYTES = 256 * 1024;
 const U64_MAX = (1n << 64n) - 1n;
 const OUTBOX_MAX = (1n << 63n) - 1n;
 const MAX_ROWS = 1000n;
@@ -25,7 +26,15 @@ export type AuditFeed = Cut & {
   rows: Record<(typeof ROW_FIELDS)[number], string>;
   column_differences?: { column: string; changed_rows: string }[];
 } | { state: "limit_exceeded" | "delivery_pending" });
-export type PostgresAudit = Cut & { state: AuditState; feeds: AuditFeed[] };
+export type GroupAudit = Cut & { state: AuditState; feeds: AuditFeed[] };
+type AuditRange = AuditFeed & { range_number: number; open_start: boolean; open_end: boolean };
+export type AdjacentAudit = {
+  format_version: "1"; scope: "adjacent_key_ranges";
+  state: Exclude<AuditState, "matched"> | "ranges_matched" | "cuts_differ";
+  single_cut: false; same_observed_positions: boolean; range_count: number; completed_ranges: number;
+  ranges: AuditRange[];
+};
+export type PostgresAudit = GroupAudit | AdjacentAudit;
 
 function invalid(): Error {
   return new Error("Choose a valid RowVane PostgreSQL audit report.");
@@ -125,17 +134,54 @@ function readFeed(raw: unknown, enclosing?: Cut): AuditFeed {
   return { ...feed, state, postgres_rows, rowvane_rows, rows, ...(column_differences ? { column_differences } : {}) };
 }
 
+function readAdjacentAudit(value: Record<string, unknown>): AdjacentAudit {
+  onlyFields(value, ["format_version", "scope", "state", "single_cut", "same_observed_positions", "range_count", "completed_ranges", "ranges"]);
+  if (value.format_version !== "1" || value.single_cut !== false || !Array.isArray(value.ranges) ||
+      value.ranges.length < 2 || value.ranges.length > 64 || value.range_count !== value.ranges.length) throw invalid();
+  const range_count = value.ranges.length;
+  const ranges = value.ranges.map((raw, index): AuditRange => {
+    const { range_number, open_start, open_end, ...fields } = object(raw);
+    if (range_number !== index + 1 || open_start !== (index === 0) || open_end !== (index === range_count - 1)) throw invalid();
+    const feed = readFeed(fields);
+    if (feed.scope !== "key_range") throw invalid();
+    return { ...feed, range_number, open_start, open_end };
+  });
+  const identity = ["instance_id", "run_id", "schema", "feed_id", "table_id"] as const;
+  const positions = ["published_commit", "outbox_head", "confirmed_position", "rowvane_offset"] as const;
+  const first = ranges[0]!;
+  for (let index = 1; index < ranges.length; index++) {
+    const previous = ranges[index - 1]!, current = ranges[index]!;
+    if (identity.some((field) => first[field] !== current[field]) ||
+      (previous.published_commit === current.published_commit && previous.rowvane_offset !== current.rowvane_offset) || positions.some((field) => {
+      const prior = previous[field], latest = current[field];
+      return prior !== null && (latest === null || BigInt(latest) < BigInt(prior));
+    })) throw invalid();
+  }
+  const completed_ranges = ranges.filter((range) => "rows" in range).length;
+  const same_observed_positions = completed_ranges === ranges.length &&
+    ranges.every((range) => positions.every((field) => range[field] === first[field]));
+  const result = STATES.find((candidate) => ranges.some((range) => range.state === candidate));
+  const state = result === "matched" ? same_observed_positions ? "ranges_matched" : "cuts_differ" : result;
+  if (!state || value.state !== state || value.completed_ranges !== completed_ranges ||
+      value.same_observed_positions !== same_observed_positions) throw invalid();
+  return { format_version: "1", scope: "adjacent_key_ranges", state, single_cut: false, same_observed_positions,
+    range_count, completed_ranges, ranges };
+}
+
 export async function readPostgresAudit(file: Pick<Blob, "size" | "arrayBuffer">): Promise<PostgresAudit> {
-  if (!file.size || file.size > MAX_BYTES) throw new Error("Choose an audit report between 1 byte and 64 KiB.");
+  if (!file.size || file.size > MAX_RANGE_BYTES) throw new Error("Choose a range audit report up to 256 KiB or a regular report up to 64 KiB.");
   const bytes = await file.arrayBuffer();
   if (bytes.byteLength !== file.size) throw invalid();
   let raw: unknown;
   try {
     raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
+    if (file.size > MAX_BYTES) throw new Error("Choose a regular audit report up to 64 KiB.");
     throw invalid();
   }
   const value = object(raw);
+  if (value.scope === "adjacent_key_ranges") return readAdjacentAudit(value);
+  if (file.size > MAX_BYTES) throw new Error("Choose a regular audit report up to 64 KiB.");
   const cut = readCut(value);
   const state = stateOf(value.state);
   if (!Object.hasOwn(value, "format_version")) return { ...cut, state, feeds: [readFeed(value)] };

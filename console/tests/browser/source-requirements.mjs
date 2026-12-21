@@ -105,6 +105,10 @@ async (page) => {
   if (await minClock.inputValue() !== sources[0].time) throw new Error("The signed watermark was rounded.");
   await minClock.fill("-92233720368547758080");
   if (!await save.isDisabled()) throw new Error("The watermark input turned an overlong value into a valid boundary.");
+  await minClock.fill("1969-12-31T23:59:59.999999Z");
+  await panel.getByText("UTC microseconds -1", { exact: true }).waitFor();
+  const dated = await downloadJson();
+  if (dated.json.watermarks[0].min_watermark.value !== "-1") throw new Error("The UTC date was not saved as signed microseconds.");
   await minClock.fill(sources[0].time);
   await minOffset.fill("18446744073709551615");
   await select.selectOption(sources[1].source);

@@ -418,8 +418,271 @@ class AuditPageValidationTest(unittest.TestCase):
                     postgres_outbox.read_audit_key(path)
 
 
+class AdjacentAuditTest(unittest.TestCase):
+    @staticmethod
+    def keys(kind, values):
+        return [{"type": kind, "value": value} for value in values]
+
+    def test_split_manifest_requires_strict_ordered_typed_points(self):
+        integer = self.keys("int64", ["-9223372036854775808", "-10", "-1", "9", "9223372036854775807"])
+        text = self.keys("text", ["A", "a", "z", "é"])
+        with tempfile.TemporaryDirectory(prefix="rowvane-split-plan-") as directory:
+            path = Path(directory) / "points.json"
+            for points in (integer, text):
+                document = {"format_version": "1", "split_points": points}
+                path.write_text(json.dumps(document), encoding="utf-8")
+                self.assertEqual(postgres_outbox.read_audit_split_points(path), points)
+            for points in [[], [None], [integer[0], text[0]], [integer[1], integer[1]],
+                           [integer[2], integer[1]], [text[1], text[0]],
+                           self.keys("int64", ["-0"]), self.keys("int64", ["9223372036854775808"]),
+                           self.keys("text", ["\0"]), self.keys("text", ["\ud800"]),
+                           self.keys("int64", [str(index) for index in range(64)])]:
+                path.write_text(json.dumps({"format_version": "1", "split_points": points}), encoding="utf-8")
+                with self.subTest(points=points[:2]), self.assertRaises(ValueError):
+                    postgres_outbox.read_audit_split_points(path)
+            for contents in [b'null', b'{}', b'{"format_version":"2","split_points":[]}',
+                             b'{"format_version":"1","split_points":[{"type":"int64","value":"0","value":"1"}]}']:
+                path.write_bytes(contents)
+                with self.subTest(contents=contents), self.assertRaises(ValueError):
+                    postgres_outbox.read_audit_split_points(path)
+
+    def test_adjacent_ranges_report_completed_counts_and_equal_observed_positions(self):
+        points = self.keys("int64", ["-9223372036854775808", "9223372036854775807"])
+        cut = {"instance_id": str(uuid4()), "run_id": str(uuid4()), "published_commit": "100",
+               "schema": "inventory", "feed_id": str(uuid4()), "table_id": str(uuid4()),
+               "outbox_head": "8", "confirmed_position": "8", "rowvane_offset": "8"}
+        matched = {**cut, "state": "matched", "scope": "key_range", "postgres_rows": "1", "rowvane_rows": "1",
+                   "rows": {"equal": "1", "changed": "0", "postgres_only": "0", "rowvane_only": "0"}}
+        different = {**matched, "state": "different", "rows": {**matched["rows"], "equal": "0", "changed": "1"}}
+        for reports, state, complete, shared in [
+            ([matched, matched, matched], "ranges_matched", 3, True),
+            ([different, matched, different], "different", 3, True),
+            ([matched, {**matched, "published_commit": "101"}, {**matched, "published_commit": "101"}], "cuts_differ", 3, False),
+            ([matched, *[{**matched, "published_commit": "101", "outbox_head": "9", "confirmed_position": "9", "rowvane_offset": "9"}] * 2],
+             "cuts_differ", 3, False),
+            ([matched, {**cut, "state": "limit_exceeded"}, matched], "limit_exceeded", 2, False),
+            ([matched, {**cut, "state": "delivery_pending"}, matched], "delivery_pending", 2, False),
+        ]:
+            with self.subTest(state=state, shared=shared), patch("postgres_outbox.audit_outbox", side_effect=reports) as audit:
+                result = postgres_outbox.audit_adjacent_ranges(None, None, cut["table_id"], outbox_schema="inventory",
+                                                               split_points=points, max_rows=1)
+                self.assertEqual([call.kwargs["after"] for call in audit.call_args_list], [None, *points])
+                self.assertEqual([call.kwargs["through"] for call in audit.call_args_list], [*points, None])
+                self.assertTrue(all(call.kwargs["max_rows"] == 1 for call in audit.call_args_list))
+                self.assertEqual((result["state"], result["completed_ranges"], result["same_observed_positions"]),
+                                 (state, complete, shared))
+                self.assertFalse(result["single_cut"])
+                self.assertEqual(result["range_count"], 3)
+                self.assertEqual([entry["open_start"] for entry in result["ranges"]], [True, False, False])
+                self.assertEqual([entry["open_end"] for entry in result["ranges"]], [False, False, True])
+                self.assertEqual([entry["state"] for entry in result["ranges"]], [entry["state"] for entry in reports])
+                self.assertEqual([entry["published_commit"] for entry in result["ranges"]],
+                                 [entry["published_commit"] for entry in reports])
+                self.assertNotIn("whole_table_cut", result)
+                for point in points:
+                    self.assertNotIn(point["value"], json.dumps(result))
+
+        for changed in [{**matched, "run_id": str(uuid4())}, {**matched, "feed_id": str(uuid4())},
+                        {**matched, "published_commit": "99"}, {**matched, "outbox_head": "7"},
+                        {**matched, "outbox_head": "9", "confirmed_position": "9", "rowvane_offset": "9"}]:
+            with patch("postgres_outbox.audit_outbox", side_effect=[matched, changed]), self.assertRaises(RuntimeError):
+                postgres_outbox.audit_adjacent_ranges(None, None, cut["table_id"], outbox_schema="inventory",
+                                                      split_points=points)
+
+    def test_wait_keeps_postgres_observation_continuity_across_ranges(self):
+        cut = {"instance_id": str(uuid4()), "run_id": str(uuid4()), "published_commit": "100",
+               "schema": "inventory", "feed_id": str(uuid4()), "table_id": str(uuid4()),
+               "outbox_head": "8", "confirmed_position": "8", "rowvane_offset": "8"}
+        report = {**cut, "state": "matched"}
+        snapshots = iter([{**cut, "rowvane_offset": None}, {**cut, "rowvane_offset": None, "outbox_head": "7"}])
+
+        def audit(*args, observe_postgres=None, **kwargs):
+            observe_postgres(next(snapshots))
+            return report
+
+        with patch("postgres_outbox.audit_outbox", side_effect=audit), self.assertRaisesRegex(RuntimeError, "regressed"):
+            postgres_outbox.audit_adjacent_ranges(None, None, cut["table_id"], outbox_schema="inventory",
+                                                  split_points=self.keys("int64", ["1"]),
+                                                  deadline=time.monotonic() + 5)
+
+        snapshots = iter([{**cut, "rowvane_offset": None, "published_commit": "95"},
+                          {**cut, "rowvane_offset": None, "published_commit": "99"}])
+        with patch("postgres_outbox.audit_outbox", side_effect=audit), self.assertRaisesRegex(RuntimeError, "regressed"):
+            postgres_outbox.audit_adjacent_ranges(None, None, cut["table_id"], outbox_schema="inventory",
+                                                  split_points=self.keys("int64", ["1"]))
+
+    def test_invalid_split_invocation_cannot_read_a_feed(self):
+        with patch("postgres_outbox.audit_outbox") as audit, self.assertRaises(ValueError):
+            postgres_outbox.audit_adjacent_ranges(None, None, str(uuid4()), outbox_schema="inventory",
+                                                  split_points=self.keys("int64", ["1", "1"]))
+        audit.assert_not_called()
+
+    def test_cli_refuses_split_plan_in_other_modes_or_with_explicit_bounds(self):
+        with tempfile.TemporaryDirectory(prefix="rowvane-split-cli-") as directory:
+            base = [sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--runtime-dir", directory,
+                    "--mapped", "--outbox-schema", "inventory", "--table-id", str(uuid4()),
+                    "--audit-split-points", Path(directory) / "missing.json"]
+            for extra in [["--once"], ["--inspect"], ["--audit", "--audit-after-key", "missing.json"],
+                          ["--audit", "--audit-through-key", "missing.json"]]:
+                result = subprocess.run(base + extra, capture_output=True, text=True, timeout=3)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("--audit-split-points requires a single-feed --audit", result.stderr)
+
+
 @unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
 class NamedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
+    def test_adjacent_range_audit_live_boundaries_and_independent_positions(self):
+        sql(PSQL, """
+            CREATE TABLE "Warehouse Read"."Range Integers" (id bigint PRIMARY KEY, quantity bigint);
+            INSERT INTO "Warehouse Read"."Range Integers" VALUES
+                (-9223372036854775808, 11), (9007199254740993, 22), (9223372036854775807, 33);
+            CREATE TABLE "Warehouse Read"."Range Text" (id varchar(16) COLLATE "C" PRIMARY KEY, quantity bigint);
+            INSERT INTO "Warehouse Read"."Range Text" VALUES
+                ('A-private', 1), ('a-private', 2), ('z-private', 3), ('é-private', 4);
+        """)
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-adjacent-ranges-") as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+
+                def send(method, route, payload=None):
+                    status, document = request(session, method, route, payload)
+                    self.assertEqual(status, 200, document)
+                    return document
+
+                @contextmanager
+                def open_rows(route, payload):
+                    with open_response(session, "POST", route, payload) as response:
+                        yield response
+
+                for namespace, name in [("integer_range_feed", "Range Integers"), ("text_range_feed", "Range Text")]:
+                    self.addCleanup(sql, PSQL, f"DROP SCHEMA IF EXISTS {namespace} CASCADE;")
+                    self.install({"schema": "Warehouse Read", "table": name, "key": "id", "columns": [
+                        {"source": "id", "target": "id"}, {"source": "quantity", "target": "quantity"},
+                    ]}, outbox_schema=namespace)
+                    manifest = postgres_outbox.prepare_catalog(self.pg, str(uuid4()), name, outbox_schema=namespace)
+                    table_id = manifest["tables"][0]["table_id"]
+                    manifest_path = root / f"{namespace}.json"
+                    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                    daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--manifest", manifest_path)
+                    drain(self.pg, send, table_id, mapped=True, outbox_schema=namespace)
+                    if namespace == "integer_range_feed":
+                        integer_table = table_id
+                    else:
+                        text_table = table_id
+
+                integer_points = [{"type": "int64", "value": "9007199254740993"}]
+                text_points = [{"type": "text", "value": key} for key in ("A-private", "z-private")]
+
+                def audit_int(max_rows=2):
+                    return postgres_outbox.audit_adjacent_ranges(
+                        self.pg, send, integer_table, outbox_schema="integer_range_feed", split_points=integer_points,
+                        max_rows=max_rows, open_rows=open_rows,
+                    )
+
+                matched = audit_int()
+                self.assertEqual((matched["state"], matched["single_cut"], matched["same_observed_positions"]),
+                                 ("ranges_matched", False, True))
+                self.assertEqual([entry["postgres_rows"] for entry in matched["ranges"]], ["2", "1"])
+                limited = audit_int(max_rows=1)
+                self.assertEqual((limited["state"], limited["single_cut"], limited["completed_ranges"]),
+                                 ("limit_exceeded", False, 1))
+                self.assertEqual([entry["state"] for entry in limited["ranges"]], ["limit_exceeded", "matched"])
+
+                plan = root / "private-split-points.json"
+                plan.write_text(json.dumps({"format_version": "1", "split_points": text_points}), encoding="utf-8")
+                plan.chmod(0o600)
+                output = root / "audit.json"
+                cli = [sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--audit", "--mapped",
+                       "--outbox-schema", "text_range_feed", "--table-id", text_table, "--runtime-dir", runtime,
+                       "--psql", PSQL, "--audit-split-points", plan, "--audit-max-rows", "2", "--audit-columns"]
+                result = subprocess.run(cli + ["--output", output], capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = json.loads(result.stdout)
+                self.assertEqual((text["state"], text["single_cut"], text["same_observed_positions"]),
+                                 ("ranges_matched", False, True))
+                self.assertEqual([entry["rowvane_rows"] for entry in text["ranges"]], ["1", "2", "1"])
+                self.assertEqual(output.read_text(encoding="utf-8"), result.stdout)
+                self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+                for hidden in ["A-private", "a-private", "z-private", "é-private", "Warehouse Read"]:
+                    self.assertNotIn(hidden, result.stdout)
+
+                original_audit = postgres_outbox.audit_outbox
+                calls = 0
+
+                def audit_then_move(*args, **kwargs):
+                    nonlocal calls
+                    report = original_audit(*args, **kwargs)
+                    calls += 1
+                    if calls == 1:
+                        sql(PSQL, 'UPDATE "Warehouse Read"."Range Integers" SET quantity = 44 WHERE id = 9223372036854775807;')
+                        drain(self.pg, send, integer_table, mapped=True, outbox_schema="integer_range_feed")
+                    return report
+
+                with patch("postgres_outbox.audit_outbox", side_effect=audit_then_move):
+                    moved = audit_int()
+                self.assertEqual((moved["state"], moved["single_cut"], moved["completed_ranges"]), ("cuts_differ", False, 2))
+                self.assertNotIn("whole_table_cut", moved)
+                self.assertLess(int(moved["ranges"][0]["rowvane_offset"]), int(moved["ranges"][1]["rowvane_offset"]))
+
+                sql(PSQL, 'UPDATE "Warehouse Read"."Range Integers" SET quantity = 55 WHERE id = 9007199254740993;')
+                waiting = audit_int()
+                self.assertEqual((waiting["state"], waiting["completed_ranges"], waiting["single_cut"]),
+                                 ("delivery_pending", 0, False))
+                self.assertTrue(all("rows" not in entry for entry in waiting["ranges"]))
+                drain(self.pg, send, integer_table, mapped=True, outbox_schema="integer_range_feed")
+
+                # A repair or trigger-bypassing update can move a mismatch between independently read ranges.
+                sql(PSQL, '''BEGIN; SET LOCAL session_replication_role = replica;
+                    UPDATE "Warehouse Read"."Range Integers" SET quantity = 99 WHERE id = 9223372036854775807;
+                    COMMIT;''')
+                reads = 0
+
+                def audit_then_shift(*args, **kwargs):
+                    nonlocal reads
+                    report = original_audit(*args, **kwargs)
+                    reads += 1
+                    if reads == 1:
+                        sql(PSQL, '''BEGIN; SET LOCAL session_replication_role = replica;
+                            UPDATE "Warehouse Read"."Range Integers" SET quantity = 44 WHERE id = 9223372036854775807;
+                            UPDATE "Warehouse Read"."Range Integers" SET quantity = 99 WHERE id = -9223372036854775808;
+                            COMMIT;''')
+                    return report
+
+                with patch("postgres_outbox.audit_outbox", side_effect=audit_then_shift):
+                    independent = audit_int()
+                self.assertEqual([entry["state"] for entry in independent["ranges"]], ["matched", "matched"])
+                self.assertEqual((independent["state"], independent["same_observed_positions"], independent["single_cut"]),
+                                 ("ranges_matched", True, False))
+                self.assertNotIn("whole_table_cut", independent)
+
+                sql(PSQL, """
+                    BEGIN;
+                    SET LOCAL session_replication_role = replica;
+                    UPDATE "Warehouse Read"."Range Integers" SET quantity = 99
+                    WHERE id IN (-9223372036854775808, 9007199254740993, 9223372036854775807);
+                    UPDATE "Warehouse Read"."Range Text" SET quantity = 99 WHERE id IN ('A-private', 'é-private');
+                    COMMIT;
+                """)
+                differences = audit_int()
+                self.assertEqual((differences["state"], differences["single_cut"], differences["same_observed_positions"]),
+                                 ("different", False, True))
+                self.assertEqual([entry["rows"]["changed"] for entry in differences["ranges"]], ["2", "1"])
+                for hidden in ["-9223372036854775808", "9007199254740993", "9223372036854775807"]:
+                    self.assertNotIn(hidden, json.dumps(differences))
+                text_differences = subprocess.run(cli, capture_output=True, text=True, timeout=30)
+                self.assertEqual(text_differences.returncode, 0, text_differences.stderr)
+                text = json.loads(text_differences.stdout)
+                self.assertEqual((text["state"], text["single_cut"], text["same_observed_positions"]),
+                                 ("different", False, True))
+                self.assertEqual([entry["rows"]["changed"] for entry in text["ranges"]], ["1", "0", "1"])
+                self.assertEqual([entry["column_differences"] for entry in text["ranges"]], [
+                    [{"column": "quantity", "changed_rows": "1"}], [], [{"column": "quantity", "changed_rows": "1"}],
+                ])
+
     def install_uuid_feed(self):
         self.addCleanup(sql, PSQL, 'DROP SCHEMA IF EXISTS uuid_feed CASCADE;')
         sql(PSQL, """

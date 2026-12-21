@@ -1,3 +1,4 @@
+use crate::catalog_apply::SourceLineage;
 use rowvane_core::{
     Column, Error, Result, Value,
     durable::{DecimalU64, Id},
@@ -24,7 +25,7 @@ mod verification;
 pub(crate) use compare::{ComparisonChange, ComparisonFormat, KeyedComparison, compare};
 pub(crate) use convert::convert;
 pub(crate) use csv_snapshot::{SnapshotDestination, convert_snapshot};
-pub(crate) use live::{ExportGuard, export_live, wait_for_export};
+pub(crate) use live::{ExportGuard, ExportOptions, export_live, wait_for_export};
 pub(crate) use report_pair::{
     MAX_REPORT_PAIR_REQUEST_BYTES, REPORT_PAIR_CAPABILITY, REPORT_SNAPSHOTS_ROUTE, ReportView,
     check_report_views, convert_report_pair, export_report_pair, verify_report_pair,
@@ -33,7 +34,9 @@ pub(crate) use spool::ResultFile;
 pub(crate) use table_transfer::export_table_csv;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const LINEAGE_CAPABILITY: &str = "snapshot_export_lineage";
 const FORMAT: &str = "rowvane-results-v1";
+const LINEAGE_FORMAT: &str = "rowvane-results-v2";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ExportCut {
@@ -42,6 +45,24 @@ pub(crate) struct ExportCut {
     pub(crate) view_id: Id,
     pub(crate) published_commit: DecimalU64,
     pub(crate) generation: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) write_lineage: Option<SourceLineage>,
+}
+
+impl ExportCut {
+    fn format(&self) -> &'static str {
+        if self.write_lineage.is_some() {
+            LINEAGE_FORMAT
+        } else {
+            FORMAT
+        }
+    }
+
+    fn valid_lineage(&self) -> bool {
+        self.write_lineage.as_ref().is_none_or(|lineage| {
+            lineage.valid() && self.run_id.as_ref().is_some_and(|run| Id::new(run).is_ok())
+        })
+    }
 }
 
 pub(crate) struct ExportEncoder {
@@ -86,13 +107,16 @@ impl ExportEncoder {
             total_multiplicity: String,
         }
 
+        if !cut.valid_lineage() {
+            return Err(incomplete());
+        }
         let mut header = Vec::new();
         line(
             &mut header,
             max_bytes,
             Header {
                 kind: "header",
-                format: FORMAT,
+                format: cut.format(),
                 cut: &cut,
                 columns,
                 total_rows: DecimalU64::new(total_rows as u64),
@@ -167,7 +191,7 @@ impl ExportEncoder {
         }
         Ok(Completion {
             kind: "complete",
-            format: FORMAT,
+            format: self.cut.format(),
             cut: self.cut,
             total_rows: DecimalU64::new(self.total_rows as u64),
             total_multiplicity: self.total_multiplicity.to_string(),
@@ -251,6 +275,7 @@ pub(crate) fn export_files(
         view_id: view.clone(),
         published_commit: DecimalU64::new(snapshot.commit),
         generation: DecimalU64::new(snapshot.generation),
+        write_lineage: None,
     };
     let (mut export, mut buffer) =
         ExportEncoder::start(cut, snapshot.columns, rows.len(), total, MAX_EXPORT_BYTES)?;
@@ -338,6 +363,99 @@ mod tests {
             view_id: Id::new("2d933afa-55d6-4ed0-a1ee-d5d3364dd4e1").unwrap(),
             published_commit: DecimalU64::new(7),
             generation: DecimalU64::new(2),
+            write_lineage: None,
+        }
+    }
+
+    #[test]
+    fn verifies_only_lineage_evidence_bound_to_the_selected_format_and_digest() {
+        let mut live_cut = cut();
+        live_cut.run_id = Some("2d933afa-55d6-4ed0-a1ee-d5d3364dd4e4".into());
+        let columns = [Column {
+            name: Identifier::new("value", false).unwrap(),
+            data_type: DataType::Text,
+            nullable: true,
+        }];
+        let (encoder, legacy_header) =
+            ExportEncoder::start(live_cut, &columns, 0, 0, 4096).unwrap();
+        let mut header: Json = serde_json::from_slice(&legacy_header).unwrap();
+        let mut manifest = serde_json::to_value(encoder.finish().unwrap()).unwrap();
+        assert_eq!(header["format"], "rowvane-results-v1");
+        assert!(header.get("write_lineage").is_none());
+        verification::Verification::start(header.clone(), &legacy_header, 4096)
+            .unwrap()
+            .finish(manifest.clone())
+            .unwrap();
+        header["format"] = json!("rowvane-results-v2");
+        manifest["format"] = header["format"].clone();
+        let to_line = |document: &Json| format!("{document}\n");
+        let complete = |document: &Json, lineage_manifest: &mut Json| {
+            let bytes = to_line(document);
+            lineage_manifest["bytes"] = json!(bytes.len().to_string());
+            lineage_manifest["sha256"] = json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
+            bytes
+        };
+        let verify = |document: Json, bytes: &str, manifest: Json| {
+            verification::Verification::start(document, bytes.as_bytes(), 4096)?.finish(manifest)
+        };
+        for lineage in [
+            json!({"kind":"original"}),
+            json!({"kind":"released","authority_epoch":"2d933afa-55d6-4ed0-a1ee-d5d3364dd4e5"}),
+            json!({"kind":"guarded","backup_index_sha256":"ab".repeat(32)}),
+        ] {
+            header["write_lineage"] = lineage.clone();
+            manifest["write_lineage"] = lineage.clone();
+            let line = complete(&header, &mut manifest);
+            assert_eq!(
+                serde_json::to_value(verify(header.clone(), &line, manifest.clone()).unwrap())
+                    .unwrap(),
+                manifest
+            );
+        }
+        let line = to_line(&header);
+        let mut changed_manifest = manifest.clone();
+        changed_manifest["write_lineage"] = json!({"kind":"original"});
+        assert!(verify(header.clone(), &line, changed_manifest).is_err());
+        let mut changed_header = header.clone();
+        changed_header["write_lineage"] = json!({"kind":"original"});
+        let mut changed_manifest = manifest.clone();
+        changed_manifest["write_lineage"] = changed_header["write_lineage"].clone();
+        let line = to_line(&changed_header);
+        changed_manifest["bytes"] = json!(line.len().to_string());
+        assert!(verify(changed_header, &line, changed_manifest).is_err());
+        for invalid in [
+            Json::Null,
+            json!({"kind":"unknown"}),
+            json!({"kind":"guarded","backup_index_sha256":"abcd"}),
+            json!({"kind":"released","authority_epoch":"bad"}),
+            json!({"kind":"original","authority_epoch":"2d933afa-55d6-4ed0-a1ee-d5d3364dd4e5"}),
+        ] {
+            let mut malformed = header.clone();
+            malformed["write_lineage"] = invalid.clone();
+            let mut claimed = manifest.clone();
+            claimed["write_lineage"] = invalid;
+            let line = complete(&malformed, &mut claimed);
+            assert!(verify(malformed, &line, claimed).is_err());
+        }
+        for change in ["format", "write_lineage", "run_id"] {
+            let mut malformed = header.clone();
+            let mut claimed = manifest.clone();
+            match change {
+                "format" => {
+                    malformed[change] = json!("rowvane-results-v1");
+                    claimed[change] = malformed[change].clone();
+                }
+                "write_lineage" => {
+                    malformed.as_object_mut().unwrap().remove(change);
+                    claimed.as_object_mut().unwrap().remove(change);
+                }
+                _ => {
+                    malformed[change] = Json::Null;
+                    claimed[change] = Json::Null;
+                }
+            }
+            let line = complete(&malformed, &mut claimed);
+            assert!(verify(malformed, &line, claimed).is_err());
         }
     }
 

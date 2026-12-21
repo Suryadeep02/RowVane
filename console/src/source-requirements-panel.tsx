@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { ApiFailure, sourceReadinessContinues, validInt64 } from "./client.ts";
+import { ApiFailure, sourceReadinessContinues } from "./client.ts";
 import type { CatalogView, Cut, LocalClient, SourceProgressInventory, SourceReadiness, SourceReadinessDetails, SourceSummary, ViewDependencies } from "./client.ts";
 import { diagnoseReadiness } from "./readiness-diagnosis.ts";
 import type { Diagnosis } from "./readiness-diagnosis.ts";
@@ -8,6 +8,7 @@ import {
   draftFromSourceRequirements, makeSourceRequirements, readSourceRequirementsFile, reportRequirementCoverage, requirementsBindingMatches, validSourceOffset,
 } from "./source-requirements.ts";
 import type { RequirementsDraft } from "./source-requirements.ts";
+import { utcInputHint, utcMicroseconds } from "./utc-time.ts";
 
 const emptyDraft: RequirementsDraft = { offsets: [], watermarks: [] };
 
@@ -51,8 +52,8 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
   const rollingTargets = draft.rolling ?? [];
   const count = draft.offsets.length + draft.watermarks.length + rollingTargets.length;
   const valid = count > 0 && draft.offsets.every((target) => validSourceOffset(target.minimum)) &&
-    draft.watermarks.every((target) => validInt64(target.minimum)) &&
-    (!rollingTargets.length || rollingAvailable && rollingTargets.every((target) => validInt64(target.minimum)));
+    draft.watermarks.every((target) => utcMicroseconds(target.minimum) !== undefined) &&
+    (!rollingTargets.length || rollingAvailable && rollingTargets.every((target) => utcMicroseconds(target.minimum) !== undefined));
   const shownReadiness = readiness && !stale && sameSession(readiness, cut) &&
     BigInt(readiness.published_commit) >= BigInt(cut.published_commit) ? readiness : undefined;
   const shownDiagnosis = diagnosis && sameSession(diagnosis.observed, cut) && !stale ? diagnosis.result : undefined;
@@ -299,10 +300,10 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
               Include watermark</label>
             <p>Current UTC microseconds <span className="numeric">{clock?.watermark?.value ?? "Not reported"}</span>
               {clock?.complete && " · Ended"}</p>
-            {watermark && <label>Minimum watermark (UTC microseconds)
-              <input value={watermark.minimum} maxLength={40} aria-invalid={!validInt64(watermark.minimum)}
-                onChange={(event) => setClockTarget("watermarks", selected, event.currentTarget.value)} />
-            </label>}
+            {watermark && <><label>Minimum watermark (UTC microseconds)
+              <input value={watermark.minimum} maxLength={40} aria-invalid={utcMicroseconds(watermark.minimum) === undefined}
+                aria-describedby="minimum-watermark-help" onChange={(event) => setClockTarget("watermarks", selected, event.currentTarget.value)} />
+            </label><small id="minimum-watermark-help">{utcInputHint(watermark.minimum)}</small></>}
           </fieldset>
           {rolling && <fieldset>
             <legend>Rolling time</legend>
@@ -310,14 +311,14 @@ export function SourceRequirementsPanel({ client, cut, names, readinessAvailable
               setClockTarget("rolling", selected, event.currentTarget.checked ? rolling.rolling_clock?.time.value ?? "" : undefined)} />
               Include rolling time</label>
             <p>Current UTC microseconds <span className="numeric">{rolling.rolling_clock?.time.value ?? "Not set"}</span></p>
-            {rollingTarget && <label>Minimum rolling time (UTC microseconds)
-              <input inputMode="numeric" value={rollingTarget.minimum} maxLength={40} aria-invalid={!validInt64(rollingTarget.minimum)}
-                onChange={(event) => setClockTarget("rolling", selected, event.currentTarget.value)} />
-            </label>}
+            {rollingTarget && <><label>Minimum rolling time (UTC microseconds)
+              <input value={rollingTarget.minimum} maxLength={40} aria-invalid={utcMicroseconds(rollingTarget.minimum) === undefined}
+                aria-describedby="minimum-rolling-time-help" onChange={(event) => setClockTarget("rolling", selected, event.currentTarget.value)} />
+            </label><small id="minimum-rolling-time-help">{utcInputHint(rollingTarget.minimum)}</small></>}
           </fieldset>}
           <p role="status">{draft.offsets.length} offset targets · {draft.watermarks.length} watermark targets
             {rollingTargets.length > 0 && ` · ${rollingTargets.length} rolling-time targets`}</p>
-          {count > 0 && !valid && <p>Enter a whole offset or UTC microsecond value for each selected target.</p>}
+          {count > 0 && !valid && <p>Enter a whole offset, UTC date or UTC microsecond value for each selected target.</p>}
           <div className="editor-actions">
             {readinessAvailable && <button type="button" disabled={!valid} onClick={() => void read("check")}>Check readiness</button>}
             {diagnosisAvailable && <button type="button" disabled={!valid} onClick={() => void read("diagnose")}>

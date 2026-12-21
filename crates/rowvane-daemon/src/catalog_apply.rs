@@ -819,8 +819,18 @@ impl Report {
 pub(crate) async fn read_definitions(
     client: &Client,
     instance: &Id,
+    minimum: DecimalU64,
+    include_sources: bool,
+) -> Result<(Catalog, Option<SourceInventory>)> {
+    read_definitions_with_lineage(client, instance, minimum, include_sources, None).await
+}
+
+pub(crate) async fn read_definitions_with_lineage(
+    client: &Client,
+    instance: &Id,
     mut minimum: DecimalU64,
     include_sources: bool,
+    lineage: Option<&SourceLineage>,
 ) -> Result<(Catalog, Option<SourceInventory>)> {
     for _ in 0..4 {
         let catalog: Catalog = client.checked_catalog().await?;
@@ -828,7 +838,24 @@ pub(crate) async fn read_definitions(
         if !include_sources {
             return Ok((catalog, None));
         }
-        let inventory: SourceInventory = client.checked_get("/api/v1/sources").await?;
+        let inventory: SourceInventory = if let Some(lineage) = lineage {
+            // Typed deserialization alone may discard extra fields on unit lineage variants.
+            let raw: serde_json::Value = client.checked_get("/api/v1/sources").await?;
+            if !crate::watch_view::valid_lineage(&raw["lineage"], lineage) {
+                return Err(Error::new(
+                    "IMPORT_CUT_CHANGED",
+                    "source inventory returned a different or invalid write lineage",
+                ));
+            }
+            serde_json::from_value(raw).map_err(|_| {
+                Error::new(
+                    "IMPORT_SOURCE_INCONSISTENT",
+                    "the daemon returned an invalid source inventory",
+                )
+            })?
+        } else {
+            client.checked_get("/api/v1/sources").await?
+        };
         inventory.check(instance, catalog.published_commit)?;
         if inventory.published_commit == catalog.published_commit {
             return Ok((catalog, Some(inventory)));

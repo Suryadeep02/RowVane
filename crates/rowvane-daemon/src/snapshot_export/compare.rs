@@ -5,6 +5,7 @@ use super::{
     spool::ResultFile,
     verification::Row,
 };
+use crate::catalog_apply::SourceLineage;
 use rowvane_core::{
     Column, DataType, Error, Result, Value,
     durable::{DecimalU64, Id},
@@ -59,6 +60,8 @@ struct Header<'a> {
     generation: DecimalU64,
     before_commit: DecimalU64,
     after_commit: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_lineage: Option<&'a SourceLineage>,
     columns: &'a [Column],
     #[serde(skip_serializing_if = "Option::is_none")]
     primary_key: Option<&'a str>,
@@ -105,6 +108,13 @@ pub(crate) fn compare(
             "select two results for the same workspace, view, generation and schema in commit order",
         ));
     }
+    if left.cut.write_lineage != right.cut.write_lineage {
+        return Err(Error::new(
+            "COMPARE_LINEAGE_MISMATCH",
+            "select two lineage-aware results from the same write lineage, or two legacy results with unknown lineage",
+        ));
+    }
+    let write_lineage = left.cut.write_lineage.clone();
     let primary_key = key.as_ref().map(|key| key.name);
     let filter = key.and_then(|key| key.change);
     if let Some(key) = primary_key
@@ -137,6 +147,7 @@ pub(crate) fn compare(
         generation: left.cut.generation,
         before_commit,
         after_commit,
+        write_lineage: write_lineage.as_ref(),
         columns: &left.columns,
         primary_key,
         change: filter,
@@ -205,6 +216,9 @@ pub(crate) fn compare(
         "added_rows":DecimalU64::new(added),
         "removed_rows":DecimalU64::new(removed),
     });
+    if let Some(lineage) = write_lineage {
+        report["write_lineage"] = json!(lineage);
+    }
     if let Some(key) = primary_key {
         report["primary_key"] = json!(key);
         report["updated_rows"] = json!(DecimalU64::new(updated));
@@ -458,6 +472,63 @@ mod tests {
     }
 
     #[test]
+    fn comparison_rejects_different_authorities_and_guard_digests_of_the_same_kind() {
+        let root = Scratch(std::env::temp_dir().join(random_id().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
+        let before = root.0.join("before");
+        let after = root.0.join("after");
+        let denied = root.0.join("denied");
+        let columns = [Column {
+            name: Identifier::new("item", false).unwrap(),
+            data_type: DataType::Int64,
+            nullable: false,
+        }];
+        let rows = [([Value::Int64(Some(1))], 1)];
+        let mut cut = ExportCut {
+            instance_id: Id::new(&random_id().unwrap()).unwrap(),
+            run_id: Some(random_id().unwrap()),
+            view_id: Id::new(&random_id().unwrap()).unwrap(),
+            published_commit: DecimalU64::new(10),
+            generation: DecimalU64::new(2),
+            write_lineage: None,
+        };
+        for (left, right) in [
+            (
+                SourceLineage::Released {
+                    authority_epoch: Id::new(&random_id().unwrap()).unwrap(),
+                },
+                SourceLineage::Released {
+                    authority_epoch: Id::new(&random_id().unwrap()).unwrap(),
+                },
+            ),
+            (
+                SourceLineage::Guarded {
+                    backup_index_sha256: "a".repeat(64),
+                },
+                SourceLineage::Guarded {
+                    backup_index_sha256: "b".repeat(64),
+                },
+            ),
+        ] {
+            cut.write_lineage = Some(left);
+            write_rows(&before, cut.clone(), &columns, &rows);
+            let mut later = cut.clone();
+            later.write_lineage = Some(right);
+            later.published_commit = DecimalU64::new(11);
+            write_rows(&after, later, &columns, &rows);
+            for format in [ComparisonFormat::Ndjson, ComparisonFormat::Csv] {
+                assert_eq!(
+                    compare(&before, &after, &denied, format, None)
+                        .unwrap_err()
+                        .code,
+                    "COMPARE_LINEAGE_MISMATCH"
+                );
+                assert!(!denied.exists());
+            }
+        }
+    }
+
+    #[test]
     fn comparison_merges_exact_multiplicities_and_validates_both_pairs_before_publication() {
         let root = Scratch(std::env::temp_dir().join(random_id().unwrap()));
         fs::DirBuilder::new().mode(0o700).create(&root.0).unwrap();
@@ -470,6 +541,7 @@ mod tests {
             view_id: Id::new(&random_id().unwrap()).unwrap(),
             published_commit: DecimalU64::new(10),
             generation: DecimalU64::new(2),
+            write_lineage: None,
         };
         let mut later = cut.clone();
         later.published_commit = DecimalU64::new(11);
@@ -593,6 +665,7 @@ mod tests {
             view_id: Id::new(&random_id().unwrap()).unwrap(),
             generation: DecimalU64::new(1),
             published_commit: DecimalU64::new(4),
+            write_lineage: None,
         };
         let new_cut = ExportCut {
             published_commit: DecimalU64::new(5),
@@ -795,6 +868,7 @@ mod tests {
                 generation: DecimalU64::new(1),
                 before_commit: DecimalU64::new(2),
                 after_commit: DecimalU64::new(3),
+                write_lineage: None,
                 columns: &columns,
                 primary_key: None,
                 change: None,

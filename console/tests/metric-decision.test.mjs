@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { readReportEvidence } from "../src/report-rehearsal.ts";
+import { metricRegressionBlob, readReportEvidence } from "../src/report-rehearsal.ts";
 
 const example = JSON.parse(readFileSync(new URL("../src/metric-decision-example.json", import.meta.url), "utf8"));
 const canonical = (value) => value === null || typeof value !== "object" ? JSON.stringify(value) : Array.isArray(value)
@@ -23,6 +23,39 @@ test("opens the native-recorded metric decision with both complete result bags",
   assert.deepEqual(decision.observation.first, [{ values: ["east", "2"], multiplicity: "1" }]);
   assert.deepEqual(decision.observation.second, [{ values: ["east", "1"], multiplicity: "1" }]);
   assert.deepEqual(decision, example);
+});
+
+test("exports exactly one chosen native expectation and binds its complete synthetic prefix", async () => {
+  const decision = await read(example);
+  const history = decision.proposal.history.cases[decision.observation.case_index];
+  const witness = { format: "rowvane-report-change-history-v1", cases: [
+    { ...history, steps: history.steps.slice(0, decision.observation.step_count) },
+  ] };
+  for (const choice of ["first", "second"]) {
+    const blob = await metricRegressionBlob(decision, choice);
+    assert.equal(blob.type, "application/json");
+    const artifact = JSON.parse(await blob.text());
+    assert.equal(artifact.format, "rowvane-metric-regression-v1");
+    assert.equal(artifact.choice, choice);
+    assert.deepEqual(artifact.decision, decision);
+    assert.deepEqual(artifact.expected, {
+      columns: decision.review.cases[0].baseline_columns, rows: decision.observation[choice],
+    });
+    assert.equal(artifact.witness_sha256, digest(witness));
+    const { binding_sha256, ...bound } = artifact;
+    assert.equal(binding_sha256, digest(bound));
+    assert.ok(blob.size < 1024 * 1024);
+  }
+});
+
+test("regression export refuses no choice, rejection and altered evidence", async () => {
+  const decision = await read(example);
+  for (const choice of [undefined, "reject"]) {
+    await assert.rejects(metricRegressionBlob(decision, choice), /choose/i);
+  }
+  const altered = structuredClone(decision);
+  altered.observation.second[0].multiplicity = "2";
+  await assert.rejects(metricRegressionBlob(altered, "second"), /metric decision/i);
 });
 
 test("metric decision accepts reordered and escaped fields but rejects repeated SQL", async () => {

@@ -13,16 +13,17 @@ from uuid import uuid4
 
 if __package__:
     from . import rehearse_report as rehearsal, review_report_change as comparison
-    from .draft_report import call_openai
+    from .draft_report import call_openai, validate_schema
 else:
     import rehearse_report as rehearsal
     import review_report_change as comparison
-    from draft_report import call_openai
+    from draft_report import call_openai, validate_schema
 
 
 PROPOSAL_FORMAT = "rowvane-metric-choices-v1"
 SELECTION_FORMAT = "rowvane-metric-selection-v1"
 DECISION_FORMAT = "rowvane-metric-decision-v1"
+REGRESSION_FORMAT = "rowvane-metric-regression-v1"
 DECISION_LIMIT = 1024 * 1024
 CHOICES = ("first", "second")
 SQL_LIMIT = 8192
@@ -156,6 +157,113 @@ def build_decision(daemon, schema, tables, proposal):
     raise rehearsal.DraftError("No distinguishing result was observed in the synthetic cases. Add a case that exercises the difference.")
 
 
+def read_decision_artifact(path):
+    def reject_number(_value):
+        raise rehearsal.DraftError("Metric evidence must use exact unsigned integer indices.")
+
+    def integer(value):
+        if value.startswith("-"):
+            reject_number(value)
+        return int(value)
+
+    try:
+        return json.loads(rehearsal.read_text(path, DECISION_LIMIT, "metric evidence file"),
+                          object_pairs_hook=rehearsal.unique_object, parse_int=integer,
+                          parse_float=reject_number, parse_constant=reject_number)
+    except (ValueError, RecursionError):
+        raise rehearsal.DraftError("Choose a valid metric evidence JSON file.") from None
+
+
+def verify_binding(document):
+    if document["binding_sha256"] != rehearsal.digest({key: value for key, value in document.items()
+                                                        if key != "binding_sha256"}):
+        raise rehearsal.DraftError("The metric evidence binding does not match its contents.")
+
+
+def decision_context(decision):
+    rehearsal.fields(decision, "format schema proposal proposal_sha256 review observation binding_sha256", "metric decision")
+    verify_binding(decision)
+    if decision["format"] != DECISION_FORMAT:
+        raise rehearsal.DraftError("Choose a supported metric decision file.")
+    schema = validate_schema(decision["schema"])
+    if len(rehearsal.canonical(schema)) > rehearsal.SCHEMA_LIMIT:
+        raise rehearsal.DraftError("The selected schema exceeds the schema size limit.")
+    tables = {table["name"]: table for table in schema["tables"]}
+    validate_proposal(decision["proposal"], schema, tables)
+    if decision["proposal_sha256"] != rehearsal.digest(decision["proposal"]):
+        raise rehearsal.DraftError("The metric proposal binding does not match.")
+    return schema, tables
+
+
+def verify_native_decision(daemon, decision, schema, tables):
+    observed = build_decision(daemon, schema, tables, decision["proposal"])
+    if rehearsal.canonical(observed) != rehearsal.canonical(decision):
+        raise rehearsal.DraftError("Native replay did not reproduce the recorded metric decision.")
+
+
+def regression_document(decision, choice):
+    if choice not in CHOICES:
+        raise rehearsal.DraftError("Choose one of the two interpretations explicitly.")
+    observation = decision["observation"]
+    case_index, step_count = observation["case_index"], observation["step_count"]
+    case = decision["proposal"]["history"]["cases"][case_index]
+    witness = comparison.witness_history({**case, "steps": case["steps"][:step_count]})
+    case_review = decision["review"]["cases"][case_index]
+    columns = case_review["baseline_columns" if choice == "first" else "candidate_columns"]
+    regression = {"format": REGRESSION_FORMAT, "choice": choice, "decision": decision,
+                  "witness_sha256": rehearsal.digest(witness),
+                  "expected": {"columns": columns, "rows": observation[choice]}}
+    regression["binding_sha256"] = rehearsal.digest(regression)
+    if len(rehearsal.canonical(regression)) + 1 > DECISION_LIMIT:
+        raise rehearsal.DraftError("The metric regression exceeds 1 MiB. Use smaller synthetic cases.")
+    return regression
+
+
+def candidate_at_witness(daemon, tables, sql, case, step_count):
+    """Read the candidate's actual complete bag at the original distinguishing change."""
+    with rehearsal.local_workspace(daemon) as workspace, ExitStack() as server:
+        session = server.enter_context(rehearsal.serve(daemon, workspace))
+        ids, view_id = rehearsal.register_catalog(session, tables, sql)
+        producer = str(uuid4())
+        rehearsal.call(session, "POST", "/producers", {"producer_id": producer, "definition": {"label": "Metric regression"}})
+        observed = rehearsal.snapshot(session, view_id)
+        sequence = 0
+        if case["seed"]:
+            sequence += 1
+            observed, _, _ = rehearsal.commit_step(session, view_id, observed, {
+                "producer_id": producer, "sequence": str(sequence), "expected_commit": observed.at["published_commit"],
+                "mutations": rehearsal.wire_mutations(case["seed"], tables, ids),
+            })
+        for step in case["steps"][:step_count]:
+            sequence += 1
+            transaction = {"producer_id": producer, "sequence": str(sequence), "expected_commit": observed.at["published_commit"],
+                           "mutations": rehearsal.wire_mutations(step["mutations"], tables, ids)}
+            observed, receipt, fingerprint = rehearsal.commit_step(session, view_id, observed, transaction)
+            if step["retry_after_restart"]:
+                server.close()
+                session = server.enter_context(rehearsal.serve(daemon, workspace))
+                observed = rehearsal.check_replay(session, view_id, observed, transaction, receipt, fingerprint)
+        rehearsal.fresh_calculation(session, sql, observed)
+        return {"columns": observed.columns, "rows": rehearsal.ordered_rows(observed.bag)}
+
+
+def check_regression(daemon, regression, candidate_sql):
+    rehearsal.fields(regression, "format choice decision witness_sha256 expected binding_sha256", "metric regression")
+    verify_binding(regression)
+    decision = regression["decision"]
+    schema, tables = decision_context(decision)
+    verify_native_decision(daemon, decision, schema, tables)
+    if rehearsal.canonical(regression_document(decision, regression["choice"])) != rehearsal.canonical(regression):
+        raise rehearsal.DraftError("The regression does not match the chosen decision and witness.")
+    observation = decision["observation"]
+    case = decision["proposal"]["history"]["cases"][observation["case_index"]]
+    actual = candidate_at_witness(daemon, tables, candidate_sql, case, observation["step_count"])
+    expected = regression["expected"]
+    return {"format": "rowvane-metric-regression-result-v1", "choice": regression["choice"],
+            "outcome": "matched" if actual == expected else "different",
+            "regression_sha256": regression["binding_sha256"], "expected": expected, "observed": actual}
+
+
 def record_case(daemon, tables, sql, case):
     """Capture the actual native result after every change, including those after the first difference."""
     with rehearsal.local_workspace(daemon) as workspace, ExitStack() as server:
@@ -274,6 +382,8 @@ def main(argv=None):
     decision = commands.add_parser("decision", help="save the first observed distinguishing change for review in the console")
     choose = commands.add_parser("choose", help="save native-observed expectations for an explicitly chosen interpretation")
     replay = commands.add_parser("rehearse", help="retest the selected interpretation offline")
+    save_regression = commands.add_parser("save-regression", help="freeze one explicitly chosen native decision")
+    regression = commands.add_parser("regress", help="check candidate SQL against the frozen native decision offline")
     for command in (propose, contrast, choose, replay, decision):
         command.add_argument("--schema", type=Path, required=True)
         command.add_argument("--daemon", type=Path, required=command is not propose)
@@ -292,8 +402,29 @@ def main(argv=None):
     decision.add_argument("--output", type=Path, required=True, help="new private metric decision file")
     replay.add_argument("--selection", type=Path, required=True)
     replay.add_argument("--reviewed", action="store_true", help="confirm a person reviewed the expected results")
+    save_regression.add_argument("--daemon", type=Path, required=True)
+    save_regression.add_argument("--decision", type=Path, required=True)
+    save_regression.add_argument("--choice", choices=CHOICES, required=True)
+    save_regression.add_argument("--output", type=Path, required=True, help="new private metric regression file")
+    regression.add_argument("--daemon", type=Path, required=True)
+    regression.add_argument("--regression", type=Path, required=True)
+    regression.add_argument("--candidate-sql", type=Path, required=True)
     options = parser.parse_args(argv)
     try:
+        if options.command == "save-regression":
+            rehearsal.check_output(options.output)
+            recorded = read_decision_artifact(options.decision)
+            schema, tables = decision_context(recorded)
+            verify_native_decision(options.daemon.resolve(), recorded, schema, tables)
+            rehearsal.save_suite(options.output, regression_document(recorded, options.choice))
+            print("Saved a private metric regression with the selected native expectation.")
+            return 0
+        if options.command == "regress":
+            recorded = read_decision_artifact(options.regression)
+            sql = rehearsal.read_text(options.candidate_sql, 32 * 1024, "candidate SQL file")
+            result = check_regression(options.daemon.resolve(), recorded, sql)
+            print(render_evidence(result))
+            return 0 if result["outcome"] == "matched" else 2
         schema = rehearsal.read_schema(options.schema)
         tables = {table["name"]: table for table in schema["tables"]}
         if options.command == "draft":

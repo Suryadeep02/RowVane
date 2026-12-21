@@ -75,3 +75,45 @@ test("waiting delivery must agree with a reachable outbox and source position", 
     assert.deepEqual((await readPostgresAudit(file(waiting))).feeds[0], waiting);
   }
 });
+
+test("adjacent range audits retain independent cuts and bounded per-range counts", async () => {
+  const matched = { ...different, published_commit: "18446744073709551614", state: "matched", rows: { equal: "4", changed: "0", postgres_only: "0", rowvane_only: "0" },
+    column_differences: [] };
+  const ranges = [{ ...matched, range_number: 1, open_start: true, open_end: false },
+    { ...matched, range_number: 2, open_start: false, open_end: true }];
+  const same = { format_version: "1", scope: "adjacent_key_ranges", state: "ranges_matched", single_cut: false,
+    same_observed_positions: true, range_count: 2, completed_ranges: 2, ranges };
+  assert.deepEqual(await readPostgresAudit(file(same)), same);
+  const moved = { ...same, state: "cuts_differ", same_observed_positions: false, ranges: [ranges[0],
+    { ...ranges[1], published_commit: "18446744073709551615", outbox_head: "9007199254740994", confirmed_position: "9007199254740994", rowvane_offset: "9007199254740994" }] };
+  assert.deepEqual(await readPostgresAudit(file(moved)), moved);
+  const blocked = { ...same, state: "limit_exceeded", same_observed_positions: false, completed_ranges: 1,
+    ranges: [ranges[0], { ...first, scope: "key_range", state: "limit_exceeded", range_number: 2, open_start: false, open_end: true }] };
+  assert.deepEqual(await readPostgresAudit(file(blocked)), blocked);
+  for (const invalid of [
+    { ...same, single_cut: true }, { ...same, whole_table_cut: cut }, { ...same, completed_ranges: 1 },
+    { ...same, state: "matched" }, { ...same, same_observed_positions: false }, { ...moved, same_observed_positions: true },
+    { ...same, ranges: [ranges[0], { ...ranges[1], range_number: 1 }] },
+    { ...same, ranges: [ranges[0], { ...ranges[1], open_start: true }] },
+    { ...same, ranges: [ranges[0], { ...ranges[1], feed_id: id(5) }] },
+    { ...same, ranges: [ranges[0], { ...ranges[1], run_id: id(5) }] },
+    { ...same, ranges: [{ ...ranges[0], split_key: "private" }, ranges[1]] },
+    { ...moved, ranges: [moved.ranges[1], moved.ranges[0]] },
+    { ...moved, ranges: [ranges[0], { ...moved.ranges[1], published_commit: matched.published_commit }] },
+    { ...moved, ranges: [ranges[0], { ...ranges[1], published_commit: "1" }] },
+  ]) await assert.rejects(readPostgresAudit(file(invalid)), /valid RowVane PostgreSQL audit/);
+});
+
+test("range evidence accepts 64 bounded sections without applying the grouped total row cap", async () => {
+  const columns = Array.from({ length: 8 }, (_, index) => ({ column: `column_${index}_` + "a".repeat(53), changed_rows: "1000" }));
+  const make = (count) => ({ format_version: "1", scope: "adjacent_key_ranges", state: "different", single_cut: false,
+    same_observed_positions: true, range_count: count, completed_ranges: count, ranges: Array.from({ length: count }, (_, index) => ({
+      ...different, schema: "a".repeat(63), postgres_rows: "1000", rowvane_rows: "1000", column_differences: columns,
+      rows: { equal: "0", changed: "1000", postgres_only: "0", rowvane_only: "0" },
+      range_number: index + 1, open_start: index === 0, open_end: index === count - 1,
+    })) });
+  const maximum = make(64);
+  assert.ok(file(maximum).size > 64 * 1024);
+  assert.deepEqual(await readPostgresAudit(file(maximum)), maximum);
+  await assert.rejects(readPostgresAudit(file(make(65))), /valid RowVane PostgreSQL audit/);
+});

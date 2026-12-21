@@ -3,7 +3,7 @@ import type { ChangeEvent } from "react";
 import { CellValue } from "./cell-value.tsx";
 import sampleEvidence from "./event-time-example.json" with { type: "json" };
 import metricExample from "./metric-decision-example.json" with { type: "json" };
-import { parseEventTimeRehearsal, parseMetricDecision, readReportEvidence } from "./report-rehearsal.ts";
+import { metricRegressionBlob, parseEventTimeRehearsal, parseMetricDecision, readReportEvidence } from "./report-rehearsal.ts";
 import { downloadDraftBlob, sqlDraftBlob } from "./sql-draft-file.ts";
 import type {
   EventTimeRehearsal, MetricDecision, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
@@ -137,12 +137,26 @@ function ChangeResults({ report }: { report: ReportChangeReview }) {
 
 function MetricDecisionResults({ report }: { report: MetricDecision }) {
   const [choice, setChoice] = useState<"first" | "second" | "reject">();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
   const { case_index, step_count, first, second, commit } = report.observation;
   const history = report.proposal.history.cases[case_index]!;
   const change = step_count ? history.steps[step_count - 1]! : undefined;
   const observation = report.review.cases[case_index]!;
   const selected = choice === "first" || choice === "second" ? report.proposal.choices[choice] : undefined;
   const events = change?.mutations ?? history.seed;
+  async function downloadRegression() {
+    if ((choice !== "first" && choice !== "second") || saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      downloadDraftBlob(await metricRegressionBlob(report, choice), "rowvane-metric-regression.json");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not save the metric regression.");
+    } finally {
+      setSaving(false);
+    }
+  }
   return <section className="editor ai-report-draft" aria-labelledby="metric-decision-title">
     <h3 id="metric-decision-title" tabIndex={-1}>Which interpretation should the report use?</h3>
     <p>The same synthetic history produced different results for these two business rules. Review the change at commit {commit} before choosing SQL.</p>
@@ -172,10 +186,10 @@ function MetricDecisionResults({ report }: { report: MetricDecision }) {
         <details><summary>Review SQL for {interpretation.label}</summary><pre>{interpretation.sql}</pre></details>
       </div>;
     })}
-    <fieldset>
+    <fieldset disabled={saving}>
       <legend>Choose a business rule</legend>
       {(["first", "second", "reject"] as const).map((option) => <label key={option}>
-        <input type="radio" name="metric-interpretation" checked={choice === option} onChange={() => setChoice(option)} />{" "}
+        <input type="radio" name="metric-interpretation" checked={choice === option} onChange={() => { setChoice(option); setError(""); }} />{" "}
         {option === "reject" ? "Neither interpretation" : `${option === "first" ? "First" : "Second"}: ${report.proposal.choices[option].label}`}
       </label>)}
     </fieldset>
@@ -184,6 +198,9 @@ function MetricDecisionResults({ report }: { report: MetricDecision }) {
       if (selected) downloadDraftBlob(sqlDraftBlob(selected.sql), "rowvane-metric-draft.sql");
     }}>Download selected SQL draft</button>
     <p>Open the downloaded SQL draft in the Query editor, validate it against your workspace, and decide whether to save the report.</p>
+    <button type="button" disabled={!selected || saving} onClick={() => void downloadRegression()}>Download metric regression</button>
+    <p>Keep this file private. It includes both SQL queries, both observed results, the synthetic proposal and your selected expectation. The CLI replays the native evidence before checking future SQL changes.</p>
+    {error && <p role="alert">{error}</p>}
   </section>;
 }
 

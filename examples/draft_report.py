@@ -68,6 +68,11 @@ def read_schema(path):
         document = json.loads(source)
     except (ValueError, RecursionError):
         raise DraftError(error) from None
+    return validate_schema(document)
+
+
+def validate_schema(document):
+    error = "Choose a RowVane report schema with only table names, column definitions, and primary keys."
     if not isinstance(document, dict) or set(document) != {"format", "tables"} or document["format"] != SCHEMA_FORMAT:
         raise DraftError(error)
     tables = document["tables"]

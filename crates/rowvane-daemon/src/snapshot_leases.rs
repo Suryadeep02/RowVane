@@ -1,4 +1,7 @@
-use crate::snapshot_export::{Completion, ExportCut, ExportEncoder, MAX_EXPORT_BYTES};
+use crate::{
+    catalog_apply::SourceLineage,
+    snapshot_export::{Completion, ExportCut, ExportEncoder, MAX_EXPORT_BYTES},
+};
 use rowvane_core::{
     Column, DataType, Error, Result, Row,
     bag::{BagRows, Relation},
@@ -43,6 +46,7 @@ struct Lease {
     view_id: Id,
     commit: u64,
     generation: u64,
+    write_lineage: Option<SourceLineage>,
     columns: Vec<Column>,
     result: Relation,
     total_multiplicity: u128,
@@ -122,6 +126,8 @@ pub(crate) struct SnapshotPage<'a> {
     view_id: &'a Id,
     pub(crate) published_commit: DecimalU64,
     generation: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    write_lineage: Option<&'a SourceLineage>,
     columns: &'a [Column],
     offset: DecimalU64,
     total_rows: DecimalU64,
@@ -201,6 +207,18 @@ impl SnapshotLeases {
         page_size: usize,
         now: Instant,
     ) -> Result<SnapshotPage<'_>> {
+        self.open_with_lineage(instance_id, run_id, snapshot, page_size, now, None)
+    }
+
+    pub(crate) fn open_with_lineage(
+        &mut self,
+        instance_id: &Id,
+        run_id: &str,
+        snapshot: SnapshotRef<'_>,
+        page_size: usize,
+        now: Instant,
+        write_lineage: Option<SourceLineage>,
+    ) -> Result<SnapshotPage<'_>> {
         if !(1..=MAX_PAGE_ROWS).contains(&page_size) {
             return Err(Error::new(
                 "INVALID_SNAPSHOT_PAGE_SIZE",
@@ -232,6 +250,7 @@ impl SnapshotLeases {
             view_id: Id::new(snapshot.view_id)?,
             commit: snapshot.commit,
             generation: snapshot.generation,
+            write_lineage,
             columns: snapshot.columns.to_vec(),
             result: snapshot.result.clone(),
             total_multiplicity: total,
@@ -415,6 +434,7 @@ impl SnapshotLeases {
             view_id: lease.view_id.clone(),
             published_commit: DecimalU64::new(lease.commit),
             generation: DecimalU64::new(lease.generation),
+            write_lineage: lease.write_lineage.clone(),
         };
         let (encoder, header) = ExportEncoder::start(
             cut,
@@ -517,6 +537,7 @@ impl Lease {
             view_id: &self.view_id,
             published_commit: DecimalU64::new(self.commit),
             generation: DecimalU64::new(self.generation),
+            write_lineage: self.write_lineage.as_ref(),
             columns: &self.columns,
             offset: DecimalU64::new(offset as u64),
             total_rows: DecimalU64::new(self.result.rows().len() as u64),

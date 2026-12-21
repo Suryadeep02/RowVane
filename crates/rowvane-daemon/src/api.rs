@@ -44,7 +44,7 @@ pub(crate) mod schema_migration_check;
 pub(crate) mod source_batch_check;
 pub(crate) mod source_control_check;
 pub(crate) mod source_enrollment;
-mod source_key;
+pub(crate) mod source_key;
 pub(crate) mod table_inspection;
 pub(crate) mod transaction_check;
 
@@ -97,6 +97,7 @@ pub(crate) enum Route {
         partition: u32,
     },
     SourceKey(Id),
+    SourceKeyCapacityProjection(Id),
     ProducerSlots,
     ProducerSlotLifecycle,
     ProducerSlotSubmit,
@@ -225,10 +226,12 @@ impl Route {
                 Self::TableInspection(Id::new(id).ok()?)
             }
             (&Method::POST, path) if path.starts_with("/api/v1/sources/") => {
-                let id = path
-                    .strip_prefix("/api/v1/sources/")?
-                    .strip_suffix("/keys/inspect")?;
-                Self::SourceKey(Id::new(id).ok()?)
+                let path = path.strip_prefix("/api/v1/sources/")?;
+                if let Some(id) = path.strip_suffix("/keys/capacity") {
+                    Self::SourceKeyCapacityProjection(Id::new(id).ok()?)
+                } else {
+                    Self::SourceKey(Id::new(path.strip_suffix("/keys/inspect")?).ok()?)
+                }
             }
             (&Method::POST, path) if path.starts_with("/api/v1/views/") => {
                 let id = path
@@ -1033,8 +1036,14 @@ impl EngineAccess {
                     )
                 })?;
                 let snapshot = state.database().snapshot_ref(view.as_str())?;
-                let page =
-                    snapshots.open(&instance, events.run_id(), snapshot, width, Instant::now())?;
+                let page = snapshots.open_with_lineage(
+                    &instance,
+                    events.run_id(),
+                    snapshot,
+                    width,
+                    Instant::now(),
+                    input.include_lineage.then_some(lineage),
+                )?;
                 drop(state);
                 encode_reply(page)
             }
@@ -1470,6 +1479,8 @@ struct OpenSnapshot {
     page_size: DecimalU64,
     #[serde(default, deserialize_with = "snapshot_write_proof")]
     after_write: Option<crate::write_proof::WriteProof>,
+    #[serde(default)]
+    include_lineage: bool,
 }
 
 fn snapshot_lookup_key(body: &[u8]) -> Result<rowvane_core::Value, Error> {
@@ -1909,6 +1920,7 @@ impl PublishedRead {
                     "snapshot_paging",
                     "snapshot_lookup",
                     "snapshot_export",
+                    crate::snapshot_export::LINEAGE_CAPABILITY,
                     "view_summary",
                     "producer_slots",
                     "producer_slot_identity",
@@ -1952,6 +1964,7 @@ impl PublishedRead {
                         "source_watermarks",
                         source_control_check::CAPABILITY,
                         "source_key_inspection",
+                        source_key::CAPACITY_CAPABILITY,
                         "tumbling_windows",
                         "window_source_retention",
                         "rolling_windows",
@@ -2287,6 +2300,9 @@ impl PublishedRead {
             }
             Route::SourceKey(source_id) => {
                 return self.inspect_source_key(run, id, &source_id, body);
+            }
+            Route::SourceKeyCapacityProjection(source_id) => {
+                return self.project_source_key_capacity(run, id, &source_id, body);
             }
             Route::RequestFingerprint => {
                 let (producer_id, sequence, request) = transaction_request(body)?;

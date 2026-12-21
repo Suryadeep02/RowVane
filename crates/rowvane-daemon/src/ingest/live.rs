@@ -1,6 +1,7 @@
 use super::{
     Encoding, MAX_FILE_BYTES, MAX_MANIFEST_BYTES, MAX_TRANSACTION_BYTES, Manifest, ManifestInput,
     invalid_manifest,
+    key_capacity::RemainingKeys,
     live_cursor::{Cursor, Opening},
     progress::{Progress, ProgressFile, SavedProgress, SourcePosition},
     read_csv_snapshot_plan, read_file, reconcile,
@@ -11,9 +12,11 @@ use super::{
     validate_input, validate_manifest,
 };
 use crate::{
-    api::{decode, source_enrollment},
-    catalog_apply::{Catalog, TableSelector, read_definitions},
-    client_submit::{Client, open_private_directory, read_session},
+    api::{ReadCut, decode, source_enrollment, source_key},
+    catalog_apply::{
+        Catalog, SourceLineage, TableSelector, read_definitions, read_definitions_with_lineage,
+    },
+    client_submit::{Client, open_private_directory, read_session, same_live_session},
     gateway::GatewayDirectory,
     transport::BODY_LIMIT,
 };
@@ -39,9 +42,36 @@ struct Status {
     instance_id: Id,
     published_commit: DecimalU64,
     authority_epoch: Option<Id>,
+    #[serde(default, deserialize_with = "crate::live_workspace::present_lineage")]
+    write_lineage: Option<Value>,
     lifecycle: String,
     capabilities: Vec<String>,
     limits: Limits,
+}
+
+impl Status {
+    fn capacity_lineage(&self) -> Result<SourceLineage> {
+        let lineage = self.write_lineage.as_ref().and_then(|raw| {
+            SourceLineage::deserialize(raw)
+                .ok()
+                .filter(|parsed| crate::watch_view::valid_lineage(raw, parsed))
+        });
+        match (lineage, &self.authority_epoch) {
+            (Some(lineage @ SourceLineage::Original), None) => Ok(lineage),
+            (
+                Some(
+                    ref lineage @ SourceLineage::Released {
+                        ref authority_epoch,
+                    },
+                ),
+                Some(current),
+            ) if authority_epoch == current => Ok(lineage.clone()),
+            _ => Err(Error::new(
+                "IMPORT_KEY_CAPACITY_UNAVAILABLE",
+                "the daemon did not establish a valid write lineage and authority",
+            )),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -358,8 +388,14 @@ pub(crate) async fn check(
     runtime_path: &Path,
     manifest: ManifestInput<'_>,
     input: &Path,
+    include_key_capacity: bool,
 ) -> Result<Value> {
-    run_import(runtime_path, manifest, input, ImportMode::Check).await
+    let mode = if include_key_capacity {
+        ImportMode::CheckCapacity
+    } else {
+        ImportMode::Check
+    };
+    run_import(runtime_path, manifest, input, mode).await
 }
 
 pub(crate) async fn check_csv(runtime_path: &Path, plan: &Path, input: &Path) -> Result<Value> {
@@ -376,6 +412,7 @@ pub(crate) async fn check_csv(runtime_path: &Path, plan: &Path, input: &Path) ->
 enum ImportMode {
     Apply,
     Check,
+    CheckCapacity,
     ReviewCsv,
 }
 
@@ -386,6 +423,7 @@ async fn run_import(
     mode: ImportMode,
 ) -> Result<Value> {
     let check_only = mode != ImportMode::Apply;
+    let include_capacity = mode == ImportMode::CheckCapacity;
     let LiveInput {
         manifest,
         bytes,
@@ -421,11 +459,39 @@ async fn run_import(
             "checking an import needs source inventory support",
         ));
     }
-    let (catalog, inventory) = read_definitions(
+    if include_capacity {
+        if manifest.mode != SourceMode::Versioned {
+            return Err(Error::new(
+                "IMPORT_KEY_CAPACITY_UNAVAILABLE",
+                "retained key capacity is only available for versioned imports",
+            ));
+        }
+        if !status
+            .capabilities
+            .iter()
+            .any(|item| item == source_key::CAPACITY_CAPABILITY)
+            || !status
+                .capabilities
+                .iter()
+                .any(|item| item == source_enrollment::CAPABILITY)
+        {
+            return Err(Error::new(
+                "IMPORT_KEY_CAPACITY_UNAVAILABLE",
+                "the daemon does not support checked key capacity projections",
+            ));
+        }
+    }
+    let lineage = if include_capacity {
+        Some(status.capacity_lineage()?)
+    } else {
+        None
+    };
+    let (catalog, inventory) = read_definitions_with_lineage(
         &client,
         &status.instance_id,
         status.published_commit,
         check_only,
+        lineage.as_ref(),
     )
     .await?;
     let inventoried = inventory
@@ -497,7 +563,7 @@ async fn run_import(
         segment.as_ref(),
         progress_file.as_ref(),
         status.instance_id.clone(),
-        status.authority_epoch,
+        status.authority_epoch.clone(),
     )?;
     let source_route = format!(
         "/api/v1/sources/{}/partitions/{}",
@@ -564,8 +630,8 @@ async fn run_import(
     let recovered = existing
         .as_ref()
         .filter(|source| source.high_water.get() > cursor.progress().high_water());
-    let checked = if completed {
-        ImportCheck::new(cursor.progress().high_water())
+    let mut checked = if completed {
+        ImportCheck::new(cursor.progress().high_water(), include_capacity)
     } else {
         let preflight = Transactions::after(
             &manifest,
@@ -573,7 +639,13 @@ async fn run_import(
             base,
         )
         .check_snapshot_keys();
-        preflight_requests(preflight, &status.limits, cursor.progress(), recovered)?
+        preflight_requests(
+            preflight,
+            &status.limits,
+            cursor.progress(),
+            recovered,
+            include_capacity.then_some(schema.primary_key()),
+        )?
     };
     if snapshot
         .as_ref()
@@ -585,6 +657,38 @@ async fn run_import(
         ));
     }
     if check_only {
+        let key_capacity = if let Some(keys) = checked.keys.take() {
+            let cut = ReadCut {
+                instance_id: status.instance_id.clone(),
+                run_id: client.run_id.clone(),
+                published_commit: catalog.published_commit,
+            };
+            let projection = keys
+                .project(
+                    &client,
+                    &manifest,
+                    &cut,
+                    existing.is_some(),
+                    status.limits.request_bytes,
+                )
+                .await?;
+            let final_status: Status = client.checked_get("/api/v1/status").await?;
+            if final_status.instance_id != cut.instance_id
+                || final_status.published_commit != cut.published_commit
+                || final_status.authority_epoch != status.authority_epoch
+                || final_status.lifecycle != "ready"
+                || final_status.capacity_lineage().ok().as_ref() != lineage.as_ref()
+                || !same_live_session(runtime_path, &runtime, &client)?
+            {
+                return Err(Error::new(
+                    "IMPORT_CUT_CHANGED",
+                    "the source or session moved during capacity validation",
+                ));
+            }
+            Some(projection)
+        } else {
+            None
+        };
         if let Some(progress_file) = &progress_file {
             progress_file.verify()?;
         } else if ProgressFile::for_check(&runtime, &manifest.source_id, manifest.partition)?
@@ -605,6 +709,9 @@ async fn run_import(
         )?;
         report["instance_id"] = json!(status.instance_id);
         report["run_id"] = json!(client.run_id);
+        if let Some(capacity) = key_capacity {
+            report["key_capacity"] = json!(capacity);
+        }
         if mode == ImportMode::ReviewCsv {
             let plan = snapshot.ok_or_else(reconcile)?;
             let retained = existing
@@ -849,14 +956,16 @@ struct ImportCheck {
     planned_offset: u64,
     remaining_transactions: usize,
     remaining_records: usize,
+    keys: Option<RemainingKeys>,
 }
 
 impl ImportCheck {
-    fn new(confirmed: u64) -> Self {
+    fn new(confirmed: u64, include_capacity: bool) -> Self {
         Self {
             planned_offset: confirmed,
             remaining_transactions: 0,
             remaining_records: 0,
+            keys: include_capacity.then(RemainingKeys::default),
         }
     }
 
@@ -910,8 +1019,9 @@ fn preflight_requests(
     limits: &Limits,
     progress: &Progress,
     recovered: Option<&Source>,
+    primary_key: Option<usize>,
 ) -> Result<ImportCheck> {
-    let mut checked = ImportCheck::new(progress.high_water());
+    let mut checked = ImportCheck::new(progress.high_water(), primary_key.is_some());
     let mut pending = progress.pending.as_ref();
     while let Some(batch) = transactions.next(progress.confirmed.as_ref())? {
         checked.planned_offset = batch.request.offset.get();
@@ -930,6 +1040,12 @@ fn preflight_requests(
         check_request_bounds(&batch, limits.request_bytes, limits.max_batch_ops.get())?;
         checked.remaining_transactions += 1;
         checked.remaining_records += batch.request.events.len();
+        if let Some(keys) = &mut checked.keys {
+            keys.add_batch(
+                &batch.request,
+                primary_key.expect("capacity check primary key"),
+            )?;
+        }
     }
     if pending.is_some() {
         return Err(reconcile());

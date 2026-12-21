@@ -1,5 +1,6 @@
 mod csv_profile;
 mod inspect;
+mod key_capacity;
 mod live;
 mod live_cursor;
 mod progress;

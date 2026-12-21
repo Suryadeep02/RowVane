@@ -1,5 +1,6 @@
 import { ApiFailure, validInt64 } from "./client.ts";
 import type { SourceLineage, SourceProgressInventory, SourceRequirementsDocument, SourceSummary, ViewDependencies } from "./client.ts";
+import { utcMicroseconds } from "./utc-time.ts";
 
 const MAX_OFFSET = (1n << 64n) - 1n;
 const MAX_POSITIONS = 32 * 32;
@@ -49,12 +50,13 @@ export function makeSourceRequirements(inventory: SourceProgressInventory, draft
     const sources = new Set<string>();
     return targets.map((target) => {
       const source = sourceById(inventory, target.sourceId);
-      if (!source || !validInt64(target.minimum) || sources.has(target.sourceId)) return invalid();
+      const micros = utcMicroseconds(target.minimum);
+      if (!source || micros === undefined || sources.has(target.sourceId)) return invalid();
       if (rollingOnly && (source.retention !== "keep_rows" ||
           !inventory.rolling_clocks?.some((clock) => clock.source_id === source.source_id))) return invalid();
       sources.add(target.sourceId);
       return { source_id: source.source_id, epoch: source.epoch,
-        minimum: { type: "timestamp_utc" as const, value: target.minimum } };
+        minimum: { type: "timestamp_utc" as const, value: micros } };
     });
   }
   const watermarks = clocks(draft.watermarks).map(({ minimum, ...source }) => ({
@@ -192,9 +194,9 @@ export function reportRequirementCoverage(dependencies: ViewDependencies, invent
     const selectedOffsets = partitionNumbers.filter((partition) => draft.offsets.some((target) =>
       target.sourceId === owner.source_id && target.partition === partition && validSourceOffset(target.minimum)));
     const uncoveredPartitions = partitionNumbers.filter((partition) => !selectedOffsets.includes(partition));
-    const watermark = draft.watermarks.some((target) => target.sourceId === owner.source_id && validInt64(target.minimum));
+    const watermark = draft.watermarks.some((target) => target.sourceId === owner.source_id && utcMicroseconds(target.minimum) !== undefined);
     const rolling = !!inventory.rolling_clocks?.some((clock) => clock.source_id === owner.source_id) &&
-      (draft.rolling ?? []).some((target) => target.sourceId === owner.source_id && validInt64(target.minimum));
+      (draft.rolling ?? []).some((target) => target.sourceId === owner.source_id && utcMicroseconds(target.minimum) !== undefined);
     return { tableId: table.table_id, name: table.name, sourceId: owner.source_id,
       selectedOffsets, uncoveredPartitions, watermark, rolling };
   });

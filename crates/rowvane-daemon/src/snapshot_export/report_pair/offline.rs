@@ -247,6 +247,7 @@ fn verify_member<T>(
     if cut.instance_id != shared.instance_id
         || cut.run_id.as_deref() != Some(shared.run_id.as_str())
         || cut.published_commit != shared.published_commit
+        || cut.write_lineage.is_some()
         || expected
             .is_some_and(|view| view.view_id != cut.view_id || view.generation != cut.generation)
     {

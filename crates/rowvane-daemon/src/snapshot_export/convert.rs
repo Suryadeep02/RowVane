@@ -147,6 +147,7 @@ mod tests {
                 view_id: Id::new(&random_id().unwrap()).unwrap(),
                 published_commit: DecimalU64::new(commit),
                 generation: DecimalU64::new(1),
+                write_lineage: None,
             };
             let (encoder, bytes) = ExportEncoder::start(cut, &columns, 0, 0, 4096).unwrap();
             fs::write(&input, bytes).unwrap();
@@ -189,6 +190,7 @@ mod tests {
             view_id: Id::new(&random_id().unwrap()).unwrap(),
             published_commit: DecimalU64::new(50),
             generation: DecimalU64::new(2),
+            write_lineage: None,
         };
         let huge = 9_007_199_254_740_993_i128;
         let (mut encoder, mut bytes) =

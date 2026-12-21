@@ -579,6 +579,30 @@ export async function parseMetricDecision(raw: unknown, source?: string): Promis
   }
 }
 
+export async function metricRegressionBlob(raw: MetricDecision, choice: "first" | "second"): Promise<Blob> {
+  if (choice !== "first" && choice !== "second") throw new Error("Choose one of the two interpretations first.");
+  const decision = await parseMetricDecision(raw);
+  const { case_index, step_count } = decision.observation;
+  const history = decision.proposal.history.cases[case_index]!;
+  const review = decision.review.cases[case_index]!;
+  const witness = {
+    format: decision.proposal.history.format,
+    cases: [{ ...history, steps: history.steps.slice(0, step_count) }],
+  };
+  const regression = {
+    format: "rowvane-metric-regression-v1", choice, decision,
+    witness_sha256: await metricDigest(canonicalMetric(witness)),
+    expected: {
+      columns: choice === "first" ? review.baseline_columns : review.candidate_columns,
+      rows: decision.observation[choice],
+    },
+  };
+  const document = { ...regression, binding_sha256: await metricDigest(canonicalMetric(regression)) };
+  const bytes = encoder.encode(canonicalMetric(document) + "\n");
+  if (bytes.length > METRIC_DECISION_BYTES) throw new Error("The metric regression exceeds 1 MiB. Use smaller synthetic cases.");
+  return new Blob([bytes], { type: "application/json" });
+}
+
 function sourceOutcomes(value: unknown): SourceOutcome[] {
   return list(value, 0, 16).map((item) => {
     expect(item === "applied" || item === "duplicate" || item === "stale");

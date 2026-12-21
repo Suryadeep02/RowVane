@@ -103,6 +103,137 @@ class MetricChoicesTest(unittest.TestCase):
         return ["decision", "--schema", str(self.schema), "--daemon", str(DAEMON),
                 "--proposal", str(self.proposal), "--output", str(output)]
 
+    def save_regression(self, decision, output, choice):
+        return self.command("save-regression", "--daemon", DAEMON, "--decision", decision,
+                            "--choice", choice, "--output", output)
+
+    def regress(self, artifact, sql):
+        candidate = self.root / "candidate.sql"
+        candidate.write_text(sql, encoding="utf-8")
+        return self.command("regress", "--daemon", DAEMON, "--regression", artifact,
+                            "--candidate-sql", candidate)
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon first")
+    def test_regression_freezes_selected_decision_and_checks_candidate_offline(self):
+        decision_path = ROOT / "console/src/metric-decision-example.json"
+        decision = json.loads(decision_path.read_text(encoding="utf-8"))
+        for choice, selected, other in (("first", BASELINE, CANDIDATE), ("second", CANDIDATE, BASELINE)):
+            with self.subTest(choice=choice):
+                artifact = self.root / f"{choice}.json"
+                result = self.save_regression(decision_path, artifact, choice)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
+                original = artifact.read_bytes()
+                document = json.loads(original)
+                self.assertEqual(document["format"], "rowvane-metric-regression-v1")
+                self.assertEqual(document["decision"], decision)
+                self.assertEqual(document["choice"], choice)
+                self.assertEqual(document["expected"]["rows"], decision["observation"][choice])
+                self.assertEqual(document["expected"]["columns"], decision["review"]["cases"][0]["baseline_columns"])
+                self.assertEqual(document["binding_sha256"], rehearsal.digest({
+                    key: value for key, value in document.items() if key != "binding_sha256"}))
+                for sql, status, outcome in ((selected, 0, "matched"), (other, 2, "different"),
+                                             (selected.replace("AS shipments", "AS items"), 2, "different")):
+                    checked = self.regress(artifact, sql)
+                    self.assertEqual(checked.returncode, status, checked.stderr)
+                    self.assertEqual(json.loads(checked.stdout)["outcome"], outcome)
+                self.assertEqual(self.save_regression(decision_path, artifact, choice).returncode, 1)
+                self.assertEqual(artifact.read_bytes(), original)
+        rejected = self.root / "rejected.json"
+        self.assertEqual(self.save_regression(decision_path, rejected, "reject").returncode, 1)
+        self.assertFalse(rejected.exists())
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon first")
+    def test_regression_refuses_altered_evidence_even_with_recomputed_outer_binding(self):
+        decision_path = ROOT / "console/src/metric-decision-example.json"
+        artifact = self.root / "selected.json"
+        saved = self.save_regression(decision_path, artifact, "second")
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        original = artifact.read_bytes()
+
+        def rebind(document):
+            document.pop("binding_sha256")
+            document["binding_sha256"] = rehearsal.digest(document)
+
+        for alteration in ("choice", "expected", "witness", "decision", "forged-native"):
+            with self.subTest(alteration=alteration):
+                document = json.loads(original)
+                if alteration == "choice":
+                    document["choice"] = "reject"
+                elif alteration == "expected":
+                    document["expected"]["rows"][0]["multiplicity"] = "3"
+                elif alteration == "witness":
+                    document["witness_sha256"] = "0" * 64
+                elif alteration == "decision":
+                    document["decision"]["binding_sha256"] = "0" * 64
+                else:
+                    # Keep the two bags' difference unchanged while inventing a common row.
+                    fictitious = {"values": ["west", "4"], "multiplicity": "2"}
+                    for choice in ("first", "second"):
+                        document["decision"]["observation"][choice].append(fictitious)
+                    document["expected"]["rows"].append(fictitious)
+                    rebind(document["decision"])
+                rebind(document)
+                artifact.write_text(json.dumps(document), encoding="utf-8")
+                result = self.regress(artifact, CANDIDATE)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_regression_refuses_unbounded_or_ambiguous_json(self):
+        fixture = self.root / "bad-regression.json"
+        for text in (" " * (1024 * 1024 + 1), '{"format":"one","format":"two"}',
+                     '{"case_index":-0}', '{"step_count":1e0}', '{"step_count":1.0}'):
+            with self.subTest(text=text[:60]):
+                fixture.write_text(text, encoding="utf-8")
+                result = self.regress(fixture, BASELINE)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertRegex(result.stderr, "1.*bytes|repeats a field|exact unsigned integer")
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon first")
+    def test_regression_never_invokes_provider(self):
+        from examples import compare_metric_choices as metric
+
+        decision = ROOT / "console/src/metric-decision-example.json"
+        artifact = self.root / "offline-regression.json"
+        candidate = self.root / "candidate.sql"
+        candidate.write_text(CANDIDATE, encoding="utf-8")
+        with patch.object(metric, "call_openai", side_effect=AssertionError("Unexpected provider call")) as provider, \
+                patch.dict(os.environ, {"OPENAI_API_KEY": FAKE_KEY}), redirect_stdout(io.StringIO()):
+            self.assertEqual(metric.main(["save-regression", "--daemon", str(DAEMON), "--decision", str(decision),
+                                          "--choice", "second", "--output", str(artifact)]), 0)
+            self.assertEqual(metric.main(["regress", "--daemon", str(DAEMON), "--regression", str(artifact),
+                                          "--candidate-sql", str(candidate)]), 0)
+            provider.assert_not_called()
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon first")
+    def test_regression_checks_duplicate_weight_and_column_nullability(self):
+        for first, second, variant, seed in (
+            ("SELECT warehouse FROM shipments", "SELECT warehouse FROM shipments WHERE quantity IS NOT NULL",
+             "SELECT DISTINCT warehouse FROM shipments", [upsert("1", "10"), upsert("2", None)]),
+            ("SELECT quantity AS value FROM shipments WHERE quantity IS NOT NULL",
+             "SELECT quantity AS value FROM shipments WHERE quantity > 1",
+             "SELECT id AS value FROM shipments", [upsert("1", "1")]),
+        ):
+            with self.subTest(first=first):
+                doc = proposal()
+                doc["choices"]["first"]["sql"] = first
+                doc["choices"]["second"]["sql"] = second
+                doc["history"]["cases"][0].update(seed=seed, steps=[])
+                self.proposal.write_text(json.dumps(doc), encoding="utf-8")
+                decision_path = self.root / "decision-regression.json"
+                artifact = self.root / "fixture-regression.json"
+                result = self.command(*self.decision_args(decision_path))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                result = self.save_regression(decision_path, artifact, "first")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.regress(artifact, first).returncode, 0)
+                failed = self.regress(artifact, variant)
+                self.assertEqual(failed.returncode, 2, failed.stderr)
+                self.assertEqual(json.loads(failed.stdout)["outcome"], "different")
+                decision_path.unlink()
+                artifact.unlink()
+
     @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon first")
     def test_decision_binds_both_complete_native_bags_to_the_first_distinguishing_change(self):
         output = self.root / "decision.json"

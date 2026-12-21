@@ -23,7 +23,7 @@ flowchart LR
 - Run the revenue sample, correct an order, and export the result. [Getting started](docs/getting-started.md)
 - Run a Python example, follow a live report, or send changes from PostgreSQL. [Integration guide](docs/integrate.md)
 - Rehearse late arrivals, cancellations, and duplicate delivery against a report with synthetic cases. [Report rehearsal](docs/integrate.md#rehearse-a-report-with-synthetic-events)
-- Compare different interpretations of a business metric using optional AI drafts and locally executed synthetic examples. [Metric comparison](docs/integrate.md#compare-an-ambiguous-metric)
+- Compare different interpretations of a business metric using optional AI drafts and locally executed synthetic examples, then save the chosen rule for future SQL regression checks. [Metric comparison](docs/integrate.md#compare-an-ambiguous-metric)
 - Try out-of-order source revisions, conflicts, and retries before connecting an upstream feed. [Source delivery rehearsal](docs/integrate.md#rehearse-revision-and-retry-behavior-for-a-source)
 - Follow a built-in walkthrough to see when a delayed feed is ready to report. [Event-time walkthrough](docs/integrate.md#rehearse-when-a-time-based-report-is-ready)
 - Find common answers and direct links to the right screen under **Help**. [Help guide](docs/getting-started.md#find-an-answer-in-help)

@@ -113,7 +113,7 @@ The expanded versioned source also shows how many revision keys are retained and
 
 In the **Query editor**, open **Draft a report** and choose a table. Show selected columns, count rows or distinct values, or calculate a sum, average, minimum or maximum. For one result per category, choose a column under **Group by**. In a row report, **Show each combination once** keeps one result for each combination of the selected column values.
 
-If you are unsure what a business metric should count, open **Evidence** → **Report rehearsal** → **Try the metric decision example**. The two SQL interpretations use the same synthetic shipment history and show different native results. Choose the rule that matches your intended report or reject both, then review the SQL draft in Workspace.
+If you are unsure what a business metric should count, open **Evidence** → **Report rehearsal** → **Try the metric decision example**. The two SQL interpretations use the same synthetic shipment history and show different native results. Choose the rule that matches your intended report or reject both, then review the SQL draft in Workspace. Download a metric regression to keep that choice and check later SQL changes against it. [Run a saved metric regression](integrate.md#compare-an-ambiguous-metric)
 
 Choose **Add filter** to keep rows that match a condition. Select the column, condition and value. When you add several filters, a row must match them all. Use **Is NULL** or **Is not NULL** to check a missing value. Enter integer values as whole numbers, including the sign when needed. Line breaks in the text field use LF.
 
@@ -140,7 +140,7 @@ Choose the columns to show, or select **Count joined rows** and optionally group
 
 Filters apply to the joined rows. To find orders with no matching customer, keep all left-table rows and add an **Is NULL** filter on the right table's non-null customer ID.
 
-To advance a partition watermark, enable the browser writer in **Workspace**, then open **Sources** and choose **Advance a watermark**. Choose the source and partition, check the displayed data offset, and enter the new time in UTC microseconds. The effective watermark advances as the open partitions advance. If the reply is lost, keep the tab open, reconnect if needed, and choose **Retry exact watermark request**.
+To advance a partition watermark, enable the browser writer in **Workspace**, then open **Sources** and choose **Advance a watermark**. Choose the source and partition, check the displayed data offset, and enter the new time in UTC microseconds or as a UTC date such as `2026-01-01T12:00:00.000001Z`. Check the exact converted value before submitting. The same date entry works for rolling clocks and report watermark or rolling-time requirements. The effective watermark advances as the open partitions advance. If the reply is lost, keep the tab open, reconnect if needed, and choose **Retry exact watermark request**.
 
 ## See what changed
 

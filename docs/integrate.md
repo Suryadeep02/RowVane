@@ -204,6 +204,17 @@ python3 -B examples/compare_metric_choices.py decision --schema schema.json \
 
 The helper reproduces the first actual difference under matching output schemas and saves the synthetic change, both business rules, SQL queries, and complete observed result bags. Open the file in **Report rehearsal** and choose either interpretation or reject both. Download the chosen SQL as a draft to validate in Workspace. Try **Try the metric decision example** in Evidence for a recorded shipment scenario without using a provider.
 
+Choose **Download metric regression** to freeze the selected interpretation and its exact native expectation, or save it directly with the CLI. Keep the JSON private because it contains the proposal, both SQL queries, observed bags and synthetic history.
+
+```sh
+python3 -B examples/compare_metric_choices.py save-regression --daemon "$DAEMON" \
+  --decision metric-decision.json --choice second --output metric-regression.json
+python3 -B examples/compare_metric_choices.py regress --daemon "$DAEMON" \
+  --regression metric-regression.json --candidate-sql revised.sql
+```
+
+The offline check reproduces the saved decision before running the candidate SQL at the recorded synthetic history. Exit code 0 means the candidate matches the chosen exact output schema and weighted rows. Exit code 2 means they differ. Exit code 1 means the check could not establish the comparison. No provider or live workspace is needed.
+
 ### Review a report change before replacing it
 
 Use the same synthetic history to run the saved SQL and a candidate. The helper registers both reports in one disposable workspace and reads both results at the exact same commits. It reports changes to names, types and nullability separately from rows that appear more often on either side. A review that finds no differences covers the recorded cases.
@@ -496,7 +507,7 @@ API clients can check the `source_progress_details` capability and send the same
 
 Use version 3 to wait for the logical time used by `ROLLING_LAST`. A source can reach its effective watermark or finish every partition while its rolling clock remains behind. The job keeps waiting until a clock request advances it to the specified time. An unset clock also waits.
 
-In **Sources**, open **Build report requirements**, choose a source that keeps rows, and select **Include rolling time**. Enter the minimum UTC microseconds and choose **Check readiness** or **Download source requirements**. A file can combine rolling time with offsets and effective watermarks.
+In **Sources**, open **Build report requirements**, choose a source that keeps rows, and select **Include rolling time**. Enter the minimum UTC microseconds or a UTC date such as `2026-01-01T12:00:00Z` and choose **Check readiness** or **Download source requirements**. The watermark field accepts the same UTC date format. A file can combine rolling time with offsets and effective watermarks, preserving signed microseconds as exact integer strings.
 
 ```json
 {
@@ -545,7 +556,7 @@ For capacity monitoring, check for `source_key_capacity` in status. An authentic
 
 ### Set the clock for a rolling report
 
-In the console, open **Sources** and choose **Set the rolling clock**. Select a source that keeps rows, enter UTC microseconds, and initialize its clock. In **Workspace**, open **Draft a report** and choose **Count rows in a rolling window**. Pick a required UTC timestamp column, set the horizon and future buffer in whole seconds, then use and validate the SQL draft before registering the view.
+In the console, open **Sources** and choose **Set the rolling clock**. Select a source that keeps rows, enter UTC microseconds or a UTC date ending in `Z`, and initialize its clock. Date input supports up to six fractional digits. In **Workspace**, open **Draft a report** and choose **Count rows in a rolling window**. Pick a required UTC timestamp column, set the horizon and future buffer in whole seconds, then use and validate the SQL draft before registering the view.
 
 Advance the clock from Sources when the report should move to a new logical time. If a reply is lost, **Retry exact clock request** sends the saved sequence and time again. The current tab can recover the same request after reconnecting to the same workspace authority. The source retains only its latest clock receipt, so retry before another advance.
 
@@ -1193,6 +1204,16 @@ The audit handles up to 1,000 rows per side. It stops if the RowVane cut changes
 
 To audit one section of a larger table, save the typed primary keys in JSON files and pass `--audit-after-key lower.json` or `--audit-through-key upper.json`. For an integer key, use `{"type":"int64","value":"9007199254740993"}`. For a VARCHAR or a mapped UUID key, use a TEXT cell. The lower bound is exclusive and the upper bound is inclusive. The limits and counts apply to that range, and the report omits both keys.
 
+To check adjacent ranges across a larger table, save a private split plan with one to 63 strictly increasing keys of the same type. For example, `{"format_version":"1","split_points":[{"type":"int64","value":"9007199254740993"}]}` splits the table into rows through that key and rows after it.
+
+```sh
+python3 examples/postgres_outbox.py --audit --mapped --outbox-schema inventory_feed \
+  --runtime-dir ./runtime --table-id "$TABLE_UUID" --audit-split-points splits.json \
+  --audit-max-rows 1000 --output range-audit.json
+```
+
+Each range has its own bounded comparison and recorded positions. The CLI reports `ranges_matched` when all ranges match at equal observed positions, `cuts_differ` when all match at different positions, or a discrepancy or incomplete state. The ranges use independent PostgreSQL snapshots, so even equal observed positions cannot establish a whole-table snapshot. The JSON includes counts and cut information for each range and omits the split keys. Open it in **Evidence** → **Open a PostgreSQL audit report**, then expand a range to inspect its own commit, delivery positions and comparison counts.
+
 Use an existing [named feed plan](#follow-multiple-tables-in-one-database) to audit several feeds at one PostgreSQL snapshot and one RowVane cut.
 
 ```sh
@@ -1284,6 +1305,8 @@ rowvane-daemon check-import --runtime-dir ./runtime --manifest ./source.json --i
 ```
 
 If the check reports `committed_pending`, the daemon already holds a receipt for the pending batch. The remaining counts exclude that batch. A `complete` report shows that the supplied file has no remaining batches. Use the same manifest and input to apply or recover a checked import.
+
+For a versioned source, add `--include-key-capacity yes` to check the retained key capacity at the observed cut. The report counts distinct keys in the remaining batches, including delete events, and checks which keys have no retained marker yet. Confirmed and recovered batches are excluded. `projected_retained_keys` shows the possible retained key count after the remaining import, and `first_exceeding_offset` identifies the first batch that would cross the limit, or `null` if the keys fit. Deleted and retired keys still consume capacity. The negotiated `source_key_capacity_projection` capability uses the native limit of 100,000 retained keys for new sources. This optional check reports counts and offsets without returning key values, and refuses a moving cut or a projection exceeding its check bounds. Capacity is a forecast if the remaining batches apply. Actual writes still check revision conflicts, resources and other admission rules.
 
 Live progress is kept under `runtime/imports/SOURCE_ID-PARTITION/`. Keep that runtime directory between runs. After an interruption, rerun the same command with the same file and manifest. The command checks the pending batch and resumes from its durable receipt. A successful rerun keeps the existing source offset.
 

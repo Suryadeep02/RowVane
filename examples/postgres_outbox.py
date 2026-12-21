@@ -33,6 +33,7 @@ MAX_AUDIT_RECEIPT_BYTES = 1_048_576
 MAX_AUDIT_GROUP_EVIDENCE_BYTES = 4 * 1_048_576
 MAX_AUDIT_ROWVANE_BYTES = 2 * 1_048_576
 MAX_AUDIT_KEY_BYTES = 4096
+MAX_AUDIT_RANGES = 64
 MAX_AUDIT_WAIT_SECONDS = 600
 AUDIT_TIMEOUT_MESSAGE = "The mapped audit did not reach a checked delivery cut before the deadline"
 
@@ -442,6 +443,38 @@ def checked_audit_keys(after, through, kind=None):
         raise ValueError("the audit lower key exceeds its upper key")
 
 
+def checked_audit_split_points(points):
+    if not isinstance(points, list) or not 1 <= len(points) < MAX_AUDIT_RANGES:
+        raise ValueError(f"provide between 1 and {MAX_AUDIT_RANGES - 1} audit split points")
+    previous = None
+    for point in points:
+        if point is None:
+            raise ValueError("each audit split point must be a typed key")
+        checked_audit_keys(previous, point)
+        if previous == point:
+            raise ValueError("audit split points must be strictly increasing")
+        previous = point
+
+
+def read_audit_split_points(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as plan:
+        if not stat.S_ISREG(os.fstat(plan.fileno()).st_mode):
+            raise ValueError("the audit split plan must be a regular file")
+        contents = plan.read(MAX_FEED_DOCUMENT_BYTES + 1)
+    if len(contents) > MAX_FEED_DOCUMENT_BYTES:
+        raise ValueError("the audit split plan exceeds 1 MiB")
+    try:
+        document = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_json_fields)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        raise ValueError("provide a UTF-8 JSON audit split plan") from None
+    if (not isinstance(document, dict) or set(document) != {"format_version", "split_points"}
+            or document["format_version"] != "1"):
+        raise ValueError("the audit split plan must have format_version 1 and split_points")
+    points = document["split_points"]
+    checked_audit_split_points(points)
+    return points
+
+
 def audit_mapping_select(schema):
     return f"""SELECT CASE WHEN octet_length(convert_to(specification::text, 'UTF8')) <= 16384
                     THEN jsonb_build_object('specification', specification, 'projection', {schema}.checked_projection()) END
@@ -756,6 +789,57 @@ def audit_outbox(pg, send, table_id, *, outbox_schema, max_rows=MAX_AUDIT_ROWS, 
     return group["feeds"][0]
 
 
+def audit_adjacent_ranges(pg, send, table_id, *, outbox_schema, split_points, max_rows=MAX_AUDIT_ROWS,
+                          open_rows=None, include_columns=False, deadline=None):
+    """Compare contiguous (after, through] ranges without exposing their split keys."""
+    checked_audit_split_points(split_points)
+    ranges = []
+    last_report = None
+    last_postgres = None
+    for after, through in zip([None, *split_points], [*split_points, None]):
+        def check(observe_postgres=None):
+            nonlocal last_report
+
+            def observe(snapshot):
+                nonlocal last_postgres
+                if last_postgres is not None:
+                    verify_audit_continuity(last_postgres, snapshot)
+                if last_report is not None and int(snapshot["published_commit"]) < int(last_report["published_commit"]):
+                    raise RuntimeError("The observed RowVane commit regressed between range checks")
+                last_postgres = snapshot
+                if observe_postgres is not None:
+                    observe_postgres(snapshot)
+
+            report = audit_outbox(pg, send, table_id, outbox_schema=outbox_schema, max_rows=max_rows,
+                                  after=after, through=through, open_rows=open_rows,
+                                  include_columns=include_columns, observe_postgres=observe)
+            if last_report is not None:
+                verify_audit_continuity(last_report, report)
+            last_report = report
+            return report
+
+        report = wait_for_audit(check, deadline) if deadline is not None else check()
+        ranges.append({"range_number": len(ranges) + 1, "open_start": after is None,
+                       "open_end": through is None, **report})
+
+    completed = sum(entry["state"] in ("matched", "different") for entry in ranges)
+    cut_fields = ("instance_id", "run_id", "published_commit", "schema", "feed_id", "table_id",
+                  "outbox_head", "confirmed_position", "rowvane_offset")
+    first_cut = {field: ranges[0][field] for field in cut_fields}
+    same_observed_positions = completed == len(ranges) and all(
+        all(entry[field] == value for field, value in first_cut.items()) for entry in ranges
+    )
+    states = {entry["state"] for entry in ranges}
+    state = next(candidate for candidate in ("limit_exceeded", "delivery_pending", "different", "matched")
+                 if candidate in states)
+    if state == "matched":
+        state = "ranges_matched" if same_observed_positions else "cuts_differ"
+    # Each PostgreSQL range came from its own snapshot, even when all positions agree.
+    return {"format_version": "1", "scope": "adjacent_key_ranges", "state": state, "single_cut": False,
+            "same_observed_positions": same_observed_positions,
+            "range_count": len(ranges), "completed_ranges": completed, "ranges": ranges}
+
+
 def audit_group(pg, send, targets, *, max_rows=MAX_AUDIT_ROWS, observe_postgres=None, open_rows=None,
                 include_columns=False):
     if type(max_rows) is not int or not 1 <= max_rows <= MAX_AUDIT_ROWS:
@@ -958,6 +1042,8 @@ def verify_audit_continuity(prior, current):
     for before, after in zip(previous_feeds, latest_feeds):
         if any(before[field] != after[field] for field in ("schema", "feed_id", "table_id")):
             raise RuntimeError("A PostgreSQL feed changed identity while waiting for the audit")
+        if prior["published_commit"] == current["published_commit"] and before["rowvane_offset"] != after["rowvane_offset"]:
+            raise RuntimeError("The RowVane source offset changed at the same published commit")
         for field in ("outbox_head", "confirmed_position", "rowvane_offset"):
             if before[field] is not None and (after[field] is None or int(after[field]) < int(before[field])):
                 raise RuntimeError("A mapped feed position regressed while waiting for the audit")
@@ -1396,10 +1482,13 @@ def main():
     parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
     parser.add_argument("--inspect", action="store_true", help="Read the outbox and RowVane positions once")
     parser.add_argument("--audit", action="store_true", help="Compare one caught-up named mapped feed with its RowVane table")
-    parser.add_argument("--audit-max-rows", type=int, metavar="N", help=f"Maximum rows per side for --audit (default {MAX_AUDIT_ROWS})")
+    parser.add_argument("--audit-max-rows", type=int, metavar="N",
+                        help=f"Maximum rows per side, or per range with --audit-split-points (default {MAX_AUDIT_ROWS})")
     parser.add_argument("--audit-columns", action="store_true", help="Include counts of differing values by mapped column")
     parser.add_argument("--audit-after-key", type=Path, metavar="FILE", help="Start after a typed primary key in a single-feed audit")
     parser.add_argument("--audit-through-key", type=Path, metavar="FILE", help="Include rows through a typed primary key in a single-feed audit")
+    parser.add_argument("--audit-split-points", type=Path, metavar="FILE",
+                        help="Audit adjacent ranges using an ordered private JSON split plan in a single-feed audit")
     parser.add_argument("--audit-wait", type=int, metavar="SECONDS", help="Wait for separate watchers to deliver a checked audit cut")
     parser.add_argument("--prepare-catalog", metavar="TABLE_NAME",
                         help="Print a catalog manifest from the checked PostgreSQL mapping")
@@ -1475,8 +1564,12 @@ def main():
         parser.error(f"--audit-wait requires an audit and a duration between 1 and {MAX_AUDIT_WAIT_SECONDS} seconds")
     if (options.audit_after_key is not None or options.audit_through_key is not None) and not options.audit:
         parser.error("typed key bounds require a single-feed --audit")
+    if options.audit_split_points is not None and (not options.audit or options.audit_after_key is not None
+                                                    or options.audit_through_key is not None):
+        parser.error("--audit-split-points requires a single-feed --audit without explicit key bounds")
     after = None if options.audit_after_key is None else read_audit_key(options.audit_after_key)
     through = None if options.audit_through_key is None else read_audit_key(options.audit_through_key)
+    split_points = None if options.audit_split_points is None else read_audit_split_points(options.audit_split_points)
     one_shot = options.once or options.inspect or options.audit or options.prepare_requirements or plan_path is not None
     deadline = None if options.audit_wait is None else time.monotonic() + options.audit_wait
 
@@ -1551,6 +1644,13 @@ def main():
                     timeout = audit_read_timeout(deadline, 5)
                     with audit_http_deadline(deadline), open_response(session, "POST", path, payload, timeout=timeout) as reply:
                         yield reply
+
+                if split_points is not None:
+                    result = audit_adjacent_ranges(pg, send, options.table_id, outbox_schema=options.outbox_schema,
+                                                   split_points=split_points, max_rows=maximum, open_rows=open_rows,
+                                                   include_columns=options.audit_columns, deadline=deadline)
+                    emit(result, options.output, bounded=True)
+                    return
 
                 def check(observe_postgres=None):
                     if options.audit_group is not None:

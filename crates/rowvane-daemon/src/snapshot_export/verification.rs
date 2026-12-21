@@ -1,4 +1,4 @@
-use super::{Completion, ExportCut, FORMAT, incomplete};
+use super::{Completion, ExportCut, incomplete};
 use rowvane_core::{
     Column, Result, Value, canonical,
     durable::{DecimalU64, Id, ViewDefinition},
@@ -53,7 +53,8 @@ impl Verification {
         }
         let header: Header = serde_json::from_value(document.clone()).map_err(|_| incomplete())?;
         if header.kind != "header"
-            || header.format != FORMAT
+            || header.format != header.cut.format()
+            || !header.cut.valid_lineage()
             || header.cut.published_commit.get() == 0
             || header.cut.generation.get() == 0
             || header
@@ -123,7 +124,7 @@ impl Verification {
         }
         let expected = Completion {
             kind: "complete",
-            format: FORMAT,
+            format: self.header.cut.format(),
             cut: self.header.cut,
             total_rows: self.header.total_rows,
             total_multiplicity: self.header.total_multiplicity,

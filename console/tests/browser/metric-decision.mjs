@@ -15,16 +15,34 @@ async (page) => {
   await region.getByRole("table", { name: "Result for Every shipment" }).getByText("2", { exact: true }).waitFor();
   await region.getByRole("table", { name: "Result for Measured shipments" }).getByText("1", { exact: true }).first().waitFor();
   const download = region.getByRole("button", { name: "Download selected SQL draft", exact: true });
+  const regression = region.getByRole("button", { name: "Download metric regression", exact: true });
   const first = region.getByRole("radio", { name: "First: Every shipment", exact: true });
   const second = region.getByRole("radio", { name: "Second: Measured shipments", exact: true });
   const reject = region.getByRole("radio", { name: "Neither interpretation", exact: true });
-  if (await first.isChecked() || await second.isChecked() || await reject.isChecked() || !await download.isDisabled()) {
+  if (await first.isChecked() || await second.isChecked() || await reject.isChecked() || !await download.isDisabled() || !await regression.isDisabled()) {
     throw new Error("There must be no default metric decision.");
   }
   await reject.focus();
   await page.keyboard.press("Space");
   await region.getByText("Neither interpretation selected.", { exact: true }).waitFor();
-  if (!await download.isDisabled()) throw new Error("Rejecting both enabled a SQL download.");
+  if (!await download.isDisabled() || !await regression.isDisabled()) throw new Error("Rejecting both enabled a download.");
+  for (const [radio, choice, count] of [[first, "first", "2"], [second, "second", "1"]]) {
+    await radio.focus();
+    await page.keyboard.press("Space");
+    const next = page.waitForEvent("download");
+    await regression.press("Enter");
+    const fixture = await next;
+    const parts = [];
+    for await (const chunk of await fixture.createReadStream()) parts.push(chunk);
+    const artifact = JSON.parse(Buffer.concat(parts).toString("utf8"));
+    if (fixture.suggestedFilename() !== "rowvane-metric-regression.json" ||
+        artifact.format !== "rowvane-metric-regression-v1" || artifact.choice !== choice ||
+        artifact.expected.rows[0].values[1] !== count || artifact.expected.rows[0].multiplicity !== "1" ||
+        artifact.decision.observation[choice][0].values[1] !== count || !/^[a-f0-9]{64}$/.test(artifact.binding_sha256)) {
+      throw new Error("Downloaded regression did not preserve the selected native expectation.");
+    }
+    await fixture.delete();
+  }
   await second.focus();
   await page.keyboard.press("Space");
   const downloaded = page.waitForEvent("download");
@@ -40,5 +58,5 @@ async (page) => {
   await button("Clear report evidence").press("Enter");
   await heading.waitFor({ state: "hidden" });
   if (calls.length) throw new Error("Metric review sent a write or external request.");
-  return "Reviewed native synthetic results, rejected both choices, selected and downloaded exact SQL without writing to the workspace.";
+  return "Reviewed native synthetic results, rejected both choices, downloaded both frozen regression choices and exact SQL without writing to the workspace.";
 }

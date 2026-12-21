@@ -54,10 +54,32 @@ async (page) => {
   if (await evidence.getByRole("heading", { name: "Differences found" }).count()) {
     throw new Error("An invalid audit retained the prior result.");
   }
+  const matched = { ...identity, schema: "w".repeat(63), scope: "key_range", state: "matched", postgres_rows: "4", rowvane_rows: "4",
+    rows: { equal: "4", changed: "0", postgres_only: "0", rowvane_only: "0" } };
+  const nextCommit = (BigInt(cut.published_commit) + 1n).toString();
+  const ranges = { format_version: "1", scope: "adjacent_key_ranges", state: "cuts_differ", single_cut: false,
+    same_observed_positions: false, range_count: 2, completed_ranges: 2, ranges: [
+      { ...matched, range_number: 1, open_start: true, open_end: false },
+      { ...matched, range_number: 2, open_start: false, open_end: true, published_commit: nextCommit },
+    ] };
+  await load(ranges);
+  await evidence.getByRole("heading", { name: "Ranges matched at different positions", exact: true }).waitFor();
+  await evidence.getByText(/Each range was read at its own PostgreSQL snapshot/).waitFor();
+  if (await evidence.getByText("Recorded commit", { exact: true }).first().isVisible()) throw new Error("Range details crowded the initial summary.");
+  await evidence.getByText("Range 2 · Rows matched", { exact: true }).press("Enter");
+  await evidence.getByText(nextCommit, { exact: true }).waitFor();
+  if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth))
+    throw new Error("A range with a long schema or wide position overflowed the viewport.");
+  if (await evidence.getByText(cut.published_commit, { exact: true }).isVisible()) throw new Error("The unopened range showed details.");
+  if (await evidence.getByText(/Recorded at commit/).count()) throw new Error("Independent range reports claimed a single cut.");
+  await load({ ...ranges, single_cut: true });
+  await evidence.getByRole("alert").getByText(/valid RowVane PostgreSQL audit report/).waitFor();
+  if (await evidence.getByRole("heading", { name: "Ranges matched at different positions" }).count())
+    throw new Error("A forged single-cut report retained previous evidence.");
   await button("Clear audit report").press("Enter");
   await page.waitForFunction(() => document.activeElement?.id === "postgres-audit-file");
   if (requests.length || await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)) {
     throw new Error("The audit report wrote to the workspace, contacted a service, or overflowed the viewport.");
   }
-  return "The grouped audit stayed local, opened from Help by keyboard, and showed column details only on request.";
+  return "Grouped and adjacent range audits stayed local, opened from Help by keyboard, and showed independent range details only on request.";
 }

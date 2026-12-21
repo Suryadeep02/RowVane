@@ -64,6 +64,8 @@ rowvane-daemon export-live-results --runtime-dir ./runtime \
 
 The command reads one published result while writes continue. It verifies the stream and writes the NDJSON data and a sibling `.manifest.json` file under `runtime/exports/`. Both files are owner-only. Existing files are kept, and the command prints the completion manifest on success.
 
+Add `--include-lineage yes` when keeping report archives across backup and restore operations. This saves the pinned write lineage in the verified version 2 export and its completion manifest. Use the option for every export you intend to compare this way. API clients can check the `snapshot_export_lineage` capability and opt in with `include_lineage: true` when opening a single view snapshot handle. The default version 1 format remains available for existing consumers.
+
 Pass `--expect-instance "$WORKSPACE_ID" --min-commit "$MINIMUM_COMMIT"` when a job must export from a particular workspace at or beyond a known commit. Take both values from the same status, backup, or completed write. The immediate export fails if the runtime points to another workspace or has yet to reach the requested commit. With either check enabled, RowVane also refuses publication if the daemon session changes while the export runs. Use the manifest's published commit to record the cut actually exported.
 
 An encrypted workspace requires `--confirm-plaintext yes`. Consume an export only when both files exist and the data matches the manifest. A killed process can leave a partial file with no manifest. Copy completed pairs to private storage before clearing the runtime directory. Workspace backups do not include this directory. For Linux, use the [qualified ext4 workspace](#build-on-arm64-linux).
@@ -168,7 +170,7 @@ If the destination needs smaller batches, run `prepare-import` with its current 
 
 ## Compare two result exports
 
-Keep each NDJSON file with its sibling completion manifest. Both exports must come from the same workspace, view generation and typed schema. The after cut must be at or after the before cut. You can compare a stopped export with a live one.
+Keep each NDJSON file with its sibling completion manifest. Both exports must come from the same workspace, view generation and typed schema. The after cut must be at or after the before cut. Legacy version 1 stopped and live exports can be compared, but those archives do not establish write lineage. When both live exports use `--include-lineage yes`, RowVane additionally requires the same pinned write lineage and refuses comparisons across restored branches or between version 1 and version 2. The archive hash verifies content consistency; keep any trusted digest separately if you need to verify an archive received later.
 
 ```sh
 rowvane-daemon compare-results --before before.ndjson --after after.ndjson --output changes.ndjson

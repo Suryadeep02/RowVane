@@ -96,7 +96,7 @@ fn resume_error() -> Error {
     )
 }
 
-fn valid_lineage(value: &serde_json::Value, lineage: &SourceLineage) -> bool {
+pub(crate) fn valid_lineage(value: &serde_json::Value, lineage: &SourceLineage) -> bool {
     // Serde accepts extra fields on internally tagged unit variants such as Original.
     lineage.valid() && serde_json::to_value(lineage).is_ok_and(|expected| expected == *value)
 }

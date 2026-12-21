@@ -273,7 +273,8 @@ th span { display: block; color: var(--muted); font-weight: 400; font-size: .84r
 .registered-sql pre { margin-block: .6rem 0; }
 .postgres-audit > summary { cursor: pointer; font-weight: 650; }
 .postgres-audit input[type="file"] { min-inline-size: 0; max-inline-size: 100%; }
-.audit-feed h3 { overflow-wrap: anywhere; }
+.audit-feed h3, .postgres-audit bdi, .audit-feed dd { overflow-wrap: anywhere; }
+.audit-feed .metrics > div { min-width: 0; max-width: 100%; }
 .ai-report-draft fieldset {
   min-inline-size: 0; display: grid; gap: .35rem; margin: .65rem 0; padding: .65rem; border: 1px solid var(--line);
 }

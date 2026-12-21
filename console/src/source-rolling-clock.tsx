@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ApiFailure, validInt64 } from "./client.ts";
+import { ApiFailure } from "./client.ts";
 import type { CatalogView, Cut, LocalClient, RollingClockAdvance, RollingClockCheck, SourceSummary } from "./client.ts";
 import type { SourceWriteAccess } from "./source-watermark.tsx";
 import { TransactionReportImpact, TransactionReportPicker } from "./transaction-report-impact.tsx";
 import { useSourceClock } from "./use-source-clock.ts";
+import { utcInputHint, utcMicroseconds } from "./utc-time.ts";
 
 const lastSequence = (1n << 64n) - 1n;
 
@@ -65,18 +66,19 @@ export function SourceRollingClock({ client, cut, authority, sources, names, acc
   const currentClock = observed?.rolling_clock;
   const sequence = observed && BigInt(currentClock?.sequence ?? "0") < lastSequence
     ? (BigInt(currentClock?.sequence ?? "0") + 1n).toString() : undefined;
-  const validTime = validInt64(time) && (!currentClock || BigInt(time) >= BigInt(currentClock.time.value));
+  const micros = utcMicroseconds(time);
+  const validTime = micros !== undefined && (!currentClock || BigInt(micros) >= BigInt(currentClock.time.value));
   const available = access?.ready && !access.busy && !active;
   const sameWorkspace = !pending || (pending.instance === cut.instance_id && pending.authority === authority);
   const request: RollingClockAdvance | undefined = source && sequence && validTime ? {
-    source_id: source.source_id, epoch: source.epoch, sequence, time: { type: "timestamp_utc", value: time },
+    source_id: source.source_id, epoch: source.epoch, sequence, time: { type: "timestamp_utc", value: micros },
   } : undefined;
   const choices = source && currentClock && reports?.filter((view) =>
     !view.bound_table_ids || view.bound_table_ids.length === 1 && view.bound_table_ids[0] === source.table_id);
   const report = choices?.find((view) => view.view_id === reportId);
   const scope = available && request && report && observed ? [
     cut.instance_id, cut.run_id, authority, cut.published_commit, observed.published_commit,
-    request.source_id, request.epoch, request.sequence, time, source?.schema_version, report.view_id, report.generation,
+    request.source_id, request.epoch, request.sequence, request.time.value, source?.schema_version, report.view_id, report.generation,
   ].join(":") : undefined;
 
   useEffect(() => {
@@ -195,8 +197,9 @@ export function SourceRollingClock({ client, cut, authority, sources, names, acc
         </div>
         <div className="typed-field">
           <label htmlFor="rolling-clock-time">Rolling time (UTC microseconds)</label>
-          <input id="rolling-clock-time" inputMode="numeric" value={time} disabled={!sequence}
+          <input id="rolling-clock-time" value={time} disabled={!sequence} aria-describedby="rolling-clock-time-help"
             onChange={(event) => { setTime(event.target.value); setProblem(""); }} aria-invalid={time !== "" && !validTime || undefined} />
+          <small id="rolling-clock-time-help">{utcInputHint(time)}</small>
         </div>
       </fieldset>}
       {!pending && source && !observed && !check.error && <p role="status">Checking the current rolling clock…</p>}

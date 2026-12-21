@@ -40,6 +40,9 @@ test("the product name does not outrank the task or suggest support for an unkno
     ["Can I use a hosted MySQL database?", undefined],
     ["Can I connect a cloud Oracle database?", undefined],
     ["Which columns differ in my PostgreSQL audit?", "postgres-audit"],
+    ["How do I check adjacent key ranges in a large table audit?", "postgres-audit"],
+    ["How can I save a metric regression for a business rule?", "report-change"],
+    ["Can I check import key capacity before continuing?", "import-reconciliation"],
     ["CSV IMPORT_NEEDS_RECONCILIATION after changing the saved plan", "import-reconciliation"],
   ];
   for (const [question, expected] of cases) {

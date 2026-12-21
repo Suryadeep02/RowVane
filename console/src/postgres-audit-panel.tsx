@@ -1,13 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { readPostgresAudit } from "./postgres-audit-report.ts";
-import type { AuditFeed, AuditState, PostgresAudit } from "./postgres-audit-report.ts";
+import type { AdjacentAudit, AuditFeed, AuditState, PostgresAudit } from "./postgres-audit-report.ts";
 
 const labels: Record<AuditState, string> = {
   matched: "Rows matched",
   different: "Differences found",
   delivery_pending: "Waiting for delivery",
   limit_exceeded: "Audit limit reached",
+};
+const rangeLabels: Record<AdjacentAudit["state"], string> = {
+  ranges_matched: "Range checks matched",
+  cuts_differ: "Ranges matched at different positions",
+  different: labels.different,
+  delivery_pending: labels.delivery_pending,
+  limit_exceeded: labels.limit_exceeded,
 };
 
 function FeedComparison({ feed }: { feed: AuditFeed }) {
@@ -85,7 +92,23 @@ export function PostgresAuditPanel() {
     </div>
     {reading && <p role="status">Reading audit report…</p>}
     {error && <p role="alert" className="error">{error}</p>}
-    {report && <>
+    {report && "ranges" in report ? <>
+      <h2 tabIndex={-1} ref={heading}>{rangeLabels[report.state]}</h2>
+      <p><bdi>{report.ranges[0]?.schema}</bdi> · {report.completed_ranges} of {report.range_count} range comparisons completed.</p>
+      <p>Each range was read at its own PostgreSQL snapshot. {report.same_observed_positions
+        ? "All completed ranges recorded the same positions." : "Open individual ranges to review their observed positions."}</p>
+      {report.ranges.map((range) => <details key={range.range_number} className="audit-feed">
+        <summary>Range {range.range_number} · {labels[range.state]}</summary>
+        <p>{range.open_start ? "From start" : range.open_end ? "Through end" : "Between split points"}</p>
+        <dl className="metrics">
+          <div><dt>Recorded commit</dt><dd className="numeric">{range.published_commit}</dd></div>
+          <div><dt>Outbox head</dt><dd className="numeric">{range.outbox_head}</dd></div>
+          <div><dt>Confirmed</dt><dd className="numeric">{range.confirmed_position ?? "Not bound"}</dd></div>
+          <div><dt>Source offset</dt><dd className="numeric">{range.rowvane_offset ?? "Not bound"}</dd></div>
+        </dl>
+        <FeedComparison feed={range} />
+      </details>)}
+    </> : report && <>
       <h2 tabIndex={-1} ref={heading}>{labels[report.state]}</h2>
       <p>Recorded at commit <span className="numeric">{report.published_commit}</span>.</p>
       {report.feeds.map((feed) => <section key={feed.feed_id} className="audit-feed" aria-label={feed.schema}>

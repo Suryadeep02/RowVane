@@ -32,6 +32,35 @@ async fn key_capacity(address: SocketAddr, auth: &str) -> (u16, Value) {
     .await
 }
 
+async fn key_capacity_projection(
+    address: SocketAddr,
+    auth: &str,
+    source: &str,
+    expected: &Value,
+    keys: Value,
+) -> (u16, Value) {
+    key_capacity_body(
+        address,
+        auth,
+        source,
+        json!({"expected":expected,"keys":keys}),
+    )
+    .await
+}
+
+async fn key_capacity_body(
+    address: SocketAddr,
+    auth: &str,
+    source: &str,
+    body: Value,
+) -> (u16, Value) {
+    let body = body.to_string();
+    exchange(address, &format!(
+        "POST /api/v1/sources/{source}/keys/capacity HTTP/1.1\r\nHost: {address}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+    )).await
+}
+
 #[tokio::test]
 async fn source_key_reports_the_accepted_revision_after_migration_delete_and_restart() {
     let roots = Roots::new();
@@ -281,6 +310,75 @@ async fn source_key_distinguishes_window_retirement_from_delete_and_prints_only_
     assert_eq!(cut(&capacity), latest);
     assert_eq!(capacity["key_capacity"][0]["retained_keys"], "4");
     assert_eq!(capacity["key_capacity"][0]["remaining_keys"], "99996");
+    let chosen = json!([
+        text(crlf),
+        text(lf),
+        text("missing at delete"),
+        text("fixture\rexact"),
+        text("")
+    ]);
+    assert_eq!(
+        key_capacity_projection(address, "", &source, &latest, chosen.clone())
+            .await
+            .0,
+        401
+    );
+    let (code, projection) =
+        key_capacity_projection(address, &auth, &source, &latest, chosen).await;
+    assert_eq!(code, 200, "{projection}");
+    assert_eq!(cut(&projection), latest);
+    assert_eq!(projection["source_id"], source);
+    assert_eq!(projection["table_id"], table);
+    assert_eq!(projection["epoch"], "1");
+    assert_eq!(projection["schema_version"], "1");
+    assert_eq!(projection["retained_keys"], "4");
+    assert_eq!(projection["remaining_keys"], "99996");
+    assert_eq!(projection["key_limit"], "100000");
+    assert_eq!(
+        projection["unseen"],
+        json!([false, false, false, true, false])
+    );
+    assert!(!projection.to_string().contains("fixture"));
+    assert!(!projection.to_string().contains("missing at delete"));
+    for body in [
+        json!([latest, [text("x")]]),
+        json!({"expected":[latest["instance_id"],latest["run_id"],latest["published_commit"]],"keys":[text("x")]}),
+        json!({"expected":latest,"keys":[["text","x"]]}),
+    ] {
+        let (code, error) = key_capacity_body(address, &auth, &source, body).await;
+        assert_eq!(code, 400, "{error}");
+        assert_eq!(error["error"]["code"], "INVALID_BODY");
+    }
+    assert_eq!(
+        key_capacity_projection(address, &auth, &source, &cut(&inserted), json!([text("x")]))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        key_capacity_projection(
+            address,
+            &auth,
+            &source,
+            &latest,
+            json!(vec![text("x"); 257])
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        key_capacity_projection(
+            address,
+            &auth,
+            &source,
+            &latest,
+            json!([{"type":"int64","value":"1"}])
+        )
+        .await
+        .0,
+        400
+    );
     let (code, retired) = inspect(address, &auth, &source, &latest, text(crlf)).await;
     assert_eq!(code, 200, "{retired}");
     assert_eq!(retired["state"], "retired");
@@ -388,6 +486,61 @@ async fn source_key_refuses_arrival_order_without_exposing_a_row() {
     assert_eq!(code, 400);
     assert_eq!(error["error"]["code"], "SOURCE_REVISIONS_UNAVAILABLE");
     assert!(!error.to_string().contains("private-fixture"));
+    let (code, error) =
+        key_capacity_projection(address, &auth, &source, &cut(&loaded), json!([key.clone()])).await;
+    assert_eq!(code, 400);
+    assert_eq!(error["error"]["code"], "SOURCE_REVISIONS_UNAVAILABLE");
+    assert!(!error.to_string().contains("private-fixture"));
+    fs::write(
+        roots.0.join("arrival.ndjson"),
+        format!(
+            "{}\n",
+            json!({"revision":null,"change":{"op":"delete","key":key}})
+        ),
+    )
+    .unwrap();
+    let prepared = run_cli(
+        &roots.0,
+        &[
+            "prepare-import",
+            "--runtime-dir",
+            "runtime",
+            "--table-name",
+            "items",
+            "--source",
+            &source,
+            "--format",
+            "ndjson",
+            "--mode",
+            "arrival_order",
+            "--input",
+            "arrival.ndjson",
+        ],
+    )
+    .await;
+    assert!(
+        prepared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    fs::write(roots.0.join("arrival.json"), prepared.stdout).unwrap();
+    let refused = run_cli(
+        &roots.0,
+        &[
+            "check-import",
+            "--runtime-dir",
+            "runtime",
+            "--manifest",
+            "arrival.json",
+            "--input",
+            "arrival.ndjson",
+            "--include-key-capacity",
+            "yes",
+        ],
+    )
+    .await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_KEY_CAPACITY_UNAVAILABLE"));
     let (code, unknown) = inspect(address, &auth, &id(99), &cut(&loaded), key).await;
     assert_eq!(code, 404);
     assert_eq!(unknown["error"]["code"], "UNKNOWN_SOURCE");
