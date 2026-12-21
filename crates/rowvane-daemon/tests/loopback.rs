@@ -1794,7 +1794,7 @@ async fn relationship_completeness_reads_one_authenticated_cut_and_counts_each_f
     fn int(value: Option<&str>) -> Value {
         json!({"type":"int64","value":value})
     }
-    let row = |table: &str, id, key: Option<&str>| {
+    let row = |table: &str, id: &str, key: Option<&str>| {
         let mut values = vec![int(Some(id)), int(key)];
         if table == dimension {
             values.push(json!({"type":"text","value":"label"}));
@@ -1806,7 +1806,7 @@ async fn relationship_completeness_reads_one_authenticated_cut_and_counts_each_f
         "mutations":[
             row(&fact, "1", Some("7")), row(&fact, "2", Some("7")), row(&fact, "3", None),
             row(&fact, "4", Some("9")), row(&dimension, "1", Some("7")), row(&dimension, "2", Some("7")),
-            row(&dimension, "3", None),
+            row(&dimension, "3", None), row(&dimension, "5", Some("7")),
         ]
     });
     assert_eq!(
@@ -1827,8 +1827,30 @@ async fn relationship_completeness_reads_one_authenticated_cut_and_counts_each_f
     assert_eq!(reply["unmatched_facts"], "2");
     assert_eq!(reply["key_type"], "int64");
     assert_eq!(reply["missing_keys"], json!([int(None), int(Some("9"))]));
+    assert!(reply.get("multiply_matched_facts").is_none());
+    let fanout = post("relationships/check?fanout=yes", check.clone());
+    assert_eq!(exchange(address, &fanout.replace(&auth, "")).await.0, 401);
+    let (status, result) = exchange(address, &fanout).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["published_commit"], "4");
+    assert_eq!(result["total_facts"], "4");
+    assert_eq!(result["total_dimensions"], "4");
+    assert_eq!(result["matched_facts"], "2");
+    assert_eq!(result["unmatched_facts"], "2");
+    assert_eq!(result["multiply_matched_facts"], "2");
+    assert_eq!(result["inner_rows"], "6");
+    assert_eq!(result["left_rows"], "8");
+    assert_eq!(result["excess_copies"], "4");
+    assert!(result.get("missing_keys").is_none());
     let mut bad = check.clone();
     bad["dimension"]["column_id"] = json!(label);
+    let (status, reply) = exchange(
+        address,
+        &post("relationships/check?fanout=yes", bad.clone()),
+    )
+    .await;
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(reply["error"]["code"], "TYPE_MISMATCH");
     let (status, reply) = exchange(address, &post("relationships/check", bad)).await;
     assert_eq!(status, 400, "{reply}");
     assert_eq!(reply["error"]["code"], "TYPE_MISMATCH");
@@ -1852,6 +1874,15 @@ async fn relationship_completeness_reads_one_authenticated_cut_and_counts_each_f
     assert_eq!(reply["published_commit"], "5");
     assert_eq!(reply["matched_facts"], "3");
     assert_eq!(reply["missing_keys"], json!([int(None)]));
+    let (status, result) = exchange(address, &fanout).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["published_commit"], "5");
+    assert_eq!(result["matched_facts"], "3");
+    assert_eq!(result["unmatched_facts"], "1");
+    assert_eq!(result["multiply_matched_facts"], "2");
+    assert_eq!(result["inner_rows"], "7");
+    assert_eq!(result["left_rows"], "8");
+    assert_eq!(result["excess_copies"], "4");
     let extra = uuid(9);
     let (status, migration) = exchange(
         address,
@@ -1873,6 +1904,52 @@ async fn relationship_completeness_reads_one_authenticated_cut_and_counts_each_f
     assert_eq!(result["published_commit"], "6");
     assert_eq!(result["matched_facts"], "4");
     assert_eq!(result["missing_keys"], json!([]));
+    let (status, deleted) = exchange(
+        address,
+        &post(
+            "transactions",
+            json!({
+                "producer_id":producer,"sequence":"3","expected_commit":"6",
+                "mutations":[{"op":"delete","table_id":dimension,"key":int(Some("5"))}]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{deleted}");
+    let (status, result) = exchange(address, &fanout).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["published_commit"], "7");
+    assert_eq!(result["inner_rows"], "5");
+    assert_eq!(result["left_rows"], "6");
+    assert_eq!(result["excess_copies"], "2");
+    for (sequence, table) in [("4", &fact), ("5", &dimension)] {
+        let mutations = (10..1010)
+            .map(|number| {
+                let mut mutation = row(table, &number.to_string(), Some("7"));
+                if table == &fact {
+                    mutation["row"].as_array_mut().unwrap().push(int(Some("7")));
+                }
+                mutation
+            })
+            .collect::<Vec<_>>();
+        let versions = if table == &fact {
+            json!({(fact.clone()):"2"})
+        } else {
+            json!({})
+        };
+        let (status, inserted) = exchange(address, &post("transactions", json!({
+            "producer_id":producer, "sequence":sequence, "expected_commit":null, "schema_versions":versions, "mutations":mutations,
+        }))).await;
+        assert_eq!(status, 200, "{inserted}");
+    }
+    let (status, result) = exchange(address, &fanout).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["total_facts"], "1004");
+    assert_eq!(result["total_dimensions"], "1004");
+    assert_eq!(result["multiply_matched_facts"], "1002");
+    assert_eq!(result["inner_rows"], "1004005");
+    assert_eq!(result["left_rows"], "1004006");
+    assert_eq!(result["excess_copies"], "1003002");
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

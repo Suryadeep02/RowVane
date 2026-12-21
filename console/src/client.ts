@@ -235,6 +235,13 @@ export type RelationshipCompleteness = Cut & {
   key_type: InputColumn["type"];
   missing_keys: Cell[];
 };
+export type RelationshipFanout = Omit<RelationshipCompleteness, "missing_keys"> & {
+  total_dimensions: string;
+  multiply_matched_facts: string;
+  inner_rows: string;
+  left_rows: string;
+  excess_copies: string;
+};
 export type ViewRegistration = { view_id: string; name: string; sql: string };
 type ViewOperation = { operation_id: string; view_id: string; sql: string; expected_commit: string | null };
 export type ViewBuild = ViewOperation & { name: string };
@@ -449,6 +456,7 @@ const QUERY_PREVIEW_BYTES = 1_048_576;
 const QUERY_PREVIEW_ROWS = 20;
 const VIEW_SUMMARY_BYTES = 1_048_576;
 const SNAPSHOT_LOOKUP_BYTES = 256 * 1024;
+export const LEASE_RELEASE_TIMEOUT = 5_000;
 const VIEW_SUMMARY_COUNTS_BYTES = 65_536;
 
 function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
@@ -1766,6 +1774,38 @@ export class LocalClient {
     return value as unknown as RelationshipCompleteness;
   }
 
+  async relationshipFanout(relationship: Relationship, expected: Cut, signal?: AbortSignal): Promise<RelationshipFanout> {
+    const { fact, dimension } = relationship;
+    if (fact.table_id === dimension.table_id ||
+        ![fact.table_id, fact.column_id, dimension.table_id, dimension.column_id].every(id)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const response = await this.#fetch("/relationships/check?fanout=yes", signal, JSON.stringify(relationship));
+    const value = cut(await this.#readJson(response, signal, 8_192), expected);
+    const { instance_id, run_id, published_commit } = value as Cut;
+    const { total_facts, total_dimensions, matched_facts, unmatched_facts, multiply_matched_facts,
+      inner_rows, left_rows, excess_copies, key_type, request_id } = value;
+    if (!integer(total_facts, 0n, 100_000n) || !integer(total_dimensions, 0n, 100_000n) ||
+        !integer(matched_facts, 0n, BigInt(total_facts)) || !integer(unmatched_facts, 0n, BigInt(total_facts)) ||
+        !integer(multiply_matched_facts, 0n, BigInt(matched_facts)) || !integer(inner_rows, 0n, 10_000_000_000n) ||
+        !integer(left_rows, 0n, 10_000_000_000n) || !integer(excess_copies, 0n, 10_000_000_000n) || !inputType(key_type) ||
+        (request_id !== undefined && !integer(request_id, 0n, MAX_U64)) ||
+        Object.keys(value).length !== (request_id === undefined ? 12 : 13)) throw new ApiFailure("PROTOCOL_ERROR");
+    const facts = BigInt(total_facts), dimensions = BigInt(total_dimensions), matched = BigInt(matched_facts), unmatched = BigInt(unmatched_facts);
+    const multiplied = BigInt(multiply_matched_facts), inner = BigInt(inner_rows), extra = BigInt(excess_copies);
+    // A singly matched key needs a dimension row separate from all repeated keys.
+    const repeatedRows = dimensions - (matched > multiplied ? 1n : 0n);
+    // Unequal match counts need two repeated keys. The upper bound puts one fact
+    // on a two-row key and every other multiplied fact on the remaining rows.
+    const needsTwoRepeatedKeys = multiplied > 0n && extra % multiplied !== 0n;
+    const maxExtra = needsTwoRepeatedKeys ? 1n + (multiplied - 1n) * (repeatedRows - 3n) : multiplied * (repeatedRows - 1n);
+    if (facts + dimensions > 100_000n || matched + unmatched !== facts || inner !== matched + extra ||
+        BigInt(left_rows) !== inner + unmatched || inner > matched * dimensions || extra < multiplied ||
+        extra > maxExtra || (key_type === "bool" && needsTwoRepeatedKeys && matched > multiplied)) throw new ApiFailure("PROTOCOL_ERROR");
+    return { instance_id, run_id, published_commit, total_facts, total_dimensions, matched_facts, unmatched_facts,
+      multiply_matched_facts, inner_rows, left_rows, excess_copies, key_type };
+  }
+
   async inspectTable(table: string, query: TableQuery, expected: Cut, signal?: AbortSignal): Promise<TableInspection> {
     if (!id(table)) throw new ApiFailure("PROTOCOL_ERROR");
     const key = query.kind === "lookup" ? query.key : query.kind === "page" ? query.after : undefined;
@@ -2083,15 +2123,25 @@ export class LocalClient {
     }
   }
 
-  async openSnapshot(viewId: string, expected: Cut, pageSize: number, signal?: AbortSignal): Promise<SnapshotPage> {
+  async openSnapshot(viewId: string, expected: Cut, pageSize: number, signal?: AbortSignal,
+    temporaryForHandle?: string): Promise<SnapshotPage> {
     if (!id(viewId) || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 1_000) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
-    const result = cut(await this.#request(`/views/${viewId}/snapshot-handles`, signal,
-      JSON.stringify({ page_size: String(pageSize) })), expected);
-    const page = checkedPage(result, pageSize);
-    if (page.view_id !== viewId || page.offset !== "0") throw new ApiFailure("PROTOCOL_ERROR");
-    return page;
+    const result = object(await this.#request(`/views/${viewId}/snapshot-handles`, signal,
+      JSON.stringify({ page_size: String(pageSize) })));
+    try {
+      const page = checkedPage(cut(result, expected), pageSize);
+      if (page.view_id !== viewId || page.offset !== "0") throw new ApiFailure("PROTOCOL_ERROR");
+      return page;
+    } catch (error) {
+      // A rejected page can still identify a new lease that the caller never receives.
+      if (id(temporaryForHandle) && id(result.handle) && result.handle !== temporaryForHandle &&
+          result.instance_id === expected.instance_id && result.run_id === expected.run_id && result.view_id === viewId) {
+        await this.releaseSnapshot({ ...expected, handle: result.handle }, AbortSignal.timeout(LEASE_RELEASE_TIMEOUT)).catch(() => {});
+      }
+      throw error;
+    }
   }
 
   async snapshotPage(previous: SnapshotPage, signal?: AbortSignal): Promise<SnapshotPage> {
@@ -2146,7 +2196,7 @@ export class LocalClient {
       columns, rows, total_rows, total_multiplicity, truncated };
   }
 
-  async releaseSnapshot(page: SnapshotPage, signal?: AbortSignal): Promise<void> {
+  async releaseSnapshot(page: Cut & { handle: string }, signal?: AbortSignal): Promise<void> {
     if (!id(page.handle)) throw new ApiFailure("PROTOCOL_ERROR");
     const response = await this.#fetch(`/snapshot-handles/${page.handle}`, signal, undefined, "DELETE");
     const result = cut(await this.#readJson(response, signal), page);

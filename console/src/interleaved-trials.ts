@@ -123,3 +123,44 @@ export async function readInterleavedTrials(files: NamedFile[]): Promise<Interle
   }));
   return { manifest, trials };
 }
+
+export type TrialTargets = {
+  p99Ms: number;
+  acceptedPercentThousandths: number;
+  restartReadyMs?: number;
+};
+type TargetReason = "unverified" | "no_accepted_latency" | "p99" | "acceptance" | "restart";
+
+function thousandths(value: string): number {
+  if (!/^[0-9]{1,9}(?:\.[0-9]{1,3})?$/.test(value)) {
+    throw new Error("Use non-negative numbers with up to three decimal places.");
+  }
+  const [whole, fraction = ""] = value.split(".");
+  return Number(whole) * 1_000 + Number(fraction.padEnd(3, "0"));
+}
+
+export function parseTrialTargets(p99Ms: string, acceptedPercent: string, restartReadyMs: string): TrialTargets | undefined {
+  if (!p99Ms && !acceptedPercent && !restartReadyMs) return;
+  if (!p99Ms || !acceptedPercent) throw new Error("Enter a maximum accepted p99 and a minimum accepted percentage.");
+  const p99 = thousandths(p99Ms) / 1_000;
+  const percentage = thousandths(acceptedPercent);
+  if (percentage > 100_000) throw new Error("The minimum accepted percentage must be between 0 and 100.");
+  return { p99Ms: p99, acceptedPercentThousandths: percentage,
+    restartReadyMs: restartReadyMs ? thousandths(restartReadyMs) / 1_000 : undefined };
+}
+
+export function evaluateTrialTargets(entry: TrialFile, target: TrialTargets): { status: "pass" | "miss" | "incomplete"; reasons: TargetReason[] } {
+  if (entry.availability !== "verified" || (entry.trial.status !== "completed" && entry.trial.status !== "refused")) {
+    return { status: "incomplete", reasons: ["unverified"] };
+  }
+  const { traffic, milliseconds } = entry.report;
+  if (traffic.accepted === 0 || !traffic.accepted_latency_ms) {
+    return { status: "incomplete", reasons: ["no_accepted_latency"] };
+  }
+  const reasons: TargetReason[] = [];
+  if (traffic.accepted_latency_ms.p99 > target.p99Ms) reasons.push("p99");
+  // Percentage in thousandths and the bounded admission counts yield exact integer products.
+  if (traffic.accepted * 100_000 < traffic.scheduled * target.acceptedPercentThousandths) reasons.push("acceptance");
+  if (target.restartReadyMs !== undefined && milliseconds.restart_ready > target.restartReadyMs) reasons.push("restart");
+  return { status: reasons.length ? "miss" : "pass", reasons };
+}

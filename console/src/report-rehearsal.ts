@@ -1,4 +1,4 @@
-import { checkResultRow, resultColumns, validInt64 } from "./client.ts";
+import { checkResultRow, resultColumns, validInputType, validInt64, validText } from "./client.ts";
 import type { Cell, DataType } from "./client.ts";
 
 export const REHEARSAL_REPORT_BYTES = 8 * 1024 * 1024;
@@ -43,6 +43,14 @@ export type ReportChangeCase = {
   schema_changes: { position: number; baseline: Column | null; candidate: Column | null }[];
   checks: ReportChangeCheck[];
 };
+type SearchSummary = {
+  seed_suite_sha256: string;
+  attempts: number;
+  checked: number;
+  refused: number;
+  limit: number;
+  status: "incomplete" | "exhausted" | "witness" | "schema_difference";
+};
 export type ReportChangeReview = {
   format: "rowvane-report-change-review-v1";
   outcome: "matched" | "different";
@@ -51,7 +59,8 @@ export type ReportChangeReview = {
   baseline_sql_sha256: string;
   candidate_sql_sha256: string;
   cases: ReportChangeCase[];
-  minimization?: { attempts: number; accepted: number; refused: number; completed: boolean };
+  search?: SearchSummary;
+  minimization?: { attempts: number; accepted: number; refused: number; completed: boolean; witness_sha256?: string };
 };
 type SourceOutcome = "applied" | "duplicate" | "stale";
 type RevisionConflict = "SOURCE_REVISION_CONFLICT";
@@ -109,7 +118,23 @@ export type EventTimeRehearsal = {
   requirements: { offsets: string[]; watermark: string; rolling_time: string };
   steps: EventTimeStep[];
 };
-export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | EventTimeRehearsal;
+type MetricMutation = { op: "upsert" | "delete"; table: string; values: Cell["value"][] };
+type MetricCase = { name: string; seed: MetricMutation[]; steps: {
+  name: string; mutations: MetricMutation[]; retry_after_restart: boolean;
+}[] };
+type MetricInterpretation = { label: string; rule: string; sql: string };
+export type MetricDecision = {
+  format: "rowvane-metric-decision-v1";
+  schema: { format: "rowvane-report-schema-v1"; tables: { name: string; primary_key: string; columns: Column[] }[] };
+  proposal: { format: "rowvane-metric-choices-v1"; schema_sha256: string;
+    choices: { first: MetricInterpretation; second: MetricInterpretation };
+    history: { format: "rowvane-report-change-history-v1"; cases: MetricCase[] } };
+  proposal_sha256: string;
+  review: ReportChangeReview;
+  observation: { case_index: number; step_count: number; commit: string; first: Row[]; second: Row[] };
+  binding_sha256: string;
+};
+export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | EventTimeRehearsal | MetricDecision;
 
 function expect(condition: unknown): asserts condition {
   if (!condition) throw new Error(invalid);
@@ -273,10 +298,37 @@ function parseChangeCase(raw: unknown): ReportChangeCase {
   return { name, baseline_columns: baseline, candidate_columns: candidate, schema_changes: changes, checks };
 }
 
+function attemptCount(value: unknown, limit: number): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= limit;
+}
+
+function parseSearch(raw: unknown, cases: ReportChangeCase[]): SearchSummary {
+  const { seed_suite_sha256, attempts, checked, refused, limit, status } =
+    exactObject(raw, "seed_suite_sha256 attempts checked refused limit status");
+  expect(hash(seed_suite_sha256) && limit === 8 && attemptCount(attempts, limit) &&
+    attemptCount(checked, attempts) && attemptCount(refused, attempts) && checked + refused === attempts);
+  expect(cases.length === 1);
+  const { checks, schema_changes } = cases[0]!;
+  expect(checks.length === (checked === 0 ? 1 : 2));
+  if (attempts > 0) expect(checks[0]!.outcome === "matched" && !schema_changes.length);
+  const last = checks.at(-1)!;
+  const expected = last.outcome === "different" ? "witness" : schema_changes.length ? "schema_difference" :
+    refused > 0 ? "incomplete" : "exhausted";
+  expect(status === expected);
+  if (checked > 0) {
+    // Only the last evaluated variant is saved. Later attempts may have been refused.
+    const match = /^Search ([1-8]): (clear nullable value|delete row|clone row)$/.exec(last.name);
+    expect(match && last.retry_after_restart === "not_requested");
+    const index = Number(match[1]);
+    expect(checked <= index && index <= attempts && (status !== "witness" || index === attempts));
+  }
+  return { seed_suite_sha256, attempts, checked, refused, limit, status: expected };
+}
+
 export function parseReportChangeReview(raw: unknown): ReportChangeReview {
   try {
     const { format, outcome, schema_sha256, suite_sha256, baseline_sql_sha256, candidate_sql_sha256,
-      cases: rawCases, minimization } = object(raw);
+      cases: rawCases, minimization, search } = object(raw);
     expect(format === "rowvane-report-change-review-v1" && (outcome === "matched" || outcome === "different"));
     expect(hash(schema_sha256) && hash(suite_sha256) && hash(baseline_sql_sha256) && hash(candidate_sql_sha256));
     const cases = list(rawCases, 1, 4).map(parseChangeCase);
@@ -288,17 +340,210 @@ export function parseReportChangeReview(raw: unknown): ReportChangeReview {
     const differs = cases.some((entry) => entry.schema_changes.length > 0 || entry.checks.at(-1)?.outcome !== "matched");
     expect(differs === (outcome === "different"));
     const report: ReportChangeReview = { format, outcome, schema_sha256, suite_sha256, baseline_sql_sha256, candidate_sql_sha256, cases };
+    if (search !== undefined) report.search = parseSearch(search, cases);
     if (minimization !== undefined) {
-      const { attempts, accepted, refused, completed } = object(minimization);
-      const bounded = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 12;
-      expect(bounded(attempts) && bounded(accepted) && bounded(refused) && accepted + refused <= attempts);
+      const { attempts, accepted, refused, completed, witness_sha256 } = object(minimization);
+      expect(attemptCount(attempts, 12) && attemptCount(accepted, attempts) && attemptCount(refused, attempts) && accepted + refused <= attempts);
       expect(typeof completed === "boolean" && (completed || attempts === 12));
       expect(cases.some((entry) => entry.checks.at(-1)?.outcome === "different"));
       report.minimization = { attempts, accepted, refused, completed };
+      if (witness_sha256 !== undefined) {
+        expect(accepted > 0 && hash(witness_sha256) && witness_sha256 !== suite_sha256);
+        report.minimization.witness_sha256 = witness_sha256;
+      }
     }
     return report;
   } catch {
     throw new Error("Choose a valid RowVane report change review.");
+  }
+}
+
+const METRIC_DECISION_BYTES = 1024 * 1024;
+const encoder = new TextEncoder();
+
+function exactObject(value: unknown, fields: string): Record<string, unknown> {
+  const result = object(value);
+  const names = fields.split(" ");
+  expect(Object.keys(result).length === names.length && names.every((name) => Object.hasOwn(result, name)));
+  return result;
+}
+
+function metricText(value: unknown, limit: number, nonempty = true): string {
+  expect(typeof value === "string" && (!nonempty || value.trim() !== "") && !value.includes("\0") &&
+    !/\p{Surrogate}/u.test(value) && encoder.encode(value).length <= limit);
+  return value;
+}
+
+function metricIdentifier(value: unknown): string {
+  const identifier = metricText(value, 16_384, false);
+  expect(identifier.length > 0);
+  return identifier;
+}
+
+function canonicalMetric(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalMetric).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const fields = object(value);
+    return `{${Object.keys(fields).sort().map((key) => `${JSON.stringify(key)}:${canonicalMetric(fields[key])}`).join(",")}}`;
+  }
+  expect(value === null || typeof value === "boolean" || typeof value === "string" || Number.isSafeInteger(value));
+  return JSON.stringify(value);
+}
+
+// JSON.parse collapses repeated keys and rounds numbers. Count properties in the
+// original and parsed JSON, checking the only numeric tokens (case and step).
+function metricFieldCount(text: string): number {
+  let fields = 0;
+  for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"[ \t\r\n]*(:)?|(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/gs)) {
+    if (token[1]) fields++;
+    if (token[2] !== undefined) expect(/^(?:0|[1-9][0-9]*)$/.test(token[2]));
+  }
+  return fields;
+}
+
+async function metricDigest(value: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function metricSchema(raw: unknown): MetricDecision["schema"] {
+  const { format, tables: rawTables } = exactObject(raw, "format tables");
+  expect(format === "rowvane-report-schema-v1");
+  const tables = list(rawTables, 1, 8).map((rawTable) => {
+    const { name, primary_key, columns: rawColumns } = exactObject(rawTable, "name primary_key columns");
+    const columns = parseColumns(list(rawColumns, 1, 2_000).map((column) => exactObject(column, "name type nullable")));
+    expect(columns.every((column) => validInputType(column.type) && metricIdentifier(column.name)));
+    expect(new Set(columns.map((column) => column.name)).size === columns.length);
+    const key = columns.find((column) => column.name === primary_key);
+    expect(key && !key.nullable && (key.type === "text" || key.type === "int64"));
+    return { name: metricIdentifier(name), primary_key: metricIdentifier(primary_key), columns };
+  });
+  expect(new Set(tables.map((table) => table.name)).size === tables.length);
+  return { format, tables };
+}
+
+function metricProposal(raw: unknown, schema: MetricDecision["schema"]): MetricDecision["proposal"] {
+  const { format, schema_sha256, choices: rawChoices, history: rawHistory } = exactObject(raw, "format schema_sha256 choices history");
+  expect(format === "rowvane-metric-choices-v1" && hash(schema_sha256));
+  const choices = exactObject(rawChoices, "first second");
+  function interpretation(value: unknown): MetricInterpretation {
+    const { label, rule, sql } = exactObject(value, "label rule sql");
+    return { label: metricText(label, 100), rule: metricText(rule, 1024), sql: metricText(sql, 8192) };
+  }
+  const first = interpretation(choices.first);
+  const second = interpretation(choices.second);
+  expect(first.label.trim() !== second.label.trim() && first.rule.trim() !== second.rule.trim() && first.sql.trim() !== second.sql.trim());
+  const history = exactObject(rawHistory, "format cases");
+  expect(history.format === "rowvane-report-change-history-v1");
+  function mutations(raw: unknown, seed: boolean): MetricMutation[] {
+    return list(raw, seed ? 0 : 1, 16).map((entry) => {
+      const { op, table, values } = exactObject(entry, "op table values");
+      const source = schema.tables.find((item) => item.name === table);
+      expect(source && (op === "upsert" || (!seed && op === "delete")) && Array.isArray(values));
+      const columns = op === "delete" ? source.columns.filter((column) => column.name === source.primary_key) : source.columns;
+      expect(values.length === columns.length);
+      const cells = values.map((value, index) => ({ type: columns[index]!.type, value }));
+      for (const cell of cells) if (cell.type === "text" && cell.value !== null) metricText(cell.value, 1024, false);
+      const row = checkResultRow({ values: cells, multiplicity: "1" }, columns.map(({ name, type, nullable }) => ({ name, data_type: type, nullable })));
+      return { op, table: source.name, values: row.values.map((cell) => cell.value) };
+    });
+  }
+  const cases = list(history.cases, 1, 4).map((rawCase) => {
+    const { name, seed, steps } = exactObject(rawCase, "name seed steps");
+    const changes = list(steps, 0, 4).map((rawStep) => {
+      const { name, mutations: events, retry_after_restart } = exactObject(rawStep, "name mutations retry_after_restart");
+      expect(typeof retry_after_restart === "boolean");
+      return { name: metricText(name, 100), mutations: mutations(events, false), retry_after_restart };
+    });
+    expect(new Set(changes.map((step) => step.name)).size === changes.length);
+    return { name: metricText(name, 100), seed: mutations(seed, true), steps: changes };
+  });
+  expect(new Set(cases.map((entry) => entry.name)).size === cases.length);
+  return { format, schema_sha256, choices: { first, second }, history: { format: history.format, cases } };
+}
+
+function checkMetricCells(rows: Row[], columns: Column[]) {
+  expect(rows.every((row) => row.values.every((value, index) => columns[index]!.type !== "text" || value === null ||
+    (typeof value === "string" && validText(value)))));
+}
+
+function observedBag(rows: unknown, columns: Column[]): Row[] {
+  const [result] = disjointBags(rows, [], columns);
+  checkMetricCells(result, columns);
+  expect(canonicalMetric(result) === canonicalMetric(rows));
+  return result;
+}
+
+function sameDifference(first: Row[], second: Row[], difference: Row[]): boolean {
+  const other = new Map(second.map((row) => [canonicalMetric(row.values), BigInt(row.multiplicity)]));
+  const reported = new Map(difference.map((row) => [canonicalMetric(row.values), BigInt(row.multiplicity)]));
+  for (const row of first) {
+    const key = canonicalMetric(row.values);
+    const remaining = BigInt(row.multiplicity) - (other.get(key) ?? 0n);
+    if (remaining > 0n) {
+      if (reported.get(key) !== remaining) return false;
+      reported.delete(key);
+    }
+  }
+  return reported.size === 0;
+}
+
+export async function parseMetricDecision(raw: unknown, source?: string): Promise<MetricDecision> {
+  try {
+    const { format, schema: rawSchema, proposal: rawProposal, proposal_sha256, review: rawReview,
+      observation: rawObservation, binding_sha256 } = exactObject(raw, "format schema proposal proposal_sha256 review observation binding_sha256");
+    expect(format === "rowvane-metric-decision-v1" && hash(proposal_sha256) && hash(binding_sha256));
+    const schema = metricSchema(rawSchema);
+    const proposal = metricProposal(rawProposal, schema);
+    const review = parseReportChangeReview(exactObject(rawReview,
+      "format outcome schema_sha256 suite_sha256 baseline_sql_sha256 candidate_sql_sha256 cases"));
+    expect(canonicalMetric(review) === canonicalMetric(rawReview));
+    const { case_index, step_count, commit, first: rawFirst, second: rawSecond } = exactObject(rawObservation, "case_index step_count commit first second");
+    const cases = proposal.history.cases;
+    expect(review.outcome === "different" && review.cases.length === cases.length && review.cases.every((entry) => entry.schema_changes.length === 0));
+    for (const column of review.cases[0]!.baseline_columns) metricIdentifier(column.name);
+    const selected = review.cases.findIndex((entry) => entry.checks.at(-1)?.outcome === "different");
+    expect(selected >= 0 && case_index === selected);
+    for (const [index, entry] of review.cases.entries()) {
+      const history = cases[index]!;
+      expect(entry.name === history.name && entry.checks.length <= history.steps.length + 1);
+      // Each disposable workspace registers the tables, two views and a producer before the optional seed.
+      const seedCommit = schema.tables.length + 3 + Number(history.seed.length > 0);
+      expect(entry.checks[0]!.commit === String(seedCommit));
+      for (const check of entry.checks) {
+        checkMetricCells(check.baseline_only, entry.baseline_columns);
+        checkMetricCells(check.candidate_only, entry.candidate_columns);
+      }
+      if (entry.checks.at(-1)?.outcome === "matched") expect(entry.checks.length === history.steps.length + 1);
+      for (const [step, check] of entry.checks.slice(1).entries()) {
+        const event = history.steps[step]!;
+        expect(check.name === event.name && check.retry_after_restart === (event.retry_after_restart
+          ? "receipt_and_both_results_matched" : "not_requested"));
+      }
+    }
+    const observed = review.cases[selected]!;
+    const check = observed.checks.at(-1)!;
+    expect(step_count === observed.checks.length - 1 && commit === check.commit);
+    const first = observedBag(rawFirst, observed.baseline_columns);
+    const second = observedBag(rawSecond, observed.candidate_columns);
+    expect(sameDifference(first, second, check.baseline_only) && sameDifference(second, first, check.candidate_only));
+    const decision = { format, schema, proposal, proposal_sha256, review,
+      observation: { case_index: selected, step_count: observed.checks.length - 1, commit: check.commit, first, second } } as const;
+    const encoded = canonicalMetric(decision);
+    expect(encoder.encode(encoded).length <= METRIC_DECISION_BYTES && encoder.encode(canonicalMetric(schema)).length <= 32 * 1024 &&
+      encoder.encode(canonicalMetric(proposal)).length <= 64 * 1024);
+    const [schemaHash, proposalHash, historyHash, firstHash, secondHash, bindingHash] = await Promise.all([
+      canonicalMetric(schema), canonicalMetric(proposal), canonicalMetric(proposal.history),
+      proposal.choices.first.sql, proposal.choices.second.sql, encoded,
+    ].map(metricDigest));
+    expect(schemaHash === proposal.schema_sha256 && schemaHash === review.schema_sha256 && proposalHash === proposal_sha256 &&
+      historyHash === review.suite_sha256 && firstHash === review.baseline_sql_sha256 && secondHash === review.candidate_sql_sha256 && bindingHash === binding_sha256);
+    const canonical = canonicalMetric({ ...decision, binding_sha256 });
+    expect(canonicalMetric(raw) === canonical);
+    if (source !== undefined) expect(metricFieldCount(source) === metricFieldCount(canonical));
+    return { ...decision, binding_sha256 };
+  } catch {
+    throw new Error("Choose a valid RowVane metric decision with matching proposal and observed results.");
   }
 }
 
@@ -481,24 +726,28 @@ export function parseEventTimeRehearsal(raw: unknown): EventTimeRehearsal {
   }
 }
 
-async function readEvidenceFile(file: Pick<File, "size" | "arrayBuffer">, message: string): Promise<unknown> {
+async function readEvidenceFile(file: Pick<File, "size" | "arrayBuffer">, message: string): Promise<{ raw: unknown; text: string }> {
   if (file.size < 1 || file.size > REHEARSAL_REPORT_BYTES) throw new Error("The report evidence file exceeds the allowed size or is empty.");
   try {
     const bytes = await file.arrayBuffer();
     if (bytes.byteLength !== file.size) throw new Error(message);
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { raw: JSON.parse(text), text };
   } catch {
     throw new Error(message);
   }
 }
 
 export async function readReportRehearsal(file: Pick<File, "size" | "arrayBuffer">): Promise<RehearsalReport> {
-  return parseReportRehearsal(await readEvidenceFile(file, invalid));
+  return parseReportRehearsal((await readEvidenceFile(file, invalid)).raw);
 }
 
 export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer">): Promise<ReportEvidence> {
-  const raw = await readEvidenceFile(file, "Choose a valid RowVane report evidence file.");
+  const { raw, text } = await readEvidenceFile(file, "Choose a valid RowVane report evidence file.");
   switch (object(raw).format) {
+    case "rowvane-metric-decision-v1":
+      if (file.size > METRIC_DECISION_BYTES) throw new Error("The metric decision file exceeds 1 MiB.");
+      return parseMetricDecision(raw, text);
     case "rowvane-report-change-review-v1": return parseReportChangeReview(raw);
     case "rowvane-source-delivery-rehearsal-result-v1": return parseSourceDeliveryRehearsal(raw);
     case "rowvane-event-time-rehearsal-result-v1": return parseEventTimeRehearsal(raw);

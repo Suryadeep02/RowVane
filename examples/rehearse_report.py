@@ -46,6 +46,10 @@ POSITIVE = re.compile(r"[1-9][0-9]{0,38}")
 INTEGER = re.compile(r"0|-?[1-9][0-9]{0,38}")
 
 
+class TrialRefusal(DraftError):
+    """A synthetic variant exceeded a known bound or failed a domain check."""
+
+
 def canonical(document):
     return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -193,7 +197,15 @@ def call(session, method, route, payload=None):
     status, result = request(session, method, route, payload, max_bytes=2 * 1024 * 1024, timeout=10)
     if status != 200:
         code = result.get("error", {}).get("code", "UNKNOWN_ERROR")
-        raise DraftError(f"RowVane {method} {route} returned HTTP {status} ({code}).")
+        message = f"RowVane {method} {route} returned HTTP {status} ({code})."
+        if method == "POST" and (route, status, code) in (
+            ("/transactions/check", 413, "TRANSACTION_CHECK_LIMIT"),
+            ("/transactions/check", 400, "NUMERIC_OVERFLOW"),
+            ("/report-snapshots", 413, "RESPONSE_LIMIT"),
+            ("/report-snapshots", 503, "SNAPSHOT_LEASE_LIMIT"),
+        ):
+            raise TrialRefusal(message)
+        raise DraftError(message)
     return result
 
 

@@ -1,11 +1,10 @@
-import { ApiFailure } from "./client.ts";
-import type { Cell, Cut, LocalClient, SnapshotPage } from "./client.ts";
+import { ApiFailure, LEASE_RELEASE_TIMEOUT } from "./client.ts";
+import type { Cell, Cut, LocalClient, SnapshotPage, TableKey } from "./client.ts";
 import { collectSnapshotRows } from "./snapshot-export.ts";
 import { cellSortKey, compareCellKeys, compareTuple } from "./cell-order.ts";
 
 const MAX_COMPARE_ROWS = 1_000n;
 const MAX_COMPARE_BYTES = 4 * 1024 * 1024;
-const LEASE_RELEASE_TIMEOUT = 5_000;
 
 type BagChange = { values: Cell[]; before: string; after: string };
 
@@ -26,6 +25,15 @@ export type SnapshotComparison = ComparisonRows & {
   generation: string;
   requiresPlaintextDownloadConsent: boolean;
   columns: SnapshotPage["columns"];
+};
+
+export type PinnedKeyComparison = {
+  key: TableKey;
+  beforeCommit: string;
+  afterCommit: string;
+  generation: string;
+  columns: SnapshotPage["columns"];
+  rows: BagChange[];
 };
 
 export function comparisonKey(columns: SnapshotPage["columns"]): string | undefined {
@@ -95,6 +103,51 @@ export async function comparePinnedSnapshot(
       generation: pinned.generation, requiresPlaintextDownloadConsent: plaintextConfirmed,
       columns: pinned.columns, ...changes,
     };
+  } finally {
+    await client.releaseSnapshot(current, AbortSignal.timeout(LEASE_RELEASE_TIMEOUT)).catch(() => {});
+  }
+}
+
+export async function comparePinnedKey(
+  client: Pick<LocalClient, "openSnapshot" | "snapshotLookup" | "releaseSnapshot">,
+  pinned: SnapshotPage, currentCut: Cut, key: TableKey, signal?: AbortSignal,
+  displayedRows?: SnapshotPage["rows"],
+): Promise<PinnedKeyComparison> {
+  if (pinned.instance_id !== currentCut.instance_id || pinned.run_id !== currentCut.run_id) {
+    throw new ApiFailure("COMPARE_INCOMPATIBLE");
+  }
+  signal?.throwIfAborted();
+  const before = await client.snapshotLookup(pinned, key, signal).catch((error: unknown) => {
+    if (error instanceof ApiFailure && error.code === "SNAPSHOT_EXPIRED") throw new ApiFailure("PINNED_SNAPSHOT_EXPIRED");
+    throw error;
+  });
+  if (before.truncated) throw new ApiFailure("COMPARE_KEY_LIMIT");
+  if (displayedRows && changedRows(displayedRows, before.rows).length) throw new ApiFailure("COMPARE_CUT_MISMATCH");
+  signal?.throwIfAborted();
+  const expected = BigInt(currentCut.published_commit) < BigInt(pinned.published_commit) ? pinned : currentCut;
+  // An admitted open must return its handle even if the view unmounts during the request.
+  const current = await client.openSnapshot(pinned.view_id, expected, 1, undefined, pinned.handle);
+  if (current.handle === pinned.handle) throw new ApiFailure("PROTOCOL_ERROR");
+  try {
+    signal?.throwIfAborted();
+    if (current.instance_id !== pinned.instance_id || current.run_id !== pinned.run_id || current.view_id !== pinned.view_id ||
+        current.generation !== pinned.generation || BigInt(current.published_commit) < BigInt(expected.published_commit) ||
+        current.columns.length !== pinned.columns.length || current.columns.some((column, index) => {
+          const prior = pinned.columns[index]!;
+          return column.name !== prior.name || column.data_type !== prior.data_type || column.nullable !== prior.nullable;
+        })) throw new ApiFailure("COMPARE_INCOMPATIBLE");
+    const after = await client.snapshotLookup(current, key, signal);
+    if (after.truncated) throw new ApiFailure("COMPARE_KEY_LIMIT");
+    signal?.throwIfAborted();
+    const rows = changedRows(before.rows, after.rows);
+    // The temporary page contains only row zero, which may still be visible on the pin.
+    if (pinned.published_commit === current.published_commit &&
+        (rows.length || pinned.total_rows !== current.total_rows || pinned.total_multiplicity !== current.total_multiplicity ||
+          (pinned.offset === "0" && changedRows(pinned.rows.slice(0, 1), current.rows).length))) {
+      throw new ApiFailure("COMPARE_CUT_MISMATCH");
+    }
+    return { key, beforeCommit: pinned.published_commit, afterCommit: current.published_commit,
+      generation: pinned.generation, columns: pinned.columns, rows };
   } finally {
     await client.releaseSnapshot(current, AbortSignal.timeout(LEASE_RELEASE_TIMEOUT)).catch(() => {});
   }

@@ -22,6 +22,7 @@ FORMAT = "rowvane-report-change-review-v1"
 HISTORY_FORMAT = "rowvane-report-change-history-v1"
 EXPORT_BYTES = 2 * 1024 * 1024
 REDUCTION_LIMIT = 12
+SEARCH_LIMIT = 8
 
 
 def bounded_lines(response):
@@ -32,7 +33,7 @@ def bounded_lines(response):
             return
         remaining -= len(line)
         if remaining < 0:
-            raise rehearsal.DraftError("A pinned report exceeded the paired export limit.")
+            raise rehearsal.TrialRefusal("A pinned report exceeded the paired export limit.")
         yield line
 
 
@@ -40,9 +41,11 @@ def read_pinned(session, first, target):
     if any(first[key] != value for key, value in target.items()):
         raise rehearsal.DraftError("A pinned result belongs to a different report generation.")
     count = first["total_rows"]
-    if (not isinstance(count, str) or count not in {str(number) for number in range(rehearsal.MAX_ROWS + 1)}
-            or first["offset"] != "0"):
-        raise rehearsal.DraftError(f"Compare reports of at most {rehearsal.MAX_ROWS} distinct rows.")
+    if (not isinstance(count, str) or not rehearsal.INTEGER.fullmatch(count)
+            or not 0 <= int(count) < 1 << 64 or first["offset"] != "0"):
+        raise rehearsal.DraftError("A pinned result has an invalid row count or initial offset.")
+    if int(count) > rehearsal.MAX_ROWS:
+        raise rehearsal.TrialRefusal(f"Compare reports of at most {rehearsal.MAX_ROWS} distinct rows.")
     at = rehearsal.cut(first)
     path = f"/snapshot-handles/{first['handle']}/export"
     rows = []
@@ -202,11 +205,15 @@ def first_difference(suite, observations):
     return None
 
 
-def save_witness(output, case):
+def witness_history(case):
     history = {"name": case["name"], "seed": case["seed"], "steps": [
         {name: step[name] for name in ("name", "mutations", "retry_after_restart")} for step in case["steps"]
     ]}
-    rehearsal.save_suite(output, {"format": HISTORY_FORMAT, "cases": [history]})
+    return {"format": HISTORY_FORMAT, "cases": [history]}
+
+
+def save_witness(output, case):
+    rehearsal.save_suite(output, witness_history(case))
 
 
 def without(items, index):
@@ -268,7 +275,7 @@ def minimize_witness(daemon, tables, baseline, candidate, case, original):
             summary["attempts"] += 1
             try:
                 checks = evaluate_case(daemon, tables, baseline, candidate, reduced)["checks"]
-            except rehearsal.DraftError:
+            except rehearsal.TrialRefusal:
                 summary["refused"] += 1
                 continue
             if (len(checks) == 1 + len(reduced["steps"])
@@ -279,6 +286,97 @@ def minimize_witness(daemon, tables, baseline, candidate, case, original):
         else:
             summary["completed"] = True
             return case, summary
+
+
+def search_variants(seed, tables, key_positions):
+    # Match schema order, then the original order of rows in each table.
+    rows = [row for name in tables for row in seed if row["table"] == name]
+    occupied = {event_key(row, key_positions) for row in rows}
+
+    def clear_values():
+        for row in rows:
+            name = row["table"]
+            for index, column in enumerate(tables[name]["columns"]):
+                if index != key_positions[name] and column["nullable"] and row["values"][index] is not None:
+                    values = row["values"].copy()
+                    values[index] = None
+                    yield "clear nullable value", {**row, "values": values}
+
+    def delete_rows():
+        for row in rows:
+            name, key = event_key(row, key_positions)
+            yield "delete row", {"op": "delete", "table": name, "values": [key]}
+
+    def clone_rows():
+        for row in rows:
+            name = row["table"]
+            index = key_positions[name]
+            integer = tables[name]["columns"][index]["type"] == "int64"
+            # A seed has at most MAX_MUTATIONS rows, so one of these keys is free.
+            keys = (str(number) if integer else f"rowvane-synthetic-{number}"
+                    for number in range(rehearsal.MAX_MUTATIONS + 1))
+            values = row["values"].copy()
+            values[index] = next(key for key in keys if (name, key) not in occupied)
+            yield "clone row", {**row, "values": values}
+
+    # Give all three classes of change a turn even when a wide row has many
+    # nullable columns. Equal proposed mutations consume only one attempt.
+    seen = set()
+    for group in zip_longest(clear_values(), delete_rows(), clone_rows()):
+        for item in group:
+            if item is None:
+                continue
+            kind, mutation = item
+            identity = rehearsal.canonical(mutation)
+            if identity not in seen:
+                seen.add(identity)
+                yield kind, mutation
+                if len(seen) == SEARCH_LIMIT:
+                    return
+
+
+def search(daemon, schema, tables, baseline, candidate, source):
+    validate_history(source, tables)
+    if len(source["cases"]) != 1 or source["cases"][0]["steps"]:
+        raise rehearsal.DraftError("Search requires one seed-only case with no existing steps.")
+    original = source["cases"][0]
+    seed = {"name": original["name"], "seed": original["seed"], "steps": []}
+    key_positions = {
+        name: next(index for index, column in enumerate(table["columns"]) if column["name"] == table["primary_key"])
+        for name, table in tables.items()
+    }
+    if len({event_key(row, key_positions) for row in seed["seed"]}) != len(seed["seed"]):
+        raise rehearsal.DraftError("Search requires distinct seed primary keys within each table.")
+
+    selected = {"format": HISTORY_FORMAT, "cases": [seed]}
+    result = review(daemon, schema, tables, baseline, candidate, selected)
+    summary = {"seed_suite_sha256": rehearsal.digest(source), "attempts": 0, "checked": 0, "refused": 0,
+               "limit": SEARCH_LIMIT}
+    if result["outcome"] == "matched":
+        for index, (kind, mutation) in enumerate(search_variants(seed["seed"], tables, key_positions), start=1):
+            summary["attempts"] += 1
+            step = {"name": f"Search {index}: {kind}", "mutations": [mutation], "retry_after_restart": False}
+            trial = {"format": HISTORY_FORMAT, "cases": [{**seed, "steps": [step]}]}
+            if len(rehearsal.canonical(trial)) + 1 > rehearsal.SUITE_LIMIT:
+                summary["refused"] += 1
+                continue
+            try:
+                observation = review(daemon, schema, tables, baseline, candidate, trial)
+            except rehearsal.TrialRefusal:
+                summary["refused"] += 1
+                continue
+            summary["checked"] += 1
+            selected, result = trial, observation
+            if result["outcome"] != "matched":
+                break
+
+    if result["outcome"] == "different":
+        differs = result["cases"][0]["checks"][-1]["outcome"] == "different"
+        summary["status"] = "witness" if differs else "schema_difference"
+    else:
+        summary["status"] = "incomplete" if summary["refused"] else "exhausted"
+    result["search"] = summary
+    return selected, result
 
 
 class Arguments(rehearsal.Arguments):
@@ -295,6 +393,7 @@ def main(argv=None):
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--counterexample-output", type=Path, help="save a new file with the first distinguishing case")
     parser.add_argument("--minimize", action="store_true", help="replay up to 12 reductions of the first row witness")
+    parser.add_argument("--search", action="store_true", help="try up to eight local single-step variants of one seed-only case")
     args = parser.parse_args(argv)
     try:
         if args.minimize and args.counterexample_output is None:
@@ -307,18 +406,25 @@ def main(argv=None):
         baseline = rehearsal.read_text(args.baseline_sql, rehearsal.SCHEMA_LIMIT, "baseline SQL file")
         candidate = rehearsal.read_text(args.candidate_sql, rehearsal.SCHEMA_LIMIT, "candidate SQL file")
         suite = rehearsal.read_suite(args.suite)
-        result = review(daemon, schema, tables, baseline, candidate, suite)
+        if args.search:
+            suite, result = search(daemon, schema, tables, baseline, candidate, suite)
+        else:
+            result = review(daemon, schema, tables, baseline, candidate, suite)
         witness = first_difference(suite, result["cases"]) if args.counterexample_output is not None else None
         if witness is not None:
             case, check = witness
             if args.minimize and check["outcome"] == "different":
                 case, result["minimization"] = minimize_witness(daemon, tables, baseline, candidate, case, check)
+                if result["minimization"]["accepted"]:
+                    result["minimization"]["witness_sha256"] = rehearsal.digest(witness_history(case))
         rendered = json.dumps(result, indent=2, ensure_ascii=False)
         if len(rendered.encode("utf-8")) + 1 > rehearsal.RESULT_LIMIT:
             raise rehearsal.DraftError("The review evidence exceeds 8 MiB. Use fewer or smaller cases.")
         if witness is not None:
             save_witness(args.counterexample_output, case)
         print(rendered)
+        if args.search and result["search"]["status"] == "incomplete":
+            return 1
         return 0 if result["outcome"] == "matched" else 2
     except (rehearsal.DraftError, RuntimeError) as error:
         print(f"rowvane-review: {error}", file=sys.stderr)

@@ -99,6 +99,70 @@ class MetricChoicesTest(unittest.TestCase):
         return ["choose", "--schema", str(self.schema), "--daemon", str(DAEMON),
                 "--proposal", str(self.proposal), "--choice", "second", "--output", str(output)]
 
+    def decision_args(self, output):
+        return ["decision", "--schema", str(self.schema), "--daemon", str(DAEMON),
+                "--proposal", str(self.proposal), "--output", str(output)]
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon first")
+    def test_decision_binds_both_complete_native_bags_to_the_first_distinguishing_change(self):
+        output = self.root / "decision.json"
+        result = self.command(*self.decision_args(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        decision = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(decision["format"], "rowvane-metric-decision-v1")
+        self.assertEqual(decision["schema"], SCHEMA)
+        self.assertEqual(decision["proposal"], proposal())
+        self.assertEqual(decision["proposal_sha256"], rehearsal.digest(proposal()))
+        observed = decision["observation"]
+        self.assertEqual(observed["case_index"], 0)
+        self.assertEqual(observed["step_count"], 1)
+        check = decision["review"]["cases"][0]["checks"][1]
+        self.assertEqual(observed["commit"], check["commit"])
+        self.assertEqual(observed["first"], row("2"))
+        self.assertEqual(observed["second"], row("1"))
+        recorded = ROOT / "console/src/metric-decision-example.json"
+        self.assertEqual(decision, json.loads(recorded.read_text(encoding="utf-8")))
+        binding = decision.pop("binding_sha256")
+        self.assertEqual(binding, rehearsal.digest(decision))
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        original = output.read_bytes()
+        again = self.command(*self.decision_args(output))
+        self.assertEqual(again.returncode, 1)
+        self.assertEqual(output.read_bytes(), original)
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon first")
+    def test_decision_includes_unchanged_groups_even_when_the_seed_distinguishes_the_rules(self):
+        doc = proposal()
+        case = doc["history"]["cases"][0]
+        case["seed"] = [upsert("1", "10"), upsert("2", None),
+                        {"op": "upsert", "table": "shipments", "values": ["3", "west", "10"]}]
+        case["steps"] = []
+        self.proposal.write_text(json.dumps(doc), encoding="utf-8")
+        output = self.root / "decision.json"
+        result = self.command(*self.decision_args(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        decision = json.loads(output.read_text(encoding="utf-8"))
+        common = {"values": ["west", "1"], "multiplicity": "1"}
+        observed = decision["observation"]
+        self.assertEqual(observed["step_count"], 0)
+        self.assertEqual(observed["first"], row("2") + [common])
+        self.assertEqual(observed["second"], row("1") + [common])
+        self.assertEqual(decision["review"]["cases"][0]["checks"][0]["baseline_only"], row("2"))
+
+    @unittest.skipUnless(DAEMON.is_file(), "build rowvane-daemon first")
+    def test_decision_refuses_a_matching_history_or_changed_output_schema(self):
+        for sql, message in ((BASELINE.replace("COUNT(*)", "COUNT(id)"), "No distinguishing"),
+                             (CANDIDATE.replace("AS shipments", "AS items"), "output schema")):
+            with self.subTest(sql=sql):
+                doc = proposal()
+                doc["choices"]["second"]["sql"] = sql
+                self.proposal.write_text(json.dumps(doc), encoding="utf-8")
+                output = self.root / "decision.json"
+                result = self.command(*self.decision_args(output))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(output.exists())
+
     def test_preview_only_sends_schema_and_question_and_asks_for_two_choices(self):
         result = self.command(*self.draft_args(), "--show-request")
         self.assertEqual(result.returncode, 0, result.stderr)

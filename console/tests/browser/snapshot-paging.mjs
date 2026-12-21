@@ -104,15 +104,92 @@ async (page) => {
   await button("Open paged snapshot").click();
   const oldLease = await (await opened).json();
   await range(1, 100).waitFor();
+  await button("Prepare export").click();
+  const pinnedDownload = page.getByRole("link", { name: "Download result rows" });
+  await pinnedDownload.waitFor();
+  const pinnedFilename = await pinnedDownload.getAttribute("download");
+  const corrected = await write("transactions", { producer_id: producer, sequence: "2", expected_commit: original.commit_id,
+    mutations: [
+      { op: "delete", table_id: table, key: { type: "int64", value: "205" } },
+      { op: "insert", table_id: table, row: [{ type: "int64", value: "206" }] },
+    ] });
+  const compareKey = button("Compare this key with current");
+  const changes = page.getByRole("region", { name: "Changes for selected key" });
+  const releasedCurrent = () => page.waitForResponse((response) => response.request().method() === "DELETE" &&
+    response.url().startsWith(`${origin}/api/v1/snapshot-handles/`) && !response.url().endsWith(oldLease.handle));
+  await page.getByText("Find rows in pinned snapshot", { exact: true }).click();
+  await lookupInput.fill("205");
+  await button("Find matching rows").click();
+  await matches.getByRole("cell", { name: "205", exact: true }).waitFor();
+  await compareKey.waitFor();
+  const releasedRemoved = releasedCurrent();
+  await compareKey.click();
+  await changes.getByText(`Pinned commit ${original.commit_id} · Current commit ${corrected.commit_id} · Generation 1`, { exact: true }).waitFor();
+  await changes.getByRole("row", { name: "205 Removed 1 0", exact: true }).waitFor();
+  if (!(await releasedRemoved).ok()) throw new Error("Transient comparison lease was not released.");
+  if (await pinnedDownload.getAttribute("download") !== pinnedFilename) throw new Error("Comparing a key changed the prepared pinned export.");
+  await range(1, 100).waitFor();
+
+  await lookupInput.fill("206");
+  await button("Find matching rows").click();
+  await page.getByText("No matching rows.", { exact: true }).waitFor();
+  const releasedAdded = releasedCurrent();
+  await compareKey.click();
+  await changes.getByRole("row", { name: "206 Added 0 1", exact: true }).waitFor();
+  if (!(await releasedAdded).ok()) throw new Error("Transient comparison lease was not released.");
+
+  let receivedCurrentLookup;
+  const lookupWaiting = new Promise((resolve) => { receivedCurrentLookup = resolve; });
+  let resumeCurrentLookup;
+  const lookupHeld = new Promise((resolve) => { resumeCurrentLookup = resolve; });
+  const lookupPattern = `${origin}/api/v1/snapshot-handles/*/lookup`;
+  const holdCurrent = async (route) => {
+    if (route.request().url().endsWith(`/${oldLease.handle}/lookup`)) return route.continue();
+    const response = await route.fetch();
+    receivedCurrentLookup();
+    await lookupHeld;
+    await route.fulfill({ response });
+  };
+  await page.route(lookupPattern, holdCurrent);
+  const releasedStale = releasedCurrent();
+  await compareKey.click();
+  await lookupWaiting;
+  try {
+    await lookupInput.fill("205");
+  } finally { resumeCurrentLookup(); }
+  if (!(await releasedStale).ok()) throw new Error("Edited comparison leaked its temporary lease.");
+  await page.unroute(lookupPattern, holdCurrent);
+  await page.waitForFunction(() => Array.from(document.querySelectorAll("button")).some((entry) =>
+    entry.textContent === "Find matching rows" && !entry.disabled));
+  await changes.waitFor({ state: "hidden" });
+  await range(1, 100).waitFor();
+
+  await button("Find matching rows").click();
+  await matches.getByRole("cell", { name: "205", exact: true }).waitFor();
+  const expireCurrent = (route) => route.request().url().endsWith(`/${oldLease.handle}/lookup`) ? route.continue()
+    : route.fulfill({ status: 410, json: { error: { code: "SNAPSHOT_EXPIRED" } } });
+  await page.route(lookupPattern, expireCurrent);
+  const releasedExpired = releasedCurrent();
+  await compareKey.click();
+  await page.getByRole("alert").getByText("The temporary current snapshot expired. Compare this key again.", { exact: true }).waitFor();
+  if (!(await releasedExpired).ok()) throw new Error("Temporary comparison expiry did not release the current lease.");
+  await page.unroute(lookupPattern, expireCurrent);
+  await page.getByText(pinned, { exact: true }).waitFor();
+  await matches.getByRole("cell", { name: "205", exact: true }).waitFor();
+
   const revised = await write("catalog/view-replacements", { view_id: view, operation_id: replacement,
-    expected_commit: original.commit_id, expected_generation: "1", sql: "SELECT COUNT(*) AS n FROM readings" });
+    expected_commit: corrected.commit_id, expected_generation: "1", sql: "SELECT COUNT(*) AS n FROM readings" });
   await page.unroute(whole);
 
-  await page.getByText("Find rows in pinned snapshot", { exact: true }).click();
   await lookupInput.fill("205");
   await button("Find matching rows").press("Enter");
   await matches.getByRole("cell", { name: "205", exact: true }).waitFor();
   await matches.getByText(`Rows matched at commit ${original.commit_id}, generation 1`, { exact: true }).waitFor();
+  const releasedReplaced = releasedCurrent();
+  await compareKey.click();
+  await page.getByRole("alert").getByText(/view generation or columns changed/).waitFor();
+  if (!(await releasedReplaced).ok()) throw new Error("Incompatible comparison leaked its temporary lease.");
+  await matches.getByRole("cell", { name: "205", exact: true }).waitFor();
 
   await button("Next page").click();
   await range(101, 200).waitFor();
@@ -157,5 +234,5 @@ async (page) => {
   await button("Close snapshot").click();
   if (!(await release).ok()) throw new Error("Close did not release the snapshot.");
   await button("Open paged snapshot").waitFor();
-  return "Exact pinned lookup outside the page, replacement, expiry, keyboard paging, failed request, immutable export, interrupted export, refresh and close passed";
+  return "Off-page key lookup and comparison, exact transient lease cleanup, stale edited-key suppression, replacement, expiry, keyboard paging and immutable export passed";
 }

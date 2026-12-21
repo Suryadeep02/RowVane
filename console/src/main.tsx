@@ -31,8 +31,8 @@ import { ReportRehearsalPanel } from "./report-rehearsal-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
 import { cellSortKey, compareCellKeys } from "./cell-order.ts";
-import { comparePinnedSnapshot, comparisonKey } from "./snapshot-comparison.ts";
-import type { ComparisonRows, KeyedChange, SnapshotComparison } from "./snapshot-comparison.ts";
+import { comparePinnedKey, comparePinnedSnapshot, comparisonKey } from "./snapshot-comparison.ts";
+import type { ComparisonRows, KeyedChange, PinnedKeyComparison, SnapshotComparison } from "./snapshot-comparison.ts";
 import { SourcesPanel } from "./source-inventory.tsx";
 import type { SourceBatchSession } from "./source-batch-tracking.ts";
 import { clearSourceBatchTracking, readSourceBatchTracking, saveSourceBatchTracking, tabSourceBatchStorage } from "./source-batch-tracking.ts";
@@ -785,7 +785,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
               <CsvImportReviewPanel scope={evidenceLatest} />
               {tables.length > 1 && writerStatus.capabilities.includes("relationship_completeness") &&
                 <RelationshipPanel key={status.run_id} client={client} cut={evidenceLatest} tables={tables}
-                  traceUncertain={traceUncertain} />}
+                  traceUncertain={traceUncertain} fanoutAvailable={writerStatus.capabilities.includes("relationship_fanout")} />}
             </>
           )}
 
@@ -860,7 +860,9 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
   const [message, setMessage] = useState<string>();
   const [download, setDownload] = useState<VerifiedDownload>();
   const [comparison, setComparison] = useState<SnapshotComparison>();
-  const [lookup, setLookup] = useState<SnapshotLookup>();
+  const [lookupSelection, setLookupSelection] = useState<{ key: TableKey; result: SnapshotLookup }>();
+  const lookup = lookupSelection?.result;
+  const [keyComparison, setKeyComparison] = useState<PinnedKeyComparison>();
   const [lookupError, setLookupError] = useState<string>();
   const lookupRevision = useRef(0);
   const [matchKey, setMatchKey] = useState(false);
@@ -879,18 +881,26 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
     };
   }, [client]);
 
-  async function interact(action: "open" | "next" | "release" | "export" | "compare" | "lookup", key?: TableKey) {
+  function clearLookup() {
+    lookupRevision.current += 1;
+    setLookupSelection(undefined);
+    setKeyComparison(undefined);
+    setLookupError(undefined);
+  }
+
+  async function interact(action: "open" | "next" | "release" | "export" | "compare" | "lookup" | "compare-key", key?: TableKey) {
     if (busy.current || (action === "next" && !held.current?.next_cursor) ||
-        ((action === "export" || action === "compare" || action === "lookup") && !held.current) ||
-        (action === "lookup" && !key)) return;
+        ((action === "export" || action === "compare" || action === "lookup" || action === "compare-key") && !held.current) ||
+        (action === "lookup" && !key) || (action === "compare-key" && (!lookupSelection || lookupSelection.result.truncated))) return;
     busy.current = true;
     setPending(true);
     setMessage(undefined);
-    if (action !== "next" && action !== "compare" && action !== "lookup") setDownload(undefined);
+    if (action !== "next" && action !== "compare" && action !== "lookup" && action !== "compare-key") setDownload(undefined);
     if (action === "open" || action === "release" || action === "compare") setComparison(undefined);
     if (action === "open" || action === "release") setMatchKey(false);
-    if (action === "open" || action === "release" || action === "lookup") {
-      setLookup(undefined);
+    if (action === "open" || action === "release" || action === "lookup") clearLookup();
+    if (action === "compare-key") {
+      setKeyComparison(undefined);
       setLookupError(undefined);
     }
     const revision = lookupRevision.current;
@@ -899,7 +909,15 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
         const controller = new AbortController();
         streamRequest.current = controller;
         const result = await client.snapshotLookup(held.current!, key, controller.signal);
-        if (mounted.current && revision === lookupRevision.current) setLookup(result);
+        if (mounted.current && revision === lookupRevision.current) setLookupSelection({ key, result });
+        return;
+      }
+      if (action === "compare-key" && lookupSelection) {
+        const controller = new AbortController();
+        streamRequest.current = controller;
+        const result = await comparePinnedKey(client, held.current!, cut, lookupSelection.key,
+          controller.signal, lookupSelection.result.rows);
+        if (mounted.current && revision === lookupRevision.current) setKeyComparison(result);
         return;
       }
       if (action === "compare") {
@@ -951,18 +969,24 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
     } catch (error) {
       if (!mounted.current) return;
       const leaseExpired = error instanceof ApiFailure && (error.code === "PINNED_SNAPSHOT_EXPIRED" ||
-          (action !== "compare" && error.code === "SNAPSHOT_EXPIRED"));
+          (action !== "compare" && action !== "compare-key" && error.code === "SNAPSHOT_EXPIRED"));
       if (leaseExpired) {
         held.current = undefined;
         setExpired(true);
-        setLookup(undefined);
-        setLookupError(undefined);
+        clearLookup();
       } else if (!held.current && display) {
         setExpired(true);
       }
-      if (action === "lookup" && !leaseExpired) {
-        if (revision === lookupRevision.current) setLookupError(error instanceof ApiFailure && error.code === "RESPONSE_LIMIT"
-          ? "A matching row or its schema exceeds the lookup byte limit." : errorText(error));
+      if ((action === "lookup" || action === "compare-key") && !leaseExpired) {
+        if (revision === lookupRevision.current) {
+          const code = error instanceof ApiFailure ? error.code : undefined;
+          switch (code) {
+            case "RESPONSE_LIMIT": setLookupError("A matching row or its schema exceeds the lookup byte limit."); break;
+            case "COMPARE_KEY_LIMIT": setLookupError("Both sets of matching rows must fit within the lookup limit to compare this key."); break;
+            case "SNAPSHOT_EXPIRED": setLookupError("The temporary current snapshot expired. Compare this key again."); break;
+            default: setLookupError(errorText(error));
+          }
+        }
         return;
       }
       if (action === "export" && !(error instanceof ApiFailure && error.code.startsWith("EXPORT_"))) {
@@ -1015,7 +1039,7 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
           <summary>Find rows in pinned snapshot</summary>
           <p>Match the first output column, {display.columns[0].name}. Up to 20 distinct rows are returned at this pinned commit.</p>
           <ExactKeyForm type={display.columns[0].data_type} label={`Exact ${display.columns[0].name} value`} action="Find matching rows" pending={pending}
-            onEdit={() => { lookupRevision.current += 1; setLookup(undefined); setLookupError(undefined); }} onKey={(key) => { void interact("lookup", key); }} />
+            onEdit={clearLookup} onKey={(key) => { void interact("lookup", key); }} />
           {lookupError && <p role="alert">{lookupError}</p>}
           {lookup && <>
             <p role="status">{lookup.rows.length ? `Found ${lookup.rows.length} distinct matching ${lookup.rows.length === 1 ? "row" : "rows"}${lookup.truncated ? " (more match)" : ""}.` : "No matching rows."}</p>
@@ -1030,7 +1054,14 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
                 </tr>)}</tbody>
               </table>
             </div>}
-            <button type="button" onClick={() => setLookup(undefined)}>Clear matches</button>
+            <div className="editor-actions">
+              <button type="button" disabled={pending || lookup.truncated} onClick={() => { void interact("compare-key"); }}>
+                Compare this key with current
+              </button>
+              <button type="button" onClick={clearLookup}>Clear matches</button>
+            </div>
+            {lookup.truncated && <p>Both sets of matching rows must be complete to compare this key.</p>}
+            {keyComparison && <PinnedKeyComparisonView comparison={keyComparison} />}
           </>}
         </details>}
     </section>}
@@ -1047,6 +1078,34 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
       }} />}
     {comparison && <ResultComparison comparison={comparison} />}
   </>;
+}
+
+function PinnedKeyComparisonView({ comparison }: { comparison: PinnedKeyComparison }) {
+  const added = comparison.rows.filter((row) => row.before === "0").length;
+  const removed = comparison.rows.filter((row) => row.after === "0").length;
+  return <section aria-label="Changes for selected key">
+    <h3>Changes for selected key</h3>
+    <p>Exact {comparison.columns[0]!.name} value <CellValue cell={comparison.key} /></p>
+    <p className="result-meta" role="status">
+      Pinned commit {comparison.beforeCommit} · Current commit {comparison.afterCommit} · Generation {comparison.generation}
+    </p>
+    {comparison.rows.length ? <>
+      <p>{added} added · {removed} removed · {comparison.rows.length - added - removed} multiplicity changes</p>
+      <div className="table-scroll" tabIndex={0} role="region" aria-label="Changed matching rows">
+        <table>
+          <thead><tr>
+            {comparison.columns.map((column, index) => <th key={index} scope="col">{column.name}<span>{column.data_type}</span></th>)}
+            <th scope="col">Change</th><th scope="col">Before multiplicity</th><th scope="col">Current multiplicity</th>
+          </tr></thead>
+          <tbody>{comparison.rows.map((row, index) => <tr key={index}>
+            {row.values.map((cell, column) => <td key={column}><CellValue cell={cell} /></td>)}
+            <td>{row.before === "0" ? "Added" : row.after === "0" ? "Removed" : "Multiplicity changed"}</td>
+            <td className="numeric">{row.before}</td><td className="numeric">{row.after}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </> : <p>No matching row changes at these commits.</p>}
+  </section>;
 }
 
 type VerifiedDownload = Awaited<ReturnType<typeof collectSnapshotExport>> & { name: string };

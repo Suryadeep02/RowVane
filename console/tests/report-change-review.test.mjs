@@ -29,6 +29,55 @@ test("report evidence reads a same-cut observed comparison", async () => {
   assert.deepEqual(await readReportEvidence(contents), report);
 });
 
+const search = { seed_suite_sha256: "e".repeat(64), attempts: 6, checked: 4, refused: 2, limit: 8, status: "incomplete" };
+const variant = { ...seed, name: "Search 5: delete row", commit: "6", retry_after_restart: "not_requested" };
+const incomplete = { ...report, outcome: "matched", cases: [{ ...report.cases[0], checks: [seed, variant] }], search };
+
+test("a searched review retains refusals and distinguishes the seed, tested trial and reduced witness", async () => {
+  const exhausted = { ...incomplete, search: { ...search, status: "exhausted", attempts: 5, checked: 5, refused: 0 } };
+  const witness = {
+    ...report, search: { ...search, status: "witness", attempts: 5, refused: 1 },
+    cases: [{ ...report.cases[0], checks: [seed, { ...correction, name: variant.name, retry_after_restart: "not_requested" }] }],
+    minimization: { attempts: 2, accepted: 1, refused: 0, completed: true, witness_sha256: "f".repeat(64) },
+  };
+  for (const value of [incomplete, exhausted, witness]) {
+    assert.deepEqual(await readReportEvidence(new Blob([JSON.stringify(value)])), value);
+  }
+  witness.minimization.witness_sha256 = "invalid";
+  assert.throws(() => parseReportChangeReview(witness), /review/);
+});
+
+test("search evidence can stop at the seed or have no evaluable variants", () => {
+  const onlySeed = { ...incomplete, cases: [{ ...incomplete.cases[0], checks: [seed] }] };
+  const zero = { ...search, attempts: 0, checked: 0, refused: 0, status: "exhausted" };
+  const alias = { ...onlySeed.cases[0], candidate_columns: [warehouse, renamed],
+    schema_changes: [{ position: 2, baseline: count, candidate: renamed }] };
+  for (const value of [
+    { ...onlySeed, search: zero },
+    { ...onlySeed, search: { ...zero, attempts: 2, refused: 2, status: "incomplete" } },
+    { ...onlySeed, outcome: "different", cases: [alias], search: { ...zero, status: "schema_difference" } },
+    { ...onlySeed, outcome: "different", search: { ...zero, status: "witness" },
+      cases: [{ ...onlySeed.cases[0], checks: [{ ...seed, outcome: "different", baseline_only: [baseline] }] }] },
+  ]) assert.deepEqual(parseReportChangeReview(value), value);
+});
+
+test("search evidence rejects inconsistent counts, status, step identity and retry claims", () => {
+  for (const altered of [
+    { checked: 4.5 }, { attempts: 9, refused: 5 }, { limit: 9 }, { refused: 1 }, { checked: 7, refused: -1 },
+    { seed_suite_sha256: "invalid" }, { status: "exhausted" }, { status: "witness" }, { status: "schema_difference" },
+    { checked: 0, refused: 6 }, { status: "incomplete", attempts: 5, checked: 5, refused: 0 }, { unexpected: true },
+  ]) assert.throws(() => parseReportChangeReview({ ...incomplete, search: { ...search, ...altered } }), /review/);
+  for (const altered of [{ name: "Search 7: delete row" }, { name: "Search 2: clone row" }, { name: "Search 5: invented" },
+    { retry_after_restart: "receipt_and_both_results_matched" }]) {
+    const value = structuredClone(incomplete);
+    Object.assign(value.cases[0].checks[1], altered);
+    assert.throws(() => parseReportChangeReview(value), /review/);
+  }
+  const additionalCase = { ...incomplete.cases[0], name: "second" };
+  assert.throws(() => parseReportChangeReview({ ...incomplete, cases: [...incomplete.cases, additionalCase] }), /review/);
+  assert.throws(() => parseReportChangeReview({ ...incomplete, cases: [{ ...incomplete.cases[0], checks: [seed] }] }), /review/);
+});
+
 test("report review tracks alias and shape changes independently of row comparison", () => {
   const input = structuredClone(report);
   const example = input.cases[0];

@@ -4,6 +4,7 @@ import { CAPACITY_REPORT_BYTES, capacityComparison, parseCapacityReport, readCap
 import { buildCapacityGuidance } from "../src/capacity-guidance.ts";
 import { compareTrialSeries, readTrialSeries, summarizeTrials } from "../src/capacity-trials.ts";
 import { readInterleavedTrials } from "../src/interleaved-trials.ts";
+import * as targetChecks from "../src/interleaved-trials.ts";
 
 const complete = {
   format: "rowvane-capacity-rehearsal-v1",
@@ -290,8 +291,77 @@ async function interleavedFixture() {
       { pair: 2, mode: "single", status: "planned", failure: null, report: null },
     ],
   };
-  return { first, second, file, manifest };
+  return { first, second, file, manifest, reference };
 }
+
+test("trial targets include ties and compare the scheduled percentage exactly", async () => {
+  const { first, second, file, manifest } = await interleavedFixture();
+  const series = await readInterleavedTrials([file("series.json", manifest), first, second]);
+  const target = (p99Ms, acceptedPercent, restartReadyMs) => targetChecks.parseTrialTargets(p99Ms, acceptedPercent, restartReadyMs);
+  const evaluate = (entry, p99Ms, acceptedPercent, restartReadyMs = "") =>
+    targetChecks.evaluateTrialTargets(entry, target(p99Ms, acceptedPercent, restartReadyMs));
+  for (const entry of series.trials.slice(0, 2)) {
+    assert.deepEqual(evaluate(entry, "10.18", "62.500", "110"), { status: "pass", reasons: [] });
+    assert.deepEqual(evaluate(entry, "10.18", "62.501", "110"), { status: "miss", reasons: ["acceptance"] });
+    assert.deepEqual(evaluate(entry, "10.179", "62.5", "109.999"), { status: "miss", reasons: ["p99", "restart"] });
+  }
+  assert.equal(targetChecks.parseTrialTargets("", "", ""), undefined);
+  for (const inputs of [["", "60", ""], ["20", "", ""], ["20", "100.001", ""], ["20", "-1", ""],
+    ["NaN", "60", ""], ["20", "61e0", ""], ["20", "60.0001", ""], ["20", "60", "-1"]]) {
+    assert.throws(() => targetChecks.parseTrialTargets(...inputs));
+  }
+});
+
+test("a fast trial that misses half the schedule cannot pass an acceptance target", async () => {
+  const { first, file, manifest, reference } = await interleavedFixture();
+  const fast = {
+    ...viablePacing,
+    traffic: { ...viablePacing.traffic, offered: 4, accepted: 4, unattempted: 4,
+      accepted_latency_ms: { p50: 0.2, p95: 0.5, p99: 1 } },
+    cuts: { ...viablePacing.cuts, paced_end: "9007199254740998", final: "9007199254740999", recovered: "9007199254740999" },
+    verified: { ...viablePacing.verified, post_checkpoint_commits: 3, replayed_frames: 3 },
+    pacing: { ...viablePacing.pacing, missed_windows: 4, writer_pressure: { ...viablePacing.pacing.writer_pressure,
+      admitted: 4, wal_data_syncs_by_width: [0, 2, ...Array(14).fill(0)],
+      waits: viablePacing.pacing.writer_pressure.waits.map((entry, index) => ({ ...entry, count: index === 1 ? 4 : 0 })),
+    } },
+  };
+  const fastFile = file("trial-01-grouped.json", fast);
+  manifest.trials[1].report = await reference(fastFile);
+  const series = await readInterleavedTrials([file("series.json", manifest), first, fastFile]);
+  assert.equal(series.trials[1].availability, "verified");
+  assert.deepEqual(targetChecks.evaluateTrialTargets(series.trials[1], targetChecks.parseTrialTargets("2", "75", "")),
+    { status: "miss", reasons: ["acceptance"] });
+  assert.deepEqual(targetChecks.evaluateTrialTargets(series.trials[1], targetChecks.parseTrialTargets("1", "50", "")),
+    { status: "pass", reasons: [] });
+});
+
+test("trial targets keep missing, altered, failed and unobserved latency incomplete", async () => {
+  const { first, second, file, manifest, reference } = await interleavedFixture();
+  const target = targetChecks.parseTrialTargets("100", "0", "");
+  const selected = await readInterleavedTrials([file("series.json", manifest), file(second.name, withSeedTime(viablePacing, 152))]);
+  assert.deepEqual(selected.trials.map((entry) => targetChecks.evaluateTrialTargets(entry, target).status),
+    ["incomplete", "incomplete", "incomplete", "incomplete"]);
+  const malformed = file(second.name, { ...viablePacing, traffic: { ...viablePacing.traffic, accepted_latency_ms: null } });
+  manifest.trials[1].report = await reference(malformed);
+  const invalid = await readInterleavedTrials([file("series.json", manifest), first, malformed]);
+  assert.equal(invalid.trials[1].availability, "mismatch");
+  assert.equal(targetChecks.evaluateTrialTargets(invalid.trials[1], target).status, "incomplete");
+  const zero = file(second.name, {
+    ...viablePacing,
+    traffic: { ...viablePacing.traffic, offered: 0, accepted: 0, unattempted: 8, accepted_latency_ms: null },
+    cuts: { pinned: complete.cuts.pinned, checkpoint: complete.cuts.pinned, paced_end: complete.cuts.pinned,
+      final: "9007199254740995", recovered: "9007199254740995" },
+    verified: { ...viablePacing.verified, recovered_receipts: 0, post_checkpoint_commits: 1, replayed_frames: 1 },
+    checkpoint_profile: { ...viablePacing.checkpoint_profile, cut: complete.cuts.pinned },
+    pacing: { ...viablePacing.pacing, missed_windows: 8, max_offer_lateness_ns: null,
+      writer_pressure: { ...viablePacing.pacing.writer_pressure, admitted: 0, wal_data_syncs_by_width: Array(16).fill(0),
+        waits: viablePacing.pacing.writer_pressure.waits.map((entry) => ({ ...entry, count: 0 })) } },
+  });
+  manifest.trials[1].report = await reference(zero);
+  const none = await readInterleavedTrials([file("series.json", manifest), first, zero]);
+  assert.equal(none.trials[1].availability, "verified");
+  assert.deepEqual(targetChecks.evaluateTrialTargets(none.trials[1], target), { status: "incomplete", reasons: ["no_accepted_latency"] });
+});
 
 test("an interleaved manifest verifies exact report bytes and preserves missing, failed and planned entries", async () => {
   const { first, second, file, manifest } = await interleavedFixture();

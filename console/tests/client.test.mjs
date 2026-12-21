@@ -112,6 +112,42 @@ test("relationship checks require one cut, consistent counts, and distinct typed
   }
 });
 
+test("join fanout checks expose only exact, mutually consistent counts at the observed cut", async () => {
+  const relationship = { fact: { table_id: instance, column_id: run }, dimension: { table_id: view, column_id: run } };
+  const fanout = { ...cut, total_facts: "4", total_dimensions: "5", matched_facts: "3", unmatched_facts: "1",
+    multiply_matched_facts: "2", inner_rows: "7", left_rows: "8", excess_copies: "4", key_type: "int64" };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/relationships/check?fanout=yes");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.deepEqual(JSON.parse(init.body), relationship);
+    return reply(fanout);
+  });
+  assert.deepEqual(await client.relationshipFanout(relationship, cut), fanout);
+  assert.deepEqual(await new LocalClient(token, async () => reply({ ...fanout, request_id: "0" })).relationshipFanout(relationship, cut), fanout);
+  const read = (value) => new LocalClient(token, async () => reply(value)).relationshipFanout(relationship, cut);
+  // Two facts join three times each, and the third needs its own single match.
+  const single = { ...fanout, total_dimensions: "4" };
+  assert.deepEqual(await read(single), single);
+  await assert.rejects(read({ ...single, total_dimensions: "3" }), { code: "PROTOCOL_ERROR" });
+  // Two facts making seven joined rows must use different keys, e.g. two and five matches.
+  const mixed = { ...fanout, key_type: "bool", total_facts: "2", total_dimensions: "7", matched_facts: "2",
+    unmatched_facts: "0", left_rows: "7", excess_copies: "5" };
+  assert.deepEqual(await read(mixed), mixed);
+  await assert.rejects(read({ ...mixed, total_dimensions: "6" }), { code: "PROTOCOL_ERROR" });
+  // Match counts of one, two and three require three distinct non-NULL keys.
+  const threeKeys = { ...fanout, total_dimensions: "6", inner_rows: "6", left_rows: "7", excess_copies: "3" };
+  assert.deepEqual(await read(threeKeys), threeKeys);
+  await assert.rejects(read({ ...threeKeys, key_type: "bool" }), { code: "PROTOCOL_ERROR" });
+  for (const changed of [
+    { published_commit: "24" }, { multiply_matched_facts: "4" }, { multiply_matched_facts: "0" },
+    { total_dimensions: "0" }, { total_dimensions: "100000" }, { inner_rows: "6" },
+    { excess_copies: "3" }, { left_rows: "7" }, { unmatched_facts: "0" },
+    { total_dimensions: "2", multiply_matched_facts: "2" },
+    { missing_keys: [{ type: "int64", value: "1" }] },
+  ]) await assert.rejects(new LocalClient(token, async () => reply({ ...fanout, ...changed }))
+    .relationshipFanout(relationship, cut), { code: "PROTOCOL_ERROR" });
+});
+
 test("local connection uses a relative API route with redirect and credential controls", async () => {
   const client = new LocalClient(token, async (path, init) => {
     assert.equal(path, "/api/v1/status");

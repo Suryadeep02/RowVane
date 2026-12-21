@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
-import { readInterleavedTrials } from "./interleaved-trials.ts";
-import type { InterleavedSeries, TrialFile } from "./interleaved-trials.ts";
+import { evaluateTrialTargets, parseTrialTargets, readInterleavedTrials } from "./interleaved-trials.ts";
+import type { InterleavedSeries, TrialFile, TrialTargets } from "./interleaved-trials.ts";
 
 const formatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 });
 const signed = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3, signDisplay: "exceptZero" });
@@ -26,9 +26,29 @@ function TrialResult({ entry }: { entry: TrialFile }) {
   const { traffic, pacing } = entry.report;
   return <>
     <div>{traffic.accepted} of {traffic.offered} offered accepted</div>
-    <div>{traffic.scheduled} scheduled{pacing && ` · ${pacing.missed_windows} missed`}</div>
+    <div>{traffic.scheduled} scheduled{pacing && ` · ${pacing.missed_windows} missed windows`}</div>
     {traffic.refused > 0 && <div>{traffic.refused} refused</div>}
+    {pacing && pacing.unattempted_after_refusal > 0 && <div>{pacing.unattempted_after_refusal} unattempted after refusal</div>}
+    {!pacing && traffic.unattempted > 0 && <div>{traffic.unattempted} unattempted</div>}
     <div>Accepted p99 {traffic.accepted_latency_ms ? millis(traffic.accepted_latency_ms.p99) : "—"}</div>
+  </>;
+}
+
+function TargetResult({ entry, targets }: { entry: TrialFile; targets: TrialTargets }) {
+  const result = evaluateTrialTargets(entry, targets);
+  const labels = { pass: "Pass", miss: "Miss", incomplete: "Incomplete" };
+  const reasons = {
+    unverified: "A verified trial report is required.",
+    no_accepted_latency: "No accepted latency was observed.",
+    p99: "Accepted p99 exceeds the target.",
+    acceptance: "Accepted / scheduled is below the target.",
+    restart: "Restart ready exceeds the target.",
+  };
+  return <>
+    {targets.restartReadyMs !== undefined && entry.availability === "verified" &&
+      <div>Restart ready {millis(entry.report.milliseconds.restart_ready)}</div>}
+    <div><strong>Targets · {labels[result.status]}</strong></div>
+    {result.reasons.map((reason) => <div key={reason}>{reasons[reason]}</div>)}
   </>;
 }
 
@@ -44,6 +64,16 @@ function Difference({ single, grouped }: { single: TrialFile; grouped: TrialFile
 }
 
 function Results({ selected }: { selected: InterleavedSeries }) {
+  const [p99, setP99] = useState("");
+  const [acceptedPercent, setAcceptedPercent] = useState("");
+  const [restartReady, setRestartReady] = useState("");
+  let targets: TrialTargets | undefined;
+  let targetError = "";
+  try {
+    targets = parseTrialTargets(p99, acceptedPercent, restartReady);
+  } catch (error) {
+    targetError = error instanceof Error ? error.message : "Enter valid traffic targets.";
+  }
   const { workload, daemon_sha256, series_id } = selected.manifest;
   const pairs = Array.from({ length: selected.trials.length / 2 }, (_, index) => {
     const first = selected.trials[2 * index]!;
@@ -55,13 +85,25 @@ function Results({ selected }: { selected: InterleavedSeries }) {
     <p role="status">Verified {verified} of {selected.trials.length} trial reports against the manifest.</p>
     <p>{formatter.format(workload.rows)} seed rows, {workload.writers} writers, {workload.batches_per_writer} batches per writer and {workload.changes_per_batch} changes per batch.
       {workload.arrivals_per_second !== null && ` Target ${formatter.format(workload.arrivals_per_second)} arrivals per second.`}</p>
+    <details>
+      <summary>Check recorded traffic targets</summary>
+      <p>Set a latency ceiling and a minimum percentage of scheduled writes accepted. Add a restart-ready ceiling if needed. Use up to three decimal places. Results apply to the recorded workload.</p>
+      <div className="editable-grid">
+        <label>Maximum accepted p99 (ms)<input inputMode="decimal" value={p99} onChange={(event) => setP99(event.target.value)} /></label>
+        <label>Minimum accepted / scheduled (%)<input inputMode="decimal" value={acceptedPercent} onChange={(event) => setAcceptedPercent(event.target.value)} /></label>
+        <label>Maximum restart ready (ms, optional)<input inputMode="decimal" value={restartReady} onChange={(event) => setRestartReady(event.target.value)} /></label>
+      </div>
+      {targetError && <p role="alert" className="error">{targetError}</p>}
+      {(p99 || acceptedPercent || restartReady) && <button type="button" onClick={() => { setP99(""); setAcceptedPercent(""); setRestartReady(""); }}>Clear targets</button>}
+    </details>
     <div className="table-scroll" tabIndex={0} role="region" aria-label="Interleaved trial results">
       <table>
         <caption>Paired admission and run-level p99</caption>
         <thead><tr><th scope="col">Pair</th><th scope="col">Single sync</th><th scope="col">Group sync</th>
           <th scope="col">p99 difference (group minus single)</th></tr></thead>
         <tbody>{pairs.map(({ single, grouped }) => <tr key={single.trial.pair}>
-          <th scope="row">{single.trial.pair}</th><td><TrialResult entry={single} /></td><td><TrialResult entry={grouped} /></td>
+          <th scope="row">{single.trial.pair}</th><td><TrialResult entry={single} />{targets && <TargetResult entry={single} targets={targets} />}</td>
+          <td><TrialResult entry={grouped} />{targets && <TargetResult entry={grouped} targets={targets} />}</td>
           <td><Difference single={single} grouped={grouped} /></td>
         </tr>)}</tbody>
       </table>

@@ -22,6 +22,8 @@ else:
 
 PROPOSAL_FORMAT = "rowvane-metric-choices-v1"
 SELECTION_FORMAT = "rowvane-metric-selection-v1"
+DECISION_FORMAT = "rowvane-metric-decision-v1"
+DECISION_LIMIT = 1024 * 1024
 CHOICES = ("first", "second")
 SQL_LIMIT = 8192
 
@@ -100,6 +102,58 @@ def compare(daemon, schema, tables, proposal):
     choices = proposal["choices"]
     return comparison.review(daemon, schema, tables, choices["first"]["sql"], choices["second"]["sql"],
                              proposal["history"])
+
+
+def capture_decision_bags(daemon, tables, proposal, case_index, step_count, review_case):
+    """Reproduce the first difference using two pinned reports at the same published cut."""
+    case = proposal["history"]["cases"][case_index]
+    check = review_case["checks"][step_count]
+    first_sql, second_sql = (proposal["choices"][choice]["sql"] for choice in CHOICES)
+    with rehearsal.local_workspace(daemon) as workspace, ExitStack() as server:
+        session = server.enter_context(rehearsal.serve(daemon, workspace))
+        ids, first = rehearsal.register_catalog(session, tables, first_sql)
+        second = rehearsal.register_view(session, "Second interpretation", second_sql, occupied=ids)
+        targets = [{"view_id": view_id, "generation": "1"} for view_id in (first, second)]
+        producer = str(uuid4())
+        rehearsal.call(session, "POST", "/producers", {"producer_id": producer, "definition": {"label": "Metric decision"}})
+        pair = comparison.paired_at(session, targets, rehearsal.cut(rehearsal.call(session, "GET", "/status")))
+        sequence = 0
+        if case["seed"]:
+            sequence += 1
+            pair, _, _, _ = comparison.publish_change(
+                session, targets, pair, producer, sequence, rehearsal.wire_mutations(case["seed"], tables, ids))
+        for step in case["steps"][:step_count]:
+            sequence += 1
+            pair, transaction, receipt, fingerprint = comparison.publish_change(
+                session, targets, pair, producer, sequence, rehearsal.wire_mutations(step["mutations"], tables, ids))
+            if step["retry_after_restart"]:
+                server.close()
+                session = server.enter_context(rehearsal.serve(daemon, workspace))
+                pair = comparison.recover_pair(session, targets, pair, transaction, receipt, fingerprint)
+        actual = comparison.compare_pair(pair, check["name"])
+        if (any(actual[field] != check[field] for field in actual)
+                or pair[0].columns != review_case["baseline_columns"] or pair[1].columns != review_case["candidate_columns"]):
+            raise rehearsal.DraftError("The native replay did not reproduce the distinguishing result.")
+        return {"case_index": case_index, "step_count": step_count, "commit": actual["commit"],
+                "first": rehearsal.ordered_rows(pair[0].bag), "second": rehearsal.ordered_rows(pair[1].bag)}
+
+
+def build_decision(daemon, schema, tables, proposal):
+    review = compare(daemon, schema, tables, proposal)
+    if any(case["schema_changes"] for case in review["cases"]):
+        raise rehearsal.DraftError("A metric decision needs both interpretations to have the same output schema. Review the column change separately.")
+    for case_index, case in enumerate(review["cases"]):
+        step_count = len(case["checks"]) - 1
+        check = case["checks"][-1]
+        if check["outcome"] == "different":
+            observation = capture_decision_bags(daemon, tables, proposal, case_index, step_count, case)
+            decision = {"format": DECISION_FORMAT, "schema": schema, "proposal": proposal,
+                        "proposal_sha256": rehearsal.digest(proposal), "review": review, "observation": observation}
+            decision["binding_sha256"] = rehearsal.digest(decision)
+            if len(rehearsal.canonical(decision)) + 1 > DECISION_LIMIT:
+                raise rehearsal.DraftError("Metric decision exceeds 1 MiB. Use a smaller synthetic history.")
+            return decision
+    raise rehearsal.DraftError("No distinguishing result was observed in the synthetic cases. Add a case that exercises the difference.")
 
 
 def record_case(daemon, tables, sql, case):
@@ -217,9 +271,10 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     propose = commands.add_parser("draft", help="preview or request two proposed metric interpretations")
     contrast = commands.add_parser("compare", help="compare both interpretations locally on the same commit")
+    decision = commands.add_parser("decision", help="save the first observed distinguishing change for review in the console")
     choose = commands.add_parser("choose", help="save native-observed expectations for an explicitly chosen interpretation")
     replay = commands.add_parser("rehearse", help="retest the selected interpretation offline")
-    for command in (propose, contrast, choose, replay):
+    for command in (propose, contrast, choose, replay, decision):
         command.add_argument("--schema", type=Path, required=True)
         command.add_argument("--daemon", type=Path, required=command is not propose)
     propose.add_argument("--question-file", type=Path, required=True)
@@ -229,11 +284,12 @@ def main(argv=None):
     mode = propose.add_mutually_exclusive_group(required=True)
     mode.add_argument("--show-request", action="store_true", help="preview selected schema and question without sending")
     mode.add_argument("--send", action="store_true", help="send the reviewed schema and question to OpenAI")
-    for command in (contrast, choose):
+    for command in (contrast, choose, decision):
         command.add_argument("--proposal", type=Path, required=True)
     contrast.add_argument("--counterexample-output", type=Path, help="save the first distinguishing synthetic history")
     choose.add_argument("--choice", choices=CHOICES, required=True)
     choose.add_argument("--output", type=Path, required=True, help="new private selection file")
+    decision.add_argument("--output", type=Path, required=True, help="new private metric decision file")
     replay.add_argument("--selection", type=Path, required=True)
     replay.add_argument("--reviewed", action="store_true", help="confirm a person reviewed the expected results")
     options = parser.parse_args(argv)
@@ -264,6 +320,11 @@ def main(argv=None):
             print(rendered)
             return 0 if result["outcome"] == "matched" else 2
         rehearsal.check_output(options.output)
+        if options.command == "decision":
+            result = build_decision(daemon, schema, tables, proposal)
+            rehearsal.save_suite(options.output, result)
+            print("Saved a locally observed metric decision. Open the file in Report rehearsal to review both results.")
+            return 0
         selection = build_selection(daemon, tables, proposal, options.choice)
         rehearsal.save_suite(options.output, selection)
         print("Saved a locally observed fixture. Review the expected results before use.")

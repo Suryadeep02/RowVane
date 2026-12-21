@@ -1,0 +1,201 @@
+{
+  "binding_sha256": "2a0e3e62639ec663478fa7e9400d1da10adf504ab202ac1041ce8ee06cc091ac",
+  "format": "rowvane-metric-decision-v1",
+  "observation": {
+    "case_index": 0,
+    "commit": "6",
+    "first": [
+      {
+        "multiplicity": "1",
+        "values": [
+          "east",
+          "2"
+        ]
+      }
+    ],
+    "second": [
+      {
+        "multiplicity": "1",
+        "values": [
+          "east",
+          "1"
+        ]
+      }
+    ],
+    "step_count": 1
+  },
+  "proposal": {
+    "choices": {
+      "first": {
+        "label": "Every shipment",
+        "rule": "Count all rows, including unknown quantities.",
+        "sql": "SELECT warehouse, COUNT(*) AS shipments FROM shipments GROUP BY warehouse"
+      },
+      "second": {
+        "label": "Measured shipments",
+        "rule": "Count only rows with a known quantity.",
+        "sql": "SELECT warehouse, COUNT(quantity) AS shipments FROM shipments GROUP BY warehouse"
+      }
+    },
+    "format": "rowvane-metric-choices-v1",
+    "history": {
+      "cases": [
+        {
+          "name": "Quantity becomes unknown",
+          "seed": [
+            {
+              "op": "upsert",
+              "table": "shipments",
+              "values": [
+                "1",
+                "east",
+                "10"
+              ]
+            },
+            {
+              "op": "upsert",
+              "table": "shipments",
+              "values": [
+                "2",
+                "east",
+                "20"
+              ]
+            }
+          ],
+          "steps": [
+            {
+              "mutations": [
+                {
+                  "op": "upsert",
+                  "table": "shipments",
+                  "values": [
+                    "2",
+                    "east",
+                    null
+                  ]
+                }
+              ],
+              "name": "Remove quantity",
+              "retry_after_restart": true
+            },
+            {
+              "mutations": [
+                {
+                  "op": "upsert",
+                  "table": "shipments",
+                  "values": [
+                    "2",
+                    "east",
+                    "30"
+                  ]
+                }
+              ],
+              "name": "Restore quantity",
+              "retry_after_restart": false
+            }
+          ]
+        }
+      ],
+      "format": "rowvane-report-change-history-v1"
+    },
+    "schema_sha256": "aba0e5655d3f4ee7ebbe4be77a78c030ec5dbb3a5b54273c054d45b6cc8c512c"
+  },
+  "proposal_sha256": "4b1259544b50c099b6fa5af308eb236a81b6d4b720be4003ab0f9cd7dc312375",
+  "review": {
+    "baseline_sql_sha256": "7afafb0e042fe8630e4dd7342bfa76de4be4ff1bc637d9d5932421e291f2692d",
+    "candidate_sql_sha256": "d6b187351082032c163424eaaa988f0d068b4a6a7d7fad744d6454760b3fccbf",
+    "cases": [
+      {
+        "baseline_columns": [
+          {
+            "name": "warehouse",
+            "nullable": false,
+            "type": "text"
+          },
+          {
+            "name": "shipments",
+            "nullable": false,
+            "type": "int128"
+          }
+        ],
+        "candidate_columns": [
+          {
+            "name": "warehouse",
+            "nullable": false,
+            "type": "text"
+          },
+          {
+            "name": "shipments",
+            "nullable": false,
+            "type": "int128"
+          }
+        ],
+        "checks": [
+          {
+            "baseline_only": [],
+            "candidate_only": [],
+            "commit": "5",
+            "name": "Seed",
+            "outcome": "matched"
+          },
+          {
+            "baseline_only": [
+              {
+                "multiplicity": "1",
+                "values": [
+                  "east",
+                  "2"
+                ]
+              }
+            ],
+            "candidate_only": [
+              {
+                "multiplicity": "1",
+                "values": [
+                  "east",
+                  "1"
+                ]
+              }
+            ],
+            "commit": "6",
+            "name": "Remove quantity",
+            "outcome": "different",
+            "retry_after_restart": "receipt_and_both_results_matched"
+          }
+        ],
+        "name": "Quantity becomes unknown",
+        "schema_changes": []
+      }
+    ],
+    "format": "rowvane-report-change-review-v1",
+    "outcome": "different",
+    "schema_sha256": "aba0e5655d3f4ee7ebbe4be77a78c030ec5dbb3a5b54273c054d45b6cc8c512c",
+    "suite_sha256": "1712378849a6347cf0f15c8aed0998f7ceb3e98df2216966486cf936d1980f1c"
+  },
+  "schema": {
+    "format": "rowvane-report-schema-v1",
+    "tables": [
+      {
+        "columns": [
+          {
+            "name": "id",
+            "nullable": false,
+            "type": "int64"
+          },
+          {
+            "name": "warehouse",
+            "nullable": false,
+            "type": "text"
+          },
+          {
+            "name": "quantity",
+            "nullable": true,
+            "type": "int64"
+          }
+        ],
+        "name": "shipments",
+        "primary_key": "id"
+      }
+    ]
+  }
+}

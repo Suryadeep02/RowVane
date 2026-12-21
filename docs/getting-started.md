@@ -75,6 +75,8 @@ Use **Compare with current** while a result is pinned to see added rows, removed
 
 If the first output column is INT64 or TEXT, open **Find rows in pinned snapshot** and enter an exact value. The console shows up to 20 matching distinct tuples with their multiplicities at the pinned commit, including matches outside the current page. Paging and export continue from the original snapshot.
 
+After a complete key lookup, choose **Compare this key with current** to see added and removed tuples for that value at the current commit. Both lookups must fit the row and byte limits and belong to the same report generation. The comparison leaves the original pinned page and prepared export available.
+
 For a report with one row per record, put its non-null INT64 or TEXT key first in the query. After pinning the result, select **Match rows by** the key and then **Compare with current**. A correction to an existing key appears once, with its before and current values. Both results must have exactly one row per key. Clear the checkbox to compare whole rows again, or use the [keyed CLI comparison](operate.md#compare-records-by-key) for saved result pairs.
 
 Use **Show changes** to focus on added, removed, or updated records. The totals still describe the full comparison. The CSV contains the selected changes and its name includes the filter.
@@ -111,6 +113,8 @@ The expanded versioned source also shows how many revision keys are retained and
 
 In the **Query editor**, open **Draft a report** and choose a table. Show selected columns, count rows or distinct values, or calculate a sum, average, minimum or maximum. For one result per category, choose a column under **Group by**. In a row report, **Show each combination once** keeps one result for each combination of the selected column values.
 
+If you are unsure what a business metric should count, open **Evidence** → **Report rehearsal** → **Try the metric decision example**. The two SQL interpretations use the same synthetic shipment history and show different native results. Choose the rule that matches your intended report or reject both, then review the SQL draft in Workspace.
+
 Choose **Add filter** to keep rows that match a condition. Select the column, condition and value. When you add several filters, a row must match them all. Use **Is NULL** or **Is not NULL** to check a missing value. Enter integer values as whole numbers, including the sign when needed. Line breaks in the text field use LF.
 
 To count events by time, choose **Count rows per time window**. The table needs a registered source and a required UTC timestamp column. Enter the width, allowed lateness and retention in whole seconds. For example, width `60`, lateness `5` and retention `3600` count events by UTC minute. The source watermark closes each minute to corrections five seconds after its end and removes it from the report an hour after its end. [Advance a source watermark](integrate.md#advance-a-source-watermark)
@@ -126,6 +130,8 @@ If someone replaces the selected report while you edit its loaded SQL, reload th
 ### Join two tables
 
 Choose **Join two tables** in the report calculation. Select two different tables and matching columns of the same type. For example, join an orders customer ID to the customers table ID.
+
+Before summing sales or quantities across a join, use **Relationship completeness** in Workspace. Select orders as the Fact table and customers as the Dimension table, then choose **Check join multiplication**. If several customer rows match one order, the counts show how many extra order copies would enter the join. This also shows unmatched facts and expected inner and left join row counts before filters and grouping.
 
 - Choose **Only matching rows** to see orders that have a matching customer.
 - Choose **All left-table rows** to keep all orders when orders is the left table. An unmatched order has NULL in the columns from customers.

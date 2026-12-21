@@ -1,5 +1,5 @@
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout, redirect_stderr
 from hashlib import sha256
 import io
 import json
@@ -156,6 +156,212 @@ class ReportChangeReviewTest(unittest.TestCase):
              "--suite", self.suite, *args],
             text=True, capture_output=True, timeout=45,
         )
+
+    def seed_only(self, seed):
+        self.suite.write_text(json.dumps({"format": review.HISTORY_FORMAT, "cases": [
+            {"name": "Synthetic seed", "seed": seed, "steps": []},
+        ]}), encoding="utf-8")
+
+    def test_search_finds_a_nullable_correction_and_saves_a_replayable_witness(self):
+        self.seed_only([upsert("1", "10"), upsert("2", "20")])
+        source = json.loads(self.suite.read_text(encoding="utf-8"))
+        witness = self.root / "witness.json"
+        initial = self.run_review(MUTANT)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        searched = self.run_review(MUTANT, "--search", "--counterexample-output", witness, "--minimize")
+        self.assertEqual(searched.returncode, 2, searched.stderr)
+        report = json.loads(searched.stdout)
+        self.assertEqual(report["search"]["status"], "witness")
+        self.assertEqual(report["search"]["seed_suite_sha256"], review.rehearsal.digest(source))
+        self.assertEqual(report["search"]["checked"], 1)
+        self.assertEqual(report["search"]["refused"], 0)
+        seed, correction = report["cases"][0]["checks"]
+        self.assertEqual(seed["outcome"], "matched")
+        self.assertEqual(correction["baseline_only"], output("2"))
+        self.assertEqual(correction["candidate_only"], output("1"))
+        self.assertEqual(witness.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(witness.read_text(encoding="utf-8"))["cases"][0]["steps"][0]["mutations"],
+                         [upsert("1", None)])
+        self.suite.write_bytes(witness.read_bytes())
+        replay = self.run_review(MUTANT)
+        self.assertEqual(replay.returncode, 2, replay.stderr)
+        self.assertEqual(json.loads(replay.stdout)["cases"][0]["checks"], report["cases"][0]["checks"])
+
+    def test_search_reports_bounded_exhaustion_without_publishing_a_witness(self):
+        self.seed_only([upsert(str(i), "10") for i in range(1, 6)])
+        witness = self.root / "witness.json"
+        result = self.run_review(BASELINE, "--search", "--counterexample-output", witness)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["outcome"], "matched")
+        self.assertEqual(report["search"]["status"], "exhausted")
+        self.assertEqual(report["search"]["checked"], 8)
+        self.assertEqual(report["search"]["attempts"], 8)
+        self.assertEqual(report["search"]["refused"], 0)
+        self.assertFalse(witness.exists())
+
+    def test_search_clones_a_quoted_text_key_without_colliding_with_seed(self):
+        schema = {"format": SCHEMA["format"], "tables": [{"name": "Sales report", "primary_key": "order key", "columns": [
+            {"name": "note", "type": "text", "nullable": False},
+            {"name": "order key", "type": "text", "nullable": False},
+        ]}]}
+        self.schema.write_text(json.dumps(schema), encoding="utf-8")
+        original = [{"op": "upsert", "table": "Sales report", "values": ["O'Brian \"order\"", "rowvane-synthetic-0"]}]
+        self.seed_only(original)
+        self.baseline.write_text('SELECT COUNT(*) AS shipments FROM "Sales report"', encoding="utf-8")
+        witness = self.root / "witness.json"
+        result = self.run_review('SELECT COUNT(DISTINCT note) AS shipments FROM "Sales report"',
+                                 "--search", "--counterexample-output", witness)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        case = json.loads(witness.read_text(encoding="utf-8"))["cases"][0]
+        self.assertEqual(case["seed"], original)
+        changed, = case["steps"][0]["mutations"]
+        self.assertEqual(changed["op"], "upsert")
+        self.assertEqual(changed["table"], "Sales report")
+        self.assertEqual(changed["values"][0], original[0]["values"][0])
+        self.assertNotEqual(changed["values"][1], original[0]["values"][1])
+        self.assertEqual(json.loads(result.stdout)["search"]["checked"], 2)
+
+    def test_search_can_distinguish_join_rules_when_a_customer_is_deleted(self):
+        schema = {"format": SCHEMA["format"], "tables": [
+            {"name": "orders", "primary_key": "id", "columns": [
+                {"name": "id", "type": "int64", "nullable": False},
+                {"name": "customer", "type": "text", "nullable": False},
+            ]},
+            {"name": "customers", "primary_key": "id", "columns": [
+                {"name": "id", "type": "text", "nullable": False},
+            ]},
+        ]}
+        self.schema.write_text(json.dumps(schema), encoding="utf-8")
+        key = "C-'\"1"
+        # Seed input intentionally lists the later schema table first.
+        self.seed_only([{"op": "upsert", "table": "customers", "values": [key]},
+                        {"op": "upsert", "table": "orders", "values": ["1", key]}])
+        left = "SELECT COUNT(*) AS n FROM orders o LEFT JOIN customers c ON o.customer = c.id"
+        self.baseline.write_text(left, encoding="utf-8")
+        witness = self.root / "witness.json"
+        result = self.run_review(left.replace("LEFT JOIN", "JOIN"), "--search", "--counterexample-output", witness)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["search"]["checked"], 3)
+        comparison = report["cases"][0]["checks"][-1]
+        self.assertEqual(comparison["baseline_only"], [{"values": ["1"], "multiplicity": "1"}])
+        self.assertEqual(comparison["candidate_only"], [{"values": ["0"], "multiplicity": "1"}])
+        step, = json.loads(witness.read_text(encoding="utf-8"))["cases"][0]["steps"]
+        self.assertEqual(step["mutations"], [{"op": "delete", "table": "customers", "values": [key]}])
+
+    def test_search_distinguishes_schema_only_changes_and_refuses_existing_outputs(self):
+        self.seed_only([upsert("1", "10")])
+        witness = self.root / "witness.json"
+        witness.write_bytes(b"existing\n")
+        result = self.run_review(MUTANT, "--search", "--counterexample-output", witness)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(witness.read_bytes(), b"existing\n")
+        witness.unlink()
+        result = self.run_review(BASELINE.replace("AS shipments", "AS item_count"),
+                                 "--search", "--counterexample-output", witness)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["search"]["status"], "schema_difference")
+        self.assertEqual(report["search"]["attempts"], 0)
+        self.assertEqual(report["cases"][0]["checks"][0]["outcome"], "matched")
+        self.assertEqual(json.loads(witness.read_text(encoding="utf-8"))["cases"][0]["steps"], [])
+
+    def test_search_rejects_preexisting_steps_and_duplicate_seed_keys(self):
+        result = self.run_review(MUTANT, "--search")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("one seed-only case", result.stderr)
+        self.seed_only([upsert("1", "10"), upsert("1", "20")])
+        result = self.run_review(MUTANT, "--search")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("distinct seed primary keys", result.stderr)
+
+    def test_search_counts_native_result_limit_refusals_as_incomplete(self):
+        # Exercise the ordinary paired export row limit with a smaller native
+        # fixture. Two rows fit, while cloning a row exceeds the test ceiling.
+        sql = "SELECT id FROM shipments"
+        self.baseline.write_text(sql, encoding="utf-8")
+        self.candidate.write_text(sql, encoding="utf-8")
+        self.seed_only([upsert("1", "10"), upsert("2", "20")])
+        witness = self.root / "witness.json"
+        with (patch.object(review.rehearsal, "MAX_ROWS", 2), redirect_stdout(io.StringIO()) as stdout,
+              redirect_stderr(io.StringIO()) as stderr):
+            code = review.main(["--daemon", str(DAEMON), "--schema", str(self.schema),
+                                "--baseline-sql", str(self.baseline), "--candidate-sql", str(self.candidate),
+                                "--suite", str(self.suite), "--search", "--counterexample-output", str(witness)])
+        self.assertEqual(code, 1, stderr.getvalue())
+        self.assertTrue(stdout.getvalue(), stderr.getvalue())
+        report = json.loads(stdout.getvalue())
+        evidence = report["search"]
+        self.assertEqual(report["outcome"], "matched")
+        self.assertEqual(evidence["status"], "incomplete")
+        self.assertEqual(evidence["attempts"], 6)
+        self.assertEqual(evidence["checked"], 4)
+        self.assertEqual(evidence["refused"], 2)
+        self.assertEqual(evidence["checked"] + evidence["refused"], evidence["attempts"])
+        self.assertFalse(witness.exists())
+
+    def test_search_counts_numeric_overflow_as_a_refused_clone(self):
+        key = {"name": "id", "type": "int64", "nullable": False}
+        amount = {"name": "amount", "type": "decimal(1,0)", "nullable": False}
+        schema = {"format": SCHEMA["format"], "tables": [
+            {"name": "orders", "primary_key": "id", "columns": [key, amount, {**key, "name": "fee_id"}]},
+            {"name": "fees", "primary_key": "id", "columns": [key, amount]},
+        ]}
+        self.schema.write_text(json.dumps(schema), encoding="utf-8")
+        sql = "SELECT o.amount + f.amount AS total FROM orders o JOIN fees f ON o.fee_id = f.id"
+        self.baseline.write_text(sql, encoding="utf-8")
+        # Only the cloned fee has key 0 and makes the decimal addition overflow.
+        self.seed_only([{"op": "upsert", "table": "orders", "values": ["1", "8", "0"]},
+                        {"op": "upsert", "table": "fees", "values": ["1", "5"]}])
+        result = self.run_review(sql, "--search")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(result.stdout, result.stderr)
+        evidence = json.loads(result.stdout)["search"]
+        self.assertEqual((evidence["status"], evidence["checked"], evidence["refused"]), ("incomplete", 3, 1))
+
+    def test_search_aborts_on_inconsistent_native_evidence_before_saving_a_witness(self):
+        self.seed_only([upsert("1", "10")])
+        self.candidate.write_text(MUTANT, encoding="utf-8")
+        witness = self.root / "witness.json"
+        original = review.rehearsal.request
+
+        def request(session, method, route, body, **options):
+            status, result = original(session, method, route, body, **options)
+            if route == "/transactions/check" and body["request"]["sequence"] == "2":
+                if defect == "stale generation":
+                    return 409, {"error": {"code": "VIEW_GENERATION_STALE"}}
+                if defect == "impact":
+                    result["report_impact"]["added_multiplicity"] = "123"
+            if route == "/transactions" and body["sequence"] == "2" and defect == "receipt":
+                result["receipt"]["commit"] = "0"
+            return status, result
+
+        for defect, message in (("stale generation", "VIEW_GENERATION_STALE"), ("impact", "predicted impact"),
+                                ("receipt", "did not match the staged change")):
+            with (self.subTest(defect=defect), patch.object(review.rehearsal, "request", side_effect=request),
+                  redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr):
+                code = review.main(["--daemon", str(DAEMON), "--schema", str(self.schema),
+                                    "--baseline-sql", str(self.baseline), "--candidate-sql", str(self.candidate),
+                                    "--suite", str(self.suite), "--search", "--counterexample-output", str(witness)])
+                self.assertEqual(code, 1)
+                self.assertIn(message, stderr.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertFalse(witness.exists())
+
+    def test_search_binds_reduced_witness_separately_from_checked_trial(self):
+        self.seed_only([upsert("1", "10"), {"op": "upsert", "table": "shipments", "values": ["2", "west", "5"]}])
+        original = self.root / "original.json"
+        witness = self.root / "reduced.json"
+        for output, options in ((original, []), (witness, ["--minimize"])):
+            result = self.run_review(MUTANT, "--search", "--counterexample-output", output, *options)
+            self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["minimization"]["accepted"], 1)
+        self.assertNotEqual(original.read_bytes(), witness.read_bytes())
+        self.assertEqual(report["suite_sha256"], sha256(original.read_bytes().rstrip(b"\n")).hexdigest())
+        self.assertEqual(report["minimization"]["witness_sha256"], sha256(witness.read_bytes().rstrip(b"\n")).hexdigest())
 
     def test_distinguishes_count_queries_at_the_same_cut_and_saves_the_prefix(self):
         witness = self.root / "witness.json"

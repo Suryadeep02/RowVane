@@ -2,9 +2,11 @@ import { useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import { CellValue } from "./cell-value.tsx";
 import sampleEvidence from "./event-time-example.json" with { type: "json" };
-import { parseEventTimeRehearsal, readReportEvidence } from "./report-rehearsal.ts";
+import metricExample from "./metric-decision-example.json" with { type: "json" };
+import { parseEventTimeRehearsal, parseMetricDecision, readReportEvidence } from "./report-rehearsal.ts";
+import { downloadDraftBlob, sqlDraftBlob } from "./sql-draft-file.ts";
 import type {
-  EventTimeRehearsal, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
+  EventTimeRehearsal, MetricDecision, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
   SourceDeliveryRehearsal,
 } from "./report-rehearsal.ts";
 
@@ -91,8 +93,20 @@ function ColumnChanges({ changes }: { changes: ReportChangeCase["schema_changes"
 function ChangeResults({ report }: { report: ReportChangeReview }) {
   const labels = { matched: "Rows matched", different: "Rows differed", incompatible: "Output types or widths differ" };
   const reduced = report.minimization;
+  const search = report.search;
+  const searchLabels = {
+    incomplete: "Search incomplete. Some variants could not be evaluated.",
+    exhausted: "No difference found in the seed or the variants checked. Other inputs may differ.",
+    witness: "The reports returned different rows or multiplicities.",
+    schema_difference: "The report columns differ at the seed.",
+  };
   return <>
-    <p role="status">{report.outcome === "matched" ? "No row or column differences in the recorded cases." : "The two reports differed in the recorded cases."}</p>
+    <p role="status">{search ? searchLabels[search.status] :
+      report.outcome === "matched" ? "No row or column differences in the recorded cases." : "The two reports differed in the recorded cases."}</p>
+    {search && <p>
+      Checked {search.checked} of {search.attempts} attempted variants · {search.refused} refused · limit {search.limit}.
+      {search.checked > 1 && " The details show the seed and the last evaluated variant."}
+    </p>}
     {reduced && <p>
       Checked {reduced.attempts} witness reductions. Kept {reduced.accepted} that preserved the exact row difference.
       {reduced.refused > 0 && ` ${reduced.refused} could not be evaluated.`}
@@ -114,9 +128,63 @@ function ChangeResults({ report }: { report: ReportChangeReview }) {
       <p className="result-instance">Baseline SQL SHA-256 <code>{report.baseline_sql_sha256}</code></p>
       <p className="result-instance">Candidate SQL SHA-256 <code>{report.candidate_sql_sha256}</code></p>
       <p className="result-instance">Schema SHA-256 <code>{report.schema_sha256}</code></p>
-      <p className="result-instance">Suite SHA-256 <code>{report.suite_sha256}</code></p>
+      {search && <p className="result-instance">Seed suite SHA-256 <code>{search.seed_suite_sha256}</code></p>}
+      <p className="result-instance">{search ? "Observed history" : "Suite"} SHA-256 <code>{report.suite_sha256}</code></p>
+      {reduced?.witness_sha256 && <p className="result-instance">Reduced witness SHA-256 <code>{reduced.witness_sha256}</code></p>}
     </details>
   </>;
+}
+
+function MetricDecisionResults({ report }: { report: MetricDecision }) {
+  const [choice, setChoice] = useState<"first" | "second" | "reject">();
+  const { case_index, step_count, first, second, commit } = report.observation;
+  const history = report.proposal.history.cases[case_index]!;
+  const change = step_count ? history.steps[step_count - 1]! : undefined;
+  const observation = report.review.cases[case_index]!;
+  const selected = choice === "first" || choice === "second" ? report.proposal.choices[choice] : undefined;
+  const events = change?.mutations ?? history.seed;
+  return <section className="editor ai-report-draft" aria-labelledby="metric-decision-title">
+    <h3 id="metric-decision-title" tabIndex={-1}>Which interpretation should the report use?</h3>
+    <p>The same synthetic history produced different results for these two business rules. Review the change at commit {commit} before choosing SQL.</p>
+    <div className="rehearsal-status">
+      <p>{history.name}</p>
+      <strong>{change?.name ?? "Seed"}</strong>
+      {events.map((entry, index) => {
+        const table = report.schema.tables.find((candidate) => candidate.name === entry.table)!;
+        const columns = entry.op === "delete" ? table.columns.filter((column) => column.name === table.primary_key) : table.columns;
+        return <div key={index} className="table-scroll" role="region" tabIndex={0} aria-label={`Synthetic ${entry.op} ${index + 1} of ${events.length}`}>
+          <table>
+            <caption>{entry.op} {table.name}</caption>
+            <thead><tr>{columns.map((column) => <th key={column.name} scope="col">{column.name}</th>)}</tr></thead>
+            <tbody><tr>{entry.values.map((value, column) => <td key={column}><CellValue cell={{ type: columns[column]!.type, value }} /></td>)}</tr></tbody>
+          </table>
+        </div>;
+      })}
+      <details><summary>Full synthetic history through this change</summary><pre>{JSON.stringify({ seed: history.seed, steps: history.steps.slice(0, step_count) }, null, 2)}</pre></details>
+    </div>
+    {(["first", "second"] as const).map((option) => {
+      const interpretation = report.proposal.choices[option];
+      const rows = option === "first" ? first : second;
+      return <div key={option}>
+        <h4>{interpretation.label}</h4>
+        <p>{interpretation.rule}</p>
+        {rows.length ? <Rows label={`Result for ${interpretation.label}`} columns={observation.baseline_columns} rows={rows} /> : <p>No result rows.</p>}
+        <details><summary>Review SQL for {interpretation.label}</summary><pre>{interpretation.sql}</pre></details>
+      </div>;
+    })}
+    <fieldset>
+      <legend>Choose a business rule</legend>
+      {(["first", "second", "reject"] as const).map((option) => <label key={option}>
+        <input type="radio" name="metric-interpretation" checked={choice === option} onChange={() => setChoice(option)} />{" "}
+        {option === "reject" ? "Neither interpretation" : `${option === "first" ? "First" : "Second"}: ${report.proposal.choices[option].label}`}
+      </label>)}
+    </fieldset>
+    {choice && <p role="status">{choice === "reject" ? "Neither interpretation selected." : `Selected the ${choice} interpretation (${selected?.label}). Review the SQL before saving any report.`}</p>}
+    <button type="button" disabled={!selected} onClick={() => {
+      if (selected) downloadDraftBlob(sqlDraftBlob(selected.sql), "rowvane-metric-draft.sql");
+    }}>Download selected SQL draft</button>
+    <p>Open the downloaded SQL draft in the Query editor, validate it against your workspace, and decide whether to save the report.</p>
+  </section>;
 }
 
 function SourceResults({ report }: { report: SourceDeliveryRehearsal }) {
@@ -226,6 +294,7 @@ function ReportResults({ report }: { report: ReportEvidence }) {
     case "rowvane-report-change-review-v1": return <ChangeResults report={report} />;
     case "rowvane-source-delivery-rehearsal-result-v1": return <SourceResults report={report} />;
     case "rowvane-event-time-rehearsal-result-v1": return <TimeResults report={report} />;
+    case "rowvane-metric-decision-v1": return <MetricDecisionResults key={report.binding_sha256} report={report} />;
   }
 }
 
@@ -262,6 +331,23 @@ export function ReportRehearsalPanel({ showExample, setShowExample }: { showExam
     }
   }
 
+  async function openMetricExample() {
+    clear();
+    const selected = revision.current;
+    setPending(true);
+    try {
+      const result = await parseMetricDecision(metricExample);
+      if (selected === revision.current) {
+        setReport(result);
+        requestAnimationFrame(() => document.getElementById("metric-decision-title")?.focus());
+      }
+    } catch (caught) {
+      if (selected === revision.current) setError(caught instanceof Error ? caught.message : "Could not read the metric decision.");
+    } finally {
+      if (selected === revision.current) setPending(false);
+    }
+  }
+
   return <section className="panel editor">
     <h2>Report rehearsal</h2>
     {!showExample && <button type="button" onClick={() => {
@@ -269,6 +355,7 @@ export function ReportRehearsalPanel({ showExample, setShowExample }: { showExam
       setShowExample(true);
       requestAnimationFrame(() => document.getElementById("event-time-replay-title")?.focus());
     }}>Try the event-time example</button>}
+    <button type="button" onClick={() => void openMetricExample()}>Try the metric decision example</button>
     <p>Open a rehearsal result to inspect which changes affected the report.</p>
     <label htmlFor="report-rehearsal">Open report evidence</label>
     <input id="report-rehearsal" ref={picker} type="file" accept=".json,application/json" onChange={(event) => void select(event)} />

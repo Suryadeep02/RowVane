@@ -497,6 +497,8 @@ python3 examples/run_capacity_trials.py --daemon ./rowvane-daemon --rows 100000 
 
 Open **Evidence → Interleaved trial series** and select `series.json` together with the available `trial-*.json` files. The manifest records the binary checksum and the order and outcome of each attempt. The console checks each selected report against its recorded checksum and settings. A refused trial retains its original report. Failed and interrupted attempts stay visible. An attempt marked as started has no recorded outcome yet. The runner completes the other planned trials after a refusal or recoverable local failure.
 
+Open **Check recorded traffic targets** to enter a maximum accepted p99 in milliseconds, a minimum accepted share of scheduled arrivals, and optionally a maximum restart-ready time. The console checks each verified trial against those limits. It shows missed scheduled arrivals and refusals separately, and reports incomplete evidence when a required measurement is missing. These targets apply to the recorded fixture and workload.
+
 ### Choose the next experiment
 
 In **Capacity rehearsal reports**, open **Choose a follow-up experiment** and download the summary. The summary includes workload settings and measurements. It leaves out source rows, SQL, filenames, platform and commit identifiers.

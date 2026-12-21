@@ -195,6 +195,15 @@ python3 -B examples/compare_metric_choices.py rehearse --schema schema.json \
 
 Open the comparison under **Evidence** → **Report rehearsal** → **Open report evidence**. The first interpretation is the baseline and the second is the candidate. Exit code 2 from compare means a report or its output schema differed on the synthetic history. Exit code 0 means the observed histories matched. Choose `first` or `second` after reviewing the meaning and expected results. The selection contains native-observed expected bags. Review them before passing `--reviewed`. These commands leave your live workspace untouched.
 
+To review a business choice directly in the console, save a decision file from an already validated proposal.
+
+```sh
+python3 -B examples/compare_metric_choices.py decision --schema schema.json \
+  --daemon "$DAEMON" --proposal choices.json --output metric-decision.json
+```
+
+The helper reproduces the first actual difference under matching output schemas and saves the synthetic change, both business rules, SQL queries, and complete observed result bags. Open the file in **Report rehearsal** and choose either interpretation or reject both. Download the chosen SQL as a draft to validate in Workspace. Try **Try the metric decision example** in Evidence for a recorded shipment scenario without using a provider.
+
 ### Review a report change before replacing it
 
 Use the same synthetic history to run the saved SQL and a candidate. The helper registers both reports in one disposable workspace and reads both results at the exact same commits. It reports changes to names, types and nullability separately from rows that appear more often on either side. A review that finds no differences covers the recorded cases.
@@ -209,6 +218,8 @@ python3 -B examples/review_report_change.py --daemon "$DAEMON" \
 ```
 
 This example exits 2. After a correction clears one shipment's quantity, the original report counts two shipments and the new query counts one. The reducer tries up to 12 simpler histories. It keeps a reduction only if the two queries reproduce the exact difference at the witnessing step. Each retained mutation in that step must still target an existing or missing key as it did in the original. Re-run the result with `--suite ./witness.json` to reproduce it. The saved witness records inputs and steps only.
+
+If the reports agree on your supplied synthetic seed, use `--search` with a suite containing one seed-only case (`steps: []`). The helper tries up to eight independent, deterministic single-change variants, including clearing nullable values, deleting records and cloning a row with a fresh typed key. It keeps an actual reproduced difference when it finds one. Exit 0 means the bounded search finished without finding a difference, 2 means it found a difference, and 1 means a check could not finish. The result records the checked and refused variant counts. Use the same `--counterexample-output` and optional `--minimize` flags to keep a reproducible witness. The search runs locally on the supplied synthetic schema and rows.
 
 Open `change-review.json` under **Evidence** → **Report rehearsal** → **Open report evidence**. Use the side-by-side column definitions for aliases and type changes. The row tables show each side's additional tuples or copies. Status 0 means the tested cases matched, 2 means a row or schema differed, and 1 means the tool couldn't finish.
 
@@ -816,6 +827,12 @@ The command returns `next: null` when there are no more rows. Use `--key-file` f
 - Follow `/api/v1/events?run_id={run_id}&after={sequence}` from a snapshot's event cursor to trigger refreshes. The bounded stream gives commit invalidations and trace information. After restart, a cursor gap, or `resnapshot_required`, fetch a fresh snapshot and use its new cursor.
 
 Result rows include a `multiplicity` string. When a query can return duplicates, keep that count or expand the row the stated number of times. Check the instance, generation and cut before presenting data as one coherent result.
+
+### Check join multiplication
+
+Before registering a report that joins a table of facts to a lookup table, check how many facts have multiple matching dimension rows. A non-unique lookup column can multiply sales or quantities even when every fact has a match. In Workspace, the **Relationship completeness** panel supports **Check join multiplication** when the daemon advertises `relationship_fanout`.
+
+HTTP clients can send authenticated `POST /api/v1/relationships/check?fanout=yes` with `fact` and `dimension` objects containing each `table_id` and `column_id`. The response reports `total_facts`, `total_dimensions`, `matched_facts`, `unmatched_facts`, `multiply_matched_facts`, `inner_rows`, `left_rows` and `excess_copies` as decimal strings at one published cut. SQL NULL keys do not match one another. The bounded check covers up to 100,000 input rows combined within the workspace's work and memory limits. It returns counts only, without materializing joined pairs. Use `excess_copies` to see how many additional copies matching facts contribute before any report filters or aggregation.
 
 When status advertises `write_receipt_export`, an authenticated snapshot-open request can include the version 1 write proof in `after_write`. The daemon checks it against the same published result cut before issuing a lease. Use the proof from `prepare-write-proof`, or build the same document from the exact stable transaction receipt and the checked producer status. The `lineage` field comes from `write_lineage` in authenticated status. Use the producer status response's `published_commit` after matching `instance_id`, `run_id`, `producer_id`, `high_water_sequence`, `latest_request_sha256` and `latest_receipt` to your write. For a managed producer, include its exact slot and generation in `key`.
 

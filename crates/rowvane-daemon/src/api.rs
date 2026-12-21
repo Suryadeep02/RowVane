@@ -65,6 +65,7 @@ pub(crate) enum Route {
     Validate,
     QueryPreview,
     RelationshipCompleteness,
+    RelationshipFanout,
     CreateTable,
     RegisterView,
     BuildView,
@@ -162,6 +163,7 @@ impl Route {
             (&Method::POST, "/api/v1/queries/validate") => Self::Validate,
             (&Method::POST, "/api/v1/queries/preview") => Self::QueryPreview,
             (&Method::POST, "/api/v1/relationships/check") => Self::RelationshipCompleteness,
+            (&Method::POST, "/api/v1/relationships/check?fanout=yes") => Self::RelationshipFanout,
             (&Method::POST, "/api/v1/catalog/tables") => Self::CreateTable,
             (&Method::POST, "/api/v1/catalog/views") => Self::RegisterView,
             (&Method::POST, "/api/v1/catalog/view-builds") => Self::BuildView,
@@ -1957,6 +1959,7 @@ impl PublishedRead {
                         "additive_schema_migration",
                         schema_migration_check::CAPABILITY,
                         "relationship_completeness",
+                        "relationship_fanout",
                     ]);
                 }
                 if options.workspace_key.is_some() {
@@ -2093,6 +2096,11 @@ impl PublishedRead {
             Route::RelationshipCompleteness => {
                 let request: Relationship = decode(body)?;
                 let result = request.check(&self.state, &self.options.limits)?;
+                self.reply(run, id, result)
+            }
+            Route::RelationshipFanout => {
+                let request: Relationship = decode(body)?;
+                let result = request.fanout(&self.state, &self.options.limits)?;
                 self.reply(run, id, result)
             }
             Route::TableInspection(table_id) => {
