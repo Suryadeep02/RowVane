@@ -1,18 +1,22 @@
-"""Follow the live PostgreSQL outbox installed by postgres_outbox.sql."""
+"""Follow a live PostgreSQL outbox or extract a reviewed SELECT-only snapshot."""
 
 import argparse
+import csv
 from contextlib import contextmanager
 import errno
 from hashlib import sha256
 import http.client
+import io
 import json
 import os
 import re
+import selectors
 import signal
 import stat
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import UUID, uuid4
 
@@ -35,6 +39,10 @@ MAX_AUDIT_ROWVANE_BYTES = 2 * 1_048_576
 MAX_AUDIT_KEY_BYTES = 4096
 MAX_AUDIT_RANGES = 64
 MAX_AUDIT_WAIT_SECONDS = 600
+MAX_EXTRACT_ROWS = 100_000
+MAX_EXTRACT_BYTES = 16 * 1024 * 1024
+MAX_EXTRACT_COPY_BYTES = 64 * 1024 * 1024
+MAX_EXTRACT_CELL_BYTES = 16 * 1024
 AUDIT_TIMEOUT_MESSAGE = "The mapped audit did not reach a checked delivery cut before the deadline"
 
 
@@ -60,17 +68,21 @@ def pin_mapped_projection(schema):
     return f"DO $check$ BEGIN PERFORM {schema}.checked_projection(); END $check$;"
 
 
-def postgres_query(psql, statement, *, audit=False, timeout=30):
+def psql_environment():
     environment = dict(os.environ)
     options = environment.get("PGOPTIONS", "")
     environment["PGOPTIONS"] = f"{options} -c search_path=pg_catalog,pg_temp -c client_encoding=UTF8".strip()
     environment["PGCLIENTENCODING"] = "UTF8"
     environment.setdefault("PGCONNECT_TIMEOUT", "5")
+    return environment
+
+
+def postgres_query(psql, statement, *, audit=False, timeout=30):
     command = [psql, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1"]
     command.extend(["--file=-"] if audit else ["--command", statement])
     try:
         result = subprocess.run(command, input=statement if audit else None, capture_output=True,
-                                encoding="utf-8", timeout=timeout, env=environment)
+                                encoding="utf-8", timeout=timeout, env=psql_environment())
     except FileNotFoundError:
         raise RuntimeError("PostgreSQL client psql was not found") from None
     except subprocess.TimeoutExpired:
@@ -589,6 +601,288 @@ def valid_audit_cell(cell, column):
         return (type(value) is str and len(value) <= 20 and re.fullmatch(r"0|-?[1-9][0-9]*", value)
                 and -(1 << 63) <= int(value) < 1 << 63)
     return decimal_text(value, *decimal_type(kind))
+
+
+def extract_projection(specification):
+    if (not isinstance(specification, dict)
+            or set(specification) != {"schema", "table", "table_name", "key", "columns"}):
+        raise ValueError("the extract projection needs schema, table, table_name, key and columns")
+
+    def identifier(value):
+        if not isinstance(value, str) or not value or len(value.encode("utf-8")) > 63:
+            raise ValueError("choose PostgreSQL identifiers of at most 63 UTF-8 bytes")
+        return audit_identifier(value)
+
+    relation = identifier(specification["schema"]) + "." + identifier(specification["table"])
+    table_name = specification["table_name"]
+    if not isinstance(table_name, str) or not table_name or "\0" in table_name or len(table_name.encode("utf-8")) > 16_384:
+        raise ValueError("choose a valid RowVane table name")
+    columns = specification["columns"]
+    if not isinstance(columns, list) or not 1 <= len(columns) <= 8:
+        raise ValueError("select between one and eight columns")
+    for column in columns:
+        if (not isinstance(column, dict) or set(column) != {"source", "target", "type", "nullable"}
+                or not isinstance(column["target"], str) or re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", column["target"]) is None
+                or type(column["nullable"]) is not bool or not isinstance(column["type"], str)
+                or (column["type"] not in ("int64", "text", "uuid", "bool", "timestamp_utc")
+                    and decimal_type(column["type"]) is None)):
+            raise ValueError("each extract column needs a source, lowercase target, supported type and nullability")
+        identifier(column["source"])
+    if (specification["key"] != columns[0]["source"] or columns[0]["nullable"]
+            or columns[0]["type"] not in ("int64", "text", "uuid")
+            or len({column["source"] for column in columns}) != len(columns)
+            or len({column["target"] for column in columns}) != len(columns)):
+        raise ValueError("choose a distinct non-null integer, UUID or text key as the first selected column")
+    return relation, columns
+
+
+def read_extract_projection(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError("choose a regular extract projection file")
+        contents = source.read(65_537)
+    if len(contents) > 65_536:
+        raise ValueError("the extract projection exceeds 64 KiB")
+    try:
+        specification = json.loads(contents.decode("utf-8"), object_pairs_hook=unique_json_fields)
+    except (ValueError, RecursionError):
+        raise ValueError("choose a valid UTF-8 extract projection JSON object") from None
+    extract_projection(specification)
+    return specification
+
+
+def extract_copy_statement(specification, relation, columns):
+    def literal(value):
+        return f"({audit_pg_json(value)} #>> '{{}}')"
+
+    native_types = {"int64": "smallint,integer,bigint", "text": "text,varchar", "uuid": "uuid",
+                    "bool": "boolean", "timestamp_utc": "timestamptz"}
+    requirements, expressions, bounds = [], [], []
+    for column in columns:
+        kind = column["type"]
+        expression = "source." + audit_identifier(column["source"])
+        if kind.startswith("decimal("):
+            expected = f"a.atttypid = 'numeric'::regtype AND format_type(a.atttypid, a.atttypmod) = {literal(kind.replace('decimal', 'numeric'))}"
+        else:
+            types = ",".join(f"'{native}'::regtype" for native in native_types[kind].split(","))
+            expected = f"a.atttypid IN ({types})"
+        requirements.append(f"""EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid
+            AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = {literal(column['source'])} AND {expected})""")
+        if kind == "timestamp_utc":
+            utc = f"({expression} AT TIME ZONE 'UTC')"
+            # Use the same integer day/time conversion as mapped outbox capture.
+            rendered = f"""CASE WHEN isfinite({expression}) THEN
+                trunc((({utc}::date - DATE '1970-01-01')::numeric * 86400000000)
+                      + EXTRACT(EPOCH FROM {utc}::time) * 1000000)::text
+                ELSE {expression}::text END"""
+        else:
+            rendered = f"{expression}::text"
+        if kind == "text":
+            bounds.append(f"({expression} IS NULL OR octet_length(convert_to({expression}::text, 'UTF8')) <= {MAX_EXTRACT_CELL_BYTES})")
+        expressions.append(rendered)
+    shape = f"""SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p') AND n.nspname = {literal(specification['schema'])}
+        AND c.relname = {literal(specification['table'])} AND {' AND '.join(requirements)}) AS matched"""
+    bounded = " AND ".join(bounds) or "TRUE"
+    selected = ", ".join("source." + audit_identifier(column["source"]) for column in columns)
+    return f"""
+        BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY;
+        SET LOCAL statement_timeout = '25s';
+        SET LOCAL lock_timeout = '5s';
+        /* A zero-row SELECT takes the normal AccessShare lock before the checked snapshot. */
+        COPY (SELECT {selected} FROM {relation} AS source LIMIT 0) TO STDOUT WITH (FORMAT csv);
+        /* READ COMMITTED takes a fresh snapshot here, after acquiring the relation lock. */
+        COPY (WITH shape AS MATERIALIZED ({shape}), sampled AS (
+                SELECT CASE WHEN {bounded} THEN jsonb_build_array({', '.join(expressions)})
+                            ELSE jsonb_build_object('oversized', true) END AS record
+                FROM {relation} AS source CROSS JOIN shape
+                WHERE shape.matched LIMIT {MAX_EXTRACT_ROWS + 1})
+              SELECT jsonb_build_object('matched', matched) FROM shape
+              UNION ALL SELECT record FROM sampled) TO STDOUT WITH (FORMAT csv);
+        COPY (SELECT jsonb_build_object('complete', true)) TO STDOUT WITH (FORMAT csv);
+        COMMIT;
+    """
+
+
+def postgres_extract_query(psql, statement):
+    # COPY to the client streams under the ordinary role's read permissions.
+    # Bound output before decoding or materializing rows in Python.
+    command = [psql, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--file=-"]
+    deadline = time.monotonic() + 30
+    with tempfile.TemporaryFile() as query:
+        query.write(statement.encode("utf-8"))
+        query.seek(0)
+        try:
+            process = subprocess.Popen(command, stdin=query, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                       env=psql_environment())
+        except FileNotFoundError:
+            raise RuntimeError("PostgreSQL client psql was not found") from None
+        with process:
+            try:
+                output = bytearray()
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not selector.select(remaining):
+                            raise RuntimeError("PostgreSQL snapshot extraction reached its deadline")
+                        chunk = os.read(process.stdout.fileno(), 65_536)
+                        if not chunk:
+                            break
+                        if len(output) + len(chunk) > MAX_EXTRACT_COPY_BYTES:
+                            raise RuntimeError("PostgreSQL snapshot exceeds the bounded COPY output")
+                        output.extend(chunk)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or process.wait(timeout=remaining) != 0:
+                    raise RuntimeError("PostgreSQL snapshot read failed. Check the reviewed types, connection and SELECT privileges.")
+                return output
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("PostgreSQL snapshot extraction reached its deadline") from None
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+
+
+def snapshot_csv(columns, output):
+    if len(output) > MAX_EXTRACT_COPY_BYTES:
+        raise RuntimeError("PostgreSQL snapshot exceeds the bounded COPY output")
+    if not output.endswith(b"\n"):
+        raise RuntimeError("PostgreSQL snapshot COPY did not complete exactly")
+    target_names = [column["target"] for column in columns]
+    data = bytearray((",".join(target_names) + "\n").encode("utf-8"))
+    if len(data) > MAX_EXTRACT_BYTES:
+        raise RuntimeError("PostgreSQL snapshot exceeds the CSV byte limit")
+    keys = set()
+    previous_limit = csv.field_size_limit(2 * 1024 * 1024)
+    try:
+        reader = csv.reader(io.TextIOWrapper(io.BytesIO(output), encoding="utf-8", newline=""), strict=True)
+
+        def record(fields):
+            if len(fields) != 1:
+                raise RuntimeError("PostgreSQL returned an invalid snapshot record")
+            return json.loads(fields[0], object_pairs_hook=unique_json_fields)
+
+        matched = False
+        complete = False
+        for fields in reader:
+            row = record(fields)
+            if isinstance(row, dict) and set(row) == {"matched"}:
+                if matched or row["matched"] is not True:
+                    raise RuntimeError("PostgreSQL relation or column types differ from the reviewed projection")
+                matched = True
+                continue
+            if isinstance(row, dict) and set(row) == {"complete"} and row["complete"] is True:
+                complete = True
+                break
+            if len(keys) >= MAX_EXTRACT_ROWS:
+                raise RuntimeError("PostgreSQL snapshot exceeds the row limit")
+            if not isinstance(row, list) or len(row) != len(columns):
+                raise RuntimeError("PostgreSQL snapshot row is malformed or exceeds the cell limit")
+            rendered = []
+            for column, value in zip(columns, row):
+                kind = column["type"]
+                # The COPY projection intentionally uses text for exact typed values.
+                if kind == "bool" and value in ("true", "false"):
+                    typed_value = value == "true"
+                else:
+                    typed_value = value
+                if ((value is not None and not isinstance(value, str))
+                        or (kind == "uuid" and value is not None and UUID_TEXT.fullmatch(value) is None)
+                        or not valid_audit_cell({"type": rowvane_type(kind), "value": typed_value},
+                                                {"type": rowvane_type(kind), "nullable": column["nullable"]})):
+                    raise RuntimeError("PostgreSQL snapshot contains a value outside the reviewed RowVane type")
+                rendered.append('null' if value is None else '"' + value.replace('"', '""') + '"')
+            if row[0] in keys:
+                raise RuntimeError("PostgreSQL snapshot contains duplicate selected keys")
+            keys.add(row[0])
+            line = (",".join(rendered) + "\n").encode("utf-8")
+            if len(data) + len(line) > MAX_EXTRACT_BYTES:
+                raise RuntimeError("PostgreSQL snapshot exceeds the CSV byte limit")
+            data.extend(line)
+        if not matched or not complete or next(reader, None) is not None:
+            raise RuntimeError("PostgreSQL snapshot COPY did not complete exactly")
+    except (UnicodeError, ValueError, RecursionError, csv.Error):
+        raise RuntimeError("PostgreSQL returned invalid UTF-8 or malformed snapshot records") from None
+    finally:
+        csv.field_size_limit(previous_limit)
+    return data, len(keys)
+
+
+def rename_extract_directory(directory, source, destination):
+    # Both platforms used by the native bundles provide a no-replace directory rename.
+    import ctypes
+
+    system = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename, exclusive = getattr(system, "renameatx_np", None), 0x00000004  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        rename, exclusive = getattr(system, "renameat2", None), 1  # RENAME_NOREPLACE
+    else:
+        rename = None
+    if rename is None:
+        raise RuntimeError("atomic snapshot directory publication is unavailable on this platform")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(directory, os.fsencode(source), directory, os.fsencode(destination), exclusive) != 0:
+        number = ctypes.get_errno()
+        if number == errno.EEXIST:
+            raise RuntimeError("choose a new snapshot output directory") from None
+        raise OSError(number, "could not publish the snapshot directory")
+
+
+def extract_snapshot(pg, specification, path):
+    relation, columns = extract_projection(specification)
+    if not path.name or path.name in (".", ".."):
+        raise ValueError("choose a new snapshot output directory")
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    temporary = f".rowvane-extract-{uuid4().hex}.partial"
+    try:
+        try:
+            os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise RuntimeError("choose a new snapshot output directory")
+        data, rows = snapshot_csv(columns, pg(extract_copy_statement(specification, relation, columns)))
+        schema = {"name": specification["table_name"], "primary_key": columns[0]["target"],
+                  "columns": [{"name": column["target"], "type": rowvane_type(column["type"]), "nullable": column["nullable"]}
+                              for column in columns]}
+        schema_bytes = (json.dumps(schema, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if len(schema_bytes) > 65_536:
+            raise RuntimeError("the reviewed schema exceeds 64 KiB")
+        os.mkdir(temporary, 0o700, dir_fd=directory)
+        published = False
+        written = []
+        try:
+            stage = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                check_private_output(stage, 0o700)
+                for filename, contents in (("snapshot.csv", data), ("schema.json", schema_bytes)):
+                    descriptor = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=stage)
+                    written.append(filename)
+                    with os.fdopen(descriptor, "wb") as pending:
+                        check_private_output(pending.fileno(), 0o600)
+                        pending.write(contents)
+                        pending.flush()
+                        os.fsync(pending.fileno())
+                os.fsync(stage)
+                rename_extract_directory(directory, temporary, path.name)
+                published = True
+            finally:
+                if not published:
+                    for filename in written:
+                        os.unlink(filename, dir_fd=stage)
+                os.close(stage)
+        finally:
+            if not published:
+                os.rmdir(temporary, dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return {"kind": "rowvane-postgres-snapshot-extract-v1", "scope": "point-in-time-select-visible-rows",
+            "rows": str(rows), "csv_bytes": str(len(data)), "csv_sha256": sha256(data).hexdigest(),
+            "schema_sha256": sha256(schema_bytes).hexdigest()}
 
 
 def checked_postgres_audit_keys(rows, convert, lower, upper):
@@ -1481,6 +1775,8 @@ def main():
     parser.add_argument("--psql", default="psql", help="Path to psql. Connection settings come from libpq.")
     parser.add_argument("--once", action="store_true", help="Drain pending transactions and exit")
     parser.add_argument("--inspect", action="store_true", help="Read the outbox and RowVane positions once")
+    parser.add_argument("--extract-snapshot", type=Path, metavar="PROJECTION_JSON",
+                        help="Extract one reviewed PostgreSQL projection using SELECT-only access")
     parser.add_argument("--audit", action="store_true", help="Compare one caught-up named mapped feed with its RowVane table")
     parser.add_argument("--audit-max-rows", type=int, metavar="N",
                         help=f"Maximum rows per side, or per range with --audit-split-points (default {MAX_AUDIT_ROWS})")
@@ -1508,12 +1804,25 @@ def main():
     parser.add_argument("--feed", action="append", default=[], type=requirement_feed, metavar="SCHEMA=TABLE_UUID",
                         help="Named feed and RowVane table for --prepare-requirements (repeat for each feed)")
     parser.add_argument("--output", type=Path, metavar="NEW_PATH",
-                        help="Save grouped output or requirements to a new owner-only file")
+                        help="Save grouped output or requirements to a new owner-only file, or an extract to a new directory")
     parser.add_argument("--prune-confirmed", action="store_true",
                         help="Remove up to 1000 older confirmed rows after verifying the latest receipt")
     options = parser.parse_args()
     plan_path = (options.prepare_catalog_group or options.inspect_group or options.audit_group
                  or options.prepare_requirements_group or options.drain_group)
+    if options.extract_snapshot is not None:
+        if (options.output is None or options.runtime_dir is not None or options.table_id is not None
+                or options.mapped or options.outbox_schema is not None or options.once or options.inspect
+                or options.audit or options.prepare_catalog is not None or options.prepare_requirements
+                or plan_path is not None or options.feed or options.prune_confirmed or options.audit_columns
+                or options.audit_max_rows is not None or options.audit_wait is not None
+                or options.audit_after_key is not None or options.audit_through_key is not None
+                or options.audit_split_points is not None):
+            parser.error("--extract-snapshot requires --output and uses no outbox, runtime or other report modes")
+        specification = read_extract_projection(options.extract_snapshot)
+        result = extract_snapshot(lambda statement: postgres_extract_query(options.psql, statement), specification, options.output)
+        print(json.dumps(result), flush=True)
+        return
     targets = None
     if plan_path is not None:
         if (options.table_id is not None or options.mapped or options.outbox_schema is not None or options.feed

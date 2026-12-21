@@ -93,6 +93,39 @@ async (page) => {
   await open({ ...evidence, outcome: "equal" });
   await page.getByRole("alert").getByText(/valid RowVane report rehearsal result/).waitFor();
   await invariant.waitFor({ state: "hidden" });
+  const measure = { name: "total", type: "decimal(38,2)", nullable: true };
+  const reconciliation = {
+    format: "rowvane-metric-reconciliation-result-v1", outcome: "different", reason: null,
+    proposal_sha256: "e".repeat(64), table_count: 1, history_case_count: 1, choice: "1",
+    label: "Synthetic revenue by region", measure_column: "total",
+    cases: [{
+      name: "Repeated dimension group", seed_present: true, step_count: 0,
+      scalar_columns: [measure], grouped_columns: [{ name: "region", type: "text", nullable: true }, measure],
+      checks: [{
+        name: "Seed", commit: "5", outcome: "different",
+        scalar_total: "12345678901234567890.34", grouped_total: "24691357802469135780.68",
+        grouped_rows: [{ values: ["east", "12345678901234567890.34"], multiplicity: "1" },
+          { values: ["west", "12345678901234567890.34"], multiplicity: "1" }],
+      }],
+    }],
+  };
+  await open(reconciliation);
+  const reconciled = page.getByRole("heading", { name: "Metric reconciliation", exact: true });
+  await reconciled.waitFor();
+  await page.getByText("The headline and grouped totals differ.", { exact: true }).waitFor();
+  await page.getByText("24691357802469135780.68", { exact: true }).waitFor();
+  await page.getByRole("table", { name: "Grouped measures" }).getByText('"west"', { exact: true }).waitFor();
+  if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)) {
+    throw new Error("Reconciliation evidence overflowed the narrow viewport.");
+  }
+  await open({ ...reconciliation, outcome: "incomplete", reason: "native_refusal", cases: [] });
+  await page.getByText("The reconciliation did not complete with verified evidence.", { exact: true }).waitFor();
+  if (await page.getByRole("table", { name: "Grouped measures" }).count()) throw new Error("Incomplete reconciliation retained grouped data.");
+  const forged = structuredClone(reconciliation);
+  forged.cases[0].checks[0].grouped_total = "0.00";
+  await open(forged);
+  await page.getByRole("alert").getByText(/valid RowVane report rehearsal result/).waitFor();
+  await reconciled.waitFor({ state: "hidden" });
   if (calls.length) throw new Error("Metric review sent a write or external request.");
-  return "Reviewed native synthetic choices, downloaded both frozen regressions, and inspected different and incomplete invariant evidence without writes or external requests.";
+  return "Reviewed native synthetic choices, downloaded both frozen regressions, and inspected invariant and reconciliation evidence without writes or external requests.";
 }

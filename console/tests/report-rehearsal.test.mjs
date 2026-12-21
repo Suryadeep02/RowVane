@@ -79,6 +79,76 @@ test("report rehearsal accepts wide native output schemas", () => {
   assert.throws(() => parseReportRehearsal(wide), /rehearsal/);
 });
 
+test("metric reconciliation evidence validates exact grouped arithmetic, unique group keys and cuts", async () => {
+  const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
+    : value !== null && typeof value === "object"
+      ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
+      : JSON.stringify(value);
+  const bind = (data) => {
+    const { binding_sha256: _, ...value } = data;
+    return { ...value, binding_sha256: createHash("sha256").update(canonical(value)).digest("hex") };
+  };
+  const total = { name: "total", type: "decimal(38,2)", nullable: true };
+  const grouped = [{ name: "region", type: "text", nullable: true }, { ...total, name: "subtotal" }];
+  const seed = { name: "Seed", commit: "5", outcome: "matched", scalar_total: "0.01", grouped_total: "0.01",
+    grouped_rows: [
+      { values: ["east", "12345678901234567890.34"], multiplicity: "1" },
+      { values: [null, "-12345678901234567890.33"], multiplicity: "1" },
+    ] };
+  const changed = { name: "Late correction", commit: "6", outcome: "different", scalar_total: "0.01",
+    grouped_total: "1.01", grouped_rows: [{ values: [null, "1.01"], multiplicity: "1" }],
+    retry_after_restart: "receipt_and_both_results_matched" };
+  const data = { format: "rowvane-metric-reconciliation-result-v1", outcome: "different", reason: null,
+    proposal_sha256: "e".repeat(64), table_count: 1, history_case_count: 1, choice: "1",
+    label: "Synthetic total", measure_column: "subtotal", cases: [
+      { name: "Synthetic correction", seed_present: true, step_count: 2, scalar_columns: [total],
+        grouped_columns: grouped, checks: [seed, changed] },
+    ] };
+  const read = (record) => readReportEvidence(new Blob([JSON.stringify(record)]));
+  assert.deepEqual(await read(bind(data)), bind(data));
+  for (const mutate of [
+    (v) => { v.cases[0].checks[0].grouped_total = "0.02"; },
+    (v) => { v.cases[0].checks[0].commit = "9007199254740993"; },
+    (v) => { v.cases[0].checks[0].grouped_rows[0].multiplicity = "2"; },
+    (v) => { v.cases[0].checks[0].grouped_rows[1].values[0] = "east"; },
+    (v) => { v.cases[0].grouped_columns[1].type = "decimal(38,3)"; },
+    (v) => { v.cases[0].checks[1].outcome = "matched"; },
+    (v) => { v.outcome = "equal"; },
+  ]) {
+    const malformed = structuredClone(data);
+    mutate(malformed);
+    await assert.rejects(read(bind(malformed)), /rehearsal/);
+  }
+  await assert.rejects(read({ ...bind(data), label: "Unbound label" }), /rehearsal/);
+  const incomplete = bind({ ...data, outcome: "incomplete", reason: "native_refusal", cases: [] });
+  assert.deepEqual(await read(incomplete), incomplete);
+  const empty = structuredClone(data);
+  empty.outcome = "equal";
+  empty.cases[0].step_count = 0;
+  empty.cases[0].checks = [{ ...seed, scalar_total: null, grouped_total: null, grouped_rows: [] }];
+  assert.deepEqual(await read(bind(empty)), bind(empty));
+  // These observations can be arithmetically self-consistent but cannot be
+  // the native SUM projection or the empty seed claimed by the evidence.
+  for (const [type, nullable, amount] of [
+    ["int64", true, "3"], ["decimal(5,2)", true, "3.00"], ["int128", false, "3"],
+  ]) {
+    const forged = structuredClone(empty);
+    Object.assign(forged.cases[0].scalar_columns[0], { type, nullable });
+    Object.assign(forged.cases[0].grouped_columns[1], { type, nullable });
+    Object.assign(forged.cases[0].checks[0], {
+      scalar_total: amount, grouped_total: amount, grouped_rows: [{ values: ["east", amount], multiplicity: "1" }],
+    });
+    await assert.rejects(read(bind(forged)), /rehearsal/);
+  }
+  const impossibleEmpty = structuredClone(empty);
+  impossibleEmpty.cases[0].seed_present = false;
+  Object.assign(impossibleEmpty.cases[0].checks[0], {
+    commit: "4", scalar_total: "3.00", grouped_total: "3.00",
+    grouped_rows: [{ values: ["east", "3.00"], multiplicity: "1" }],
+  });
+  await assert.rejects(read(bind(impossibleEmpty)), /rehearsal/);
+});
+
 test("metric invariant evidence separates equal, different, and incomplete checks", async () => {
   const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
     : value !== null && typeof value === "object"

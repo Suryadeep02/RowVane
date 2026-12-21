@@ -552,7 +552,7 @@ def check_output(output):
         raise DraftError("Choose a new output file in an existing directory.")
 
 
-def save_suite(output, suite):
+def save_suite(output, suite, *, trailing_newline=True):
     with tempfile.TemporaryDirectory(prefix=".rowvane-rehearsal-", dir=output.parent) as directory:
         stage = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -560,7 +560,7 @@ def save_suite(output, suite):
             candidate = "proposal.json"
             with os.fdopen(os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=stage), "wb") as file:
                 check_private_output(file.fileno(), 0o600)
-                file.write(canonical(suite) + b"\n")
+                file.write(canonical(suite) + (b"\n" if trailing_newline else b""))
                 file.flush()
                 os.fsync(file.fileno())
                 os.link(candidate, output, src_dir_fd=stage, follow_symlinks=False)

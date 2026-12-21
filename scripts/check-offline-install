@@ -915,6 +915,19 @@ JSON
   printf '%s\n' 'Installed metric invariant check reproduced a changed result from one synthetic field edit.'
 }
 
+check_metric_reconciliation_example() {
+  local bundle="$1" sample="$1/examples/report_change_review"
+  /bin/cat > reconcile-options.json <<'JSON'
+{"format":"rowvane-metric-reconciliation-options-v1","pairings":[{"label":"Shipment totals","scalar_sql":"SELECT SUM(quantity) AS total FROM shipments","grouped_sql":"SELECT warehouse,SUM(quantity) AS subtotal FROM shipments GROUP BY warehouse","measure_column":"subtotal"}]}
+JSON
+  local tool=(/usr/bin/python3 -B "$bundle/examples/reconcile_metric_totals.py")
+  local input=(--schema "$sample/schema.json" --suite "$sample/history.json" --options reconcile-options.json)
+  "${tool[@]}" select "${input[@]}" --choice 1 --output reconcile-pairing.json
+  "${tool[@]}" check "${input[@]}" --proposal reconcile-pairing.json --daemon "$daemon" --reviewed > reconcile-result.json
+  [[ $(field outcome reconcile-result.json) == equal ]]
+  printf '%s\n' 'Installed metric reconciliation matched the shipment headline and grouped sums across corrections and restart.'
+}
+
 check_source_delivery_example() {
   local bundle="$1" sample="$1/examples/source_delivery_rehearsal"
   /usr/bin/python3 -B "$bundle/examples/rehearse_source_delivery.py" run --daemon "$daemon" \
@@ -1112,6 +1125,7 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   if [[ "$platform" == 'Linux aarch64' ]]; then
     check_report_change_example "$2"
     check_metric_invariant_example "$2"
+    check_metric_reconciliation_example "$2"
     check_source_delivery_example "$2"
     check_event_time_example "$2"
   fi
@@ -1153,6 +1167,7 @@ RowVane/examples/event_time_rehearsal/scenario.json
 RowVane/examples/event_time_rehearsal/schema.json
 RowVane/examples/guide_capacity.py
 RowVane/examples/help-topics.json
+RowVane/examples/reconcile_metric_totals.py
 RowVane/examples/rehearse_event_time.py
 RowVane/examples/rehearse_metric_invariant.py
 RowVane/examples/rehearse_report.py
@@ -1194,6 +1209,7 @@ done
   fail "missing installed report change review"
 [[ -s "$scratch/RowVane/examples/compare_metric_choices.py" ]] || fail "missing installed metric comparison helper"
 [[ -s "$scratch/RowVane/examples/rehearse_metric_invariant.py" ]] || fail "missing installed metric invariant helper"
+[[ -s "$scratch/RowVane/examples/reconcile_metric_totals.py" ]] || fail "missing installed metric reconciliation helper"
 [[ -s "$scratch/RowVane/examples/rehearse_source_delivery.py" && -s "$scratch/RowVane/examples/source_delivery_rehearsal/history.json" ]] ||
   fail "missing installed source delivery rehearsal"
 [[ -s "$scratch/RowVane/examples/rehearse_event_time.py" && -s "$scratch/RowVane/examples/event_time_rehearsal/scenario.json" ]] ||

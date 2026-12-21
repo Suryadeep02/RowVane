@@ -177,7 +177,37 @@ export type MetricInvariant = {
   rehearsal: RehearsalReport | null;
   binding_sha256: string;
 };
-export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | SourceDeliveryOrders | EventTimeRehearsal | MetricDecision | MetricInvariant;
+type ReconciliationCheck = {
+  name: string;
+  commit: string;
+  outcome: "matched" | "different";
+  scalar_total: string | null;
+  grouped_total: string | null;
+  grouped_rows: Row[];
+  retry_after_restart?: "not_requested" | "receipt_and_both_results_matched";
+};
+type ReconciliationCase = {
+  name: string;
+  seed_present: boolean;
+  step_count: number;
+  scalar_columns: Column[];
+  grouped_columns: Column[];
+  checks: ReconciliationCheck[];
+};
+export type MetricReconciliation = {
+  format: "rowvane-metric-reconciliation-result-v1";
+  outcome: "equal" | "different" | "incomplete";
+  reason: "incompatible_reports" | "native_refusal" | "native_validation_failed" | "evidence_limit" | null;
+  proposal_sha256: string;
+  table_count: number;
+  history_case_count: number;
+  choice: string;
+  label: string;
+  measure_column: string;
+  cases: ReconciliationCase[];
+  binding_sha256: string;
+};
+export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | SourceDeliveryOrders | EventTimeRehearsal | MetricDecision | MetricInvariant | MetricReconciliation;
 
 function expect(condition: unknown): asserts condition {
   if (!condition) throw new Error(invalid);
@@ -1013,6 +1043,103 @@ async function parseMetricInvariant(raw: unknown, text: string): Promise<MetricI
   return result;
 }
 
+function reconciliationScale(kind: DataType): number {
+  if (kind === "int128") return 0;
+  const match = /^decimal\(38,([0-9])\)$/.exec(kind);
+  expect(match);
+  return Number(match[1]);
+}
+
+function reconciliationTotal(rows: Row[], position: number, scale: number): string | null {
+  const groups = new Set<string>();
+  let units = 0n;
+  let nonnull = false;
+  for (const row of rows) {
+    const group = JSON.stringify(row.values.filter((_, index) => index !== position));
+    expect(row.multiplicity === "1" && !groups.has(group));
+    groups.add(group);
+    const value = row.values[position];
+    if (value === null) continue;
+    expect(typeof value === "string");
+    units += BigInt(value.replace(".", ""));
+    nonnull = true;
+  }
+  if (!nonnull) return null;
+  if (scale === 0) return units.toString();
+  const digits = (units < 0n ? -units : units).toString().padStart(scale + 1, "0");
+  return (units < 0n ? "-" : "") + digits.slice(0, -scale) + "." + digits.slice(-scale);
+}
+
+async function parseMetricReconciliation(raw: unknown, text: string): Promise<MetricReconciliation> {
+  const { format, outcome, reason, proposal_sha256, table_count, history_case_count, choice,
+    label, measure_column, cases: rawCases, binding_sha256 } = exactObject(raw,
+    "format outcome reason proposal_sha256 table_count history_case_count choice label measure_column cases binding_sha256");
+  expect(format === "rowvane-metric-reconciliation-result-v1" && hash(proposal_sha256) && hash(binding_sha256) &&
+    typeof table_count === "number" && Number.isInteger(table_count) && table_count >= 1 && table_count <= 8 &&
+    typeof history_case_count === "number" && Number.isInteger(history_case_count) && history_case_count >= 1 && history_case_count <= 4 &&
+    typeof choice === "string" && /^(?:[1-9]|1[0-6])$/.exec(choice)?.[0] === choice);
+  const measure = metricIdentifier(measure_column);
+  const title = metricText(label, 100);
+  expect(outcome === "equal" || outcome === "different" || outcome === "incomplete");
+  expect(reason === null || reason === "incompatible_reports" || reason === "native_refusal" ||
+    reason === "native_validation_failed" || reason === "evidence_limit");
+  let different = false;
+  const cases = list(rawCases, 0, history_case_count).map((entry): ReconciliationCase => {
+    expect(!different);
+    const { name, seed_present, step_count, scalar_columns, grouped_columns, checks: rawChecks } = exactObject(entry,
+      "name seed_present step_count scalar_columns grouped_columns checks");
+    expect(typeof seed_present === "boolean" && typeof step_count === "number" && Number.isInteger(step_count) &&
+      step_count >= 0 && step_count <= 4);
+    const scalar = parseColumns(scalar_columns);
+    const grouped = parseColumns(grouped_columns);
+    [...scalar, ...grouped].forEach((column) => metricIdentifier(column.name));
+    expect(scalar.length === 1 && grouped.length >= 2 && new Set(grouped.map((column) => column.name)).size === grouped.length);
+    const position = grouped.findIndex((column) => column.name === measure);
+    expect(position >= 0 && grouped[position]!.type === scalar[0]!.type &&
+      scalar[0]!.nullable && grouped[position]!.nullable);
+    const scale = reconciliationScale(scalar[0]!.type);
+    const checks = list(rawChecks, 1, step_count + 1).map((rawCheck, index): ReconciliationCheck => {
+      expect(!different);
+      const { name, commit, outcome, scalar_total, grouped_total, grouped_rows, retry_after_restart } = exactObject(rawCheck,
+        "name commit outcome scalar_total grouped_total grouped_rows" + (index ? " retry_after_restart" : ""));
+      const nameText = metricText(name, 100);
+      expect(commit === String(table_count + 3 + Number(seed_present) + index));
+      expect(index === 0 ? nameText === "Seed" : retry_after_restart === "not_requested" ||
+        retry_after_restart === "receipt_and_both_results_matched");
+      const [[scalarRow]] = disjointBags([{ values: [scalar_total], multiplicity: "1" }], [], scalar);
+      const [rows] = disjointBags(grouped_rows, [], grouped);
+      checkMetricCells(rows, grouped);
+      expect(scalarRow && (scalar_total === null || typeof scalar_total === "string"));
+      const calculated = reconciliationTotal(rows, position, scale);
+      expect(grouped_total === calculated);
+      if (index === 0 && !seed_present) expect(scalar_total === null && rows.length === 0);
+      different = scalar_total !== calculated;
+      expect(outcome === (different ? "different" : "matched"));
+      const checked: ReconciliationCheck = { name: nameText, commit, outcome: different ? "different" : "matched", scalar_total, grouped_total: calculated,
+        grouped_rows: rows };
+      if (retry_after_restart === "not_requested" || retry_after_restart === "receipt_and_both_results_matched")
+        checked.retry_after_restart = retry_after_restart;
+      return checked;
+    });
+    expect(different || checks.length === step_count + 1);
+    expect(new Set(checks.slice(1).map((check) => check.name)).size === checks.length - 1);
+    return { name: metricText(name, 100), seed_present, step_count, scalar_columns: scalar, grouped_columns: grouped, checks };
+  });
+  expect(new Set(cases.map((entry) => entry.name)).size === cases.length);
+  for (const field of ["scalar_columns", "grouped_columns"] as const) {
+    expect(cases.every((entry) => canonicalMetric(entry[field]) === canonicalMetric(cases[0]![field])));
+  }
+  if (outcome === "incomplete") expect(reason !== null && cases.length === 0);
+  else expect(reason === null && cases.length > 0 && (outcome === "different" ? different :
+    !different && cases.length === history_case_count));
+  const payload = { format, outcome, reason, proposal_sha256, table_count, history_case_count, choice,
+    label: title, measure_column: measure, cases } as const;
+  expect(await metricDigest(canonicalMetric(payload)) === binding_sha256);
+  const result: MetricReconciliation = { ...payload, binding_sha256 };
+  expect(canonicalMetric(raw) === canonicalMetric(result) && metricFieldCount(text) === metricFieldCount(canonicalMetric(result)));
+  return result;
+}
+
 export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer">): Promise<ReportEvidence> {
   const { raw, text } = await readEvidenceFile(file, "Choose a valid RowVane report evidence file.");
   switch (object(raw).format) {
@@ -1020,6 +1147,7 @@ export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer"
       if (file.size > METRIC_DECISION_BYTES) throw new Error("The metric decision file exceeds 1 MiB.");
       return parseMetricDecision(raw, text);
     case "rowvane-metric-invariant-result-v1": return parseMetricInvariant(raw, text);
+    case "rowvane-metric-reconciliation-result-v1": return parseMetricReconciliation(raw, text);
     case "rowvane-report-change-review-v1": return parseReportChangeReview(raw);
     case "rowvane-source-delivery-rehearsal-result-v1": return parseSourceDeliveryRehearsal(raw);
     case "rowvane-source-delivery-orders-v1": return parseDeliveryOrders(raw, text);

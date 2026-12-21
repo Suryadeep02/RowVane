@@ -122,7 +122,7 @@ def compare_pair(pair, name):
             "baseline_only": left, "candidate_only": right}
 
 
-def evaluate_case(daemon, tables, baseline_sql, candidate_sql, case):
+def evaluate_case(daemon, tables, baseline_sql, candidate_sql, case, compare=compare_pair, validate_initial=None):
     with rehearsal.local_workspace(daemon) as workspace, ExitStack() as server:
         session = server.enter_context(rehearsal.serve(daemon, workspace))
         ids, baseline = rehearsal.register_catalog(session, tables, baseline_sql)
@@ -131,6 +131,8 @@ def evaluate_case(daemon, tables, baseline_sql, candidate_sql, case):
         producer = str(uuid4())
         rehearsal.call(session, "POST", "/producers", {"producer_id": producer, "definition": {"label": "Report review"}})
         pair = paired_at(session, targets, rehearsal.cut(rehearsal.call(session, "GET", "/status")))
+        if validate_initial is not None:
+            validate_initial(session, targets, pair)
         left_columns, right_columns = (item.columns for item in pair)
         changes = [
             {"position": index, "baseline": left, "candidate": right}
@@ -142,7 +144,7 @@ def evaluate_case(daemon, tables, baseline_sql, candidate_sql, case):
             pair, _, _, _ = publish_change(
                 session, targets, pair, producer, sequence, rehearsal.wire_mutations(case["seed"], tables, ids),
             )
-        checks = [compare_pair(pair, "Seed")]
+        checks = [compare(pair, "Seed")]
         for step in case["steps"]:
             if checks[-1]["outcome"] != "matched":
                 break
@@ -150,7 +152,7 @@ def evaluate_case(daemon, tables, baseline_sql, candidate_sql, case):
             pair, transaction, receipt, fingerprint = publish_change(
                 session, targets, pair, producer, sequence, rehearsal.wire_mutations(step["mutations"], tables, ids),
             )
-            check = compare_pair(pair, step["name"])
+            check = compare(pair, step["name"])
             check["retry_after_restart"] = "not_requested"
             if step["retry_after_restart"]:
                 server.close()

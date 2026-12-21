@@ -1,11 +1,11 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
 import type { Cut } from "./client.ts";
-import { matchesReviewedCsv, readCsvReview } from "./csv-import-review.ts";
-import type { CsvReview } from "./csv-import-review.ts";
+import { matchesReviewedCsv, readCsvReview, verifyCsvHandoffPlan } from "./csv-import-review.ts";
+import type { CsvPlanBinding, CsvReview } from "./csv-import-review.ts";
 import { CsvImportRecoveryPanel } from "./csv-import-recovery-panel.tsx";
-import { matchesCheckedPlan } from "./csv-import-recovery.ts";
 import { CheckedCsvImport, CsvImportWizard, useCsvImportWizard } from "./csv-import-wizard-panel.tsx";
+import type { CsvDraftHandoff } from "./csv-import-wizard-panel.tsx";
 
 type Check = "pending" | "match" | "mismatch" | "unreadable";
 
@@ -23,26 +23,35 @@ const planMessages: Record<Check, string> = {
   unreadable: "Could not read the prepared plan. Choose the file again.",
 };
 
-export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
+export function CsvImportReviewPanel({ scope, handoff, clearHandoff }: {
+  scope: Cut; handoff?: CsvDraftHandoff; clearHandoff?: () => void;
+}) {
   const [review, setReview] = useState<CsvReview>();
   const wizard = useCsvImportWizard(review);
   const [reading, setReading] = useState(false);
   const [check, setCheck] = useState<Check>();
   const [planCheck, setPlanCheck] = useState<Check>();
+  const [planBinding, setPlanBinding] = useState<CsvPlanBinding>();
   const [error, setError] = useState("");
   const sequence = useRef(0);
   const planSequence = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
+  const ready = check === "match" && planCheck === "match" && !wizard.reading && wizard.matchesReview;
+  useLayoutEffect(() => {
+    if (!ready || !handoff || !planBinding) clearHandoff?.();
+  }, [ready, Boolean(handoff), planBinding, clearHandoff]);
 
   async function openReview(event: ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.item(0);
     event.currentTarget.value = "";
     if (!file) return;
+    clearHandoff?.();
     const request = ++sequence.current;
     planSequence.current += 1;
     setReview(undefined);
     setCheck(undefined);
     setPlanCheck(undefined);
+    setPlanBinding(undefined);
     setError("");
     setReading(true);
     try {
@@ -59,6 +68,7 @@ export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
     const file = event.currentTarget.files?.item(0);
     event.currentTarget.value = "";
     if (!review || !file) return;
+    clearHandoff?.();
     const request = ++sequence.current;
     setCheck("pending");
     try {
@@ -73,23 +83,30 @@ export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
     const file = event.currentTarget.files?.item(0);
     event.currentTarget.value = "";
     if (!review?.plan_sha256 || !file) return;
+    clearHandoff?.();
     const request = ++planSequence.current;
     setPlanCheck("pending");
+    setPlanBinding(undefined);
     try {
-      const match = await matchesCheckedPlan({ plan_sha256: review.plan_sha256 }, file);
-      if (planSequence.current === request) setPlanCheck(match ? "match" : "mismatch");
+      const result = await verifyCsvHandoffPlan(review, file);
+      if (planSequence.current === request) {
+        setPlanCheck(result.matches ? "match" : "mismatch");
+        setPlanBinding(result.binding);
+      }
     } catch {
       if (planSequence.current === request) setPlanCheck("unreadable");
     }
   }
 
   function clear() {
+    clearHandoff?.();
     sequence.current += 1;
     planSequence.current += 1;
     picker.current?.focus();
     setReview(undefined);
     setCheck(undefined);
     setPlanCheck(undefined);
+    setPlanBinding(undefined);
     setError("");
     setReading(false);
   }
@@ -124,10 +141,11 @@ export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
           <input id="csv-review-plan" type="file" accept=".json,application/json" onChange={(event) => void verifyPlan(event)} />
         </div>
         <p role="status">{planCheck ? planMessages[planCheck] : "Select the prepared plan to verify it against this review."}</p>
+        {planCheck === "match" && handoff && !planBinding && <p>The file matches the review fingerprint. Use a native prepared snapshot plan with matching table, source and column IDs for direct handoff.</p>}
       </> : <p>Generate a review with <code>--bind-plan yes</code> to verify the prepared plan.</p>}
       <p>Before starting the import, run <code>check-catalog</code> to check the plan against your workspace.</p>
       {check === "match" && planCheck === "match" && !wizard.reading && (wizard.matchesReview
-        ? <CheckedCsvImport review={review} />
+        ? <CheckedCsvImport review={review} handoff={planBinding ? handoff : undefined} binding={planBinding} />
         : <p role="status" className="error">This review does not match the current CSV profile and schema choices. Prepare and review the selected schema again, or clear the CSV profile to use this review on its own.</p>)}
       <CsvImportRecoveryPanel key={scope.instance_id + ":" + scope.run_id} review={review} scope={scope} />
       <details>

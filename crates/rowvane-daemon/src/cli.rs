@@ -57,7 +57,7 @@ rowvane-daemon status (--runtime-dir PATH | --service-config PATH) [--require-re
 rowvane-daemon watch-workspace (--runtime-dir PATH | --service-config PATH) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--interval-ms MS] [--count FRAMES]
 rowvane-daemon checkpoint --runtime-dir PATH [--profile yes]
 rowvane-daemon checkpoint-profile (--runtime-dir PATH | --service-config FILE)
-rowvane-daemon writer-pressure (--runtime-dir PATH | --service-config FILE) [--sources yes]
+rowvane-daemon writer-pressure (--runtime-dir PATH | --service-config FILE) [--sources yes] [--interval-ms MS --count FRAMES]
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
 rowvane-daemon inspect-backup --package PATH [--config PATH] [--requirements FILE]
@@ -464,7 +464,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "checkpoint" => &["--data-dir", "--config", "--runtime-dir", "--profile"],
         "checkpoint-profile" => &["--runtime-dir", "--service-config"],
-        "writer-pressure" => &["--runtime-dir", "--service-config", "--sources"],
+        "writer-pressure" => &[
+            "--runtime-dir",
+            "--service-config",
+            "--sources",
+            "--interval-ms",
+            "--count",
+        ],
         "init" | "compact-history" | "inspect-log" | "export-diagnostics" => {
             &["--data-dir", "--config"]
         }
@@ -585,9 +591,31 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             Some(value) if value == "yes" => true,
             _ => return Err("--sources must be yes".into()),
         };
-        let report =
-            server_runtime()?.block_on(crate::writer_pressure::read(&runtime, include_sources))?;
-        output(serde_json::to_value(report)?)?;
+        match (flags.get("--interval-ms"), flags.get("--count")) {
+            (None, None) => {
+                let report = server_runtime()?
+                    .block_on(crate::writer_pressure::read(&runtime, include_sources))?;
+                output(serde_json::to_value(report)?)?;
+            }
+            (Some(interval), Some(count)) => {
+                let interval = unsigned_decimal(interval, "--interval-ms")?.get();
+                let count = unsigned_decimal(count, "--count")?.get();
+                if !(100..=60_000).contains(&interval) || !(1..=3_600).contains(&count) {
+                    return Err("writer-pressure sampling needs --interval-ms from 100 through 60000 and --count from 1 through 3600".into());
+                }
+                server_runtime()?.block_on(crate::writer_pressure::watch(
+                    &runtime,
+                    include_sources,
+                    Duration::from_millis(interval),
+                    count,
+                ))?;
+            }
+            _ => {
+                return Err(
+                    "writer-pressure sampling requires both --interval-ms and --count".into(),
+                );
+            }
+        }
         return Ok(());
     }
     if matches!(command, "status" | "checkpoint") {

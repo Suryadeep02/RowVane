@@ -238,6 +238,27 @@ Review the seed expectation and selected edit before running the check. RowVane 
 
 If you want AI to suggest one of the allowed edits, use `draft --model "$OPENAI_MODEL" --rule-file synthetic-rule.txt --show-request` in place of `select --choice 1 --output invariant.json`. Write only a share-approved synthetic rule in a separate text file. Review the synthetic field metadata and the verbatim rule text in the preview. Replace `--show-request` with `--send --output invariant.json` to ask OpenAI, then use the same offline check. The request excludes the selected SQL, fixture cell values and local paths.
 
+### Reconcile a headline total with its breakdown
+
+Check whether grouped totals add back to the headline metric as synthetic records change. For example, a shipment total should match the sum of its warehouse subtotals. Create a private options file containing explicit SQL pairings with a named grouped measure. Use a reviewed report-change history, scalar SUM without grouping, and a grouped SUM that exposes every grouping column.
+
+```json
+{"format":"rowvane-metric-reconciliation-options-v1","pairings":[{"label":"Shipment totals","scalar_sql":"SELECT SUM(quantity) AS total FROM shipments","grouped_sql":"SELECT warehouse,SUM(quantity) AS subtotal FROM shipments GROUP BY warehouse","measure_column":"subtotal"}]}
+```
+
+```sh
+umask 077
+python3 -B examples/reconcile_metric_totals.py select --schema schema.json \
+  --suite history.json --options pairings.json --choice 1 --output pairing.json
+python3 -B examples/reconcile_metric_totals.py check --schema schema.json \
+  --suite history.json --options pairings.json --proposal pairing.json --daemon "$DAEMON" \
+  --reviewed --counterexample-output witness.json > reconciliation.json
+```
+
+The check evaluates both reports at the same native synthetic cuts and compares the exact scalar and sum of non-NULL grouped measures. The groups must each contribute one row and the SUM types and scales must agree. Exit code 0 means equal, 2 means different, 3 means incomplete, and 1 means the input was refused. A saved witness contains the shortest observed history prefix through the first difference. Select a new proposal bound to that history before replaying it. Open the evidence JSON in **Report rehearsal**.
+
+To let AI suggest one of your approved pairings, replace the select options with `draft --model "$OPENAI_MODEL" --rule-file synthetic-rule.txt --show-request`, review the exact preview, then send explicitly with `--send --output pairing.json`. The provider sees only share-approved synthetic labels and rule text plus option IDs. The candidate SQL and synthetic results stay local, and the native engine performs the reconciliation.
+
 ### Review a report change before replacing it
 
 Use the same synthetic history to run the saved SQL and a candidate. The helper registers both reports in one disposable workspace and reads both results at the exact same commits. It reports changes to names, types and nullability separately from rows that appear more often on either side. A review that finds no differences covers the recorded cases.
@@ -1037,6 +1058,33 @@ Preparation checks the partition position and saves a private binding with the w
 
 If the response is interrupted, restart or reconnect if needed and run the same submit command with the two saved files. An exact retained receipt returns with `replayed_receipt: true`. If the partition has moved beyond that offset, only the newer receipt is retained. Reconcile the upstream position before generating another batch. A restored workspace needs to be released for writes before you prepare a binding there. Reconcile its source offsets against your upstream log before resuming.
 
+### Extract a PostgreSQL table with read-only access
+
+If your database is hosted and your role can only read data, extract a reviewed set of columns into a local CSV snapshot. Configure `psql` through your usual libpq service, TLS and authentication settings. The projection file identifies the table, column mapping and expected types.
+
+```json
+{
+  "schema": "public",
+  "table": "orders",
+  "table_name": "orders_snapshot",
+  "key": "id",
+  "columns": [
+    {"source": "id", "target": "id", "type": "int64", "nullable": false},
+    {"source": "customer_uuid", "target": "customer", "type": "uuid", "nullable": true}
+  ]
+}
+```
+
+The key is the first projected source column and must be unique and non-null among the extracted rows. Use one to eight columns with lowercase RowVane target identifiers. Supported projections include PostgreSQL smallint, integer and bigint, text and varchar, UUID as RowVane text, boolean, timestamp with time zone and declared fixed-scale numeric values. Specify a new private destination directory.
+
+```sh
+python3 examples/postgres_outbox.py --extract-snapshot projection.json --output ./orders-extract
+rowvane-daemon prepare-csv-snapshot --schema ./orders-extract/schema.json \
+  --input ./orders-extract/snapshot.csv --output ./orders.plan.json
+```
+
+The extractor holds an ordinary relation read lock in a read-only transaction, then checks the schema and reads the projected rows in one PostgreSQL statement snapshot. It saves `snapshot.csv` and `schema.json` together after validation and supports up to 100,000 rows and 16 MiB of CSV. The extract represents rows visible to that role at that time. Use the [initial snapshot import steps](#load-an-initial-snapshot-csv) to load it into RowVane. For continuous capture, use an authorized outbox feed below.
+
 ### Connect live PostgreSQL
 
 The live example captures changes to one PostgreSQL table in an outbox. The trigger writes the outbox in the same transaction as the source changes. The adapter reads it through `psql` and advances its saved position after RowVane confirms the receipt. The default walkthrough uses `public.orders`.
@@ -1428,6 +1476,8 @@ rowvane-daemon check-import --runtime-dir ./runtime --plan ./inventory.plan.json
 rowvane-daemon ingest-live-file --runtime-dir ./runtime --plan ./inventory.plan.json \
   --input ./inventory.csv
 ```
+
+In the verified review, expand **Draft your first report** and choose a calculation. **Check live destination** verifies the prepared plan's table, source and column IDs and schema at one observed commit. The panel displays the source offset and planned batches. Run `check-import` with the original files to confirm completion. Choose **Open draft in Query editor** to load the SQL, and explicitly confirm replacement if the editor has unsaved text. A new workspace cut, an unsuccessful freshness check or a changed report choice clears a pending handoff. Validate and preview the draft before saving it.
 
 If a CSV import stops, use the same prepared plan and original file to check what reached the daemon.
 

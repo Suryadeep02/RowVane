@@ -126,6 +126,8 @@ Add `--sha256 DIGEST` if your export job or sender supplied the expected SHA-256
 
 In the console, open a paged snapshot and select **Prepare export**. Once the verified result is ready, select **Prepare CSV** and then **Download CSV**. The CSV uses the same pinned commit as the result rows and completion manifest. The browser limits CSV files to 64 MiB. To convert an existing export without the browser, use the command below.
 
+The prepared export also supports **Inspect highest or lowest rows**. Choose a column and direction to scan the complete verified export locally. The result keeps exact typed values and multiplicities for up to 20 distinct tuples at its pinned commit. NULL rows are counted separately and ties use the original engine order. Closing or replacing the pinned export clears that inspection.
+
 Keep the NDJSON and its sibling `.manifest.json` file together. The converter checks both files and creates an owner-only CSV at a new path. Use exports from either the running daemon or the stopped export command.
 
 ```sh
@@ -545,6 +547,15 @@ To measure a burst of traffic in the console, choose **Read writer pressure**, t
 Expand **Ordered source burst** to isolate source-batch traffic during that interval. API clients can request the same additional counters using `GET /api/v1/admin/writer-pressure?sources=yes` and compare them across observations within one run.
 
 For a script, the authenticated `GET /api/v1/admin/writer-pressure` response includes `direct_queue.waits` with each bucket's `upper_micros` and decimal `count`. The final bucket has a `null` upper bound. `wal_data_syncs_by_width[0]` counts single-frame synchronizations. For an interval, subtract the earlier counters from the later counters in the same instance and run. The `writer_pressure` status capability identifies support for this read.
+
+An operations job can collect a bounded stream of observations without holding a browser open.
+
+```sh
+rowvane-daemon writer-pressure --runtime-dir ./runtime --sources yes \
+  --interval-ms 1000 --count 20 > pressure.ndjson
+```
+
+The monitor writes an initial `baseline` and subsequent `interval` JSON lines with exact counter differences, wait buckets, waiting depths, source counts and measured elapsed milliseconds. A verified restart in the same workspace emits `reset` with a new baseline. Use 100–60,000 milliseconds and 1–3,600 emitted frames, including baselines and resets. A missing session, changed workspace or inconsistent response ends the command. Omit `--sources yes` when monitoring direct and slot traffic only.
 
 ## Measure source correction cost
 

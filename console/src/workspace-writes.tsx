@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { BrowserWriter } from "./browser-writer.ts";
 import { ApiFailure, catalogTables, catalogViews } from "./client.ts";
 import type { Catalog, CatalogView, Cut, LocalClient, Status } from "./client.ts";
+import type { CsvDraftOffer } from "./csv-import-review.ts";
 import { MutationComposer } from "./mutation-composer.tsx";
 import { PreparedTransactionFile } from "./prepared-transaction-file.tsx";
 import { QueryEditor } from "./query-editor.tsx";
@@ -66,6 +67,8 @@ export type WorkspaceWriteProps = {
   columnMigration: ColumnMigrationSession;
   onViewChanged: (cut: Cut, viewId: string, signal: AbortSignal) => Promise<boolean>;
   viewOperation: ViewOperationSession;
+  csvDraftOffer?: CsvDraftOffer;
+  clearCsvDraft: (offer?: CsvDraftOffer) => void;
   hidden?: boolean;
   sourceControlPending?: boolean;
   sourceActions?: (access: SourceWriteAccess) => ReactNode;
@@ -73,7 +76,7 @@ export type WorkspaceWriteProps = {
 
 export function WorkspaceWrites({
   client, session, status, catalog, cut, observedCut, selected, onChanged, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
-  hidden, sourceControlPending, sourceActions,
+  csvDraftOffer, clearCsvDraft, hidden, sourceControlPending, sourceActions,
 }: WorkspaceWriteProps) {
   const [view, setView] = useState<{ writer: BrowserWriter | null; busy: string; error: string }>({
     writer: null, busy: "", error: "",
@@ -243,6 +246,7 @@ export function WorkspaceWrites({
           busy={otherWork} authorize={authorizeRegistration} onWriting={setRegistering}
           onChanged={onColumnMigrated} session={columnMigration} />}
       <QueryEditor client={client} cut={cut}
+        csvDraftOffer={csvDraftOffer} csvDraftScope={observedCut} onCsvDraftHandled={clearCsvDraft}
         tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
         sample={sample} canWrite={ready && !pending && !columnBusy && !sourceControlPending}
         previewRows={!hidden && status.capabilities.includes("query_preview")}

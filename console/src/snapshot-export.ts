@@ -1,6 +1,6 @@
 import { ApiFailure, checkResultRow } from "./client.ts";
 import type { Cell, SnapshotPage } from "./client.ts";
-import { compareTuple } from "./cell-order.ts";
+import { cellSortKey, compareCellKeys, compareTuple } from "./cell-order.ts";
 import type { ComparisonRows } from "./snapshot-comparison.ts";
 
 const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
@@ -11,13 +11,46 @@ const FORMAT = "rowvane-results-v1";
 const PINNED_FIELDS = [
   "instance_id", "run_id", "view_id", "published_commit", "generation", "total_rows", "total_multiplicity",
 ] as const;
+const CUT_FIELDS = ["kind", "format", ...PINNED_FIELDS];
+const RECORD_SHAPES = {
+  header: { fields: [...CUT_FIELDS, "columns"], list: "columns", itemFields: ["name", "data_type", "nullable"] },
+  row: { fields: ["kind", "values", "multiplicity"], list: "values", itemFields: ["type", "value"] },
+  complete: { fields: [...CUT_FIELDS, "bytes", "sha256"] },
+  incomplete: { fields: ["kind", "code"] },
+};
+const verifiedMetadata = new WeakMap<Blob, string>();
+
+function hasFields(value: unknown, fields: string[]): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === fields.length && fields.every((field) => Object.hasOwn(value, field));
+}
 
 function record(bytes: Uint8Array): Record<string, unknown> {
   try {
-    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    if (value && typeof value.kind === "string" && Object.hasOwn(RECORD_SHAPES, value.kind)) {
+      const shape = RECORD_SHAPES[value.kind as keyof typeof RECORD_SHAPES];
+      if (!hasFields(value, shape.fields)) throw new ApiFailure("EXPORT_INCOMPLETE");
+      let expectedFields = shape.fields.length;
+      if ("list" in shape) {
+        const children = value[shape.list];
+        if (!Array.isArray(children) || !children.every((child) => hasFields(child, shape.itemFields))) {
+          throw new ApiFailure("EXPORT_INCOMPLETE");
+        }
+        expectedFields += children.length * shape.itemFields.length;
+      }
+      // JSON.parse collapses duplicate keys (including escaped-equivalent spellings).
+      // Count member separators outside strings against the exact v1 object shape.
+      let quoted = false, fields = 0;
+      for (let index = 0; index < bytes.length; index++) {
+        if (quoted && bytes[index] === 92) index++;
+        else if (bytes[index] === 34) quoted = !quoted;
+        else if (!quoted && bytes[index] === 58) fields++;
+      }
+      if (fields === expectedFields) return value;
+    }
   } catch {
-    // Invalid UTF-8 or JSON leaves no complete export.
+    // Invalid UTF-8, JSON or object shape leaves no complete export.
   }
   throw new ApiFailure("EXPORT_INCOMPLETE");
 }
@@ -28,7 +61,9 @@ function matchesCut(record: Record<string, unknown>, page: SnapshotPage): boolea
 
 export async function collectSnapshotExport(stream: ReadableStream<Uint8Array>, page: SnapshotPage, maxBytes = MAX_EXPORT_BYTES) {
   const { payload, manifest } = await verifySnapshotStream(stream, page, maxBytes);
-  return { data: new Blob([payload], { type: "application/x-ndjson" }), manifest, columns: page.columns };
+  const data = new Blob([payload], { type: "application/x-ndjson" });
+  verifiedMetadata.set(data, JSON.stringify([manifest, page.columns]));
+  return { data, manifest, columns: page.columns };
 }
 
 export async function collectSnapshotRows(stream: ReadableStream<Uint8Array>, page: SnapshotPage, maxBytes: number) {
@@ -96,6 +131,8 @@ async function verifySnapshotStream(
   let weight = 0n;
   let previous: Cell[] | undefined;
   const encoder = new TextEncoder();
+  const pageOffset = BigInt(page.offset);
+  const pageEnd = pageOffset + BigInt(page.rows.length);
   for (let start = headerEnd + 1; start < end;) {
     const newline = bytes.indexOf(10, start);
     const raw = record(bytes.subarray(start, newline));
@@ -107,6 +144,14 @@ async function verifySnapshotStream(
       throw new ApiFailure("EXPORT_INCOMPLETE");
     }
     if (previous && compareTuple(previous, row.values, encoder) >= 0) throw new ApiFailure("EXPORT_INCOMPLETE");
+    const index = BigInt(rows);
+    if (index >= pageOffset && index < pageEnd) {
+      const pinned = page.rows[Number(index - pageOffset)]!;
+      if (pinned.multiplicity !== row.multiplicity || row.values.some((cell, column) =>
+        cell.type !== pinned.values[column]?.type || cell.value !== pinned.values[column]?.value)) {
+        throw new ApiFailure("EXPORT_INCOMPLETE");
+      }
+    }
     onRow?.(row);
     previous = row.values;
     weight += BigInt(row.multiplicity);
@@ -188,12 +233,63 @@ export async function createSnapshotCsv(
   const columns = verified.columns.map((column) => column.name);
   const csv = csvWriter(maxBytes);
   csv.row([...columns, csvColumnName(columns, "rowvane_multiplicity")]);
+  await visitVerifiedRows(verified, (row) => csv.row([...row.values.map(csvValue), row.multiplicity]), signal);
+  return csv.finish();
+}
 
+export async function inspectSnapshotExtremes(
+  verified: Awaited<ReturnType<typeof collectSnapshotExport>>,
+  column: number,
+  direction: "largest" | "smallest",
+  signal?: AbortSignal,
+) {
+  if (!Number.isInteger(column) || !verified.columns[column] || (direction !== "largest" && direction !== "smallest")) {
+    throw new ApiFailure("EXPORT_INCOMPLETE");
+  }
+  const encoder = new TextEncoder();
+  const factor = direction === "largest" ? -1 : 1;
+  const candidates: { row: SnapshotPage["rows"][number]; key: ReturnType<typeof cellSortKey> }[] = [];
+  let scannedRows = 0n, nullRows = 0n, nullMultiplicity = 0n;
+  await visitVerifiedRows(verified, (row) => {
+    scannedRows++;
+    const selected = row.values[column]!;
+    if (selected.value === null) {
+      nullRows++;
+      nullMultiplicity += BigInt(row.multiplicity);
+      return;
+    }
+    const key = cellSortKey(selected, encoder);
+    // Rows arrive in engine tuple order. Insert after ties so earlier tuples win.
+    const better = candidates.findIndex((prior) => factor * compareCellKeys(key, prior.key) < 0);
+    if (better === -1) {
+      if (candidates.length < 20) candidates.push({ row, key });
+    } else {
+      if (candidates.length === 20) candidates.pop();
+      candidates.splice(better, 0, { row, key });
+    }
+  }, signal);
+  return { rows: candidates.map(({ row }) => row), scannedRows: String(scannedRows),
+    nullRows: String(nullRows), nullMultiplicity: String(nullMultiplicity) };
+}
+
+async function visitVerifiedRows(
+  verified: Awaited<ReturnType<typeof collectSnapshotExport>>,
+  onRow: (row: SnapshotPage["rows"][number]) => void,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  // Bind the immutable Blob to the metadata checked with its payload digest.
+  // A local pass needs neither another daemon read nor a second whole-file buffer.
+  if (verifiedMetadata.get(verified.data) !== JSON.stringify([verified.manifest, verified.columns]) ||
+      verified.data.size > MAX_EXPORT_BYTES || verified.manifest.bytes !== String(verified.data.size)) {
+    throw new ApiFailure("EXPORT_INCOMPLETE");
+  }
   const reader = verified.data.stream().pipeThrough(new TextDecoderStream("utf-8", { fatal: true })).getReader();
   const cancel = () => { void reader.cancel().catch(() => {}); };
   signal?.addEventListener("abort", cancel, { once: true });
   let pending = "";
   let header = true;
+  let rows = 0n, weight = 0n;
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -202,18 +298,25 @@ export async function createSnapshotCsv(
       const text = pending + value;
       let start = 0;
       for (let newline = text.indexOf("\n"); newline >= 0; newline = text.indexOf("\n", start)) {
+        const raw = JSON.parse(text.slice(start, newline));
         if (header) {
+          if (raw.kind !== "header" || raw.format !== FORMAT ||
+              !PINNED_FIELDS.every((field) => raw[field] === verified.manifest[field])) throw new ApiFailure("EXPORT_INCOMPLETE");
           header = false;
         } else {
-          const row = checkResultRow(JSON.parse(text.slice(start, newline)), verified.columns);
-          csv.row([...row.values.map(csvValue), row.multiplicity]);
+          if (raw.kind !== "row") throw new ApiFailure("EXPORT_INCOMPLETE");
+          const row = checkResultRow(raw, verified.columns);
+          rows++;
+          weight += BigInt(row.multiplicity);
+          onRow(row);
         }
         start = newline + 1;
       }
       pending = text.slice(start);
     }
-    if (header || pending) throw new ApiFailure("EXPORT_INCOMPLETE");
-    return csv.finish();
+    if (header || pending || String(rows) !== verified.manifest.total_rows || String(weight) !== verified.manifest.total_multiplicity) {
+      throw new ApiFailure("EXPORT_INCOMPLETE");
+    }
   } catch (error) {
     cancel();
     if (signal?.aborted || error instanceof ApiFailure) throw error;

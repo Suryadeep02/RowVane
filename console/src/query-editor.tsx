@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AiReportDraft } from "./ai-report-draft.tsx";
 import { ApiFailure } from "./client.ts";
 import type { BuildPreview, CatalogTable, CatalogView, Cut, LocalClient, MaterializedResult, QueryPreview, Status, ViewBuild, ViewRegistration, ViewReplacement } from "./client.ts";
+import { csvDestinationCurrent } from "./csv-import-review.ts";
+import type { CsvDraftOffer } from "./csv-import-review.ts";
 import { DraftRows } from "./query-preview.tsx";
 import { ReportBuilder } from "./report-builder.tsx";
 import { downloadDraftBlob, readSqlDraft, sqlDraftBlob } from "./sql-draft-file.ts";
@@ -59,9 +61,12 @@ function sqlProblem(error: unknown, sql: string): QueryProblem {
   return { message, editSql };
 }
 
-export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, joinFanoutCut, tumblingWindows, rollingWindows, windowSourceCut, selected, viewOperation, onViewChanged, previewRows, encrypted }: {
+export function QueryEditor({ client, cut, csvDraftOffer, csvDraftScope, onCsvDraftHandled, tables, canWrite, otherWrite, sample, registering, onRegistering, onRegistered, authorizeRegistration, lifecycle, leftJoin, countedAggregates, fixedDecimal, joinFanoutCut, tumblingWindows, rollingWindows, windowSourceCut, selected, viewOperation, onViewChanged, previewRows, encrypted }: {
   client: LocalClient;
   cut: Cut;
+  csvDraftOffer?: CsvDraftOffer;
+  csvDraftScope: Cut;
+  onCsvDraftHandled: (offer: CsvDraftOffer) => void;
   tables: CatalogTable[];
   canWrite: boolean;
   otherWrite: boolean;
@@ -106,6 +111,7 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   const waiting = useRef<AbortController | null>(null);
   const validationRequest = useRef<AbortController | null>(null);
   const draftInput = useRef<HTMLTextAreaElement | null>(null);
+  const csvOfferPanel = useRef<HTMLElement | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const draftRevision = useRef(0);
   const fileRevision = useRef(0);
@@ -118,6 +124,8 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   const checkedDraft = validated?.sql === sql && validated.cut.instance_id === cut.instance_id &&
     validated.cut.run_id === cut.run_id ? validated : undefined;
   const freshDraft = checkedDraft?.cut.published_commit === cut.published_commit;
+  const csvOfferCurrent = csvDraftOffer && csvDestinationCurrent(csvDraftOffer.destination, csvDraftScope);
+  const canOpenCsvOffer = !!csvOfferCurrent && !draftLocked && !otherWrite && !validating;
 
   useEffect(() => () => waiting.current?.abort(), [client]);
   useLayoutEffect(() => () => validationRequest.current?.abort(), [client, cut.instance_id, cut.run_id]);
@@ -171,6 +179,19 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
     setProblem(undefined);
     setNotice("");
   }
+
+  function openCsvOffer() {
+    if (!csvDraftOffer || !canOpenCsvOffer) return;
+    loadDraft(csvDraftOffer.sql);
+    onCsvDraftHandled(csvDraftOffer);
+    draftInput.current?.focus();
+  }
+
+  useLayoutEffect(() => {
+    if (!csvDraftOffer) return;
+    if (canOpenCsvOffer && !sql.trim() && !name.trim()) openCsvOffer();
+    else csvOfferPanel.current?.focus();
+  }, [csvDraftOffer]);
 
   async function openDraftFile(file: File) {
     if (draftLocked) return;
@@ -385,6 +406,17 @@ export function QueryEditor({ client, cut, tables, canWrite, otherWrite, sample,
   return (
     <section id="workspace-query-editor" tabIndex={-1} className="panel editor section-target">
       <h2>Query editor</h2>
+      {csvDraftOffer && <section ref={csvOfferPanel} tabIndex={-1} aria-label="CSV report draft" className="csv-draft-offer">
+        <h3>CSV report draft</h3>
+        <p>Prepared for <bdi>{csvDraftOffer.destination.table_name}</bdi> at commit {csvDraftOffer.destination.cut.published_commit}.</p>
+        {!csvOfferCurrent ? <p role="status">The workspace advanced. Recheck the live CSV destination.</p> :
+          !canOpenCsvOffer ? <p role="status">Finish the active operation before opening this draft.</p> :
+          sql.trim() ? <p>Replace the current SQL only when you are ready to use the CSV report.</p> : null}
+        <div className="editor-actions">
+          <button type="button" disabled={!canOpenCsvOffer} onClick={openCsvOffer}>{sql.trim() ? "Replace current SQL draft" : "Open CSV report draft"}</button>
+          <button type="button" onClick={() => onCsvDraftHandled(csvDraftOffer)}>Dismiss CSV draft</button>
+        </div>
+      </section>}
       {sample && <button id="workspace-revenue-query" type="button" disabled={pending !== null || operation !== null || validating || registering} onClick={loadSample}>
         Use revenue query
       </button>}

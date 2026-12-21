@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ChangeEvent } from "react";
-import type { CsvReview } from "./csv-import-review.ts";
+import { checkedCsvDestination, csvDestinationCurrent } from "./csv-import-review.ts";
+import type { CsvReview, CsvDestination, CsvDraftOffer, CsvPlanBinding } from "./csv-import-review.ts";
+import type { Cut, LocalClient } from "./client.ts";
 import type { CsvColumnChoice, CsvProfile } from "./csv-import-wizard.ts";
 import { buildCsvSchema, csvReportMeasures, firstCsvReport, readCsvProfile, suggestedCsvColumns } from "./csv-import-wizard.ts";
 import { checkCsvDiagnosticFiles, readCsvDiagnostics } from "./csv-import-diagnostics.ts";
@@ -290,7 +292,7 @@ export function useCsvImportWizard(review?: CsvReview) {
 export function CsvImportWizard({ wizard }: { wizard: ReturnType<typeof useCsvImportWizard> }) {
   const { profile, key, setKey, columns, reading, error, reset, openProfile, editColumn, schema, issue } = wizard;
   const picker = useRef<HTMLInputElement>(null);
-  return <details>
+  return <details id="workspace-csv-wizard">
     <summary>Prepare a CSV import</summary>
     <p>Export your spreadsheet as UTF-8 CSV with column names in the first row. Give each row a unique identifier, such as an inventory SKU.</p>
     <button type="button" onClick={() => downloadDraftBlob(new Blob([exampleCsv], { type: "text/csv" }), "inventory.csv")}>Download example CSV</button>
@@ -364,10 +366,67 @@ export function CsvImportWizard({ wizard }: { wizard: ReturnType<typeof useCsvIm
   </details>;
 }
 
-export function CheckedCsvImport({ review }: { review: CsvReview }) {
+export type CsvDraftHandoff = { client: LocalClient; scope: Cut; open: (offer: CsvDraftOffer) => void; revoke: () => void };
+
+export function CheckedCsvImport({ review, handoff, binding }: { review: CsvReview; handoff?: CsvDraftHandoff; binding?: CsvPlanBinding }) {
   const [group, setGroup] = useState("");
   const [measure, setMeasure] = useState("");
+  const [destination, setDestination] = useState<CsvDestination>();
+  const [checking, setChecking] = useState(false);
+  const [problem, setProblem] = useState("");
+  const active = useRef<AbortController | undefined>(undefined);
+  const latest = useRef(handoff);
+  latest.current = handoff;
   const sql = firstCsvReport(review, group, measure);
+  const current = destination && handoff && csvDestinationCurrent(destination, handoff.scope) ? destination : undefined;
+
+  useLayoutEffect(() => {
+    handoff?.revoke();
+    setDestination(undefined);
+    setChecking(false);
+    setProblem("");
+    return () => {
+      active.current?.abort();
+      active.current = undefined;
+    };
+  }, [review, binding, handoff?.client, handoff?.scope.instance_id, handoff?.scope.run_id]);
+  useLayoutEffect(() => {
+    if (destination && !current) handoff?.revoke();
+  }, [destination, current, handoff?.revoke]);
+
+  async function checkDestination() {
+    if (!handoff || !binding || active.current) return;
+    handoff.revoke();
+    const { client, scope } = handoff;
+    const controller = new AbortController();
+    active.current = controller;
+    setDestination(undefined);
+    setChecking(true);
+    setProblem("");
+    try {
+      const [catalog, inventory] = await Promise.all([
+        client.catalog(scope, controller.signal), client.sourceInventory(scope, controller.signal),
+      ]);
+      if (active.current !== controller) return;
+      const checked = checkedCsvDestination(review, binding, scope, catalog, inventory);
+      const currentHandoff = latest.current;
+      if (!currentHandoff || currentHandoff.client !== client || !csvDestinationCurrent(checked, currentHandoff.scope)) {
+        setProblem("The workspace moved during the destination check. Check again.");
+        return;
+      }
+      setDestination(checked);
+    } catch (error) {
+      if (active.current === controller) {
+        setProblem(error instanceof Error ? error.message : "Could not check the live destination.");
+      }
+    } finally {
+      if (active.current === controller) {
+        active.current = undefined;
+        setChecking(false);
+      }
+    }
+  }
+
   return <>
     <details>
       <summary>Run your checked import</summary>
@@ -384,20 +443,30 @@ export function CheckedCsvImport({ review }: { review: CsvReview }) {
       <summary>Draft your first report</summary>
       <p>Choose a row count or a total for a numeric column. This draft uses the reviewed table and is ready for validation after you complete the import.</p>
       <label className="typed-field">Group rows by
-        <select aria-label="Group rows by" value={group} onChange={(event) => setGroup(event.currentTarget.value)}>
+        <select aria-label="Group rows by" value={group} onChange={(event) => { handoff?.revoke(); setGroup(event.currentTarget.value); }}>
           <option value="">Overall total</option>
           {review.columns.map((column) => <option value={column.name} key={column.name}>{column.name}</option>)}
         </select>
       </label>
       <label className="typed-field">Measure
-        <select aria-label="Measure" value={measure} onChange={(event) => setMeasure(event.currentTarget.value)}>
+        <select aria-label="Measure" value={measure} onChange={(event) => { handoff?.revoke(); setMeasure(event.currentTarget.value); }}>
           <option value="">Count rows</option>
           {csvReportMeasures(review).map((column) => <option value={column.name} key={column.name}>Sum {column.name}</option>)}
         </select>
       </label>
       {sql ? <pre>{sql}</pre> : <p role="status">Choose a smaller report to fit the SQL draft limit.</p>}
       <button type="button" disabled={!sql} onClick={() => sql && downloadDraftBlob(sqlDraftBlob(sql), "rowvane-first-report.sql")}>Download SQL draft</button>
-      <p>After the import finishes, select Refresh in Workspace. To save a report, enable writes in this tab if needed. Go to Query editor, choose Open SQL draft and select the downloaded file.</p>
+      {handoff ? <section aria-label="CSV report destination">
+        <button type="button" disabled={checking} onClick={() => void checkDestination()}>{checking ? "Checking destination…" : "Check live destination"}</button>
+        {problem && <p role="alert" className="error">{problem}</p>}
+        {destination && !current && <p role="status">The workspace advanced. Check the live destination again.</p>}
+        {current && <p role="status">The reviewed table and source match at commit {current.cut.published_commit}. Source offset {current.source_offset}; planned batches {current.planned_offset}.
+          {current.partition_ended && " The source partition has ended."} Use check-import with the original files to confirm completion before relying on a report.</p>}
+        <button type="button" disabled={!sql || !current || checking} onClick={() => {
+          if (sql && current) handoff.open({ destination: current, sql });
+        }}>Open draft in Query editor</button>
+      </section> : <p>After the import finishes, select Refresh in Workspace. Go to Query editor, choose Open SQL draft and select the downloaded file.</p>}
+      <p>To save a report, enable writes in this tab if needed.</p>
       <p>Enter a view name and select Validate SQL. Use Preview rows when available, then Build view from loaded data to keep the result updated as data changes.</p>
     </details>
   </>;

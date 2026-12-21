@@ -75,6 +75,8 @@ Use **Compare with current** while a result is pinned to see added rows, removed
 
 If the first output column is INT64 or TEXT, open **Find rows in pinned snapshot** and enter an exact value. The console shows up to 20 matching distinct tuples with their multiplicities at the pinned commit, including matches outside the current page. Paging and export continue from the original snapshot.
 
+To find the largest or smallest values across a whole paged report, prepare its verified export and open **Inspect highest or lowest rows**. Pick a typed output column and direction. The console scans the complete verified file locally and shows up to 20 distinct tuples, their multiplicities, and counts of skipped NULL values. Ties follow engine order and the inspection stays at the exported commit while newer writes arrive.
+
 After a complete key lookup, choose **Compare this key with current** to see added and removed tuples for that value at the current commit. Both lookups must fit the row and byte limits and belong to the same report generation. The comparison leaves the original pinned page and prepared export available.
 
 For a report with one row per record, put its non-null INT64 or TEXT key first in the query. After pinning the result, select **Match rows by** the key and then **Compare with current**. A correction to an existing key appears once, with its before and current values. Both results must have exactly one row per key. Clear the checkbox to compare whole rows again, or use the [keyed CLI comparison](operate.md#compare-records-by-key) for saved result pairs.
@@ -89,7 +91,7 @@ After creating the table, use the **Query editor** to validate and register a `S
 
 For a loaded table, validate your SQL and choose **Build view from loaded data**, or select an existing view and choose **Replace**. If the reply is lost, keep this tab open and reconnect to the original workspace. Choose **Retry exact view operation** to recover its receipt. If the change committed and the catalog could not refresh, choose **Refresh committed view**. Reloading or closing the tab clears the pending request.
 
-If your data starts in a spreadsheet, open **Review a CSV import plan** → **Prepare a CSV import** under Workspace. Follow the steps to profile the file, choose the data types, check the key, and prepare the exact import. After checking the prepared plan and CSV, use **Draft your first report** to start a count or sum report. [CSV import guide](integrate.md#load-an-initial-snapshot-csv)
+If your data starts in a spreadsheet, choose **Import a CSV** in an empty Workspace, or open **Review a CSV import plan** → **Prepare a CSV import**. Follow the steps to profile the file, choose the data types, check the key, and prepare the exact import. After checking the prepared plan and CSV, use **Draft your first report** to start a count or sum report. Check the live destination and open the draft directly in Query editor. You decide whether to replace any SQL already there. [CSV import guide](integrate.md#load-an-initial-snapshot-csv)
 
 Before submitting a batch in Workspace, select a report and turn on **Preview changed report rows**. **Check batch** shows the exact total additions and removals and up to 20 typed changed tuples. Use this to check a correction against your expected report result before writing it.
 

@@ -59,7 +59,7 @@ export function GuardedGatewayWorkspace({ client, status }: { client: LocalClien
 }
 
 export function GatewayWorkspace({ client, session, status, catalog, cut, observedCut, selected, onChanged, onCommitted, onTableCreated, tableCreation, onColumnMigrated, columnMigration, onViewChanged, viewOperation,
-  hidden, sourceControlPending, sourceActions }:
+  csvDraftOffer, clearCsvDraft, hidden, sourceControlPending, sourceActions }:
   WorkspaceWriteProps & { session: Status; onCommitted: (commit: string) => void }) {
   const [view, setView] = useState<{ writer: GatewayWriter | null; busy: string; error: string }>({ writer: null, busy: "", error: "" });
   const [inventory, setInventory] = useState<GatewayClientStatus[]>([]);
@@ -370,6 +370,7 @@ export function GatewayWorkspace({ client, session, status, catalog, cut, observ
         busy={!!busy || registering} authorize={authorizeRegistration} onWriting={setRegistering}
         onChanged={onColumnMigrated} session={columnMigration} />}
     <QueryEditor client={client} cut={cut}
+      csvDraftOffer={csvDraftOffer} csvDraftScope={observedCut} onCsvDraftHandled={clearCsvDraft}
       tables={catalog?.run_id === cut.run_id && catalog.instance_id === cut.instance_id ? tables : []}
       sample={sample} canWrite={ready && !columnBusy && !sourceControlPending}
       previewRows={!hidden && status.capabilities.includes("query_preview")}

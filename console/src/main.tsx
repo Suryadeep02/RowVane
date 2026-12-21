@@ -30,6 +30,7 @@ import { InterleavedTrialsPanel } from "./interleaved-trials-panel.tsx";
 import { ReportRehearsalPanel } from "./report-rehearsal-panel.tsx";
 import { RelationshipPanel } from "./relationship-completeness.tsx";
 import { collectSnapshotExport, createComparisonCsv, createSnapshotCsv } from "./snapshot-export.ts";
+import { SnapshotExtremes } from "./snapshot-extremes.tsx";
 import { cellSortKey, compareCellKeys } from "./cell-order.ts";
 import { comparePinnedKey, comparePinnedSnapshot, comparisonKey } from "./snapshot-comparison.ts";
 import type { ComparisonRows, KeyedChange, PinnedKeyComparison, SnapshotComparison } from "./snapshot-comparison.ts";
@@ -41,6 +42,7 @@ import { FollowResult } from "./follow-result.tsx";
 import { LiveReportSummary } from "./live-report-summary.tsx";
 import { HelpPanel } from "./help-panel.tsx";
 import { CsvImportReviewPanel } from "./csv-import-review-panel.tsx";
+import type { CsvDraftOffer } from "./csv-import-review.ts";
 import { PostgresAuditPanel } from "./postgres-audit-panel.tsx";
 import { Brand, pages, pageDescriptions, SectionLinks, WorkspaceNavigation } from "./console-navigation.tsx";
 import type { Page, SectionLink } from "./console-navigation.tsx";
@@ -366,6 +368,10 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const [busy, setBusy] = useState(false);
   const [refreshError, setRefreshError] = useState<string>();
   const [observed, setObserved] = useState<Cut>();
+  const [csvDraftOffer, setCsvDraftOffer] = useState<CsvDraftOffer>();
+  const clearCsvDraft = useCallback((offer?: CsvDraftOffer) => {
+    setCsvDraftOffer((current) => !offer || current === offer ? undefined : current);
+  }, []);
   const [traceUncertain, setTraceUncertain] = useState(false);
   const [sourcesRefresh, setSourcesRefresh] = useState(0);
   const active = useRef<AbortController | null>(null);
@@ -532,6 +538,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const gateway = writerStatus.capabilities.includes("delivery_gateway");
   const retainedGateway = !gateway && hasGatewayHistory(status.instance_id);
   const writerTools = gateway ? writerStatus.lifecycle !== "reconciliation_required" : !retainedGateway;
+  const csvHandoffAvailable = writerTools && writerStatus.capabilities.includes("source_inventory") && !busy && !refreshError && !traceUncertain;
   const sectionLinks: SectionLink[] = page === "Workspace" ? [
     ...(showTables ? [{ label: "Source tables", id: "workspace-tables" }] : []),
     ...(views.length ? [{ label: "Saved results", id: "workspace-results" }] : []),
@@ -577,6 +584,17 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     helpFocus.current ??= {};
     setPage(target);
     if (target === "Evidence" || target === "Sources") void refresh();
+  }
+
+  function startCsvImport() {
+    const review = content.current?.querySelector<HTMLDetailsElement>("#workspace-csv-review");
+    if (!review) return;
+    review.open = true;
+    const wizard = review.querySelector<HTMLDetailsElement>("#workspace-csv-wizard");
+    if (wizard) {
+      wizard.open = true;
+      wizard.querySelector("summary")?.focus();
+    } else review.querySelector("summary")?.focus();
   }
 
   function openHelpDestination(destination: string) {
@@ -746,6 +764,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                     <p className="empty-report-note">{writerTools ? "Use the query editor to validate SQL and save your first report."
                       : writerStatus.lifecycle === "reconciliation_required" ? "Review recovery status before resuming writes."
                       : "Reconnect with the original delivery gateway to edit reports."}</p>
+                    {writerTools && tables.length === 0 && <button type="button" onClick={startCsvImport}>Import a CSV</button>}
                   </section>}
                   {views.length > 0 && (
                     <div className="panel result-toolbar">
@@ -787,7 +806,9 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   )}
                 </div>
               </div>
-              <CsvImportReviewPanel scope={evidenceLatest} />
+              <CsvImportReviewPanel scope={evidenceLatest} clearHandoff={clearCsvDraft}
+                handoff={csvHandoffAvailable ?
+                  { client, scope: evidenceLatest, open: setCsvDraftOffer, revoke: clearCsvDraft } : undefined} />
               {tables.length > 1 && writerStatus.capabilities.includes("relationship_completeness") &&
                 <RelationshipPanel key={status.run_id} client={client} cut={evidenceLatest} tables={tables}
                   traceUncertain={traceUncertain} fanoutAvailable={writerStatus.capabilities.includes("relationship_fanout")} />}
@@ -804,6 +825,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                     tableCreation={tableCreation} onTableCreated={tableCreated}
                     columnMigration={columnMigration} observedCut={evidenceLatest} onColumnMigrated={refreshCatalog}
                     viewOperation={viewOperation} onViewChanged={refreshCatalog}
+                    csvDraftOffer={csvHandoffAvailable ? csvDraftOffer : undefined} clearCsvDraft={clearCsvDraft}
                     hidden={page !== "Workspace"} sourceControlPending={!!(watermarkSession.pending || rollingClockSession.pending)} sourceActions={renderSources}
                     onChanged={(id) => { void refresh(id); }} onCommitted={(commit) => { void resnapshot(commit); }} />
                 : retainedGateway
@@ -815,6 +837,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                     tableCreation={tableCreation} onTableCreated={tableCreated}
                     columnMigration={columnMigration} observedCut={evidenceLatest} onColumnMigrated={refreshCatalog}
                     viewOperation={viewOperation} onViewChanged={refreshCatalog}
+                    csvDraftOffer={csvHandoffAvailable ? csvDraftOffer : undefined} clearCsvDraft={clearCsvDraft}
                     hidden={page !== "Workspace"} sourceControlPending={!!(watermarkSession.pending || rollingClockSession.pending)} sourceActions={renderSources}
                     onChanged={(id) => { void refresh(id); }} />}
           </div>
@@ -1170,6 +1193,7 @@ function ExportDownloads({ download }: { download: VerifiedDownload }) {
         </button>}
     </div>
     {csv.error && <p role="alert">{csv.error}</p>}
+    <SnapshotExtremes verified={download} />
   </>;
 }
 

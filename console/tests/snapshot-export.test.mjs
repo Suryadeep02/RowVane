@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { LocalClient } from "../src/client.ts";
 import { collectSnapshotExport, createSnapshotCsv } from "../src/snapshot-export.ts";
+import * as snapshots from "../src/snapshot-export.ts";
 
 const handle = "30be0679-429d-4008-871f-a04271274c29";
 const cut = {
@@ -12,7 +13,7 @@ const cut = {
   published_commit: "25", generation: "2", total_rows: "2", total_multiplicity: "4",
 };
 const columns = [{ name: "city", data_type: "text", nullable: true }];
-const page = { ...cut, columns, handle };
+const page = { ...cut, columns, handle, offset: "0", rows: [] };
 const format = "rowvane-results-v1";
 const encode = (document) => JSON.stringify(document) + "\n";
 const header = { ...cut, format, kind: "header", columns };
@@ -77,6 +78,48 @@ test("truncated, re-ordered, mixed-cut, incomplete and over-limit exports produc
   await assert.rejects(collectSnapshotExport(stream(data + encode({ kind: "incomplete", code: "SNAPSHOT_EXPIRED" })), page),
     { code: "SNAPSHOT_EXPIRED" });
   await assert.rejects(collectSnapshotExport(stream(data + encode(manifest)), page, 10), { code: "EXPORT_LIMIT" });
+});
+
+test("an internally consistent export must agree exactly with all displayed pinned rows", async () => {
+  const original = data + encode(completion(data));
+  const different = data.replace("Zürich", "Münich");
+  assert.equal(Buffer.byteLength(different), Buffer.byteLength(data));
+  const forged = different + encode(completion(different));
+  for (const pinned of [{ ...page, rows }, { ...page, offset: "1", rows: [rows[1]] }]) {
+    await assert.rejects(collectSnapshotExport(stream(forged), pinned), { code: "EXPORT_INCOMPLETE" });
+    await assert.rejects(snapshots.collectSnapshotRows(stream(forged), pinned, 10_000), { code: "EXPORT_INCOMPLETE" });
+    assert.equal(await (await collectSnapshotExport(stream(original), pinned)).data.text(), data);
+  }
+  const movedWeight = encode(header) + rows.map((row) => encode({ ...row, multiplicity: "2" })).join("");
+  await assert.rejects(collectSnapshotExport(stream(movedWeight + encode(completion(movedWeight))),
+    { ...page, offset: "1", rows: [rows[1]] }), { code: "EXPORT_INCOMPLETE" });
+});
+
+test("v1 exports reject unknown and duplicate fields even with correct cut, totals and digest", async () => {
+  const manifest = completion(data);
+  for (const line of [
+    encode({ ...manifest, write_lineage: null }),
+    encode({ ...manifest, extra: "field" }),
+    encode(manifest).replace('"instance_id":', '"instance_id":"different","instance_id":'),
+    encode(manifest).replace('"instance_id":', '"instance_\\u0069d":"different","instance_id":'),
+  ]) {
+    await assert.rejects(collectSnapshotExport(stream(data + line), page), { code: "EXPORT_INCOMPLETE" });
+  }
+  for (const altered of [
+    data.replace(encode(header), encode({ ...header, write_lineage: null })),
+    data.replace(encode(header), encode({ ...header, extra: "field" })),
+    data.replace(encode(header), encode({ ...header, columns: [{ ...columns[0], extra: true }] })),
+    data.replace('"name":"city"', '"name":"other","name":"city"'),
+    data.replace(encode(rows[0]), encode({ ...rows[0], extra: "field" })),
+    data.replace('"multiplicity":"3"', '"multiplicity":"1","multiplicity":"3"'),
+    data.replace('"value":null', '"value":"different","value":null'),
+    data.replace('"value":null', '"value":null,"extra":null'),
+  ]) {
+    await assert.rejects(collectSnapshotExport(stream(altered + encode(completion(altered))), page), { code: "EXPORT_INCOMPLETE" });
+  }
+  // Colons and escaped quotes inside string values are legitimate data.
+  const escaped = data.replace("Zürich", 'city:\\"Zürich\\"');
+  assert.equal(await (await collectSnapshotExport(stream(escaped + encode(completion(escaped))), page)).data.text(), escaped);
 });
 
 test("export row ordering follows Unicode scalar order for TEXT", async () => {
@@ -154,4 +197,81 @@ test("verified CSV keeps a long row intact across byte and output chunks", async
   const verified = await collectSnapshotExport(stream(payload + encode(done)), pinned);
   const csv = await createSnapshotCsv(verified);
   assert.equal(await csv.text(), `city,rowvane_multiplicity\r\n"${literal.replaceAll('"', '""')}",1\r\n`);
+});
+
+test("inspection ranks at most twenty complete tuples across the verified export with exact decimal ties", async () => {
+  const columns = [
+    { name: "id", data_type: "int64", nullable: false },
+    { name: "amount", data_type: "decimal(38,4)", nullable: true },
+  ];
+  const row = (id, value, multiplicity = "1") => ({ kind: "row", values: [
+    { type: "int64", value: String(id) }, { type: "decimal(38,4)", value },
+  ], multiplicity });
+  const rows = Array.from({ length: 10_001 }, (_, index) => row(index + 1, `${index + 1}.0000`));
+  rows[4_999] = row(5_000, null, "9007199254740993");
+  rows[9_997] = row(9_998, "-9007199254740993.0001");
+  rows[9_998] = row(9_999, "-9007199254740993.0001");
+  rows[9_999] = row(10_000, "9007199254740993.0001", "7");
+  rows[10_000] = row(10_001, "9007199254740993.0001");
+  const pinned = { ...page, columns, total_rows: String(rows.length),
+    total_multiplicity: String(rows.reduce((sum, row) => sum + BigInt(row.multiplicity), 0n)) };
+  const bytes = encode({ ...cut, columns, total_rows: pinned.total_rows, total_multiplicity: pinned.total_multiplicity, kind: "header", format }) + rows.map(encode).join("");
+  const done = { ...completion(bytes), total_rows: pinned.total_rows, total_multiplicity: pinned.total_multiplicity };
+  // Feed the original bytes once. Inspection must not change the retained download.
+  const verified = await collectSnapshotExport(new Blob([bytes + encode(done)]).stream(), pinned);
+  const largest = await snapshots.inspectSnapshotExtremes(verified, 1, "largest");
+  const smallest = await snapshots.inspectSnapshotExtremes(verified, 1, "smallest");
+  assert.equal(largest.rows.length, 20);
+  assert.equal(smallest.rows.length, 20);
+  assert.deepEqual(largest.rows.slice(0, 3).map((row) => row.values[0].value), ["10000", "10001", "9997"]);
+  assert.equal(largest.rows[0].multiplicity, "7");
+  assert.deepEqual(smallest.rows.map((row) => row.values[0].value), ["9998", "9999", ...Array.from({ length: 18 }, (_, i) => String(i + 1))]);
+  assert.equal(largest.scannedRows, "10001");
+  assert.equal(largest.nullRows, "1");
+  assert.equal(largest.nullMultiplicity, "9007199254740993");
+  assert.equal(await verified.data.text(), bytes);
+  assert.deepEqual(verified.manifest, done);
+});
+
+test("inspection handles exact wide integer, UTC, and text ordering and skips all-null columns", async () => {
+  for (const [type, values] of [
+    ["int128", ["9007199254740993", "9007199254740992", "-9007199254740993"]],
+    ["timestamp_utc", ["9223372036854775807", "9223372036854775806", "-9223372036854775808"]],
+    ["text", ["\u{10000}", "\ue000", "A"]],
+  ]) {
+    const columns = [{ name: "id", data_type: "int64", nullable: false }, { name: "value", data_type: type, nullable: true }];
+    const pinned = { ...page, columns, total_rows: "4", total_multiplicity: "4" };
+    const bytes = encode({ ...cut, columns, total_rows: pinned.total_rows, total_multiplicity: pinned.total_multiplicity, kind: "header", format }) + [...values, null].map((value, index) =>
+      encode({ kind: "row", values: [{ type: "int64", value: String(index + 1) }, { type, value }], multiplicity: "1" })).join("");
+    const verified = await collectSnapshotExport(stream(bytes + encode({ ...completion(bytes), total_rows: "4" })), pinned);
+    const result = await snapshots.inspectSnapshotExtremes(verified, 1, "largest");
+    assert.deepEqual(result.rows.map((row) => row.values[1].value), values);
+    assert.deepEqual((await snapshots.inspectSnapshotExtremes(verified, 1, "smallest")).rows.map((row) => row.values[1].value), values.toReversed());
+  }
+  const pinned = { ...page, total_rows: "1", total_multiplicity: "3" };
+  const bytes = encode({ ...header, total_rows: "1", total_multiplicity: "3" }) + encode(rows[0]);
+  const verified = await collectSnapshotExport(stream(bytes + encode({ ...completion(bytes), total_rows: "1", total_multiplicity: "3" })), pinned);
+  assert.deepEqual(await snapshots.inspectSnapshotExtremes(verified, 0, "smallest"), {
+    rows: [], scannedRows: "1", nullRows: "1", nullMultiplicity: "3",
+  });
+});
+
+test("inspection refuses incomplete or tampered exports before any result and supports cancellation", async () => {
+  const inspect = async (text, pinned = page) => snapshots.inspectSnapshotExtremes(await collectSnapshotExport(stream(text), pinned), 0, "largest");
+  await assert.rejects(inspect(data), { code: "EXPORT_INCOMPLETE" });
+  await assert.rejects(inspect(data.replace("Zürich", "Münich") + encode(completion(data))), { code: "EXPORT_INCOMPLETE" });
+  const verified = await collectSnapshotExport(stream(data + encode(completion(data))), page);
+  // The reader must consume the complete export before returning. A missing last row cannot look like a small result.
+  await assert.rejects(snapshots.inspectSnapshotExtremes({ ...verified, data: new Blob([encode(header), encode(rows[0])]) }, 0, "largest"),
+    { code: "EXPORT_INCOMPLETE" });
+  await assert.rejects(snapshots.inspectSnapshotExtremes({ ...verified, data: new Blob([data.replace("Zürich", "Münich")]) }, 0, "largest"),
+    { code: "EXPORT_INCOMPLETE" });
+  await assert.rejects(snapshots.inspectSnapshotExtremes({ ...verified, manifest: { ...verified.manifest, sha256: "a".repeat(64) } }, 0, "largest"),
+    { code: "EXPORT_INCOMPLETE" });
+  await assert.rejects(snapshots.inspectSnapshotExtremes(verified, 1, "largest"), { code: "EXPORT_INCOMPLETE" });
+  const controller = new AbortController();
+  const scan = snapshots.inspectSnapshotExtremes(verified, 0, "largest", controller.signal);
+  controller.abort();
+  await assert.rejects(scan, { name: "AbortError" });
+  assert.equal(await verified.data.text(), data);
 });

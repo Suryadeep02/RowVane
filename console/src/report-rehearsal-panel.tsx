@@ -6,7 +6,7 @@ import metricExample from "./metric-decision-example.json" with { type: "json" }
 import { metricRegressionBlob, parseEventTimeRehearsal, parseMetricDecision, readReportEvidence } from "./report-rehearsal.ts";
 import { downloadDraftBlob, sqlDraftBlob } from "./sql-draft-file.ts";
 import type {
-  EventTimeRehearsal, MetricDecision, MetricInvariant, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
+  EventTimeRehearsal, MetricDecision, MetricInvariant, MetricReconciliation, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
   SourceDeliveryOrders, SourceDeliveryRehearsal,
 } from "./report-rehearsal.ts";
 
@@ -372,6 +372,34 @@ function MetricInvariantResults({ report }: { report: MetricInvariant }) {
   </>;
 }
 
+function MetricReconciliationResults({ report }: { report: MetricReconciliation }) {
+  const message = report.outcome === "equal" ? "The headline total reconciled with the grouped total at every reviewed cut."
+    : report.outcome === "different" ? "The headline and grouped totals differ."
+    : report.reason === "incompatible_reports" ? "The reports did not have a compatible scalar and unique-group measure shape."
+    : "The reconciliation did not complete with verified evidence.";
+  return <>
+    <h3>Metric reconciliation</h3>
+    <p role="status">{message}</p>
+    <p className="result-instance">Option {report.choice} · <bdi>{report.label}</bdi> · <bdi>{report.measure_column}</bdi></p>
+    {report.cases.map((entry) => <div key={entry.name}>
+      <h4>{entry.name}</h4>
+      {entry.checks.map((check) => <details key={check.commit} open={check.outcome === "different"}>
+        <summary>{check.name} · Commit {check.commit} · {check.outcome === "different" ? "Different totals" : "Reconciled"}</summary>
+        <dl>
+          <div><dt>Headline SUM</dt><dd className="result-instance"><bdi>{check.scalar_total ?? "NULL"}</bdi></dd></div>
+          <div><dt>Sum of group measures</dt><dd className="result-instance"><bdi>{check.grouped_total ?? "NULL"}</bdi></dd></div>
+          <div><dt>Groups</dt><dd>{check.grouped_rows.length}</dd></div>
+        </dl>
+        {check.retry_after_restart === "receipt_and_both_results_matched" && <p>The restart retry preserved both results and the receipt.</p>}
+        <Rows label="Grouped measures" columns={entry.grouped_columns} rows={check.grouped_rows} />
+      </details>)}
+    </div>)}
+    <details><summary>Pairing identifier</summary>
+      <p className="result-instance">Proposal SHA-256 <code>{report.proposal_sha256}</code></p>
+    </details>
+  </>;
+}
+
 function ReportResults({ report }: { report: ReportEvidence }) {
   switch (report.format) {
     case "rowvane-report-rehearsal-result-v1": return <Results report={report} />;
@@ -381,6 +409,7 @@ function ReportResults({ report }: { report: ReportEvidence }) {
     case "rowvane-event-time-rehearsal-result-v1": return <TimeResults report={report} />;
     case "rowvane-metric-decision-v1": return <MetricDecisionResults key={report.binding_sha256} report={report} />;
     case "rowvane-metric-invariant-result-v1": return <MetricInvariantResults report={report} />;
+    case "rowvane-metric-reconciliation-result-v1": return <MetricReconciliationResults report={report} />;
   }
 }
 

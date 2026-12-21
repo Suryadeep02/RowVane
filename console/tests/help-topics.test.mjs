@@ -45,6 +45,9 @@ test("the product name does not outrank the task or suggest support for an unkno
     ["Can I check import key capacity before continuing?", "import-reconciliation"],
     ["How do I compare recurring CSV exports?", "spreadsheet"],
     ["How can I test a metric invariant?", "report-change"],
+    ["How do I extract from a hosted PostgreSQL database with read only access?", "postgres"],
+    ["How do I find the lowest values in a complete report export?", "pinned-extremes"],
+    ["Can a grouped subtotal reconcile to a headline total?", "report-change"],
     ["CSV IMPORT_NEEDS_RECONCILIATION after changing the saved plan", "import-reconciliation"],
   ];
   for (const [question, expected] of cases) {

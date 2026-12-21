@@ -861,3 +861,287 @@ class MappedPostgresCaptureTest(MappedPostgresFixture, unittest.TestCase):
                             check=False)
         self.assertNotEqual(failed_update.returncode, 0)
         self.assertEqual(self.pg("SELECT to_json(confirmed_position) FROM rowvane_orders.consumer"), 2)
+
+
+@unittest.skipUnless(PSQL, "ROWVANE_PSQL must connect to an empty disposable database")
+class SelectSnapshotTest(MappedPostgresFixture, unittest.TestCase):
+    def test_select_only_extract_preserves_typed_cells_and_imports_natively(self):
+        role = f"rv_extract_{uuid4().hex}"
+        self.addCleanup(sql, PSQL, f"DROP OWNED BY {role}; DROP ROLE {role};")
+        sql(PSQL, f'''
+            CREATE ROLE {role} NOLOGIN;
+            GRANT {role} TO CURRENT_USER;
+            CREATE TABLE "Warehouse Read"."Snapshots" (
+                id uuid PRIMARY KEY, cost numeric(28,4), seen timestamptz,
+                note text, units bigint, active boolean, hidden text
+            );
+            INSERT INTO "Warehouse Read"."Snapshots" VALUES
+                ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 9007199254740993.0001,
+                    '1969-12-31 23:59:59.999999+00', U&'\\FEFF\\00E9' || E'\\r\\n"quote"', -9223372036854775808, true, 'private'),
+                ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', NULL, NULL, 'null', 9223372036854775807, false, 'private'),
+                ('cccccccc-cccc-4ccc-8ccc-cccccccccccc', -1.0000, '2026-01-01 00:00:00.000001+00', NULL, 0, NULL, 'private');
+            GRANT USAGE ON SCHEMA "Warehouse Read" TO {role};
+            GRANT SELECT (id,cost,seen,note,units,active) ON "Warehouse Read"."Snapshots" TO {role};
+        ''')
+        columns = [("id", "uuid", False), ("cost", "decimal(28,4)", True), ("seen", "timestamp_utc", True),
+                   ("note", "text", True), ("units", "int64", False), ("active", "bool", True)]
+        specification = {"schema": "Warehouse Read", "table": "Snapshots", "table_name": "snapshot_rows", "key": "id",
+                         "columns": [{"source": name, "target": name, "type": kind, "nullable": nullable}
+                                     for name, kind, nullable in columns]}
+        readonly = lambda statement: postgres_outbox.postgres_extract_query(PSQL, f"SET ROLE {role}; " + statement)
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-select-snapshot-") as directory:
+            root = Path(directory)
+            output = root / "extract"
+            projection = root / "projection.json"
+            projection.write_text(json.dumps(specification), encoding="utf-8")
+            cli = [sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--psql", PSQL,
+                   "--extract-snapshot", projection, "--output", output]
+            with patch.dict(os.environ, {"PGOPTIONS": f"-c role={role}"}):
+                exported = subprocess.run(cli, capture_output=True, timeout=35)
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            result = json.loads(exported.stdout)
+            self.assertEqual(result["rows"], "3")
+            self.assertEqual(result["scope"], "point-in-time-select-visible-rows")
+            self.assertNotIn("aaaaaaaa", json.dumps(result))
+            self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+            self.assertEqual({path.name for path in output.iterdir()}, {"snapshot.csv", "schema.json"})
+            self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in output.iterdir()))
+            self.assertEqual(json.loads((output / "schema.json").read_text()), {
+                "name": "snapshot_rows", "primary_key": "id",
+                "columns": [{"name": name, "type": "text" if kind == "uuid" else kind, "nullable": nullable}
+                            for name, kind, nullable in columns],
+            })
+            raw = (output / "snapshot.csv").read_bytes()
+            self.assertIn('"\ufeffé\r\n""quote"""'.encode("utf-8"), raw)
+            self.assertIn(b'"null"', raw)
+            self.assertNotIn(b"private", raw)
+            plan = root / "snapshot.plan.json"
+            daemon_command(daemon, "prepare-csv-snapshot", "--schema", output / "schema.json", "--input",
+                           output / "snapshot.csv", "--output", plan)
+            runtime = root / "runtime"
+            with self.fresh_daemon(runtime) as restart:
+                session = restart()
+                daemon_command(daemon, "apply-catalog", "--runtime-dir", runtime, "--plan", plan)
+                view = str(uuid4())
+                status, result = request(session, "POST", "/catalog/views", {"view_id": view, "name": "snapshot_report",
+                                         "sql": "SELECT id, cost, seen, note, units, active FROM snapshot_rows"})
+                self.assertEqual(status, 200, result)
+                daemon_command(daemon, "ingest-live-file", "--runtime-dir", runtime, "--plan", plan,
+                               "--input", output / "snapshot.csv")
+                status, snapshot = request(session, "GET", f"/views/{view}/snapshot")
+                self.assertEqual(status, 200)
+                self.assertEqual([[cell["value"] for cell in row["values"]] for row in snapshot["rows"]], [
+                    ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "9007199254740993.0001", "-1", '\ufeffé\r\n"quote"',
+                     "-9223372036854775808", True],
+                    ["bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", None, None, "null", "9223372036854775807", False],
+                    ["cccccccc-cccc-4ccc-8ccc-cccccccccccc", "-1.0000", "1767225600000001", None, "0", None],
+                ])
+            # A denied column and an existing output must leave the destination untouched.
+            denied = {**specification, "columns": [*specification["columns"], {
+                "source": "hidden", "target": "hidden", "type": "text", "nullable": True}]}
+            with self.assertRaises(RuntimeError):
+                postgres_outbox.extract_snapshot(readonly, denied, root / "denied")
+            self.assertFalse((root / "denied").exists())
+            with self.assertRaises((ValueError, RuntimeError, FileExistsError)):
+                postgres_outbox.extract_snapshot(readonly, specification, output)
+            self.assertEqual((output / "snapshot.csv").read_bytes(), raw)
+            sql(PSQL, f'''
+                ALTER TABLE "Warehouse Read"."Snapshots" ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY extract_scope ON "Warehouse Read"."Snapshots" FOR SELECT TO {role}
+                    USING (id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+            ''')
+            rls = postgres_outbox.extract_snapshot(readonly, specification, root / "visible")
+            self.assertEqual(rls["rows"], "1")
+            self.assertIn(b"bbbbbbbb", (root / "visible" / "snapshot.csv").read_bytes())
+            self.assertNotIn(b"aaaaaaaa", (root / "visible" / "snapshot.csv").read_bytes())
+            self.assertTrue(self.pg("SELECT to_json(to_regnamespace('rowvane_orders') IS NULL)"))
+
+    def test_extract_keeps_one_snapshot_during_a_concurrent_commit(self):
+        specification = {"schema": "Warehouse Read", "table": "Stock Items", "table_name": "stock_snapshot", "key": "SKU",
+                         "columns": [{"source": "SKU", "target": "sku", "type": "int64", "nullable": False},
+                                     {"source": "On Hand", "target": "quantity", "type": "int64", "nullable": False}]}
+        with (tempfile.TemporaryDirectory(prefix="rowvane-select-cut-") as directory,
+              ThreadPoolExecutor(max_workers=1) as executor,
+              subprocess.Popen([PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--file=-"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as writer):
+            root = Path(directory)
+            # The additional advisory-lock barrier is test-only. It pauses the
+            # checked COPY after it takes its single statement snapshot.
+            writer.stdin.write("SELECT pg_advisory_lock(81237);\nSELECT 'locked';\n")
+            writer.stdin.flush()
+            self.assertTrue(select.select([writer.stdout], [], [], 5)[0])
+            self.assertEqual(writer.stdout.readline().rstrip("\n"), "")
+            self.assertEqual(writer.stdout.readline().strip(), "locked")
+
+            def pausing_read(statement):
+                statement = statement.replace("COPY (WITH shape AS MATERIALIZED (",
+                    "COPY (WITH barrier AS MATERIALIZED (SELECT pg_advisory_lock(81237)), shape AS MATERIALIZED (", 1)
+                statement = statement.replace(" AS matched), sampled AS (", " AS matched FROM barrier), sampled AS (", 1)
+                return postgres_outbox.postgres_extract_query(PSQL, statement)
+
+            extraction = executor.submit(postgres_outbox.extract_snapshot, pausing_read, specification, root / "before")
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if self.pg("SELECT to_json(EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid=81237 AND NOT granted))"):
+                        break
+                    time.sleep(0.025)
+                else:
+                    self.fail("extract did not reach the snapshot barrier")
+                ddl = sql(PSQL, 'SET lock_timeout=\'100ms\'; ALTER TABLE "Warehouse Read"."Stock Items" ADD COLUMN drift bigint;',
+                          check=False)
+                self.assertNotEqual(ddl.returncode, 0, "DDL replaced the relation shape before the row COPY")
+                sql(PSQL, 'UPDATE "Warehouse Read"."Stock Items" SET "On Hand"=123 WHERE "SKU"=-3;')
+            finally:
+                writer.stdin.write("SELECT pg_advisory_unlock(81237);\n")
+                writer.stdin.close()
+                writer.wait(timeout=5)
+            result = extraction.result(timeout=10)
+            self.assertEqual(result["rows"], "2")
+            self.assertIn(b'"-3","2"', (root / "before" / "snapshot.csv").read_bytes())
+            postgres_outbox.extract_snapshot(lambda q: postgres_outbox.postgres_extract_query(PSQL, q), specification, root / "after")
+            self.assertIn(b'"-3","123"', (root / "after" / "snapshot.csv").read_bytes())
+
+    def test_publication_race_preserves_existing_directory(self):
+        specification = {"schema": "Warehouse Read", "table": "Stock Items", "table_name": "stock_snapshot", "key": "SKU",
+                         "columns": [{"source": "SKU", "target": "sku", "type": "int64", "nullable": False}]}
+        with tempfile.TemporaryDirectory(prefix="rowvane-extract-conflict-") as directory:
+            root = Path(directory)
+            target = root / "extract"
+
+            def conflicted(statement):
+                output = postgres_outbox.postgres_extract_query(PSQL, statement)
+                target.mkdir()
+                (target / "untouched").write_text("existing", encoding="utf-8")
+                return output
+
+            with self.assertRaises(RuntimeError):
+                postgres_outbox.extract_snapshot(conflicted, specification, target)
+            self.assertEqual(list(root.iterdir()), [target])
+            self.assertEqual(list(target.iterdir()), [target / "untouched"])
+            self.assertEqual((target / "untouched").read_text(), "existing")
+
+    def extract_while_waiting_for_rewrite(self, specification, target, alteration):
+        with (ThreadPoolExecutor(max_workers=1) as executor,
+              subprocess.Popen([PSQL, "-XqAt", "--no-password", "--set=ON_ERROR_STOP=1", "--file=-"],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as ddl):
+            ddl.stdin.write('BEGIN; ALTER TABLE "Warehouse Read"."Stock Items" ALTER COLUMN "On Hand" '
+                            + alteration + '; SELECT \'locked\';\n')
+            ddl.stdin.flush()
+            self.assertTrue(select.select([ddl.stdout], [], [], 5)[0], "DDL did not acquire its lock")
+            self.assertEqual(ddl.stdout.readline().strip(), "locked")
+            extraction = executor.submit(postgres_outbox.extract_snapshot,
+                                         lambda q: postgres_outbox.postgres_extract_query(PSQL, q), specification, target)
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if self.pg('''SELECT to_json(EXISTS(SELECT 1 FROM pg_locks
+                        WHERE relation='"Warehouse Read"."Stock Items"'::regclass
+                        AND mode='AccessShareLock' AND NOT granted))'''):
+                        break
+                    time.sleep(0.025)
+                else:
+                    self.fail("extract did not wait for the DDL lock")
+            finally:
+                ddl.stdin.write("COMMIT;\n")
+                ddl.stdin.close()
+                self.assertEqual(ddl.wait(timeout=5), 0)
+            return extraction.result(timeout=10)
+
+    def test_extract_refuses_type_changed_while_waiting_for_table_lock(self):
+        specification = {"schema": "Warehouse Read", "table": "Stock Items", "table_name": "stock_snapshot", "key": "SKU",
+                         "columns": [{"source": "SKU", "target": "sku", "type": "int64", "nullable": False},
+                                     {"source": "On Hand", "target": "quantity", "type": "int64", "nullable": False}]}
+        with tempfile.TemporaryDirectory(prefix="rowvane-select-rewrite-") as directory:
+            target = Path(directory) / "extract"
+            with self.assertRaises(RuntimeError):
+                self.extract_while_waiting_for_rewrite(specification, target, 'TYPE text USING "On Hand"::text')
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            self.assertEqual(self.pg('SELECT to_json(count(*)) FROM "Warehouse Read"."Stock Items"'), 2)
+
+    def test_extract_reads_rewritten_rows_when_projected_types_still_match(self):
+        specification = {"schema": "Warehouse Read", "table": "Stock Items", "table_name": "stock_snapshot", "key": "SKU",
+                         "columns": [{"source": "SKU", "target": "sku", "type": "int64", "nullable": False},
+                                     {"source": "On Hand", "target": "quantity", "type": "int64", "nullable": False}]}
+        with tempfile.TemporaryDirectory(prefix="rowvane-select-rewrite-") as directory:
+            target = Path(directory) / "extract"
+            result = self.extract_while_waiting_for_rewrite(specification, target, 'TYPE bigint USING "On Hand" + 100')
+            self.assertEqual(result["rows"], "2")
+            self.assertEqual(set((target / "snapshot.csv").read_bytes().splitlines()),
+                             {b"sku,quantity", b'"-3","102"', b'"19","105"'})
+
+    def test_extract_refuses_incomplete_or_invalid_projection_without_output(self):
+        specification = {"schema": "Warehouse Read", "table": "Stock Items", "table_name": "stock_snapshot", "key": "SKU",
+                         "columns": [{"source": "SKU", "target": "sku", "type": "int64", "nullable": False},
+                                     {"source": "Unit Cost", "target": "cost", "type": "int64", "nullable": False}]}
+        with tempfile.TemporaryDirectory(prefix="rowvane-extract-refusal-") as directory:
+            root = Path(directory)
+            pg = lambda statement: postgres_outbox.postgres_extract_query(PSQL, statement)
+            with self.assertRaises((ValueError, RuntimeError)):
+                postgres_outbox.extract_snapshot(pg, specification, root / "nullable_mismatch")
+            wrong_type = {**specification, "columns": [{**specification["columns"][0], "type": "text"}]}
+            with self.assertRaises((ValueError, RuntimeError)):
+                postgres_outbox.extract_snapshot(pg, wrong_type, root / "type_mismatch")
+            valid = {**specification, "columns": [specification["columns"][0]]}
+            with patch.object(postgres_outbox, "MAX_EXTRACT_ROWS", 1):
+                with self.assertRaises(RuntimeError):
+                    postgres_outbox.extract_snapshot(pg, valid, root / "row_limit")
+            with patch.object(postgres_outbox, "MAX_EXTRACT_BYTES", 8):
+                with self.assertRaises(RuntimeError):
+                    postgres_outbox.extract_snapshot(pg, valid, root / "byte_limit")
+            with patch.object(postgres_outbox, "MAX_EXTRACT_COPY_BYTES", 12):
+                with self.assertRaises(RuntimeError):
+                    postgres_outbox.extract_snapshot(pg, valid, root / "copy_limit")
+            # A column can be deliberately selected as an import key only if
+            # every role-visible row has a unique non-null value.
+            duplicated = {**valid, "key": "On Hand", "columns": [{"source": "On Hand", "target": "key", "type": "int64", "nullable": False}]}
+            sql(PSQL, 'UPDATE "Warehouse Read"."Stock Items" SET "On Hand"=9;')
+            with self.assertRaises(RuntimeError):
+                postgres_outbox.extract_snapshot(pg, duplicated, root / "duplicates")
+            oversized = {**valid, "columns": [valid["columns"][0], {"source": "stock_note", "target": "note", "type": "text", "nullable": True}]}
+            sql(PSQL, 'UPDATE "Warehouse Read"."Stock Items" SET stock_note=repeat(\'x\', 16385);')
+            with self.assertRaises(RuntimeError):
+                postgres_outbox.extract_snapshot(pg, oversized, root / "cell_limit")
+            self.assertEqual(list(root.iterdir()), [])
+            sql(PSQL, 'DELETE FROM "Warehouse Read"."Stock Items";')
+            empty = postgres_outbox.extract_snapshot(pg, valid, root / "empty")
+            self.assertEqual(empty["rows"], "0")
+            self.assertEqual((root / "empty" / "snapshot.csv").read_bytes(), b"sku\n")
+
+
+class SelectSnapshotArgumentsTest(unittest.TestCase):
+    def test_truncated_copy_never_becomes_an_empty_snapshot(self):
+        columns = [{"source": "id", "target": "id", "type": "int64", "nullable": False}]
+        with self.assertRaises(RuntimeError):
+            postgres_outbox.snapshot_csv(columns, b'"{""matched"":true}"\n')
+        with self.assertRaises(RuntimeError):
+            postgres_outbox.snapshot_csv(columns, b'"{""matched"":1}"\n"{""complete"":true}"\n')
+        with self.assertRaises(RuntimeError):
+            postgres_outbox.snapshot_csv(columns, b'"{""matched"":true}"\n"{""complete"":true}"')
+
+    def test_copy_sql_union_order_does_not_change_verified_result(self):
+        columns = [{"source": "id", "target": "id", "type": "int64", "nullable": False}]
+        row = b'"[""1""]"\n'
+        shape = b'"{""matched"":true}"\n'
+        footer = b'"{""complete"":true}"\n'
+        self.assertEqual(postgres_outbox.snapshot_csv(columns, row + shape + footer), (b'id\n"1"\n', 1))
+        for invalid in (shape + row + shape + footer, row + footer, shape + footer + row):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                postgres_outbox.snapshot_csv(columns, invalid)
+
+    def test_invalid_extract_cli_inputs_refuse_before_connection_or_output(self):
+        with tempfile.TemporaryDirectory(prefix="rowvane-select-arguments-") as directory:
+            root = Path(directory)
+            projection = root / "projection.json"
+            projection.write_text('{"schema":"public","schema":"other"}', encoding="utf-8")
+            command = [sys.executable, "-B", ROOT / "examples/postgres_outbox.py", "--psql", "/nonexistent",
+                       "--extract-snapshot", projection, "--output", root / "out"]
+            for extra in ([], ["--mapped"], ["--runtime-dir", str(root)], ["--once"], ["--audit-max-rows", "1"]):
+                with self.subTest(extra=extra):
+                    refused = subprocess.run([*command, *extra], capture_output=True, timeout=5)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertEqual(refused.stdout, b"")
+                    self.assertNotIn(b"psql was not found", refused.stderr)
+                    self.assertFalse((root / "out").exists())
