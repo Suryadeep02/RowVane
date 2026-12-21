@@ -6,7 +6,7 @@ async (page) => {
   const button = (name) => page.getByRole("button", { name, exact: true });
   const id = (number) => "082500be-15ce-40b1-b7de-" + String(number).padStart(12, "0");
   const inventory = origin + "/api/v1/sources";
-  const authenticated = page.waitForRequest((request) => request.url() === inventory);
+  const authenticated = page.waitForRequest((request) => request.url() === inventory + "?key-capacity=yes");
   await button("Sources").click();
   const headers = { Authorization: await (await authenticated).headerValue("authorization") };
   const readStatus = async () => {

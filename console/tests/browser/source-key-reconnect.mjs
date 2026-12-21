@@ -68,7 +68,7 @@ async (page, phase) => {
   }
 
   await button("Sources").press("Enter");
-  const response = page.waitForResponse((reply) => reply.url() === origin + "/api/v1/sources");
+  const response = page.waitForResponse((reply) => reply.url() === origin + "/api/v1/sources?key-capacity=yes");
   await button("Refresh").press("Enter");
   const status = await (await response).json();
   const old = await page.evaluate(() => [document.body.dataset.markerOldRun, document.body.dataset.markerOldCommit]);

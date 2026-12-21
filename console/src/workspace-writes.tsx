@@ -263,7 +263,7 @@ export function WorkspaceWrites({
         canSubmit={ready && !pending && !catalogPending && !columnBusy} busy={otherWork || !!pending || !!catalogPending || columnBusy}
         checkScope={writer && ready && status.capabilities.includes("transaction_check")
           ? { client, cut: observedCut, producer: writer.metadata.producer_id, authority: status.authority_epoch,
-            encrypted: status.capabilities.includes("encrypted_storage") } : undefined}
+            encrypted: status.capabilities.includes("encrypted_storage"), reportRows: status.capabilities.includes("transaction_report_rows") } : undefined}
         submit={(batch, expected, versions) =>
           action("Submitting batch", (writer) => writer.submit(batch, expected, versions))} />
       {status.authority_epoch === undefined && status.capabilities.includes("transaction_check") && <PreparedTransactionFile

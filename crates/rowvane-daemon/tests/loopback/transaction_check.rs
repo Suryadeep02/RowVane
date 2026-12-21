@@ -276,6 +276,30 @@ async fn direct_transaction_report_impact_matches_actual_aggregate_replacement()
         })
     );
     assert!(!preview.to_string().contains("private corrected note"));
+    assert!(preview.get("report_rows").is_none());
+    let mut with_rows = checked.clone();
+    with_rows["include_report_rows"] = json!(true);
+    let mut without_selector = with_rows.clone();
+    without_selector
+        .as_object_mut()
+        .unwrap()
+        .remove("report_impact");
+    let (status, invalid) = check_body(address, &auth, without_selector).await;
+    assert_eq!(status, 400, "{invalid}");
+    assert_eq!(invalid["error"]["code"], "INVALID_BODY");
+    let (status, typed) = check_body(address, &auth, with_rows).await;
+    assert_eq!(status, 200, "{typed}");
+    assert_eq!(typed["report_impact"], preview["report_impact"]);
+    assert_eq!(typed["request_sha256"], preview["request_sha256"]);
+    assert_eq!(typed["report_rows"]["columns"], original["columns"]);
+    assert_eq!(typed["report_rows"]["truncated"], false);
+    assert_eq!(
+        typed["report_rows"]["rows"],
+        json!([
+            {"values":[{"type":"int128","value":"0"}],"delta":"-1"},
+            {"values":[{"type":"int128","value":"1"}],"delta":"1"},
+        ])
+    );
     assert_eq!(
         get(address, &auth, &report_route).await["rows"],
         original["rows"]
@@ -351,12 +375,14 @@ async fn direct_transaction_report_impact_matches_actual_aggregate_replacement()
     assert_eq!(status, 409);
     assert_eq!(old_cut["error"]["code"], "TRANSACTION_CHECK_CUT_CHANGED");
     checked["expected"] = cut(&current);
+    checked["include_report_rows"] = json!(true);
     let (status, replay) = check_body(address, &auth, checked.clone()).await;
     assert_eq!(status, 200, "{replay}");
     assert_eq!(replay["state"], "already_committed");
     assert_eq!(replay["receipt_commit"], committed["receipt"]["commit"]);
     assert_eq!(replay["request_sha256"], preview["request_sha256"]);
     assert!(replay.get("report_impact").is_none());
+    assert!(replay.get("report_rows").is_none());
 
     checked["request"] =
         json!({"producer_id":checked["request"]["producer_id"], "sequence":"3", "mutations":[]});
@@ -385,6 +411,8 @@ async fn direct_transaction_report_impact_matches_actual_aggregate_replacement()
         })
     );
     assert_eq!(cut(&no_change), cut(&current));
+    assert_eq!(no_change["report_rows"]["rows"], json!([]));
+    assert_eq!(no_change["report_rows"]["truncated"], false);
     assert_eq!(persisted_bytes(&root.join("data")), after_replace);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

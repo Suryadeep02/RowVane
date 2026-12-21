@@ -85,6 +85,10 @@ After creating the table, use the **Query editor** to validate and register a `S
 
 For a loaded table, validate your SQL and choose **Build view from loaded data**, or select an existing view and choose **Replace**. If the reply is lost, keep this tab open and reconnect to the original workspace. Choose **Retry exact view operation** to recover its receipt. If the change committed and the catalog could not refresh, choose **Refresh committed view**. Reloading or closing the tab clears the pending request.
 
+If your data starts in a spreadsheet, open **Review a CSV import plan** → **Prepare a CSV import** under Workspace. Follow the steps to profile the file, choose the data types, check the key, and prepare the exact import. After checking the prepared plan and CSV, use **Draft your first report** to start a count or sum report. [CSV import guide](integrate.md#load-an-initial-snapshot-csv)
+
+Before submitting a batch in Workspace, select a report and turn on **Preview changed report rows**. **Check batch** shows the exact total additions and removals and up to 20 typed changed tuples. Use this to check a correction against your expected report result before writing it.
+
 ## Inspect loaded source rows
 
 Open **Source tables** in **Workspace** and choose a table. Open **Table schema** to find the columns and primary key. **Read first rows** shows up to 20 rows in primary-key order and gives the total row count. Choose **Next rows** to continue at the displayed commit. When a newer commit arrives, choose **Start over** to browse from the current first page.
@@ -98,6 +102,8 @@ Enter INT64 keys as whole numbers. Plain TEXT input preserves spaces and uses LF
 After a correction, read the row again to check the new commit. If the cut changed while you were requesting rows, use **Refresh** before trying again. Disk-backed tables show the schema and row count. Encrypted workspaces decrypt requested rows for the current tab. [Source table API](integrate.md#inspect-a-source-table)
 
 To check what a versioned source accepted for a key, open that source under **Sources** and choose **Inspect a source key**. **Check key** shows whether the key is unseen, live, deleted, or retired by window retention. The accepted revision can explain why a late update left a row unchanged. [Inspect a source revision from your integration](integrate.md#inspect-a-source-key)
+
+The expanded versioned source also shows how many revision keys are retained and how many new keys it can still accept. Deleted and window-retired keys count toward this limit.
 
 ## Draft a report from a table
 

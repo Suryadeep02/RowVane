@@ -3,11 +3,11 @@ async (page) => {
   if (new URL(origin).hostname !== "127.0.0.1") throw new Error("Use an empty disposable loopback RowVane workspace.");
   page.setDefaultTimeout(8_000);
   const button = (name) => page.getByRole("button", { name, exact: true });
-  const read = "**/api/v1/sources";
+  const read = "**/api/v1/sources?key-capacity=yes";
   const summary = page.getByRole("region", { name: "Source inventory" });
   const at = (commit) => summary.getByText("Source inventory at commit " + commit + ".", { exact: true }).waitFor();
   const fixtureId = (index) => "48900000-0000-4000-8000-" + String(index).padStart(12, "0");
-  const firstRead = page.waitForRequest((request) => request.method() === "GET" && request.url() === origin + "/api/v1/sources");
+  const firstRead = page.waitForRequest((request) => request.method() === "GET" && request.url() === origin + "/api/v1/sources?key-capacity=yes");
   await button("Sources").press("Enter");
   await page.setViewportSize({ width: 390, height: 844 });
   await at("0");
@@ -53,6 +53,9 @@ async (page) => {
   await orders.getByText("Arrival order", { exact: true }).waitFor();
   await devices.getByText("Versioned", { exact: true }).waitFor();
   await devices.getByText("Window only", { exact: true }).waitFor();
+  await devices.getByText("0 / 100,000", { exact: true }).waitFor();
+  await devices.getByText("100,000", { exact: true }).waitFor();
+  if (await orders.getByRole("region", { name: "Source key capacity" }).count()) throw new Error("Arrival-order source reported a key capacity.");
   const rows = async (panel) => panel.locator("tbody tr").evaluateAll((elements) =>
     elements.map((element) => Array.from(element.cells, (cell) => cell.innerText).join(",")));
   if ((await rows(orders)).join("|") !== "0,0,0,Open|1,0,0,Open") throw new Error("Unexpected empty source positions.");
@@ -123,7 +126,7 @@ async (page) => {
   await page.route(read, (route) => route.fulfill({
     status: 503, contentType: "application/json", json: { error: { code: "NOT_READY" } },
   }), { times: 1 });
-  const failed = page.waitForResponse((reply) => reply.url() === origin + "/api/v1/sources" && reply.status() === 503);
+  const failed = page.waitForResponse((reply) => reply.url() === origin + "/api/v1/sources?key-capacity=yes" && reply.status() === 503);
   await button("Refresh").press("Enter");
   await failed;
   await summary.getByRole("alert").getByText(/Showing the last checked inventory/).waitFor();

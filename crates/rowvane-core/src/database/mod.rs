@@ -10,7 +10,7 @@ mod recorded_trace;
 pub use recorded_trace::{RecordedTrace, TraceRecord};
 mod report_impact;
 pub(crate) use report_impact::ReportImpactCheck;
-pub use report_impact::{ReportImpact, ReportImpactTarget};
+pub use report_impact::{ReportImpact, ReportImpactRow, ReportImpactRows, ReportImpactTarget};
 mod restore;
 pub use restore::ReconstructionWork;
 pub(crate) use restore::{BuildRows, RestoreDatabase, VisitBaseRows};

@@ -8,7 +8,7 @@ async (page) => {
   const column = "2bed3533-31d8-4596-964c-000000000002";
   const source = "2bed3533-31d8-4596-964c-000000000003";
   const endpoint = origin + "/api/v1/sources/" + source + "/clocks";
-  const readInventory = page.waitForRequest((request) => request.url() === origin + "/api/v1/sources");
+  const readInventory = page.waitForRequest((request) => request.url() === origin + "/api/v1/sources?key-capacity=yes");
   let reads = 0;
   const countClockReads = (request) => { if (request.url() === endpoint) reads++; };
   page.on("request", countClockReads);
@@ -53,7 +53,7 @@ async (page) => {
   const afterInventory = new Promise((resolve) => { releaseClock = resolve; });
   let earlier;
   const clockRead = page.waitForResponse((reply) => reply.url() === endpoint && reply.ok());
-  await page.route(origin + "/api/v1/sources", async (route) => {
+  await page.route(origin + "/api/v1/sources?key-capacity=yes", async (route) => {
     await afterAdvance;
     await route.continue();
   }, { times: 1 });

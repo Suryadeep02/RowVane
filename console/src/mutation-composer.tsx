@@ -6,7 +6,7 @@ import { downloadJson } from "./download-json.ts";
 import { revenueSample } from "./sample.ts";
 import { TransactionReportImpact, TransactionReportPicker } from "./transaction-report-impact.tsx";
 
-type CheckScope = { client: LocalClient; cut: Cut; producer: string; authority?: string; encrypted: boolean };
+type CheckScope = { client: LocalClient; cut: Cut; producer: string; authority?: string; encrypted: boolean; reportRows?: boolean };
 
 function checkFailure(problem: unknown): string {
   if (problem instanceof ApiFailure) {
@@ -51,6 +51,7 @@ export function MutationComposer({ tables, reports = [], commit, sequence, confi
   const [error, setError] = useState<Error>();
   const [checking, setChecking] = useState(false);
   const [reportId, setReportId] = useState("");
+  const [showReportRows, setShowReportRows] = useState(false);
   const [review, setReview] = useState<{ report: TransactionCheck; request: TransactionBatch }>();
   const [checkError, setCheckError] = useState("");
   const checkInFlight = useRef<AbortController | undefined>(undefined);
@@ -65,6 +66,12 @@ export function MutationComposer({ tables, reports = [], commit, sequence, confi
   const blocked = !canSubmit || busy || staleSchema || (samplePreview && !sampleViewRegistered) || (useGuard && previewCommit !== commit);
   const checked = review?.report;
   const selectedReport = checkScope && reports.find((report) => report.view_id === reportId);
+  const includeReportRows = !!(checkScope?.reportRows && selectedReport && showReportRows);
+
+  useLayoutEffect(() => {
+    setShowReportRows(false);
+  }, [selectedReport?.view_id, selectedReport?.generation, checkScope?.client, checkScope?.cut.instance_id,
+    checkScope?.cut.run_id, checkScope?.authority, checkScope?.reportRows]);
 
   useLayoutEffect(() => {
     setChecking(false);
@@ -76,7 +83,7 @@ export function MutationComposer({ tables, reports = [], commit, sequence, confi
     };
   }, [batch, draftVersions, staleSchema, useGuard, previewCommit, sequence, checkScope?.client, checkScope?.producer,
     checkScope?.cut.instance_id, checkScope?.cut.run_id, checkScope?.cut.published_commit, checkScope?.authority,
-    selectedReport?.view_id, selectedReport?.generation]);
+    selectedReport?.view_id, selectedReport?.generation, includeReportRows]);
 
   function versionGuards() {
     const versions = Object.fromEntries(Object.entries(draftVersions).filter(([, version]) => version !== "1"));
@@ -93,7 +100,7 @@ export function MutationComposer({ tables, reports = [], commit, sequence, confi
     try {
       const request = { expected_commit: useGuard ? previewCommit : null, mutations: batch, schema_versions: versionGuards() };
       const result = await checkScope.client.checkTransaction({ producer_id: checkScope.producer, sequence, ...request },
-        checkScope.cut, operation.signal, selectedReport);
+        checkScope.cut, operation.signal, selectedReport, includeReportRows);
       if (checkInFlight.current === operation) setReview({ report: result, request });
     } catch (problem) {
       if (checkInFlight.current === operation) setCheckError(checkFailure(problem));
@@ -257,13 +264,20 @@ export function MutationComposer({ tables, reports = [], commit, sequence, confi
             <button type="button" disabled={busy} onClick={() => setPreviewCommit(commit)}>Use current commit {commit}</button>
           )}
           {sequence && <p>Producer sequence <span className="numeric">{sequence}</span></p>}
-          {checkScope && <TransactionReportPicker reports={reports} selected={selectedReport} onSelect={setReportId} disabled={busy} />}
+          {checkScope && <TransactionReportPicker reports={reports} selected={selectedReport} onSelect={(id) => {
+            setReportId(id);
+            setShowReportRows(false);
+          }} disabled={busy} />}
+          {selectedReport && checkScope?.reportRows && <label className="checkbox">
+            <input type="checkbox" checked={showReportRows} disabled={busy} onChange={(event) => setShowReportRows(event.target.checked)} />
+            Preview changed report rows
+          </label>}
           {checking && <p role="status">Checking the batch against the engine…</p>}
           {checkError && <p role="alert" className="error">{checkError}</p>}
           {checked && <p role="status">{checked.state === "already_committed"
             ? `This batch committed at ${checked.receipt_commit}.`
             : `Check passed at commit ${checked.published_commit}. ${checked.operation_count} ${checked.operation_count === "1" ? "operation" : "operations"} would change ${checked.changed_key_count} ${checked.changed_key_count === "1" ? "key" : "keys"}.`}</p>}
-          <TransactionReportImpact report={selectedReport} impact={checked?.report_impact} />
+          <TransactionReportImpact report={selectedReport} impact={checked?.report_impact} preview={checked?.report_rows} />
           <div className="editor-actions">
             {checkScope && <button type="button" disabled={blocked || checking || !sequence} onClick={() => void checkBatch()}>Check batch</button>}
             {checked?.state === "would_commit" && <button type="button" disabled={blocked || checking}

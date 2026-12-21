@@ -149,7 +149,7 @@ def call_openai(request, key):
         connection.close()
 
 
-def structured_response(response, purpose):
+def structured_response(response, purpose, *, object_pairs_hook=None):
     if not isinstance(response, dict) or response.get("status") != "completed":
         raise DraftError(f"OpenAI did not complete the {purpose}.")
     output = response.get("output")
@@ -168,7 +168,7 @@ def structured_response(response, purpose):
     if content[0].get("type") != "output_text" or not isinstance(content[0].get("text"), str):
         raise DraftError(error)
     try:
-        parsed = json.loads(content[0]["text"])
+        parsed = json.loads(content[0]["text"], object_pairs_hook=object_pairs_hook)
         if not isinstance(parsed, dict):
             raise DraftError(error)
     except (ValueError, RecursionError):

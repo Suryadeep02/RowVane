@@ -14,7 +14,7 @@
     "question": "How do I load a spreadsheet or CSV?",
     "terms": ["csv", "spreadsheet", "excel", "file import", "column type", "initial snapshot", "leading zeros"],
     "answer": "Save the sheet as a CSV. Profile it to check the column types and the key, then prepare and load a typed snapshot.",
-    "steps": ["Choose a column that identifies one row. Review leading-zero IDs and blank values before importing.", "Prepare and review your plan using the guide. Open the review in Workspace to verify the original CSV."],
+    "steps": ["Open Prepare a CSV import in Workspace. Profile the original file and choose a key and column types.", "Download the schema and follow the native prepare and review steps. Verify both files to unlock the import instructions and first report draft."],
     "destination": "csv-plan",
     "action": "Review a CSV plan",
     "reference": {"label": "Load an initial snapshot CSV", "path": "docs/integrate.md#load-an-initial-snapshot-csv"}

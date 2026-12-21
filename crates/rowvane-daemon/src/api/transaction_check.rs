@@ -3,8 +3,8 @@ use super::{
     StoreLifecycle, TransactionInput, decode, encode_reply, published_reply,
 };
 use rowvane_core::{
-    Error, Result,
-    database::{ReportImpact, ReportImpactTarget},
+    Column, Error, Result,
+    database::{ReportImpact, ReportImpactRow, ReportImpactTarget},
     durable::{DecimalU64, Id, ProducerSlotKey},
 };
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use std::sync::Arc;
 pub(crate) const CAPABILITY: &str = "transaction_check";
 pub(crate) const SLOT_CAPABILITY: &str = "producer_slot_transaction_check";
 pub(crate) const REPORT_CAPABILITY: &str = "transaction_report_impact";
+pub(crate) const ROWS_CAPABILITY: &str = "transaction_report_rows";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +21,8 @@ struct CheckRequest {
     expected: ReadCut,
     request: CheckInput,
     report_impact: Option<ReportSelector>,
+    #[serde(default)]
+    include_report_rows: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -65,6 +68,16 @@ pub(crate) struct Observation {
     pub(crate) receipt_commit: Option<DecimalU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_impact: Option<ReportObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) report_rows: Option<ReportRowsObservation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReportRowsObservation {
+    columns: Vec<Column>,
+    rows: Vec<ReportImpactRow>,
+    truncated: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -103,6 +116,9 @@ impl ReportObservation {
 
 impl Observation {
     pub(crate) fn matches_report(&self, requested: Option<&ReportSelector>) -> bool {
+        if self.report_rows.is_some() {
+            return false;
+        }
         match (self.report_impact.as_ref(), requested) {
             (Some(report), Some(requested)) => report.matches(requested),
             (None, None) => true,
@@ -123,7 +139,14 @@ impl EngineAccess {
             expected,
             request,
             report_impact,
+            include_report_rows,
         } = decode(&command.body)?;
+        if include_report_rows && report_impact.is_none() {
+            return Err(Error::new(
+                "INVALID_BODY",
+                "report rows require a selected report",
+            ));
+        }
         if report_impact
             .as_ref()
             .is_some_and(|report| report.generation.get() == 0)
@@ -157,15 +180,49 @@ impl EngineAccess {
             }
             (Arc::clone(&root.state), root.options.clone())
         };
-        let report = report_impact.as_ref().map(ReportSelector::target);
+        let report = report_impact
+            .as_ref()
+            .map(|selector| (selector.target(), include_report_rows));
         let observation = options
-            .check_transaction_for(&state, &origin, sequence.get(), request, report)
-            .and_then(|checked| {
+            .check_transaction_for_with_rows(&state, &origin, sequence.get(), request, report)
+            .and_then(|mut checked| {
                 let (producer, key) = match origin {
                     GroupOrigin::Producer(producer) => (producer, None),
                     GroupOrigin::Slot(key) => (state.slot_producer(key)?.clone(), Some(key)),
                 };
-                Ok((producer, key, checked))
+                let report_rows = checked
+                    .report_rows
+                    .take()
+                    .zip(report)
+                    .map(|(mut preview, (target, _))| {
+                        state
+                            .database()
+                            .snapshot_ref(target.view_id)
+                            .map(|snapshot| {
+                                // Bound column metadata independently of the bounded row prefix.
+                                let size = snapshot.columns.iter().fold(0_u64, |bytes, column| {
+                                    bytes.saturating_add(
+                                        (column.name.as_str().len() as u64)
+                                            .saturating_mul(6)
+                                            .saturating_add(128),
+                                    )
+                                });
+                                let columns = if size <= 32 * 1024 {
+                                    snapshot.columns.to_vec()
+                                } else {
+                                    preview.truncated |= !preview.rows.is_empty();
+                                    preview.rows.clear();
+                                    Vec::new()
+                                };
+                                ReportRowsObservation {
+                                    columns,
+                                    rows: preview.rows,
+                                    truncated: preview.truncated,
+                                }
+                            })
+                    })
+                    .transpose()?;
+                Ok((producer, key, checked, report_rows))
             })
             .map_err(|error| match error.code.as_str() {
                 "BATCH_LIMIT" | "WORK_LIMIT" | "MEMORY_LIMIT" | "GROUP_LIMIT" | "DELTA_LIMIT" => {
@@ -189,7 +246,7 @@ impl EngineAccess {
         if self.active.lock().expect("writer admission").is_some() {
             return Ok(super::view_building());
         }
-        let (producer_id, key, observation) = observation?;
+        let (producer_id, key, observation, report_rows) = observation?;
         let receipt = observation.receipt;
         let report_impact = report_impact
             .zip(observation.report_impact)
@@ -213,6 +270,7 @@ impl EngineAccess {
                 changed_key_count: receipt.changed_key_count,
                 receipt_commit: observation.already_committed.then_some(receipt.commit),
                 report_impact,
+                report_rows,
             },
         )))
     }

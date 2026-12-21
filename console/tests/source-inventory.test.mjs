@@ -42,6 +42,47 @@ test("source inventory authenticates a read and preserves exact counters", async
   }
 });
 
+test("negotiated source key capacity covers every versioned feed at the inventory cut", async () => {
+  const capacity = { source_id: next.source_id, retained_keys: "99999", key_limit: "100000", remaining_keys: "1" };
+  const valid = { ...cut, sources: [source, next], key_capacity: [capacity] };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/sources?key-capacity=yes");
+    assert.equal(init.method, "GET");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    return Response.json(valid);
+  });
+  assert.deepEqual(await client.sourceInventory(cut, undefined, true), valid);
+  for (const value of [
+    { ...valid, key_capacity: [] }, { ...valid, key_capacity: [capacity, capacity] },
+    { ...valid, key_capacity: [{ ...capacity, source_id: source.source_id }] },
+    { ...valid, key_capacity: [{ ...capacity, retained_keys: "100001", remaining_keys: "0" }] },
+    { ...valid, key_capacity: [{ ...capacity, remaining_keys: "2" }] },
+    { ...valid, key_capacity: [{ ...capacity, key_limit: "0" }] },
+  ]) {
+    const invalid = new LocalClient(token, async () => Response.json(value));
+    await assert.rejects(invalid.sourceInventory(cut, undefined, true), { code: "PROTOCOL_ERROR" });
+  }
+  await assert.rejects(new LocalClient(token, async () => Response.json({ ...cut, sources: [source, next] }))
+    .sourceInventory(cut, undefined, true), { code: "PROTOCOL_ERROR" });
+});
+
+test("negotiated inventory accepts the maximum supported number of sources and partitions", async () => {
+  const makeId = (number) => "48900000-0000-4000-8000-" + String(number).padStart(12, "0");
+  const max = "18446744073709551615";
+  const sources = Array.from({ length: 32 }, (_, index) => ({
+    source_id: makeId(index + 1), table_id: makeId(index + 40), epoch: max, schema_version: max,
+    mode: "versioned", retention: "window_only",
+    partitions: Array.from({ length: 32 }, (_, partition) => ({
+      partition, high_water: max, partition_ended: false, control_sequence: max,
+    })),
+  }));
+  const key_capacity = sources.map(({ source_id }) => ({ source_id, retained_keys: "100000", key_limit: "100000", remaining_keys: "0" }));
+  const document = { ...cut, published_commit: max, sources, key_capacity, lineage: { kind: "released", authority_epoch: makeId(80) } };
+  assert.ok(JSON.stringify(document).length > 128 * 1024);
+  const client = new LocalClient(token, async () => Response.json(document));
+  assert.deepEqual((await client.sourceInventory(cut, undefined, true)).key_capacity, key_capacity);
+});
+
 test("source inventory rejects wrong cuts, extra payloads, and impossible source positions", async () => {
   const good = { ...cut, sources: [source] };
   for (const reply of [

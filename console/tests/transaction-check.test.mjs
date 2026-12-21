@@ -84,3 +84,34 @@ test("transaction checks and fingerprints refuse oversized streamed metadata", a
   await assert.rejects(client.checkTransaction(request, cut), { code: "PROTOCOL_ERROR" });
   await assert.rejects(client.fingerprint(request, cut), { code: "PROTOCOL_ERROR" });
 });
+
+test("typed report changes are explicit, typed, ordered and consistent with exact totals", async () => {
+  const selected = { view_id: table, generation: "1" };
+  const impact = { ...selected, changed_distinct_rows: "2", added_multiplicity: "9007199254740993", removed_multiplicity: "2" };
+  const rows = { columns: [{ name: "note", data_type: "text", nullable: true }], truncated: false, rows: [
+    { values: [{ type: "text", value: null }], delta: "-2" },
+    { values: [{ type: "text", value: "new" }], delta: "9007199254740993" },
+  ] };
+  const reply = { ...preview, report_impact: impact, report_rows: rows };
+  const client = new LocalClient(token, async (path, options) => {
+    assert.equal(path, "/api/v1/transactions/check");
+    assert.deepEqual(JSON.parse(options.body), { expected: cut, request, report_impact: selected, include_report_rows: true });
+    return Response.json(reply);
+  });
+  assert.deepEqual(await client.checkTransaction(request, cut, undefined, selected, true), reply);
+  const observe = (document) => new LocalClient(token, async () => Response.json(document));
+  await assert.rejects(observe(reply).checkTransaction(request, cut, undefined, selected), { code: "PROTOCOL_ERROR" });
+  for (const malformed of [undefined, { ...rows, truncated: true }, { ...rows, rows: rows.rows.toReversed() },
+    { ...rows, rows: [{ ...rows.rows[0], delta: "-1" }, rows.rows[1]] },
+    { ...rows, rows: [{ ...rows.rows[0], delta: "0" }, rows.rows[1]] },
+    { ...rows, rows: [{ ...rows.rows[0], values: [{ type: "int64", value: "1" }] }, rows.rows[1]] },
+  ]) {
+    await assert.rejects(observe({ ...reply, report_rows: malformed }).checkTransaction(request, cut, undefined, selected, true), { code: "PROTOCOL_ERROR" });
+  }
+  const prefix = { ...rows, rows: rows.rows.slice(0, 1), truncated: true };
+  assert.deepEqual((await observe({ ...reply, report_rows: prefix }).checkTransaction(request, cut, undefined, selected, true)).report_rows, prefix);
+  await assert.rejects(observe({ ...reply, report_rows: { ...prefix, rows: [{ ...rows.rows[0], delta: "-1" }] } })
+    .checkTransaction(request, cut, undefined, selected, true), { code: "PROTOCOL_ERROR" });
+  const oversized = { ...rows, rows: [rows.rows[0], { ...rows.rows[1], values: [{ type: "text", value: "x".repeat(16_385) }] }] };
+  await assert.rejects(observe({ ...reply, report_rows: oversized }).checkTransaction(request, cut, undefined, selected, true), { code: "PROTOCOL_ERROR" });
+});

@@ -4,7 +4,7 @@ async (page) => {
   page.setDefaultTimeout(8_000);
   await page.setViewportSize({ width: 390, height: 844 });
   const button = (name) => page.getByRole("button", { name, exact: true });
-  const authenticated = page.waitForRequest((request) => request.url() === origin + "/api/v1/sources");
+  const authenticated = page.waitForRequest((request) => request.url() === origin + "/api/v1/sources?key-capacity=yes");
   await button("Sources").press("Enter");
   const authorization = await (await authenticated).headerValue("authorization");
   const headers = { Authorization: authorization };

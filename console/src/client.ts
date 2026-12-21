@@ -143,7 +143,13 @@ export type SourceSummary = {
   retention: "keep_rows" | "window_only";
   partitions: SourcePartition[];
 };
-export type SourceInventory = Cut & { sources: SourceSummary[] };
+export type SourceKeyCapacity = {
+  source_id: string;
+  retained_keys: string;
+  key_limit: string;
+  remaining_keys: string;
+};
+export type SourceInventory = Cut & { sources: SourceSummary[]; key_capacity?: SourceKeyCapacity[] };
 export type SourceLineage =
   | { kind: "original" }
   | { kind: "guarded"; backup_index_sha256: string }
@@ -258,6 +264,12 @@ export type ReportImpact = ReportImpactTarget & {
   removed_multiplicity: string;
 };
 
+export type ReportRowsPreview = {
+  columns: MaterializedResult["columns"];
+  rows: { values: Cell[]; delta: string }[];
+  truncated: boolean;
+};
+
 export type TransactionCheck = Cut & {
   producer_id: string;
   sequence: string;
@@ -267,6 +279,7 @@ export type TransactionCheck = Cut & {
   changed_key_count: string;
   receipt_commit: string | null;
   report_impact?: ReportImpact;
+  report_rows?: ReportRowsPreview;
 };
 
 export type RollingClockCheck = Cut & {
@@ -416,6 +429,7 @@ const TRANSACTION_METADATA_BYTES = 65_536;
 const MAX_MULTIPLICITY = (1n << 127n) - 1n;
 const INPUT_TYPES: readonly string[] = ["int64", "text", "bool", "timestamp_utc"];
 const SOURCE_INVENTORY_BYTES = 128 * 1024;
+const SOURCE_KEY_CAPACITY_BYTES = 144 * 1024;
 const SOURCE_PROGRESS_BYTES = 192 * 1024;
 const SOURCE_READINESS_BYTES = 512 * 1024;
 const SOURCE_CLOCKS_BYTES = 8 * 1024;
@@ -644,6 +658,47 @@ function checkedReportImpact(raw: unknown, target: ReportImpactTarget): ReportIm
     throw new ApiFailure("PROTOCOL_ERROR");
   }
   return { view_id, generation, changed_distinct_rows, added_multiplicity, removed_multiplicity };
+}
+
+function checkedReportRows(raw: unknown, impact: ReportImpact): ReportRowsPreview {
+  const document = object(raw);
+  const { columns: rawColumns, rows: rawRows, truncated } = document;
+  if (Object.keys(document).length !== 3 || !Array.isArray(rawColumns) || rawColumns.length > 2_000 ||
+      !Array.isArray(rawRows) || rawRows.length > 20 || typeof truncated !== "boolean" ||
+      (rawColumns.length === 0 && rawRows.length !== 0)) throw new ApiFailure("PROTOCOL_ERROR");
+  const columns = resultColumns(rawColumns);
+  if (new Set(columns.map((column) => column.name)).size !== columns.length ||
+      columns.some((column) => !column.name || column.name.includes("\0") || !validText(column.name))) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const encoder = new TextEncoder();
+  let added = 0n;
+  let removed = 0n;
+  let previous: Cell[] | undefined;
+  const rows = rawRows.map((rawRow) => {
+    const { values, delta } = object(rawRow);
+    if (Object.keys(object(rawRow)).length !== 2 || !integer(delta, -(1n << 127n), MAX_MULTIPLICITY) || delta === "0" ||
+        !Array.isArray(values) || values.length !== columns.length ||
+        !columns.every((column, index) => cellMatches(values[index], column.data_type, column.nullable) &&
+          Object.keys(object(values[index])).length === 2 &&
+          (column.data_type !== "text" || values[index].value === null || validText(values[index].value))) ||
+        (previous && compareTuple(previous, values as Cell[], encoder) >= 0)) throw new ApiFailure("PROTOCOL_ERROR");
+    previous = values as Cell[];
+    const weight = BigInt(delta);
+    if (weight < 0n) removed -= weight;
+    else added += weight;
+    return { values: previous, delta };
+  });
+  const missing = BigInt(impact.changed_distinct_rows) - BigInt(rows.length);
+  const remainingAdded = BigInt(impact.added_multiplicity) - added;
+  const remainingRemoved = BigInt(impact.removed_multiplicity) - removed;
+  const maxRemoved = 1n << 127n;
+  const minimumMissing = (remainingAdded + MAX_MULTIPLICITY - 1n) / MAX_MULTIPLICITY +
+    (remainingRemoved + maxRemoved - 1n) / maxRemoved;
+  if (missing < 0n || truncated !== (missing > 0n) || remainingAdded < 0n || remainingRemoved < 0n ||
+      (missing === 0n && remainingAdded + remainingRemoved !== 0n) ||
+      remainingAdded + remainingRemoved < missing || minimumMissing > missing) throw new ApiFailure("PROTOCOL_ERROR");
+  return { columns, rows, truncated };
 }
 
 function checkedSourceLineage(raw: unknown): SourceLineage {
@@ -1365,9 +1420,28 @@ export class LocalClient {
     return value as unknown as Status;
   }
 
-  async sourceInventory(expected: Cut, signal?: AbortSignal): Promise<SourceInventory> {
-    const response = await this.#fetch("/sources", signal);
-    return checkedSourceInventory(await this.#readJson(response, signal, SOURCE_INVENTORY_BYTES), expected);
+  async sourceInventory(expected: Cut, signal?: AbortSignal, includeKeyCapacity = false): Promise<SourceInventory> {
+    const response = await this.#fetch(includeKeyCapacity ? "/sources?key-capacity=yes" : "/sources", signal);
+    const document = await this.#readJson(response, signal, includeKeyCapacity ? SOURCE_KEY_CAPACITY_BYTES : SOURCE_INVENTORY_BYTES);
+    const inventory = checkedSourceInventory(document, expected);
+    if (!includeKeyCapacity) return inventory;
+    const { key_capacity } = object(document);
+    const versioned = inventory.sources.filter((source) => source.mode === "versioned");
+    if (!Array.isArray(key_capacity) || key_capacity.length !== versioned.length) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const capacity = key_capacity.map((raw, index) => {
+      const entry = object(raw);
+      const { source_id, retained_keys, key_limit, remaining_keys } = entry;
+      if (Object.keys(entry).length !== 4 || source_id !== versioned[index]?.source_id ||
+          !integer(key_limit, 1n, MAX_U64) || !integer(retained_keys, 0n, BigInt(key_limit)) ||
+          !integer(remaining_keys, 0n, BigInt(key_limit)) ||
+          BigInt(retained_keys) + BigInt(remaining_keys) !== BigInt(key_limit)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      return { source_id, retained_keys, key_limit, remaining_keys } as SourceKeyCapacity;
+    });
+    return { ...inventory, key_capacity: capacity };
   }
 
   async checkpointProfile(expected: Cut & Pick<Status, "checkpoint">, signal?: AbortSignal): Promise<CheckpointObservation> {
@@ -2138,18 +2212,19 @@ export class LocalClient {
     return this.#fingerprint(JSON.stringify(input), input.producer_id, input.sequence, expected, signal);
   }
 
-  async checkTransaction(input: Transaction, expected: Cut, signal?: AbortSignal, report?: ReportImpactTarget): Promise<TransactionCheck> {
+  async checkTransaction(input: Transaction, expected: Cut, signal?: AbortSignal, report?: ReportImpactTarget, includeReportRows = false): Promise<TransactionCheck> {
     if (!id(input.producer_id) || !integer(input.sequence, 1n, MAX_U64) ||
         (input.expected_commit !== null && !integer(input.expected_commit, 0n, MAX_U64))) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
-    if (report && (!id(report.view_id) || !integer(report.generation, 1n, MAX_U64))) throw new ApiFailure("PROTOCOL_ERROR");
+    if ((includeReportRows && !report) || (report && (!id(report.view_id) || !integer(report.generation, 1n, MAX_U64)))) throw new ApiFailure("PROTOCOL_ERROR");
     const { instance_id, run_id, published_commit } = expected;
     const target = report && { view_id: report.view_id, generation: report.generation };
-    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request: input, report_impact: target });
+    const body = JSON.stringify({ expected: { instance_id, run_id, published_commit }, request: input, report_impact: target,
+      ...(includeReportRows && { include_report_rows: true }) });
     if (new TextEncoder().encode(body).length > MAX_TRANSACTION_BYTES) throw new ApiFailure("TRANSACTION_CHECK_LIMIT");
     const reply = await this.#fetch("/transactions/check", signal, body);
-    const value = cut(await this.#readJson(reply, signal, TRANSACTION_METADATA_BYTES), expected);
+    const value = cut(await this.#readJson(reply, signal, includeReportRows ? 2 * TRANSACTION_METADATA_BYTES : TRANSACTION_METADATA_BYTES), expected);
     const { producer_id, sequence, request_sha256, state, receipt_commit, operation_count, changed_key_count } = value;
     if (value.published_commit !== published_commit || producer_id !== input.producer_id || sequence !== input.sequence ||
         !digest(request_sha256) || operation_count !== input.mutations.length.toString() ||
@@ -2168,8 +2243,11 @@ export class LocalClient {
     } else if (value.report_impact !== undefined) {
       throw new ApiFailure("PROTOCOL_ERROR");
     }
+    let report_rows: ReportRowsPreview | undefined;
+    if (includeReportRows && report_impact) report_rows = checkedReportRows(value.report_rows, report_impact);
+    else if (value.report_rows !== undefined) throw new ApiFailure("PROTOCOL_ERROR");
     return { instance_id, run_id, published_commit, producer_id, sequence, request_sha256, state,
-      operation_count, changed_key_count, receipt_commit, ...(report_impact && { report_impact }) };
+      operation_count, changed_key_count, receipt_commit, ...(report_impact && { report_impact }), ...(report_rows && { report_rows }) };
   }
 
   async fingerprintRequestFile(savedJson: string, producer: string, sequence: string, expected: Cut, signal?: AbortSignal) {

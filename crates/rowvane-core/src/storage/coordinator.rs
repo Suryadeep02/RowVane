@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Error, Identifier, Result,
-    database::{ReportImpact, ReportImpactCheck, ReportImpactTarget, Snapshot},
+    database::{ReportImpact, ReportImpactCheck, ReportImpactRows, ReportImpactTarget, Snapshot},
     durable::*,
     journal::{Frame, JournalWriter, MAX_FRAME_BYTES, MAX_GROUP_FRAMES, WriterStatus},
     limits::Limits,
@@ -30,6 +30,7 @@ pub struct TransactionCheck {
     pub request_sha256: String,
     pub receipt: StableReceipt,
     pub report_impact: Option<ReportImpact>,
+    pub report_rows: Option<ReportImpactRows>,
 }
 
 pub enum RollingClockCheck {
@@ -107,6 +108,7 @@ impl StoreOptions {
         let report = ReportImpactCheck {
             target: report,
             summary: &mut summary,
+            rows: None,
         };
         match state.prepare_rolling_clock_with_report(request, false, Some(report))? {
             DurablePreparation::Pending(candidate) => {
@@ -156,6 +158,23 @@ impl StoreOptions {
         request: Request,
         report: Option<ReportImpactTarget<'_>>,
     ) -> Result<TransactionCheck> {
+        self.check_transaction_for_with_rows(
+            state,
+            origin,
+            sequence,
+            request,
+            report.map(|target| (target, false)),
+        )
+    }
+
+    pub fn check_transaction_for_with_rows(
+        &self,
+        state: &DurableState,
+        origin: &GroupOrigin,
+        sequence: u64,
+        request: Request,
+        report: Option<(ReportImpactTarget<'_>, bool)>,
+    ) -> Result<TransactionCheck> {
         let (producer, slot) = match origin {
             GroupOrigin::Producer(producer) => (producer, None),
             GroupOrigin::Slot(key) => (state.slot_producer(*key)?, Some(*key)),
@@ -170,7 +189,7 @@ impl StoreOptions {
         slot: Option<ProducerSlotKey>,
         sequence: u64,
         request: Request,
-        report: Option<ReportImpactTarget<'_>>,
+        report: Option<(ReportImpactTarget<'_>, bool)>,
     ) -> Result<TransactionCheck> {
         if self.disk_state || state.database().uses_cold_rows() {
             return Err(Error::new(
@@ -195,9 +214,11 @@ impl StoreOptions {
             )
         };
         let mut report_summary = ReportImpact::default();
-        let report_check = report.map(|target| ReportImpactCheck {
+        let mut report_rows = ReportImpactRows::default();
+        let report_check = report.map(|(target, include_rows)| ReportImpactCheck {
             target,
             summary: &mut report_summary,
+            rows: include_rows.then_some(&mut report_rows),
         });
         match state.prepare_submit_check(
             producer,
@@ -220,6 +241,8 @@ impl StoreOptions {
                     request_sha256: batch.request_sha256.clone(),
                     receipt: batch.receipt.clone(),
                     report_impact: report.map(|_| report_summary),
+                    report_rows: report
+                        .and_then(|(_, include_rows)| include_rows.then_some(report_rows)),
                 })
             }
             DurablePreparation::Existing(DurableReceipt::Data(receipt)) => {
@@ -233,6 +256,7 @@ impl StoreOptions {
                     request_sha256,
                     receipt,
                     report_impact: None,
+                    report_rows: None,
                 })
             }
             _ => Err(invariant()),

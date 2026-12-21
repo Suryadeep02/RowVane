@@ -19,10 +19,11 @@ async (page) => {
     if (request.url() === origin + "/api/v1/source-batches" && request.method() === "POST") sent.push(request);
     if (request.url() === origin + `/api/v1/sources/${source}/partitions/0` && request.method() === "GET") reads.push(request);
   });
-  await page.route(origin + "/api/v1/sources", async (route) => {
+  await page.route(origin + "/api/v1/sources?key-capacity=yes", async (route) => {
     const response = await route.fetch();
     const inventory = await response.json();
     inventory.sources = inventory.sources.filter((item) => item.source_id !== source);
+    inventory.key_capacity = inventory.key_capacity.filter((item) => item.source_id !== source);
     await route.fulfill({ response, json: inventory });
   });
   await button("Sources").press("Enter");
@@ -63,6 +64,6 @@ async (page) => {
       report.rows[0].values[1].value !== "6281" || report.rows[0].multiplicity !== "1") {
     throw new Error("The saved report did not keep the exact checked row once.");
   }
-  await page.unroute(origin + "/api/v1/sources");
+  await page.unroute(origin + "/api/v1/sources?key-capacity=yes");
   return "Recovered the exact receipt after a real restart and tab reload without another POST, with one committed row.";
 }

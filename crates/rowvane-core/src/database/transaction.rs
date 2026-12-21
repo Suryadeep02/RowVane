@@ -362,6 +362,9 @@ impl Database {
                     && check.target.view_id == view_id
                 {
                     *check.summary = ReportImpact::from_delta(&output, &mut budget)?;
+                    if let Some(rows) = &mut check.rows {
+                        **rows = super::ReportImpactRows::from_delta(&output, &mut budget)?;
+                    }
                 }
             }
         }

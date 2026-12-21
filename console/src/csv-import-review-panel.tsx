@@ -4,6 +4,8 @@ import type { Cut } from "./client.ts";
 import { matchesReviewedCsv, readCsvReview } from "./csv-import-review.ts";
 import type { CsvReview } from "./csv-import-review.ts";
 import { CsvImportRecoveryPanel } from "./csv-import-recovery-panel.tsx";
+import { matchesCheckedPlan } from "./csv-import-recovery.ts";
+import { CheckedCsvImport, CsvImportWizard, useCsvImportWizard } from "./csv-import-wizard-panel.tsx";
 
 type Check = "pending" | "match" | "mismatch" | "unreadable";
 
@@ -14,12 +16,22 @@ const checkMessages: Record<Check, string> = {
   unreadable: "Could not read the selected CSV. Choose the file again.",
 };
 
+const planMessages: Record<Check, string> = {
+  pending: "Checking the prepared plan…",
+  match: "The prepared plan matches this review.",
+  mismatch: "The prepared plan differs from this review. Choose the original prepared plan.",
+  unreadable: "Could not read the prepared plan. Choose the file again.",
+};
+
 export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
   const [review, setReview] = useState<CsvReview>();
+  const wizard = useCsvImportWizard(review);
   const [reading, setReading] = useState(false);
   const [check, setCheck] = useState<Check>();
+  const [planCheck, setPlanCheck] = useState<Check>();
   const [error, setError] = useState("");
   const sequence = useRef(0);
+  const planSequence = useRef(0);
   const picker = useRef<HTMLInputElement>(null);
 
   async function openReview(event: ChangeEvent<HTMLInputElement>) {
@@ -27,8 +39,10 @@ export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
     event.currentTarget.value = "";
     if (!file) return;
     const request = ++sequence.current;
+    planSequence.current += 1;
     setReview(undefined);
     setCheck(undefined);
+    setPlanCheck(undefined);
     setError("");
     setReading(true);
     try {
@@ -55,11 +69,27 @@ export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
     }
   }
 
+  async function verifyPlan(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.item(0);
+    event.currentTarget.value = "";
+    if (!review?.plan_sha256 || !file) return;
+    const request = ++planSequence.current;
+    setPlanCheck("pending");
+    try {
+      const match = await matchesCheckedPlan({ plan_sha256: review.plan_sha256 }, file);
+      if (planSequence.current === request) setPlanCheck(match ? "match" : "mismatch");
+    } catch {
+      if (planSequence.current === request) setPlanCheck("unreadable");
+    }
+  }
+
   function clear() {
     sequence.current += 1;
+    planSequence.current += 1;
     picker.current?.focus();
     setReview(undefined);
     setCheck(undefined);
+    setPlanCheck(undefined);
     setError("");
     setReading(false);
   }
@@ -67,6 +97,7 @@ export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
   const key = review?.columns.find((column) => column.name === review.primary_key);
   return <details id="workspace-csv-review" className="panel csv-review">
     <summary>Review a CSV import plan</summary>
+    <CsvImportWizard wizard={wizard} />
     <p>Run <code>rowvane-daemon review-csv-snapshot --plan PLAN --input CSV --bind-plan yes</code> and save its output as JSON.</p>
     <div className="editor-actions">
       <label htmlFor="csv-review-file">CSV review file</label>
@@ -87,7 +118,17 @@ export function CsvImportReviewPanel({ scope }: { scope: Cut }) {
         <input id="csv-review-original" type="file" accept=".csv,text/csv" onChange={(event) => void verifyCsv(event)} />
       </div>
       <p role="status">{check ? checkMessages[check] : "Select the original CSV to verify its fingerprint in this browser."}</p>
+      {review.plan_sha256 ? <>
+        <div className="editor-actions">
+          <label htmlFor="csv-review-plan">Prepared CSV plan to verify</label>
+          <input id="csv-review-plan" type="file" accept=".json,application/json" onChange={(event) => void verifyPlan(event)} />
+        </div>
+        <p role="status">{planCheck ? planMessages[planCheck] : "Select the prepared plan to verify it against this review."}</p>
+      </> : <p>Generate a review with <code>--bind-plan yes</code> to verify the prepared plan.</p>}
       <p>Before starting the import, run <code>check-catalog</code> to check the plan against your workspace.</p>
+      {check === "match" && planCheck === "match" && !wizard.reading && (wizard.matchesReview
+        ? <CheckedCsvImport review={review} />
+        : <p role="status" className="error">This review does not match the current CSV profile and schema choices. Prepare and review the selected schema again, or clear the CSV profile to use this review on its own.</p>)}
       <CsvImportRecoveryPanel key={scope.instance_id + ":" + scope.run_id} review={review} scope={scope} />
       <details>
         <summary>Show columns and plan details</summary>

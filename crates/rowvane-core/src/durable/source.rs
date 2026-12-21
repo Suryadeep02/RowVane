@@ -197,6 +197,14 @@ pub struct SourceInventoryEntry<'a> {
 }
 
 #[derive(Serialize)]
+pub struct SourceKeyCapacity<'a> {
+    pub source_id: &'a Id,
+    pub retained_keys: DecimalU64,
+    pub key_limit: DecimalU64,
+    pub remaining_keys: DecimalU64,
+}
+
+#[derive(Serialize)]
 pub struct SourcePartitionSummary {
     pub partition: u32,
     pub high_water: DecimalU64,
@@ -416,6 +424,25 @@ impl DurableState {
                     mode: definition.mode,
                     retention: definition.retention,
                     partitions,
+                })
+            })
+            .collect()
+    }
+
+    pub fn source_key_capacities(&self) -> Result<Vec<SourceKeyCapacity<'_>>> {
+        self.sources
+            .values()
+            .filter(|source| source.registration.definition.mode == SourceMode::Versioned)
+            .map(|source| {
+                let retained = source.revisions.len();
+                let remaining = MAX_SOURCE_KEYS.checked_sub(retained).ok_or_else(|| {
+                    Error::new("CORRUPT_STATE", "source revision key limit exceeded")
+                })?;
+                Ok(SourceKeyCapacity {
+                    source_id: &source.registration.source_id,
+                    retained_keys: DecimalU64::new(retained as u64),
+                    key_limit: DecimalU64::new(MAX_SOURCE_KEYS as u64),
+                    remaining_keys: DecimalU64::new(remaining as u64),
                 })
             })
             .collect()

@@ -16,8 +16,8 @@ use rowvane_core::{
         AddColumnRequest, CatalogDefinition, DecimalU64, DurableReceipt, DurableState, Id,
         MAX_PRODUCERS, ProducerSlotKey, ProducerSlotRequest, RegistrationDefinition, Request,
         RollingClock, SourceBatch, SourceClock, SourceControl, SourceControlAction,
-        SourceDefinition, SourceInventoryEntry, SourceRetention, TableDefinition, Transition,
-        ViewLifecycleReceipt, ViewLifecycleRequest,
+        SourceDefinition, SourceInventoryEntry, SourceKeyCapacity, SourceRetention,
+        TableDefinition, Transition, ViewLifecycleReceipt, ViewLifecycleRequest,
     },
     journal::{MAX_GROUP_FRAMES, MAX_GROUP_PAYLOAD_BYTES},
     sql,
@@ -74,7 +74,11 @@ pub(crate) enum Route {
     RegisterProducer,
     RegisterSource,
     CheckSourceEnrollment,
-    Sources { clocks: bool, rolling: bool },
+    Sources {
+        clocks: bool,
+        rolling: bool,
+        key_capacity: bool,
+    },
     CheckSourceProgress,
     CheckSourceProgressDetails,
     SubmitSource,
@@ -87,7 +91,10 @@ pub(crate) enum Route {
     CheckRollingClock,
     CheckSourceControl,
     SourceClocks(Id),
-    SourceStatus { source_id: Id, partition: u32 },
+    SourceStatus {
+        source_id: Id,
+        partition: u32,
+    },
     SourceKey(Id),
     ProducerSlots,
     ProducerSlotLifecycle,
@@ -98,10 +105,16 @@ pub(crate) enum Route {
     ProducerStatus(Id),
     Plan(Id),
     Snapshot(Id),
-    ViewSummary { view: Id, preview: usize },
+    ViewSummary {
+        view: Id,
+        preview: usize,
+    },
     OpenSnapshot(Id),
     OpenReportSnapshots,
-    SnapshotPage { handle: Id, cursor: Id },
+    SnapshotPage {
+        handle: Id,
+        cursor: Id,
+    },
     ReleaseSnapshot(Id),
     Gateway(GatewayRoute),
     Checkpoint,
@@ -158,14 +171,22 @@ impl Route {
             (&Method::GET, "/api/v1/sources") => Self::Sources {
                 clocks: false,
                 rolling: false,
+                key_capacity: false,
+            },
+            (&Method::GET, "/api/v1/sources?key-capacity=yes") => Self::Sources {
+                clocks: false,
+                rolling: false,
+                key_capacity: true,
             },
             (&Method::GET, source_handoff::CLOCK_INVENTORY) => Self::Sources {
                 clocks: true,
                 rolling: false,
+                key_capacity: false,
             },
             (&Method::GET, source_handoff::ROLLING_INVENTORY) => Self::Sources {
                 clocks: true,
                 rolling: true,
+                key_capacity: false,
             },
             (&Method::POST, "/api/v1/source-progress/check") => Self::CheckSourceProgress,
             (&Method::POST, source_handoff::DETAILS_CHECK_ROUTE) => {
@@ -1864,6 +1885,7 @@ impl PublishedRead {
                     "producer_slots",
                     "producer_slot_identity",
                     "source_inventory",
+                    "source_key_capacity",
                     "table_inspection",
                     "table_paging",
                     "source_clock_details",
@@ -1897,6 +1919,7 @@ impl PublishedRead {
                         transaction_check::CAPABILITY,
                         transaction_check::SLOT_CAPABILITY,
                         transaction_check::REPORT_CAPABILITY,
+                        transaction_check::ROWS_CAPABILITY,
                         "source_watermarks",
                         source_control_check::CAPABILITY,
                         "source_key_inspection",
@@ -2158,6 +2181,7 @@ impl PublishedRead {
             Route::Sources {
                 clocks: include_clocks,
                 rolling,
+                key_capacity,
             } => {
                 if rolling && self.options.disk_state {
                     return Err(source_handoff::rolling_unavailable());
@@ -2170,6 +2194,8 @@ impl PublishedRead {
                     clocks: Option<Vec<InventoryClock<'a>>>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     rolling_clocks: Option<Vec<PublishedRollingClock>>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    key_capacity: Option<Vec<SourceKeyCapacity<'a>>>,
                 }
                 #[derive(Serialize)]
                 struct InventoryClock<'a> {
@@ -2209,6 +2235,7 @@ impl PublishedRead {
                         sources,
                         clocks,
                         rolling_clocks,
+                        key_capacity: key_capacity.then(|| self.state.source_key_capacities()).transpose()?,
                     },
                 )
             }

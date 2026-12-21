@@ -1,6 +1,7 @@
 """Run with ROWVANE_DAEMON=target/debug/rowvane-daemon python3 -B -m unittest discover -s testkit -p test_debezium_replay.py."""
 
 import json
+from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +12,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "examples"))
-from debezium_replay import replay, transactions
+from debezium_replay import replay, replay_series, transactions
 from revenue_integration import daemon_command, request, wait_for_session
 
 CAPTURE = ROOT / "examples/debezium_orders.ndjson"
@@ -26,6 +27,21 @@ def records():
 
 def encode(document):
     return b"".join(json.dumps(line).encode() + b"\n" for line in document)
+
+
+def write_series(directory, captures):
+    entries = []
+    previous = None
+    for sequence, capture in enumerate(captures, 1):
+        filename = f"segment-{sequence}.ndjson"
+        (directory / filename).write_bytes(capture)
+        digest = sha256(capture).hexdigest()
+        entries.append({"sequence": sequence, "file": filename, "sha256": digest,
+                        "previous_sha256": previous})
+        previous = digest
+    manifest = directory / "series.json"
+    manifest.write_text(json.dumps({"format": 1, "segments": entries}))
+    return manifest
 
 
 class CaptureTest(unittest.TestCase):
@@ -82,6 +98,96 @@ class CaptureTest(unittest.TestCase):
                                              unexpected_tombstone, mixed, wrong_xid, list(reversed(records()))]):
             with self.subTest(index=index), self.assertRaises(RuntimeError):
                 list(transactions(encode(malformed), COLLECTION, TABLE_DEFINITION))
+
+    def test_series_rejects_bad_links_and_transactions_before_any_write(self):
+        fixture = records()
+        first, second = encode(fixture[:1]), encode(fixture[1:2])
+        foreign = records()[1]
+        for change in foreign["changes"]:
+            if change["value"] is not None:
+                change["value"]["source"]["db"] = "different_database"
+        incomplete = records()[1]
+        incomplete["changes"].pop()
+        with tempfile.TemporaryDirectory(prefix="rowvane-debezium-series-") as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            instance, run, source = (str(uuid4()) for _ in range(3))
+
+            def send(method, path, payload=None):
+                self.assertEqual(method, "GET", "Invalid series attempted a write")
+                if path == "/status":
+                    return {"instance_id": instance, "run_id": run, "published_commit": "0",
+                            "lifecycle": "ready", "capabilities": ["ordered_sources"],
+                            "limits": {"max_batch_ops": "1000", "request_bytes": 1048576}}
+                self.assertEqual(path, "/catalog")
+                return {"instance_id": instance, "run_id": run, "published_commit": "0",
+                        "operations": [{"operation": "create_table", "catalog_id": TABLE,
+                                        "definition": TABLE_DEFINITION}], "tables": []}
+
+            for captures in ([first, encode([foreign])], [second, first],
+                             [first, encode([incomplete])], [first, second[:-1]]):
+                with self.subTest(captures=captures), self.assertRaises(RuntimeError):
+                    replay_series(send, write_series(root, captures), state, TABLE, source, COLLECTION)
+            for name in ("x" * 65536, "é" * 12000):
+                oversized = records()[0]
+                for change in oversized["changes"]:
+                    change["value"]["source"]["name"] = name
+                manifest = write_series(root, [encode([oversized])])
+                with self.subTest(name_length=len(name)), self.assertRaisesRegex(RuntimeError, "checkpoint"):
+                    replay_series(send, manifest, state, TABLE, source, COLLECTION)
+
+            # Two different quoted identifiers can have the same dotted collection name.
+            collection = "sales.public.orders"
+            pair = records()[:2]
+            for record, (schema, table) in zip(pair, [("sales.public", "orders"), ("sales", "public.orders")]):
+                record["end"]["data_collections"][0]["data_collection"] = collection
+                for change in record["changes"]:
+                    change["value"]["source"].update(schema=schema, table=table)
+            manifest = write_series(root, [encode([record]) for record in pair])
+            with self.assertRaises(RuntimeError):
+                replay_series(send, manifest, state, TABLE, source, collection)
+
+            for field, value in (("sequence", 3), ("previous_sha256", "0" * 64),
+                                 ("sha256", "0" * 64), ("file", "../segment-2.ndjson")):
+                manifest = write_series(root, [first, second])
+                document = json.loads(manifest.read_text())
+                document["segments"][1][field] = value
+                manifest.write_text(json.dumps(document))
+                with self.subTest(field=field), self.assertRaises(RuntimeError):
+                    replay_series(send, manifest, state, TABLE, source, COLLECTION)
+            self.assertFalse((state / "checkpoint.json").exists())
+
+    def test_series_rechecks_segment_bytes_after_preflight(self):
+        with tempfile.TemporaryDirectory(prefix="rowvane-debezium-series-change-") as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            manifest = write_series(root, [encode(records()[:1])])
+            instance, run, source = (str(uuid4()) for _ in range(3))
+            cut = {"instance_id": instance, "run_id": run, "published_commit": "0"}
+
+            def send(method, path, payload=None):
+                if (method, path) == ("GET", "/status"):
+                    return {**cut, "lifecycle": "ready", "capabilities": ["ordered_sources"],
+                            "limits": {"max_batch_ops": "1000", "request_bytes": 1048576}}
+                if (method, path) == ("GET", "/catalog"):
+                    return {**cut, "operations": [{"operation": "create_table", "catalog_id": TABLE,
+                                                   "definition": TABLE_DEFINITION}], "tables": []}
+                if (method, path) == ("POST", "/sources"):
+                    # Simulate replacement between validation and delivery.
+                    (root / "segment-1.ndjson").write_bytes(encode(records()[1:2]))
+                    return {**cut, "published_commit": "1", "source_id": source, "commit_id": "1",
+                            "outcome": "committed", "replayed_receipt": False}
+                if (method, path) == ("GET", f"/sources/{source}/partitions/0"):
+                    return {**cut, "published_commit": "1", "epoch": "1", "partition": 0,
+                            "high_water": "0", "latest_receipt": None, "partition_ended": False}
+                self.fail(f"Changed segment attempted unexpected {method} {path}")
+
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                replay_series(send, manifest, state, TABLE, source, COLLECTION)
+            checkpoint = json.loads((state / "checkpoint.json").read_text())
+            self.assertEqual(checkpoint["confirmed_offset"], "0")
 
 
 class NativeReplayTest(unittest.TestCase):
@@ -157,8 +263,154 @@ class NativeReplayTest(unittest.TestCase):
             replay(send, edited, state, TABLE, source, COLLECTION)
         self.assertEqual(send("GET", "/status")["published_commit"], before)
 
+    def test_series_appends_and_recovers_across_segment_boundaries(self):
+        self.run_series(self.check_series)
 
-def crash_worker(session_file, state, source):
+    def test_series_rejects_stale_and_inconsistent_commit_receipts(self):
+        self.run_series(self.check_receipts)
+
+    def run_series(self, scenario):
+        daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
+        with tempfile.TemporaryDirectory(prefix="rowvane-debezium-series-native-") as directory:
+            root = Path(directory)
+            runtime, state, data = (root / name for name in ("runtime", "progress", "data"))
+            runtime.mkdir(mode=0o700)
+            state.mkdir(mode=0o700)
+            daemon_command(daemon, "demo-init", "--sample", "revenue", "--data-dir", data)
+            process = subprocess.Popen([daemon, "serve", "--data-dir", data, "--runtime-dir", runtime,
+                                        "--bind", "127.0.0.1:0"], stdout=subprocess.DEVNULL)
+            try:
+                session = wait_for_session(runtime, process)
+                scenario(root, state, session)
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+
+    def check_receipts(self, root, state, session):
+        source = str(uuid4())
+        manifest = write_series(root, [encode(records()[:2])])
+        checkpoint = state / "checkpoint.json"
+        first_commit = None
+
+        def send(method, path, payload=None):
+            nonlocal first_commit
+            status, response = request(session, method, path, payload)
+            self.assertEqual(status, 200, f"{method} {path}")
+            if path == "/sources" and fault == "registration":
+                return {**response, "source_id": str(uuid4())}
+            if path.endswith("/partitions/0") and fault == "position":
+                return {**response, "published_commit": "0"}
+            if path == "/source-batches":
+                if payload["offset"] == "1":
+                    first_commit = response["commit_id"]
+                elif fault == "stale":
+                    return {**response, "commit_id": first_commit,
+                            "receipt": {**response["receipt"], "commit": first_commit}}
+                elif fault == "replay":
+                    return {**response, "receipt": {**response["receipt"], "changed_key_count": "0"}}
+                elif fault == "overflow":
+                    return {**response, "published_commit": str(1 << 64)}
+            return response
+
+        for fault in ("registration", "position"):
+            with self.subTest(fault=fault):
+                with self.assertRaises(RuntimeError):
+                    replay_series(send, manifest, state, TABLE, source, COLLECTION)
+                self.assertFalse(checkpoint.exists())
+        for fault in ("stale", "replay", "overflow"):
+            with self.subTest(fault=fault):
+                with self.assertRaises(RuntimeError):
+                    replay_series(send, manifest, state, TABLE, source, COLLECTION)
+                self.assertEqual(json.loads(checkpoint.read_text())["confirmed_offset"], "1")
+        fault = None
+        result = replay_series(send, manifest, state, TABLE, source, COLLECTION)
+        self.assertEqual(result["confirmed_offset"], "2")
+        self.assertEqual(result["upstream_lsn"], "650")
+
+    def check_series(self, root, state, session):
+        source, view = str(uuid4()), str(uuid4())
+        source_route = f"/sources/{source}/partitions/0"
+        view_route = f"/views/{view}/snapshot"
+        captures = [encode([record]) for record in records()]
+
+        def send(method, path, payload=None):
+            status, document = request(session, method, path, payload)
+            self.assertEqual(status, 200, f"{method} {path}")
+            return document
+
+        send("POST", "/catalog/views", {"view_id": view, "name": "orders_series",
+              "sql": "SELECT id, customer_id, amount_minor FROM orders"})
+        manifest = write_series(root, captures[:1])
+        result = subprocess.run([sys.executable, "-B", ROOT / "examples/debezium_replay.py",
+                                 "--runtime-dir", root / "runtime", "--state-dir", state,
+                                 "--table-id", TABLE, "--source-id", source, "--collection", COLLECTION,
+                                 "--series-manifest", manifest],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["confirmed_offset"], "1")
+
+        manifest = write_series(root, captures[:2])
+        child = subprocess.run([sys.executable, "-B", __file__, "series-crash-worker",
+                               root / "runtime/session.json", state, source, manifest],
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(child.returncode, 73, child.stderr)
+        self.assertEqual(send("GET", source_route)["high_water"], "2")
+        checkpoint = json.loads((state / "checkpoint.json").read_text())
+        self.assertEqual(checkpoint["confirmed_offset"], "1")
+        self.assertEqual(checkpoint["upstream_lsn"], "101")
+        before = send("GET", "/status")["published_commit"]
+        # An accepted but unconfirmed segment is already immutable, even if the operator
+        # replaces its digest and the segment chain remains internally consistent.
+        changed = captures[1].replace(b"4700", b"4800")
+        for shortened in ([captures[0]], [captures[0], changed]):
+            with self.assertRaisesRegex(RuntimeError, "checkpoint"):
+                replay_series(send, write_series(root, shortened), state, TABLE, source, COLLECTION)
+            self.assertEqual(send("GET", "/status")["published_commit"], before)
+
+        manifest = write_series(root, captures)
+        observed = []
+
+        def inspect_send(method, path, payload=None):
+            response = send(method, path, payload)
+            if path == "/source-batches":
+                observed.append((response["receipt"]["offset"], response["replayed_receipt"]))
+                if payload["offset"] == "3" and not response["replayed_receipt"]:
+                    # A malformed acknowledgement must not advance local state,
+                    # even when the native daemon actually committed the batch.
+                    return {**response, "source_id": str(uuid4())}
+            return response
+
+        with self.assertRaisesRegex(RuntimeError, "expected series batch"):
+            replay_series(inspect_send, manifest, state, TABLE, source, COLLECTION)
+        self.assertEqual(observed, [("2", True), ("3", False)])
+        self.assertEqual(send("GET", source_route)["high_water"], "3")
+        checkpoint = json.loads((state / "checkpoint.json").read_text())
+        self.assertEqual(checkpoint["confirmed_offset"], "2")
+        self.assertEqual(checkpoint["upstream_lsn"], "650")
+        observed.clear()
+        completed = replay_series(inspect_send, manifest, state, TABLE, source, COLLECTION)
+        self.assertEqual(observed, [("3", True)])
+        self.assertEqual(completed["confirmed_offset"], "3")
+        self.assertEqual(completed["upstream_lsn"], "910")
+        self.assertEqual(completed["confirmed_segments"], 3)
+        rows = send("GET", view_route)["rows"]
+        self.assertCountEqual([[cell["value"] for cell in row["values"]] for row in rows],
+                              [["101", "1", "4700"], ["103", "2", None]])
+        committed = send("GET", "/status")["published_commit"]
+        self.assertEqual(replay_series(send, manifest, state, TABLE, source, COLLECTION), completed)
+        self.assertEqual(send("GET", "/status")["published_commit"], committed)
+        checkpoint_file = state / "checkpoint.json"
+        checkpoint_bytes = checkpoint_file.read_bytes()
+        invalid = json.loads(checkpoint_bytes)
+        del invalid["upstream_lsn"]
+        checkpoint_file.write_text(json.dumps(invalid))
+        with self.assertRaisesRegex(RuntimeError, "checkpoint"):
+            replay_series(send, manifest, state, TABLE, source, COLLECTION)
+        self.assertEqual(send("GET", "/status")["published_commit"], committed)
+        checkpoint_file.write_bytes(checkpoint_bytes)
+
+
+def crash_worker(session_file, state, source, manifest=None):
     session = json.loads(Path(session_file).read_text())
 
     def send(method, path, payload=None):
@@ -169,11 +421,14 @@ def crash_worker(session_file, state, source):
             os._exit(73)
         return document
 
-    replay(send, CAPTURE, Path(state), TABLE, source, COLLECTION)
+    if manifest is None:
+        replay(send, CAPTURE, Path(state), TABLE, source, COLLECTION)
+    else:
+        replay_series(send, Path(manifest), Path(state), TABLE, source, COLLECTION)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["crash-worker"]:
+    if sys.argv[1:2] in (["crash-worker"], ["series-crash-worker"]):
         crash_worker(*sys.argv[2:])
     else:
         unittest.main()

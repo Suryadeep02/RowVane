@@ -5,7 +5,7 @@ async (page) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const button = (name) => page.getByRole("button", { name, exact: true });
   const id = (number) => "b1083ac6-3440-43a6-ab50-" + String(number).padStart(12, "0");
-  const inventory = origin + "/api/v1/sources";
+  const inventory = origin + "/api/v1/sources?key-capacity=yes";
   const controls = origin + "/api/v1/source-controls";
   const authenticated = page.waitForRequest((request) => request.url() === inventory);
   await button("Sources").press("Enter");

@@ -611,6 +611,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
     return <SourcesPanel client={client} cut={evidenceLatest} refresh={sourcesRefresh} openHelp={() => openPage("Help")}
       clockDetails={writerStatus.capabilities.includes("source_clock_details")}
       keyInspection={writerStatus.capabilities.includes("source_key_inspection")}
+      keyCapacity={writerStatus.capabilities.includes("source_key_capacity")}
       batchCheck={writerStatus.capabilities.includes("source_batch_check")}
       reportRequirements={writerStatus.capabilities.includes("source_progress")}
       readinessAvailable={writerStatus.capabilities.includes("source_progress_check")}

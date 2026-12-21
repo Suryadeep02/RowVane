@@ -40,8 +40,18 @@ async (page) => {
   await composerSelection.selectOption(fixture.aggregate);
   const proposal = await check(button("Check batch"), fixture.aggregate, "2");
   await composer.getByText("2 distinct result rows changed. 1 row added and 1 row removed, counting duplicates.", { exact: true }).waitFor();
+  if (proposal.result.report_rows !== undefined) throw new Error("The summary included report values without permission.");
+  await composer.getByLabel("Preview changed report rows").check();
+  const typed = await check(button("Check batch"), fixture.aggregate, "2");
+  const changes = composer.getByRole("region", { name: "Proposed report row changes" });
+  await changes.getByRole("row", { name: "Removed 1 0" }).waitFor();
+  await changes.getByRole("row", { name: "Added 1 1" }).waitFor();
+  if (typed.result.request_sha256 !== proposal.result.request_sha256 || typed.result.report_rows.truncated || writes.length) {
+    throw new Error("The typed report preview changed the request or wrote data.");
+  }
   await composerSelection.selectOption(fixture.unchanged);
   await composer.getByText(/2 distinct result rows changed/).waitFor({ state: "hidden" });
+  await changes.waitFor({ state: "hidden" });
   await check(button("Check batch"), fixture.unchanged, "0");
   await composer.getByText("The report would stay the same.", { exact: true }).waitFor();
   const headers = { authorization: proposal.authorization };
@@ -90,6 +100,9 @@ async (page) => {
     throw new Error("Checking changed the native request or advanced the workspace.");
   }
 
+  await composerSelection.selectOption(fixture.aggregate);
+  await composer.getByLabel("Preview changed report rows").check();
+
   const replaced = await page.request.post(origin + "/api/v1/catalog/view-replacements", { headers, data: {
     operation_id: "15b7f101-281d-43a5-a857-651d00000029", view_id: fixture.aggregate,
     expected_generation: "1", expected_commit: oldGeneration.result.published_commit,
@@ -100,6 +113,9 @@ async (page) => {
   await file.getByText(/2 distinct result rows changed/).waitFor({ state: "hidden" });
   if (!(await fileSubmit.isDisabled())) throw new Error("The superseded report kept its proof enabled.");
   const prepared = await check(fileCheck, fixture.aggregate, "2", "2");
+  if (await composer.getByLabel("Preview changed report rows").isChecked()) {
+    throw new Error("A different report generation kept the old row-value preview opt-in.");
+  }
   if (prepared.result.request_sha256 !== oldGeneration.result.request_sha256 ||
       BigInt(prepared.result.published_commit) <= BigInt(oldGeneration.result.published_commit)) {
     throw new Error("Rechecking the new report generation altered the request or used the superseded cut.");

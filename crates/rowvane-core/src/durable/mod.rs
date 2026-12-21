@@ -42,8 +42,8 @@ pub(crate) use source::WINDOW_RETENTION_VERSION;
 pub use source::{
     MAX_SOURCE_KEYS, MAX_SOURCES, SourceBatch, SourceBatchCheck, SourceBatchPayload, SourceChange,
     SourceDefinition, SourceEnrollment, SourceEnrollmentState, SourceEvent, SourceInventoryEntry,
-    SourceMode, SourceOutcome, SourcePartitionSummary, SourceReceipt, SourceRegistrationPayload,
-    SourceRetention, SourceRevision, SourceSnapshot, SourceStatus,
+    SourceKeyCapacity, SourceMode, SourceOutcome, SourcePartitionSummary, SourceReceipt,
+    SourceRegistrationPayload, SourceRetention, SourceRevision, SourceSnapshot, SourceStatus,
 };
 pub(crate) use source::{SourceRevisionRecord, SourceSnapshotRef};
 pub use source_control::{

@@ -170,6 +170,31 @@ python3 -B examples/rehearse_report.py draft --daemon "$DAEMON" \
 
 The preview starts a private local daemon to read the query's output shape. The request includes your written rule, the selected table schemas and the output column names, types and nullability. SQL, source rows and local paths stay on your machine. Choose names and a rule you are comfortable sharing. To send, load `OPENAI_API_KEY` into the helper's environment and replace `--show-request` with `--send --output ./proposed-suite.json`. The helper requests `store: false`, checks the returned fixture, and creates a new owner-only file. Review the values and expected results, then run it offline with `--suite ./proposed-suite.json`.
 
+### Compare an ambiguous metric
+
+A business question such as “How many customers placed an order?” can have different meanings when orders arrive late, repeat, or carry a missing customer ID. Use the metric comparison helper to draft two SQL interpretations and a shared synthetic history. Give it the schema and a local text file containing the question. Preview the provider request before sending it.
+
+```sh
+umask 077
+python3 -B examples/compare_metric_choices.py draft --schema schema.json \
+  --question-file question.txt --model "$OPENAI_MODEL" --show-request
+python3 -B examples/compare_metric_choices.py draft --schema schema.json \
+  --question-file question.txt --model "$OPENAI_MODEL" --send --daemon "$DAEMON" --output choices.json
+```
+
+The send step uses your configured OpenAI API key and supplies the schema and question. Use synthetic examples and avoid private business details in the question. The helper checks both SQL candidates against a disposable RowVane workspace before saving. Compare them locally using the same synthetic history.
+
+```sh
+python3 -B examples/compare_metric_choices.py compare --schema schema.json \
+  --daemon "$DAEMON" --proposal choices.json --counterexample-output witness.json > comparison.json
+python3 -B examples/compare_metric_choices.py choose --schema schema.json \
+  --daemon "$DAEMON" --proposal choices.json --choice second --output selection.json
+python3 -B examples/compare_metric_choices.py rehearse --schema schema.json \
+  --daemon "$DAEMON" --selection selection.json --reviewed
+```
+
+Open the comparison under **Evidence** → **Report rehearsal** → **Open report evidence**. The first interpretation is the baseline and the second is the candidate. Exit code 2 from compare means a report or its output schema differed on the synthetic history. Exit code 0 means the observed histories matched. Choose `first` or `second` after reviewing the meaning and expected results. The selection contains native-observed expected bags. Review them before passing `--reviewed`. These commands leave your live workspace untouched.
+
 ### Review a report change before replacing it
 
 Use the same synthetic history to run the saved SQL and a candidate. The helper registers both reports in one disposable workspace and reads both results at the exact same commits. It reports changes to names, types and nullability separately from rows that appear more often on either side. A review that finds no differences covers the recorded cases.
@@ -493,6 +518,8 @@ The result reports the checked commit, whether the key is unseen, live, deleted 
 
 Clients can check for `source_key_inspection` in status. Send an authenticated `POST /api/v1/sources/{source_id}/keys/inspect` with the typed `key` and an `expected` object containing `instance_id`, `run_id` and `published_commit`. If the cut changed, read status and check again. Use a TEXT key's exact JSON string, including escaped line breaks when needed.
 
+For capacity monitoring, check for `source_key_capacity` in status. An authenticated `GET /api/v1/sources?key-capacity=yes` includes `key_capacity` with one entry per versioned source at the inventory's cut. `retained_keys`, `key_limit` and `remaining_keys` are decimal strings. The count includes tombstones and window-retired keys. Use it to plan growth before reaching the retained-key limit.
+
 ### Set the clock for a rolling report
 
 In the console, open **Sources** and choose **Set the rolling clock**. Select a source that keeps rows, enter UTC microseconds, and initialize its clock. In **Workspace**, open **Draft a report** and choose **Count rows in a rolling window**. Pick a required UTC timestamp column, set the horizon and future buffer in whole seconds, then use and validate the SQL draft before registering the view.
@@ -665,6 +692,8 @@ For HTTP, check for `transaction_report_impact` in `/api/v1/status` and add `"re
 ```
 
 To require the write to apply at the checked cut, set `expected_commit` in the transaction before checking, then submit that request. An exact `already_committed` response returns the retained receipt commit. If a report was replaced, refresh its generation before checking again. Large proposals use the normal transaction check budget.
+
+For HTTP clients with the `transaction_report_rows` capability, add `"include_report_rows":true` to the same preflight body. The fresh check returns `report_rows` with typed `columns`, `rows` containing `values` and a signed decimal-string `delta`, and `truncated`. A positive delta adds multiplicity and a negative delta removes it. The prefix is limited to 20 tuples and a bounded byte budget. Exact totals still cover the entire report change. In the **Batch composer**, select a report, enable **Preview changed report rows**, and choose **Check batch** for the same preview. A replay returns the retained receipt without row previews.
 
 ### Reuse a producer slot
 
@@ -1191,6 +1220,14 @@ The replay finishes at RowVane offset `3` and upstream log position `910`. The v
 
 The adapter reads an immutable NDJSON file of complete, ordered transactions for one table from one PostgreSQL connector and database. Each line contains Debezium's schema-less `END` metadata in `end` and its ordered change messages in `changes` as `key` and `value` pairs. Enable transaction metadata and preserve the full set of emitted changes. The adapter can detect multiple tables only when the recording and metadata include them. It validates the capture before writing, applies deletes from their change records, and skips the following Kafka tombstones. Use a capture up to 16 MiB and a fresh target with a single-column primary key and matching INT64, TEXT, or BOOL columns. For TEXT, keep Debezium's default unavailable-value placeholder so the adapter can detect omitted values. [Adapter source](../examples/debezium_replay.py) · [Recording](../examples/debezium_orders.ndjson) · [Debezium PostgreSQL format](https://debezium.io/documentation/reference/stable/connectors/postgresql.html)
 
+For recurring deliveries, keep the complete transactions in separate files, each up to 16 MiB. Place a manifest beside them with a numbered entry for every segment.
+
+```json
+{"format":1,"segments":[{"sequence":1,"file":"part-001.ndjson","sha256":"SHA256_OF_FIRST_FILE","previous_sha256":null},{"sequence":2,"file":"part-002.ndjson","sha256":"SHA256_OF_SECOND_FILE","previous_sha256":"SHA256_OF_FIRST_FILE"}]}
+```
+
+Replace the digest placeholders with the exact lowercase SHA-256 of each file. Run the same replay command with `--series-manifest ./series.json` in place of `--capture`. Preserve all accepted segments and append new numbered entries with their predecessor digest. The adapter preflights the declared series before sending, checks one connector, database and table with strictly increasing transaction END LSNs, and resumes from the checked durable offset. Keep the same private state directory, source, and target. Up to 4,096 entries are supported with one segment buffered at a time.
+
 ## Import a file
 
 For a first change file and an empty target table, prepare a manifest from the table's current schema. Use your target table UUID and a new source UUID. The preparation command validates the file and prints the manifest with its SHA-256 and one transaction per record. Run the live importer with that manifest to load the file while the daemon serves reports.
@@ -1239,6 +1276,8 @@ CSV record errors give the starting line and byte offset. A typed field error na
 ### Load an initial snapshot CSV
 
 To bring a spreadsheet into a fresh table, save it as a UTF-8 CSV with exact column names in the first row. Choose a column with a unique value for each row. For example, an inventory file can start with `sku,quantity` and a row such as `A-12,4`.
+
+In the console, open **Workspace** → **Review a CSV import plan** → **Prepare a CSV import** for the guided workflow. Run the displayed profile command to save `inventory.profile.json`, open that profile, and choose the types and primary key. Re-profile the original CSV if you change the key. **Download schema** saves your reviewed choices. Follow the displayed prepare and bound-review commands, then select both original files to unlock the checked import instructions and first report draft. Files stay local and the native checks validate the actual CSV and plan.
 
 Profile the file before preparing the import. The command reads the original CSV locally, shows its row count and suggested types, and counts NULL, empty and repeated values in the selected key. It prints column names and counts. Add `--schema-output` to save a new schema for review.
 

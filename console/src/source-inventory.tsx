@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiFailure } from "./client.ts";
-import type { CatalogTable, CatalogView, Cut, LocalClient, SourceClocks, SourceInventory, SourceSummary, TableKey } from "./client.ts";
+import type { CatalogTable, CatalogView, Cut, LocalClient, SourceClocks, SourceInventory, SourceKeyCapacity, SourceSummary, TableKey } from "./client.ts";
 import { SourceBatchChecker } from "./source-batch-check.tsx";
 import { PendingSourceBatch } from "./source-batch-receipt.tsx";
 import type { SourceBatchDelivery } from "./source-batch-tracking.ts";
@@ -91,7 +91,7 @@ function ClockDetails({ client, source, cut, refresh, label }: {
   </section>;
 }
 
-function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType, batchCheck, batchDelivery }: {
+function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyType, batchCheck, batchDelivery, capacity }: {
   source: SourceSummary;
   name?: string;
   client: LocalClient;
@@ -101,6 +101,7 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   keyType?: TableKey["type"];
   batchCheck: boolean;
   batchDelivery?: SourceBatchDelivery;
+  capacity?: SourceKeyCapacity;
 }) {
   const label = name ?? "Source " + source.source_id;
   const [showClocks, setShowClocks] = useState(false);
@@ -122,6 +123,13 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
       <div><dt>Mode</dt><dd>{source.mode === "arrival_order" ? "Arrival order" : "Versioned"}</dd></div>
       <div><dt>Retention</dt><dd>{source.retention === "keep_rows" ? "Keep rows" : "Window only"}</dd></div>
     </dl>
+    {capacity && <section aria-label="Source key capacity">
+      <dl className="metrics">
+        <div><dt>Retained source keys</dt><dd className="numeric">{BigInt(capacity.retained_keys).toLocaleString("en-US")} / {BigInt(capacity.key_limit).toLocaleString("en-US")}</dd></div>
+        <div><dt>Remaining source keys</dt><dd className="numeric">{BigInt(capacity.remaining_keys).toLocaleString("en-US")}</dd></div>
+      </dl>
+      <p>Retained keys include deleted and window-retired keys. Reaching the limit prevents new keys from being accepted.</p>
+    </section>}
     <div className="table-scroll" tabIndex={0} role="region" aria-label={label + " partitions"}>
       <table>
         <caption>Partitions</caption>
@@ -157,13 +165,14 @@ function SourceDetails({ source, name, client, cut, refresh, clockDetails, keyTy
   </details>;
 }
 
-export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, batchCheck, batchDelivery, reportRequirements, readinessAvailable, diagnosisAvailable, rollingReadiness, watermark, rollingClock, openHelp }: {
+export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyInspection, keyCapacity, batchCheck, batchDelivery, reportRequirements, readinessAvailable, diagnosisAvailable, rollingReadiness, watermark, rollingClock, openHelp }: {
   client: LocalClient;
   cut: Cut;
   tables: CatalogTable[];
   refresh: number;
   clockDetails: boolean;
   keyInspection: boolean;
+  keyCapacity: boolean;
   batchCheck: boolean;
   batchDelivery?: SourceBatchDelivery;
   reportRequirements: boolean;
@@ -201,7 +210,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
     const previous = latestInventory.current;
     const expected = previous?.run_id === current.run_id && previous.instance_id === current.instance_id &&
       BigInt(previous.published_commit) > BigInt(current.published_commit) ? previous : current;
-    void client.sourceInventory(expected, controller.signal).then((reply) => {
+    void client.sourceInventory(expected, controller.signal, keyCapacity).then((reply) => {
       if (!controller.signal.aborted) {
         latestInventory.current = reply;
         setRead({ inventory: reply, client, refresh });
@@ -215,7 +224,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
       if (!controller.signal.aborted) setPending(false);
     });
     return () => controller.abort();
-  }, [client, cut.instance_id, cut.run_id, refresh]);
+  }, [client, cut.instance_id, cut.run_id, refresh, keyCapacity]);
 
   const inventory = read?.inventory;
   const visible = inventory?.instance_id === cut.instance_id && inventory.run_id === cut.run_id ? inventory : undefined;
@@ -249,6 +258,7 @@ export function SourcesPanel({ client, cut, tables, refresh, clockDetails, keyIn
       const keyType = keyInspection && source.mode === "versioned" && (kind === "int64" || kind === "text") ? kind : undefined;
       return <SourceDetails key={source.source_id + ":" + source.epoch} source={source} name={names.get(source.table_id)}
         client={client} cut={detailsCut} refresh={refresh} clockDetails={clockDetails} keyType={keyType}
+        capacity={keyCapacity ? visible.key_capacity?.find((entry) => entry.source_id === source.source_id) : undefined}
         batchCheck={batchCheck} batchDelivery={batchDelivery} />;
     })}
   </>;

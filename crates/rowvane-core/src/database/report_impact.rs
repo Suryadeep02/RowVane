@@ -1,4 +1,5 @@
-use crate::{Error, Result, bag::Delta, operators::WorkBudget};
+use crate::{Error, Result, Row, bag::Delta, operators::WorkBudget};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy)]
 pub struct ReportImpactTarget<'a> {
@@ -9,6 +10,50 @@ pub struct ReportImpactTarget<'a> {
 pub(crate) struct ReportImpactCheck<'a> {
     pub target: ReportImpactTarget<'a>,
     pub summary: &'a mut ReportImpact,
+    pub rows: Option<&'a mut ReportImpactRows>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportImpactRows {
+    pub rows: Vec<ReportImpactRow>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportImpactRow {
+    pub values: Row,
+    pub delta: String,
+}
+
+impl ReportImpactRows {
+    pub(super) fn from_delta(delta: &Delta, budget: &mut WorkBudget) -> Result<Self> {
+        const MAX_ROWS: usize = 20;
+        const MAX_BYTES: u64 = 32 * 1024;
+        let mut rows = Vec::new();
+        let mut bytes = 0_u64;
+        for (row, weight) in delta.iter().take(MAX_ROWS) {
+            // Account conservatively for JSON escaping and typed cell metadata.
+            let estimate = crate::memory::row(row)
+                .saturating_mul(6)
+                .saturating_add(128);
+            if bytes.saturating_add(estimate) > MAX_BYTES {
+                break;
+            }
+            budget.charge(1)?;
+            budget.reserve_bytes(estimate)?;
+            rows.push(ReportImpactRow {
+                values: row.clone(),
+                delta: weight.to_string(),
+            });
+            bytes += estimate;
+        }
+        Ok(Self {
+            truncated: rows.len() < delta.len(),
+            rows,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -127,6 +172,7 @@ mod tests {
             ReportImpactCheck {
                 target,
                 summary: &mut impact,
+                rows: None,
             },
         );
         assert_eq!(limited.unwrap_err().code, "WORK_LIMIT");
@@ -144,6 +190,7 @@ mod tests {
                 ReportImpactCheck {
                     target,
                     summary: &mut impact,
+                    rows: None,
                 },
             )
             .unwrap();
@@ -196,5 +243,53 @@ mod tests {
                 .code,
             "NUMERIC_OVERFLOW"
         );
+    }
+
+    #[test]
+    fn typed_prefix_is_bounded_and_keeps_signed_weights_and_nulls() {
+        let mut delta = Delta::default();
+        delta.add(vec![Value::Text(None)], -2).unwrap();
+        for index in 0..25 {
+            delta
+                .add(vec![Value::Text(Some(format!("{index:02}")))], 3)
+                .unwrap();
+        }
+        let mut budget = WorkBudget::unbounded();
+        let preview = ReportImpactRows::from_delta(&delta, &mut budget).unwrap();
+        assert_eq!(preview.rows.len(), 20);
+        assert!(preview.truncated);
+        assert_eq!(preview.rows[0].values, vec![Value::Text(None)]);
+        assert_eq!(preview.rows[0].delta, "-2");
+        assert_eq!(preview.rows[1].delta, "3");
+        assert_eq!(budget.used(), 20);
+        for (limits, code) in [
+            (
+                Limits {
+                    max_work: 1,
+                    ..Limits::default()
+                },
+                "WORK_LIMIT",
+            ),
+            (
+                Limits {
+                    max_staged_bytes: 1,
+                    ..Limits::default()
+                },
+                "MEMORY_LIMIT",
+            ),
+        ] {
+            assert_eq!(
+                ReportImpactRows::from_delta(&delta, &mut WorkBudget::new(&limits))
+                    .unwrap_err()
+                    .code,
+                code
+            );
+        }
+        let mut wide = Delta::default();
+        wide.add(vec![Value::Text(Some("\n".repeat(16 * 1024)))], 1)
+            .unwrap();
+        let preview = ReportImpactRows::from_delta(&wide, &mut budget).unwrap();
+        assert!(preview.truncated);
+        assert!(preview.rows.is_empty());
     }
 }

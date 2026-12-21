@@ -24,6 +24,14 @@ async fn inspect(
     exchange(address, &request).await
 }
 
+async fn key_capacity(address: SocketAddr, auth: &str) -> (u16, Value) {
+    exchange(
+        address,
+        &format!("GET /api/v1/sources?key-capacity=yes HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n"),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn source_key_reports_the_accepted_revision_after_migration_delete_and_restart() {
     let roots = Roots::new();
@@ -46,6 +54,22 @@ async fn source_key_reports_the_accepted_revision_after_migration_delete_and_res
     let key_value = "9007199254740993";
     let key = || json!({"type":"int64","value":key_value});
     let expected = cut(&registered);
+    assert_eq!(key_capacity(address, "").await.0, 401);
+    let (code, capacity) = key_capacity(address, &auth).await;
+    assert_eq!(code, 200, "{capacity}");
+    assert_eq!(cut(&capacity), expected);
+    assert_eq!(
+        capacity["key_capacity"],
+        json!([{"source_id":source,"retained_keys":"0","key_limit":"100000","remaining_keys":"100000"}])
+    );
+    let legacy = format!("GET /api/v1/sources HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
+    assert!(
+        exchange(address, &legacy)
+            .await
+            .1
+            .get("key_capacity")
+            .is_none()
+    );
     assert_eq!(inspect(address, "", &source, &expected, key()).await.0, 401);
     let (code, unseen) = inspect(address, &auth, &source, &expected, key()).await;
     assert_eq!(code, 200, "{unseen}");
@@ -79,6 +103,10 @@ async fn source_key_reports_the_accepted_revision_after_migration_delete_and_res
     assert_eq!(live["source_id"], source);
     assert_eq!(live["epoch"], "1");
     assert_eq!(cut(&live), cut(&inserted));
+    let (_, capacity) = key_capacity(address, &auth).await;
+    assert_eq!(cut(&capacity), cut(&inserted));
+    assert_eq!(capacity["key_capacity"][0]["retained_keys"], "1");
+    assert_eq!(capacity["key_capacity"][0]["remaining_keys"], "99999");
     assert!(!live.to_string().contains(key_value));
     assert!(!live.to_string().contains(payload));
     assert!(live.get("key").is_none());
@@ -129,6 +157,10 @@ async fn source_key_reports_the_accepted_revision_after_migration_delete_and_res
     assert_eq!(tombstone["revision"], delete);
     assert_eq!(tombstone["revision_schema_version"], "2");
     assert_eq!(tombstone["retirement"], Value::Null);
+    let (_, capacity) = key_capacity(address, &auth).await;
+    assert_eq!(cut(&capacity), cut(&removed));
+    assert_eq!(capacity["key_capacity"][0]["retained_keys"], "1");
+    assert_eq!(capacity["key_capacity"][0]["remaining_keys"], "99999");
     let ignored = catalog_fixture_post(address, &auth, "source-batches", batch(
         "4","2",revision,json!({"op":"upsert","row":[key(),{"type":"text","value":"too late"},{"type":"bool","value":null}]}),
     )).await;
@@ -146,6 +178,9 @@ async fn source_key_reports_the_accepted_revision_after_migration_delete_and_res
     let status = exchange(address, &get).await.1;
     assert_ne!(status["run_id"], ignored["run_id"]);
     assert_eq!(status["published_commit"], ignored["published_commit"]);
+    let (_, capacity) = key_capacity(address, &auth).await;
+    assert_eq!(cut(&capacity), cut(&status));
+    assert_eq!(capacity["key_capacity"][0]["retained_keys"], "1");
     let data = roots.0.join("data");
     let before = persisted_bytes(&data);
     let catalog = format!("GET /api/v1/catalog HTTP/1.1\r\nHost: {address}\r\n{auth}\r\n");
@@ -242,6 +277,10 @@ async fn source_key_distinguishes_window_retirement_from_delete_and_prints_only_
     )
     .await;
     let latest = cut(&advanced);
+    let (_, capacity) = key_capacity(address, &auth).await;
+    assert_eq!(cut(&capacity), latest);
+    assert_eq!(capacity["key_capacity"][0]["retained_keys"], "4");
+    assert_eq!(capacity["key_capacity"][0]["remaining_keys"], "99996");
     let (code, retired) = inspect(address, &auth, &source, &latest, text(crlf)).await;
     assert_eq!(code, 200, "{retired}");
     assert_eq!(retired["state"], "retired");

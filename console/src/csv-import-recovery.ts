@@ -112,6 +112,6 @@ export async function readCsvImportCheck(file: LocalFile, review: ReviewScope, s
   };
 }
 
-export async function matchesCheckedPlan(check: CsvImportCheck, file: LocalFile): Promise<boolean> {
+export async function matchesCheckedPlan(check: Pick<CsvImportCheck, "plan_sha256">, file: LocalFile): Promise<boolean> {
   return file.size > 0 && file.size <= MAX_PLAN_BYTES && matchesFileDigest(file, check.plan_sha256);
 }
