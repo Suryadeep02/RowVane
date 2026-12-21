@@ -95,6 +95,8 @@ rowvane-daemon export-live-results --runtime-dir ./runtime \
   --view-name 'Daily revenue' --name revenue.ndjson --after source-proof.json
 ```
 
+When a report combines ordered-source data and an app write, give a single export both the source proof and a retained write proof with `--after-write write-proof.json`. Use a new destination and record the exact exported commit. [Export after both source delivery and an app write](integrate.md#export-a-report-after-an-app-write)
+
 ## Export a table for transfer
 
 Use `export-table-csv` to save a memory-backed table as a typed CSV and schema. The command prefers a pinned stream with a 32 MiB estimated retained-row limit and a 64 MiB limit for the header and rows, followed by a short completion record. Writers can continue after the stream pins its commit. The command publishes both files in one new owner-only directory under `runtime/exports/` and prints the source workspace, commit, row count, and CSV digest. Add `--expect-instance` and `--min-commit` when a job needs a specific workspace and a minimum published commit. [Copy the table into another workspace](integrate.md#copy-a-table-from-another-rowvane-workspace)
@@ -534,9 +536,13 @@ rowvane-daemon writer-pressure --service-config ./orders/config.json
 
 The direct queue counts accepted mailbox attempts, including slot submissions and retries. Wait time ends when the writer starts executing the request or its group. A full writer mailbox is counted separately from request limits, build guards and refusals after execution starts. The console shows the bucket containing the p95 wait of requests that reached the writer.
 
+For ordered sources, expand **Ordered source batches** after reading writer pressure. You can also run `writer-pressure --service-config ./orders/config.json --sources yes` on a daemon advertising `source_writer_pressure`. Source counts include batch mailbox attempts, admissions, attempts that began execution, waiting, and mailbox-full refusals. Attempts include retries and full-mailbox refusals. Read-only checks and requests rejected before trying the mailbox are excluded. Source and producer observations are reported together at the same cut, with the producer WAL synchronization counters unchanged.
+
 WAL widths count successful synchronizations for producer transactions, including slot and gateway writes. A width of three means three new producer frames shared one synchronization. Ordered source batches, receipt replays, failed or indeterminate synchronizations, catalog writes and checkpoint files are outside these counters. A synchronized group can still have members to publish at the reported cut.
 
 To measure a burst of traffic in the console, choose **Read writer pressure**, then **Mark baseline**. Send your workload and read writer pressure again. The interval shows new admissions and mailbox refusals, attempts that started, waiting before and after, the interval p95 wait bucket, and producer frames and synchronizations during the measurement. Attempts already queued at the baseline can start during the interval. An exact retry can change the counters at the same published commit. Replace or clear the baseline to measure another workload. A reconnect starts a new measurement.
+
+Expand **Ordered source burst** to isolate source-batch traffic during that interval. API clients can request the same additional counters using `GET /api/v1/admin/writer-pressure?sources=yes` and compare them across observations within one run.
 
 For a script, the authenticated `GET /api/v1/admin/writer-pressure` response includes `direct_queue.waits` with each bucket's `upper_micros` and decimal `count`. The final bucket has a `null` upper bound. `wal_data_syncs_by_width[0]` counts single-frame synchronizations. For an interval, subtract the earlier counters from the later counters in the same instance and run. The `writer_pressure` status capability identifies support for this read.
 

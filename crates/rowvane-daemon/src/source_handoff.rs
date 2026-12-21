@@ -7,7 +7,7 @@ use crate::{
 };
 use rowvane_core::{
     Error, Result, canonical,
-    durable::{DecimalU64, Id, MAX_SOURCES},
+    durable::{DecimalU64, DurableState, Id, MAX_SOURCES},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, path::Path, time::Duration};
@@ -39,6 +39,7 @@ pub(crate) const DETAILS_CAPABILITY: &str = "source_progress_details";
 pub(crate) struct Requirements {
     format_version: String,
     instance_id: Id,
+    #[serde(deserialize_with = "crate::watch_view::deserialize_lineage")]
     lineage: SourceLineage,
     positions: Vec<Requirement>,
     #[serde(default, deserialize_with = "present_items")]
@@ -75,6 +76,7 @@ struct Requirement {
 pub(crate) struct SourceProof {
     format_version: String,
     instance_id: Id,
+    #[serde(deserialize_with = "crate::watch_view::deserialize_lineage")]
     lineage: SourceLineage,
     run_id: Id,
     published_commit: DecimalU64,
@@ -144,10 +146,40 @@ pub(crate) fn rolling_unavailable() -> Error {
     )
 }
 
-fn proof_mismatch() -> Error {
+pub(crate) fn proof_mismatch() -> Error {
     Error::new(
         "SOURCE_HANDOFF_MISMATCH",
         "the source proof does not match the live workspace and progress",
+    )
+}
+
+fn wait_lineage_changed() -> Error {
+    Error::new(
+        "SOURCE_WAIT_LINEAGE_CHANGED",
+        "the source requirements do not match this workspace's write history",
+    )
+}
+
+fn checked_inventory_lineage(
+    raw: serde_json::Value,
+    expected: &SourceLineage,
+    mismatch: fn() -> Error,
+) -> Result<SourceInventory> {
+    if !crate::watch_view::valid_lineage(&raw["lineage"], expected) {
+        return Err(mismatch());
+    }
+    serde_json::from_value(raw).map_err(|_| {
+        Error::new(
+            "CLIENT_PROTOCOL",
+            "the daemon returned an incompatible or incomplete response",
+        )
+    })
+}
+
+fn proof_input() -> Error {
+    Error::new(
+        "SOURCE_HANDOFF_INPUT",
+        "provide a version 1, 2 or 3 source proof from wait-source",
     )
 }
 
@@ -275,12 +307,17 @@ pub(crate) async fn wait_with_check(
             if let Some(session) = read_session_if_present(&runtime)? {
                 let client = Client::new(session)?;
                 let observed: Result<Option<SourceProof>> = async {
-                    let inventory = client
-                        .checked_get_large::<SourceInventory>(inventory)
+                    let raw = client
+                        .checked_get_large::<serde_json::Value>(inventory)
                         .await?;
                     if !same_live_session(runtime_path, &runtime, &client)? {
                         return Ok(None);
                     }
+                    let inventory = checked_inventory_lineage(
+                        raw,
+                        &requirements.lineage,
+                        wait_lineage_changed,
+                    )?;
                     let checked =
                         inspect(&requirements, inventory, &client.run_id, latest.as_ref())?;
                     if checked_run.as_ref() != Some(&client.run_id) {
@@ -400,10 +437,7 @@ fn inspect_offsets(
     }
     inventory.check(instance, commit)?;
     if inventory.lineage.as_ref() != Some(&requirements.lineage) {
-        return Err(Error::new(
-            "SOURCE_WAIT_LINEAGE_CHANGED",
-            "the source requirements do not match this workspace's write history",
-        ));
+        return Err(wait_lineage_changed());
     }
     let mut positions = Vec::with_capacity(requirements.positions.len());
     for (index, desired) in requirements.positions.iter().enumerate() {
@@ -494,40 +528,42 @@ impl SourceProof {
     }
 
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        let invalid = || {
-            Error::new(
-                "SOURCE_HANDOFF_INPUT",
-                "provide a version 1, 2 or 3 source proof from wait-source",
-            )
-        };
-        let proof: Self = read(path, invalid)?;
+        let raw: serde_json::Value = read(path, proof_input)?;
+        let proof: Self = serde_json::from_value(raw.clone()).map_err(|_| proof_input())?;
+        if serde_json::to_value(&proof).ok().as_ref() != Some(&raw) {
+            return Err(proof_input());
+        }
+        proof.validate()?;
+        Ok(proof)
+    }
+
+    fn validate(&self) -> Result<()> {
         if !valid_shape(
-            &proof.format_version,
-            proof.positions.len(),
-            proof.watermarks.is_some(),
-            proof.rolling_clocks.is_some(),
-        ) || !proof.lineage.valid()
+            &self.format_version,
+            self.positions.len(),
+            self.watermarks.is_some(),
+            self.rolling_clocks.is_some(),
+        ) || !self.lineage.valid()
             || !valid_keys(
-                proof
-                    .positions
+                self.positions
                     .iter()
                     .map(|item| (&item.source_id, item.partition, item.epoch)),
             )
-            || proof.positions.iter().any(|item| {
-                item.high_water < item.min_offset || item.high_water > proof.published_commit
+            || self.positions.iter().any(|item| {
+                item.high_water < item.min_offset || item.high_water > self.published_commit
             })
-            || proof
+            || self
                 .watermarks
                 .as_deref()
                 .is_some_and(|items| !watermarks::valid_proof(items))
-            || proof
+            || self
                 .rolling_clocks
                 .as_deref()
-                .is_some_and(|items| !rolling::valid_proof(items, proof.published_commit))
+                .is_some_and(|items| !rolling::valid_proof(items, self.published_commit))
         {
-            return Err(invalid());
+            return Err(proof_input());
         }
-        Ok(proof)
+        Ok(())
     }
 
     pub(crate) async fn verify(
@@ -539,12 +575,50 @@ impl SourceProof {
         if &self.instance_id != instance || self.published_commit > commit {
             return Err(proof_mismatch());
         }
-        let inventory: SourceInventory = client
+        let raw: serde_json::Value = client
             .checked_get_large(inventory_path(
                 self.watermarks.is_some(),
                 self.rolling_clocks.is_some(),
             ))
             .await?;
+        let inventory = checked_inventory_lineage(raw, &self.lineage, proof_mismatch)?;
+        self.verify_inventory(&inventory, instance, commit, &client.run_id)
+    }
+
+    pub(crate) fn verify_pinned(
+        &self,
+        state: &DurableState,
+        instance: &Id,
+        run: &Id,
+        lineage: &SourceLineage,
+        disk_state: bool,
+    ) -> Result<()> {
+        self.validate()?;
+        if self.rolling_clocks.is_some() && disk_state {
+            return Err(rolling_unavailable());
+        }
+        let inventory = SourceInventory::capture(
+            state,
+            instance,
+            run,
+            lineage,
+            self.watermarks.is_some() || self.rolling_clocks.is_some(),
+            self.rolling_clocks.is_some(),
+        )?;
+        self.verify_inventory(&inventory, instance, DecimalU64::new(state.commit()), run)?;
+        Ok(())
+    }
+
+    fn verify_inventory(
+        &self,
+        inventory: &SourceInventory,
+        instance: &Id,
+        commit: DecimalU64,
+        run: &Id,
+    ) -> Result<DecimalU64> {
+        if &self.instance_id != instance || self.published_commit > commit {
+            return Err(proof_mismatch());
+        }
         inventory
             .check(instance, commit)
             .map_err(|_| proof_mismatch())?;
@@ -568,12 +642,10 @@ impl SourceProof {
             }
         }
         if let Some(watermarks) = &self.watermarks {
-            inventory
-                .check_clocks(&client.run_id)
-                .map_err(|_| proof_mismatch())?;
+            inventory.check_clocks(run).map_err(|_| proof_mismatch())?;
             for recorded in watermarks {
                 if !recorded
-                    .matches(&inventory, inventory_commit == self.published_commit)
+                    .matches(inventory, inventory_commit == self.published_commit)
                     .map_err(|_| proof_mismatch())?
                 {
                     return Err(proof_mismatch());
@@ -582,11 +654,11 @@ impl SourceProof {
         }
         if let Some(clocks) = &self.rolling_clocks {
             inventory
-                .check_rolling_scope(Some(&client.run_id))
+                .check_rolling_scope(Some(run))
                 .map_err(|_| proof_mismatch())?;
             for recorded in clocks {
                 if !recorded
-                    .matches(&inventory, inventory_commit == self.published_commit)
+                    .matches(inventory, inventory_commit == self.published_commit)
                     .map_err(|_| proof_mismatch())?
                 {
                     return Err(proof_mismatch());

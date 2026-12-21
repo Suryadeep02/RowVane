@@ -136,7 +136,7 @@ Before summing sales or quantities across a join, use **Relationship completenes
 - Choose **Only matching rows** to see orders that have a matching customer.
 - Choose **All left-table rows** to keep all orders when orders is the left table. An unmatched order has NULL in the columns from customers.
 
-Choose the columns to show, or select **Count joined rows** and optionally group by a column from either table. Each match contributes a row. When two selected columns share a name, the draft gives them distinct names so you can tell the results apart.
+Choose the columns to show, or select **Count joined rows** and optionally group by a column from either table. For a monetary or quantity report, choose **Sum a left-table column**, select the amount, and optionally group by a label from either table. Use **Check selected join** to see whether repeated matches could multiply the total and whether unmatched rows will be excluded or kept. The check uses the selected keys before filters. Each match contributes a row. When two selected columns share a name, the draft gives them distinct names so you can tell the results apart.
 
 Filters apply to the joined rows. To find orders with no matching customer, keep all left-table rows and add an **Is NULL** filter on the right table's non-null customer ID.
 

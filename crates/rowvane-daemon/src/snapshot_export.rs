@@ -35,6 +35,7 @@ pub(crate) use table_transfer::export_table_csv;
 
 pub(crate) const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const LINEAGE_CAPABILITY: &str = "snapshot_export_lineage";
+pub(crate) const DUAL_PROOF_CAPABILITY: &str = "snapshot_export_dual_proof";
 const FORMAT: &str = "rowvane-results-v1";
 const LINEAGE_FORMAT: &str = "rowvane-results-v2";
 

@@ -9,7 +9,7 @@ import { WindowReportBuilder } from "./window-report-builder.tsx";
 
 type ReportKind = ReportQuery["kind"] | "join";
 
-export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, leftJoin, countedAggregates, fixedDecimal }: {
+export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, leftJoin, countedAggregates, fixedDecimal, joinFanout }: {
   tables: CatalogTable[];
   disabled: boolean;
   onDraft: (sql: string) => void;
@@ -18,6 +18,7 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, lef
   leftJoin: boolean;
   countedAggregates: boolean;
   fixedDecimal: boolean;
+  joinFanout?: { client: LocalClient; cut: Cut };
 }) {
   const [open, setOpen] = useState(false);
   const [tableId, setTableId] = useState("");
@@ -83,7 +84,7 @@ export function ReportBuilder({ tables, disabled, onDraft, windows, rolling, lef
           </select>
         </div>
       </div>
-      {kind === "join" ? <JoinReportBuilder tables={tables} leftJoin={leftJoin} onDraft={onDraft} />
+      {kind === "join" ? <JoinReportBuilder tables={tables} leftJoin={leftJoin} fixedDecimal={fixedDecimal} fanout={joinFanout} onDraft={onDraft} />
         : windowReport ? <WindowReportBuilder key={kind} tables={tables} open={open} onDraft={onDraft}
           rolling={kind === "rolling_count"} {...windowReport} />
         : <>{query.kind === "rows" ? <fieldset className="report-columns">

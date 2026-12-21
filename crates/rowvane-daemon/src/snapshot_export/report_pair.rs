@@ -92,6 +92,12 @@ pub(crate) async fn export_report_pair(
     guard: Option<ExportGuard<'_>>,
     fence: &crate::live_workspace::StatusFence,
 ) -> Result<ReportCompletion> {
+    if matches!(guard, Some(ExportGuard::Both(_, _))) {
+        return Err(Error::new(
+            "REPORT_PAIR_UNSUPPORTED",
+            "combined source and write proofs require a single report export",
+        ));
+    }
     let request = ReportRequest::read(request_path)?;
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;

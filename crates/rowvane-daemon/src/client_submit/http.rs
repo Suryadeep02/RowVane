@@ -211,12 +211,16 @@ impl Client {
         &self,
         route: &str,
         after_write: Option<&crate::write_proof::WriteProof>,
+        after_source: Option<Value>,
         include_lineage: bool,
     ) -> Result<Value> {
         let mut input = match after_write {
             Some(proof) => serde_json::json!({"page_size":"1", "after_write":proof}),
             None => serde_json::json!({"page_size":"1"}),
         };
+        if let Some(source) = after_source {
+            input["after_source"] = source;
+        }
         if include_lineage {
             input["include_lineage"] = serde_json::json!(true);
         }

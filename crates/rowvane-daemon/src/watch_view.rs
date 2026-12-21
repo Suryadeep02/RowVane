@@ -101,6 +101,19 @@ pub(crate) fn valid_lineage(value: &serde_json::Value, lineage: &SourceLineage) 
     lineage.valid() && serde_json::to_value(lineage).is_ok_and(|expected| expected == *value)
 }
 
+pub(crate) fn deserialize_lineage<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<SourceLineage, D::Error> {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let lineage = SourceLineage::deserialize(&raw).map_err(serde::de::Error::custom)?;
+    if !valid_lineage(&raw, &lineage) {
+        return Err(serde::de::Error::custom(
+            "expected a valid typed write lineage",
+        ));
+    }
+    Ok(lineage)
+}
+
 struct LineageFence {
     required: bool,
     observed: Option<Option<SourceLineage>>,

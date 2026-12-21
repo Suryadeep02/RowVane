@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { parseReportRehearsal, readReportRehearsal, REHEARSAL_REPORT_BYTES } from "../src/report-rehearsal.ts";
+import { parseReportRehearsal, readReportEvidence, readReportRehearsal, REHEARSAL_REPORT_BYTES } from "../src/report-rehearsal.ts";
 
 const expected = { values: ["9007199254740993", null], multiplicity: "2" };
 const inserted = { values: ["9007199254740993", "east"], multiplicity: "2" };
@@ -76,4 +77,69 @@ test("report rehearsal accepts wide native output schemas", () => {
   assert.equal(parseReportRehearsal(wide).cases[0].columns.length, 1_025);
   wide.cases[0].columns = [...columns, ...columns];
   assert.throws(() => parseReportRehearsal(wide), /rehearsal/);
+});
+
+test("metric invariant evidence separates equal, different, and incomplete checks", async () => {
+  const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
+    : value !== null && typeof value === "object"
+      ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
+      : JSON.stringify(value);
+  function bind(record) {
+    const { binding_sha256: _ignored, ...payload } = record;
+    return { ...payload, binding_sha256: createHash("sha256").update(canonical(payload)).digest("hex") };
+  }
+  const wrap = (outcome, reason, rehearsal) => ({ format: "rowvane-metric-invariant-result-v1",
+    outcome, reason, proposal_sha256: "d".repeat(64), table_count: 1, choice: "1", target: { table: "orders", column: "label" }, rehearsal });
+  const equal = structuredClone(report);
+  equal.cases[0].checks[0].commit = "4";
+  equal.cases[0].checks[1] = { ...change, commit: "5", name: "One permitted field edit", delta: { added: [], removed: [] },
+    retry_after_restart: "not_requested" };
+  const different = structuredClone(equal);
+  different.outcome = different.cases[0].outcome = "counterexample";
+  Object.assign(different.cases[0].checks[1], { missing: [expected], unexpected: [inserted], delta: change.delta });
+  const baselineMismatch = structuredClone(different);
+  baselineMismatch.cases[0].checks = [{ ...baseline, commit: "4", missing: [expected] }];
+  const cases = [wrap("equal", null, equal), wrap("different", null, different),
+    wrap("incomplete", "baseline_mismatch", baselineMismatch), wrap("incomplete", "native_refusal", null)].map(bind);
+  for (const item of cases) assert.deepEqual(await readReportEvidence(new Blob([JSON.stringify(item)])), item);
+
+  const malformed = [wrap("equal", null, different), wrap("different", null, baselineMismatch),
+    wrap("incomplete", "baseline_mismatch", different), wrap("incomplete", "native_validation_failed", equal),
+    { ...cases[0], choice: "01" }, { ...cases[0], outcome: "equal", reason: "native_refusal" },
+    { ...cases[0], target: { ...cases[0].target, key: "private" } }];
+  const badDelta = structuredClone(different);
+  badDelta.cases[0].checks[1].delta = { added: [], removed: [] };
+  malformed.push(wrap("different", null, badDelta));
+  const unreviewed = { ...equal, expectations: "unreviewed" };
+  malformed.push(wrap("equal", null, unreviewed));
+  for (const item of malformed) await assert.rejects(readReportEvidence(new Blob([JSON.stringify(bind(item))])), /rehearsal/);
+  const duplicate = JSON.stringify(cases[0]).replace('"choice":"1"', '"choice":"2","choice":"1"');
+  await assert.rejects(readReportEvidence(new Blob([duplicate])), /rehearsal/);
+
+  for (const field of ["proposal_sha256", "choice", "target", "table_count", "binding_sha256"]) {
+    const tampered = structuredClone(cases[1]);
+    tampered[field] = field === "target" ? { table: "other", column: "label" }
+      : field === "choice" ? "2" : field === "table_count" ? 2 : "e".repeat(64);
+    await assert.rejects(readReportEvidence(new Blob([JSON.stringify(tampered)])), /rehearsal/);
+  }
+  for (const mutation of [
+    (item) => { item.table_count = 0; },
+    (item) => { item.table_count = 9; },
+    (item) => { item.table_count = 2; },
+    (item) => { item.rehearsal.cases[0].checks[0].commit = "0"; item.rehearsal.cases[0].checks[1].commit = "1"; },
+    (item) => { item.rehearsal.cases[0].checks[0].commit = "18446744073709551614";
+      item.rehearsal.cases[0].checks[1].commit = "18446744073709551615"; },
+    (item) => { item.rehearsal.cases[0].checks[1].fresh_calculation = "unavailable:INVENTED_FAILURE"; },
+    (item) => { item.rehearsal.cases[0].name = "é".repeat(51); },
+    (item) => { item.rehearsal.cases[0].name = "\ud800"; },
+    (item) => { item.rehearsal.cases[0].columns[0].name = "\ud800"; },
+    (item) => { item.rehearsal.cases[0].checks[1].missing[0].values[1] = "é".repeat(513);
+      item.rehearsal.cases[0].checks[1].delta.removed[0].values[1] = "é".repeat(513); },
+    (item) => { item.rehearsal.cases[0].checks[1].unexpected[0].values[1] = "\ud800";
+      item.rehearsal.cases[0].checks[1].delta.added[0].values[1] = "\ud800"; },
+  ]) {
+    const invalid = structuredClone(cases[1]);
+    mutation(invalid);
+    await assert.rejects(readReportEvidence(new Blob([JSON.stringify(bind(invalid))])), /rehearsal/);
+  }
 });

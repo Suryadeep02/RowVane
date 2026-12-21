@@ -1,3 +1,4 @@
+mod csv_comparison;
 mod csv_profile;
 mod inspect;
 mod key_capacity;
@@ -12,6 +13,7 @@ mod tests;
 mod transactions;
 
 use crate::api::decode;
+pub(crate) use csv_comparison::compare_csv_snapshots;
 pub(crate) use inspect::run as inspect_import;
 pub(crate) use live::{
     PrepareOptions, PrepareSeries, check as check_import, check_csv as check_csv_import,

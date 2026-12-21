@@ -43,6 +43,8 @@ test("the product name does not outrank the task or suggest support for an unkno
     ["How do I check adjacent key ranges in a large table audit?", "postgres-audit"],
     ["How can I save a metric regression for a business rule?", "report-change"],
     ["Can I check import key capacity before continuing?", "import-reconciliation"],
+    ["How do I compare recurring CSV exports?", "spreadsheet"],
+    ["How can I test a metric invariant?", "report-change"],
     ["CSV IMPORT_NEEDS_RECONCILIATION after changing the saved plan", "import-reconciliation"],
   ];
   for (const [question, expected] of cases) {

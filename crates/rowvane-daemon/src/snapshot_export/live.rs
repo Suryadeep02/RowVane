@@ -1,8 +1,9 @@
 use super::{
-    Completion, ExportCut, LINEAGE_CAPABILITY, MAX_EXPORT_BYTES, incomplete,
+    Completion, DUAL_PROOF_CAPABILITY, ExportCut, LINEAGE_CAPABILITY, MAX_EXPORT_BYTES, incomplete,
     spool::Publication,
     verification::{FOOTER_LIMIT, Verification, parse},
 };
+use crate::api::ReadCut;
 use crate::catalog_apply::SourceLineage;
 use crate::client_submit::{
     Client, check_runtime_path, open_private_directory, read_session, same_live_session,
@@ -33,6 +34,7 @@ pub(super) const STREAM_TIME: Duration = Duration::from_secs(45);
 pub(crate) enum ExportGuard<'a> {
     Source(&'a SourceProof),
     Write(&'a WriteProof),
+    Both(&'a SourceProof, &'a WriteProof),
 }
 
 #[derive(Clone, Copy)]
@@ -66,14 +68,10 @@ impl ExportOptions {
         if !self.include_lineage {
             return Ok(None);
         }
-        let claimed = status.write_lineage.as_ref().ok_or_else(lineage_mismatch)?;
-        let lineage = SourceLineage::deserialize(claimed)
-            .ok()
-            .filter(|lineage| valid_lineage(claimed, lineage))
-            .ok_or_else(lineage_mismatch)?;
+        let lineage = status.checked_lineage()?;
         if guard.is_some_and(|guard| {
             let expected = match guard {
-                ExportGuard::Source(proof) => proof.lineage(),
+                ExportGuard::Source(proof) | ExportGuard::Both(proof, _) => proof.lineage(),
                 ExportGuard::Write(proof) => &proof.lineage,
             };
             expected != &lineage
@@ -100,9 +98,33 @@ pub(super) struct Status {
     limits: Limits,
     #[serde(default, deserialize_with = "crate::live_workspace::present_lineage")]
     write_lineage: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "crate::live_workspace::present_lineage")]
+    authority_epoch: Option<serde_json::Value>,
 }
 
 impl Status {
+    fn checked_lineage(&self) -> Result<SourceLineage> {
+        let claimed = self.write_lineage.as_ref().ok_or_else(lineage_mismatch)?;
+        let lineage = SourceLineage::deserialize(claimed)
+            .ok()
+            .filter(|lineage| valid_lineage(claimed, lineage))
+            .ok_or_else(lineage_mismatch)?;
+        let authority_matches = match &lineage {
+            SourceLineage::Original | SourceLineage::Guarded { .. } => {
+                self.authority_epoch.is_none()
+            }
+            SourceLineage::Released { authority_epoch } => {
+                self.authority_epoch.as_ref().is_some_and(|raw| {
+                    serde_json::to_value(authority_epoch).is_ok_and(|expected| expected == *raw)
+                })
+            }
+        };
+        if !authority_matches {
+            return Err(lineage_mismatch());
+        }
+        Ok(lineage)
+    }
+
     pub(super) fn max_bytes(&self) -> usize {
         self.limits
             .snapshot_export_bytes
@@ -213,6 +235,9 @@ pub(super) async fn checked_minimum(
 ) -> Result<DecimalU64> {
     match guard {
         Some(ExportGuard::Source(proof)) => {
+            if status.write_lineage.is_some() && &status.checked_lineage()? != proof.lineage() {
+                return Err(source_handoff::proof_mismatch());
+            }
             proof
                 .verify(client, &status.instance_id, status.published_commit)
                 .await
@@ -224,7 +249,37 @@ pub(super) async fn checked_minimum(
             {
                 return Err(write_proof::mismatch());
             }
+            if status.write_lineage.is_some() && status.checked_lineage()? != proof.lineage {
+                return Err(write_proof::mismatch());
+            }
             Ok(status.published_commit)
+        }
+        Some(ExportGuard::Both(source, write)) => {
+            write_proof::require_support(&status.capabilities)?;
+            if !status
+                .capabilities
+                .iter()
+                .any(|name| name == DUAL_PROOF_CAPABILITY)
+            {
+                return Err(Error::new(
+                    "EXPORT_UNSUPPORTED",
+                    "the daemon does not support combined source and write proof export",
+                ));
+            }
+            let (instance, _) = source.observed_cut();
+            if instance != &write.instance_id
+                || write.instance_id != status.instance_id
+                || write.published_commit > status.published_commit
+                || source.lineage() != &write.lineage
+            {
+                return Err(write_proof::mismatch());
+            }
+            if &status.checked_lineage()? != source.lineage() {
+                return Err(lineage_mismatch());
+            }
+            source
+                .verify(client, &status.instance_id, status.published_commit)
+                .await
         }
         None => Ok(status.published_commit),
     }
@@ -247,13 +302,33 @@ pub(crate) async fn export_live(
     let expected_lineage = options.expected_lineage(&status, guard)?;
     let max_bytes = status.max_bytes();
     let minimum = checked_minimum(&client, &status, guard).await?;
-    let view = selector
-        .resolve(&client, &status.instance_id, minimum, expected_generation)
-        .await?;
+    let both = matches!(guard, Some(ExportGuard::Both(_, _)));
+    let view = if both {
+        selector
+            .resolve_exact(&client, &status.instance_id, minimum, expected_generation)
+            .await?
+    } else {
+        selector
+            .resolve(&client, &status.instance_id, minimum, expected_generation)
+            .await?
+    };
     Publication::check_runtime_destination(&runtime.folder, name).map_err(destination)?;
     let after_write = match guard {
-        Some(ExportGuard::Write(proof)) => Some(proof),
+        Some(ExportGuard::Write(proof) | ExportGuard::Both(_, proof)) => Some(proof),
         _ => None,
+    };
+    let (after_source, expected_generation) = match guard {
+        Some(ExportGuard::Both(source, _)) => {
+            let generation = view.discovered_generation().ok_or_else(incomplete)?;
+            let commit = view.discovered_commit().ok_or_else(incomplete)?;
+            let source = serde_json::json!({"proof":source,"generation":generation,"minimum":ReadCut {
+                instance_id:status.instance_id.clone(),
+                run_id:client.run_id.clone(),
+                published_commit:commit,
+            }});
+            (Some(source), Some(generation))
+        }
+        _ => (None, expected_generation),
     };
     let bound = guard.is_some() || fence.is_fenced();
     if bound && !same_live_session(runtime_path, &runtime, &client)? {
@@ -266,6 +341,7 @@ pub(crate) async fn export_live(
         .open_snapshot(
             &format!("/api/v1/views/{}/snapshot-handles", view.id.as_str()),
             after_write,
+            after_source,
             options.include_lineage,
         )
         .await?;
@@ -325,7 +401,13 @@ pub(crate) async fn export_live(
         .map_err(destination)?;
     manifest.write_all(b"\n").map_err(destination)?;
     manifest.sync_all().map_err(destination)?;
-    if bound {
+    if both && !same_live_session(runtime_path, &runtime, &client)? {
+        return Err(Error::new(
+            "WORKSPACE_CHANGED",
+            "the live session changed before publishing the export",
+        ));
+    }
+    if bound && !both {
         check_publication_session(runtime_path, &runtime, &client, fence)?;
     }
     publication.publish(&data, &manifest).map_err(destination)?;

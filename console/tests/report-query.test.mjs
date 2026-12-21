@@ -153,6 +153,23 @@ test("joined counts group by either table with an unambiguous output name", () =
     'SELECT right_table."right_Item ID" AS "right_Item ID", COUNT(*) AS "row_count" ' + clause + ' GROUP BY right_table."right_Item ID"');
 });
 
+test("joined sums preserve exact left numeric fields, nullable groups and qualified filters", () => {
+  const clause = ' FROM "Warehouse ""Stock""" AS left_table LEFT JOIN "Details ""2026""" AS right_table '
+    + 'ON left_table."Item ID" = right_table."Item ID"';
+  assert.equal(joinedReportSql(table, details, relationship, { kind: "sum", column: "qty" }),
+    'SELECT SUM(left_table."On ""Hand""") AS "total"' + clause);
+  assert.equal(joinedReportSql(table, details, relationship, { kind: "sum", column: "sku", group: { side: "left", id: "category" } }),
+    'SELECT left_table."total" AS "total", SUM(left_table."Item ID") AS "total_value"' + clause + ' GROUP BY left_table."total"');
+  assert.equal(joinedReportSql(table, details, relationship, { kind: "sum", column: "qty", group: { side: "right", id: "details_name" } },
+    [{ column: "right:details_sku", operator: "is_null" }]),
+    'SELECT right_table."right_Item ID" AS "right_Item ID", SUM(left_table."On ""Hand""") AS "total"' + clause
+    + ' WHERE right_table."Item ID" IS NULL GROUP BY right_table."right_Item ID"');
+  for (const column of ["category", "available", "details_qty", "removed"]) {
+    assert.equal(joinedReportSql(table, details, relationship, { kind: "sum", column }), undefined);
+  }
+  assert.equal(joinedReportSql(table, details, relationship, { kind: "sum", column: "qty", group: { side: "right", id: "missing" } }), undefined);
+});
+
 test("joined filters qualify the source column and honor the left join's nullable right side", () => {
   const query = { kind: "count", group: { side: "left", id: "category" } };
   const filters = [

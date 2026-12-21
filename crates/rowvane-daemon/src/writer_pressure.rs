@@ -8,20 +8,28 @@ use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 
 pub(crate) const ROUTE: &str = "/api/v1/admin/writer-pressure";
+pub(crate) const SOURCE_ROUTE: &str = "/api/v1/admin/writer-pressure?sources=yes";
 pub(crate) const CAPABILITY: &str = "writer_pressure";
+pub(crate) const SOURCE_CAPABILITY: &str = "source_writer_pressure";
 const WAIT_UPPER_MICROS: [u64; 11] = [
     100, 250, 500, 1_000, 2_000, 5_000, 10_000, 50_000, 100_000, 500_000, 2_000_000,
 ];
 const WAIT_BUCKETS: usize = WAIT_UPPER_MICROS.len() + 1;
 
 #[derive(Default)]
-pub(crate) struct DirectQueue {
+pub(crate) struct SubmissionQueue {
     admitted: u64,
     refused_full: u64,
     waiting: u64,
     peak_waiting: u64,
     max_wait_micros: Option<u64>,
     waits: [u64; WAIT_BUCKETS],
+}
+
+#[derive(Default)]
+pub(crate) struct WriterQueues {
+    pub(crate) direct: SubmissionQueue,
+    pub(crate) sources: SubmissionQueue,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -31,6 +39,8 @@ pub(crate) struct Observation {
     published_commit: DecimalU64,
     direct_queue: QueueReport,
     wal_data_syncs_by_width: [DecimalU64; MAX_GROUP_FRAMES],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_queue: Option<SourceQueueReport>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -45,6 +55,14 @@ pub(crate) struct QueueReport {
 }
 
 #[derive(Deserialize, Serialize)]
+pub(crate) struct SourceQueueReport {
+    attempted: String,
+    began: DecimalU64,
+    #[serde(flatten)]
+    queue: QueueReport,
+}
+
+#[derive(Deserialize, Serialize)]
 struct WaitBucket {
     #[serde(deserialize_with = "Option::deserialize")]
     upper_micros: Option<u64>,
@@ -55,7 +73,7 @@ fn bucket_for(micros: u64) -> usize {
     WAIT_UPPER_MICROS.partition_point(|upper| *upper < micros)
 }
 
-impl DirectQueue {
+impl SubmissionQueue {
     pub(crate) fn admitted(&mut self) {
         self.admitted = self.admitted.saturating_add(1);
         self.waiting += 1;
@@ -87,12 +105,21 @@ impl DirectQueue {
             }),
         }
     }
+
+    pub(crate) fn source_report(&self) -> SourceQueueReport {
+        SourceQueueReport {
+            attempted: (u128::from(self.admitted) + u128::from(self.refused_full)).to_string(),
+            began: DecimalU64::new(self.admitted - self.waiting),
+            queue: self.report(),
+        }
+    }
 }
 
 impl QueueReport {
     fn valid(&self) -> bool {
         if self.waiting.get() > self.peak_waiting.get()
             || self.peak_waiting.get() > self.admitted.get()
+            || (self.admitted.get() != 0 && self.peak_waiting.get() == 0)
         {
             return false;
         }
@@ -112,22 +139,60 @@ impl QueueReport {
     }
 }
 
-pub(crate) async fn read(runtime_path: &Path) -> Result<Observation> {
+impl SourceQueueReport {
+    fn valid(&self) -> bool {
+        self.queue.valid()
+            && self.attempted
+                == (u128::from(self.queue.admitted.get())
+                    + u128::from(self.queue.refused_full.get()))
+                .to_string()
+            && self.began.get() == self.queue.admitted.get() - self.queue.waiting.get()
+    }
+}
+
+pub(crate) async fn read(runtime_path: &Path, include_sources: bool) -> Result<Observation> {
     let runtime = open_private_directory(runtime_path)?;
     let client = Client::new(read_session(&runtime)?)?;
     // A status request can queue behind a checkpoint. Go directly to the read.
-    let observation: Observation = client.checked_get(ROUTE).await?;
+    let route = if include_sources { SOURCE_ROUTE } else { ROUTE };
+    let observation: Observation = client.checked_get(route).await?;
     if observation.run_id != client.run_id || !same_live_session(runtime_path, &runtime, &client)? {
         return Err(Error::new(
             "WORKSPACE_CHANGED",
             "the live session changed while reading writer pressure",
         ));
     }
-    if !observation.direct_queue.valid() {
+    if !observation.direct_queue.valid()
+        || observation.source_queue.is_some() != include_sources
+        || observation
+            .source_queue
+            .as_ref()
+            .is_some_and(|queue| !queue.valid())
+    {
         return Err(Error::new(
             "CLIENT_PROTOCOL",
             "the daemon returned inconsistent writer pressure",
         ));
     }
     Ok(observation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admitted_attempts_require_a_nonzero_historical_peak() {
+        let mut queue = SubmissionQueue::default();
+        assert!(queue.report().valid());
+        queue.admitted();
+        queue.start(Duration::from_micros(40));
+        assert!(queue.report().valid());
+        let mut direct = queue.report();
+        direct.peak_waiting = DecimalU64::new(0);
+        assert!(!direct.valid());
+        let mut source = queue.source_report();
+        source.queue.peak_waiting = DecimalU64::new(0);
+        assert!(!source.valid());
+    }
 }

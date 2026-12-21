@@ -123,6 +123,7 @@ pub(crate) enum Route {
     Checkpoint,
     CheckpointProfile,
     WriterPressure,
+    SourceWriterPressure,
     Diagnostics,
 }
 
@@ -215,6 +216,7 @@ impl Route {
             (&Method::POST, crate::checkpoint_profile::ROUTE) => Self::Checkpoint,
             (&Method::GET, crate::checkpoint_profile::ROUTE) => Self::CheckpointProfile,
             (&Method::GET, crate::writer_pressure::ROUTE) => Self::WriterPressure,
+            (&Method::GET, crate::writer_pressure::SOURCE_ROUTE) => Self::SourceWriterPressure,
             (&Method::POST, "/api/v1/diagnostics/export") => Self::Diagnostics,
             (&Method::POST, crate::snapshot_export::REPORT_SNAPSHOTS_ROUTE) => {
                 Self::OpenReportSnapshots
@@ -588,7 +590,7 @@ pub(crate) struct EngineAccess {
     snapshots: Mutex<SnapshotLeases>,
     read_evaluation: Mutex<()>,
     live_directory: OnceLock<GatewayDirectory>,
-    direct_queue: Mutex<crate::writer_pressure::DirectQueue>,
+    writer_queues: Mutex<crate::writer_pressure::WriterQueues>,
 }
 
 impl Default for EngineAccess {
@@ -599,7 +601,7 @@ impl Default for EngineAccess {
             snapshots: Mutex::new(SnapshotLeases::new(SNAPSHOT_LEASE_BYTES, LARGE_REPLY_BYTES)),
             read_evaluation: Mutex::new(()),
             live_directory: OnceLock::new(),
-            direct_queue: Mutex::default(),
+            writer_queues: Mutex::default(),
         }
     }
 }
@@ -665,6 +667,7 @@ impl EngineAccess {
                     | Route::CheckSourceEnrollment
                     | Route::CheckWriteProof
                     | Route::WriterPressure
+                    | Route::SourceWriterPressure
             )
         {
             return Ok(Some(command));
@@ -700,35 +703,54 @@ impl EngineAccess {
         });
         // The writer takes this lock before staging, so it sees the reservation
         // even if it receives the command immediately.
-        let mut direct_queue = matches!(command.route, Route::Submit | Route::ProducerSlotSubmit)
-            .then(|| self.direct_queue.lock().expect("direct writer queue"));
-        command.writer_enqueued = direct_queue.as_ref().map(|_| Instant::now());
+        let mut writer_queues = matches!(
+            command.route,
+            Route::Submit | Route::ProducerSlotSubmit | Route::SubmitSource
+        )
+        .then(|| self.writer_queues.lock().expect("writer queues"));
+        let mut queue = writer_queues.as_mut().map(|queues| {
+            if matches!(command.route, Route::SubmitSource) {
+                &mut queues.sources
+            } else {
+                &mut queues.direct
+            }
+        });
+        command.writer_enqueued = queue.as_ref().map(|_| Instant::now());
         sender.try_send(command).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => {
-                if let Some(queue) = &mut direct_queue {
+                if let Some(queue) = &mut queue {
                     queue.refused();
                 }
                 AdmissionError::Full
             }
             mpsc::error::TrySendError::Closed(_) => AdmissionError::Closed,
         })?;
-        if let Some(queue) = &mut direct_queue {
+        if let Some(queue) = &mut queue {
             queue.admitted();
         }
         *active = reserved;
         Ok(None)
     }
 
-    fn start_direct(&self, commands: &[Envelope]) {
+    fn start_queued(&self, commands: &[Envelope]) {
         let mut admitted = commands
             .iter()
-            .filter_map(|command| command.writer_enqueued)
+            .filter_map(|command| {
+                command
+                    .writer_enqueued
+                    .map(|enqueued| (&command.route, enqueued))
+            })
             .peekable();
         if admitted.peek().is_some() {
-            let mut direct_queue = self.direct_queue.lock().expect("direct writer queue");
+            let mut queues = self.writer_queues.lock().expect("writer queues");
             let started = Instant::now();
-            for enqueued in admitted {
-                direct_queue.start(started.duration_since(enqueued));
+            for (route, enqueued) in admitted {
+                let queue = if matches!(route, Route::SubmitSource) {
+                    &mut queues.sources
+                } else {
+                    &mut queues.direct
+                };
+                queue.start(started.duration_since(enqueued));
             }
         }
     }
@@ -797,33 +819,30 @@ impl EngineAccess {
     }
 
     pub(crate) fn read(&self, command: Envelope) -> (Reply, Option<OwnedSemaphorePermit>) {
-        if matches!(command.route, Route::WriterPressure) {
-            let (instance, run, commit, widths, queue) = {
+        if matches!(
+            command.route,
+            Route::WriterPressure | Route::SourceWriterPressure
+        ) {
+            let (instance, run, commit, widths, direct, sources) = {
                 // Keep the published root fixed until the bounded live sample is copied.
                 let published = self.published.read().expect("published read root");
                 let (root, events) = published.as_ref().expect("initialized published read root");
-                let queue = self
-                    .direct_queue
-                    .lock()
-                    .expect("direct writer queue")
-                    .report();
+                let queues = self.writer_queues.lock().expect("writer queues");
                 (
                     root.instance_id.clone(),
                     events.run_id().to_owned(),
                     root.state.commit(),
                     root.wal_data_syncs_by_width,
-                    queue,
+                    queues.direct.report(),
+                    matches!(command.route, Route::SourceWriterPressure)
+                        .then(|| queues.sources.source_report()),
                 )
             };
-            let reply = published_at(
-                &instance,
-                commit,
-                &run,
-                command.id,
-                json!({
-                    "direct_queue":queue,"wal_data_syncs_by_width":widths,
-                }),
-            );
+            let mut fields = json!({"direct_queue":direct,"wal_data_syncs_by_width":widths});
+            if let Some(sources) = sources {
+                fields["source_queue"] = json!(sources);
+            }
+            let reply = published_at(&instance, commit, &run, command.id, fields);
             return (reply, command.reply_budget);
         }
         if command.route.snapshot_lease() {
@@ -1024,8 +1043,36 @@ impl EngineAccess {
             Route::OpenSnapshot(view) => {
                 let state = root.state.clone();
                 let lineage = root.source_lineage.clone();
+                let disk_state = root.options.disk_state;
                 drop(published);
                 let input: OpenSnapshot = decode(&command.body)?;
+                let expected_generation = if let Some(source) = input.after_source {
+                    if input.after_write.is_none() {
+                        return Err(Error::new(
+                            "INVALID_BODY",
+                            "a source snapshot guard requires a write proof",
+                        ));
+                    }
+                    if source.minimum.instance_id != instance
+                        || source.minimum.run_id.as_str() != events.run_id()
+                        || source.minimum.published_commit.get() > current_commit
+                    {
+                        return Err(Error::new(
+                            "WORKSPACE_CHANGED",
+                            "the live workspace changed before opening the report",
+                        ));
+                    }
+                    source.proof.verify_pinned(
+                        &state,
+                        &instance,
+                        &source.minimum.run_id,
+                        &lineage,
+                        disk_state,
+                    )?;
+                    Some(source.generation)
+                } else {
+                    None
+                };
                 if let Some(proof) = input.after_write {
                     proof.verify(&instance, &lineage, &state)?;
                 }
@@ -1036,6 +1083,10 @@ impl EngineAccess {
                     )
                 })?;
                 let snapshot = state.database().snapshot_ref(view.as_str())?;
+                crate::view_cli::check_expected_generation(
+                    expected_generation,
+                    DecimalU64::new(snapshot.generation),
+                )?;
                 let page = snapshots.open_with_lineage(
                     &instance,
                     events.run_id(),
@@ -1209,7 +1260,7 @@ pub(crate) fn start(
                 } else {
                     command
                 };
-                writer.start_direct(std::slice::from_ref(&command));
+                writer.start_queued(std::slice::from_ref(&command));
                 let Envelope {
                     id,
                     route,
@@ -1327,7 +1378,7 @@ fn execute_group(
     gateway: Option<&Gateway>,
     commands: Vec<Envelope>,
 ) {
-    writer.start_direct(&commands);
+    writer.start_queued(&commands);
     let replies: Vec<_> = commands
         .into_iter()
         .map(|command| RefCell::new(Some((command, Value::Null))))
@@ -1481,6 +1532,33 @@ struct OpenSnapshot {
     after_write: Option<crate::write_proof::WriteProof>,
     #[serde(default)]
     include_lineage: bool,
+    #[serde(default, deserialize_with = "snapshot_source_guard")]
+    after_source: Option<SnapshotSourceGuard>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotSourceGuard {
+    proof: source_handoff::SourceProof,
+    minimum: ReadCut,
+    generation: DecimalU64,
+}
+
+fn snapshot_source_guard<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SnapshotSourceGuard>, D::Error> {
+    let raw = Value::deserialize(deserializer)?;
+    let guard: SnapshotSourceGuard =
+        serde_json::from_value(raw.clone()).map_err(serde::de::Error::custom)?;
+    if serde_json::to_value(&guard).ok().as_ref() != Some(&raw)
+        || !serde_json::to_vec(&guard.proof)
+            .is_ok_and(|bytes| bytes.len() <= source_handoff::MAX_INPUT_BYTES)
+    {
+        return Err(serde::de::Error::custom(
+            "expected a bounded typed source proof guard",
+        ));
+    }
+    Ok(Some(guard))
 }
 
 fn snapshot_lookup_key(body: &[u8]) -> Result<rowvane_core::Value, Error> {
@@ -1505,7 +1583,10 @@ struct OpenReportSnapshots {
 fn snapshot_write_proof<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<crate::write_proof::WriteProof>, D::Error> {
-    crate::write_proof::WriteProof::deserialize(deserializer).map(Some)
+    let raw = Value::deserialize(deserializer)?;
+    crate::write_proof::WriteProof::decode_document(raw)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1921,6 +2002,7 @@ impl PublishedRead {
                     "snapshot_lookup",
                     "snapshot_export",
                     crate::snapshot_export::LINEAGE_CAPABILITY,
+                    crate::snapshot_export::DUAL_PROOF_CAPABILITY,
                     "view_summary",
                     "producer_slots",
                     "producer_slot_identity",
@@ -1938,6 +2020,7 @@ impl PublishedRead {
                     "workspace_capacity",
                     crate::checkpoint_profile::CAPABILITY,
                     crate::writer_pressure::CAPABILITY,
+                    crate::writer_pressure::SOURCE_CAPABILITY,
                     catalog_dependencies::CAPABILITY,
                     source_enrollment::CAPABILITY,
                     "left_join",
@@ -2515,6 +2598,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
             "the exact write receipt is no longer retained on this workspace branch",
             false,
         ),
+        "SOURCE_HANDOFF_MISMATCH" => (
+            StatusCode::CONFLICT,
+            "the source proof does not match the live workspace and progress",
+            false,
+        ),
         "VIEW_GENERATION_CHANGED" => (
             StatusCode::CONFLICT,
             "the saved view generation differs from the requested generation",
@@ -2859,9 +2947,15 @@ mod tests {
         ));
         inside.recv_timeout(Duration::from_secs(5)).unwrap();
         for id in 2..34 {
+            let route = if id % 2 == 0 {
+                Route::SubmitSource
+            } else if id == 3 {
+                Route::ProducerSlotSubmit
+            } else {
+                Route::Submit
+            };
             assert!(matches!(
-                task.access
-                    .admit(&task.commands, command(id, Route::Submit)),
+                task.access.admit(&task.commands, command(id, route)),
                 Ok(None)
             ));
         }
@@ -2875,9 +2969,21 @@ mod tests {
                 .admit(&task.commands, command(35, Route::Checkpoint)),
             Err(AdmissionError::Full)
         ));
+        assert!(matches!(
+            task.access
+                .admit(&task.commands, command(38, Route::SubmitSource)),
+            Err(AdmissionError::Full)
+        ));
+        assert!(matches!(
+            task.access
+                .admit(&task.commands, command(39, Route::CheckSourceBatch)),
+            Ok(Some(_))
+        ));
+        let scope =
+            || Route::parse(&Method::GET, "/api/v1/admin/writer-pressure?sources=yes").unwrap();
         let observation = task
             .access
-            .admit(&task.commands, command(36, Route::WriterPressure))
+            .admit(&task.commands, command(36, scope()))
             .ok()
             .flatten()
             .unwrap();
@@ -2886,23 +2992,30 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["run_id"], run);
         assert_eq!(body["published_commit"], "1");
-        assert_eq!(body["direct_queue"]["admitted"], "32");
+        assert_eq!(body["direct_queue"]["admitted"], "16");
         assert_eq!(body["direct_queue"]["refused_full"], "1");
-        assert_eq!(body["direct_queue"]["waiting"], "32");
+        assert_eq!(body["direct_queue"]["waiting"], "16");
         assert_eq!(body["direct_queue"]["max_wait_micros"], Value::Null);
+        assert_eq!(body["source_queue"]["attempted"], "17");
+        assert_eq!(body["source_queue"]["admitted"], "16");
+        assert_eq!(body["source_queue"]["refused_full"], "1");
+        assert_eq!(body["source_queue"]["waiting"], "16");
+        assert_eq!(body["source_queue"]["began"], "0");
+        assert_eq!(body["source_queue"]["max_wait_micros"], Value::Null);
         release.send(()).unwrap();
         drop(task.commands);
         task.thread.join().unwrap();
-        let (status, data) = task
-            .access
-            .read(command(37, Route::WriterPressure))
-            .0
-            .into_parts(37);
+        let (status, data) = task.access.read(command(37, scope())).0.into_parts(37);
         assert_eq!(status, StatusCode::OK);
         let drained: Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(drained["direct_queue"]["waiting"], "0");
-        assert_eq!(drained["direct_queue"]["peak_waiting"], "32");
+        assert_eq!(drained["direct_queue"]["peak_waiting"], "16");
         assert!(drained["direct_queue"]["max_wait_micros"].is_string());
+        assert_eq!(drained["source_queue"]["waiting"], "0");
+        assert_eq!(drained["source_queue"]["peak_waiting"], "16");
+        assert_eq!(drained["source_queue"]["began"], "16");
+        assert_eq!(drained["source_queue"]["attempted"], "17");
+        assert_eq!(drained["published_commit"], body["published_commit"]);
         assert_eq!(
             drained["wal_data_syncs_by_width"],
             body["wal_data_syncs_by_width"]
@@ -2923,7 +3036,7 @@ mod tests {
         let events = Arc::new(Events::new(0, run.into(), instance));
         let access = Arc::new(EngineAccess::default());
         access.refresh(&store, &events, false, None, || {});
-        let mut queue = access.direct_queue.lock().unwrap();
+        let mut queues = access.writer_queues.lock().unwrap();
         let read_access = access.clone();
         let read = thread::spawn(move || {
             read_access.read(Envelope {
@@ -2946,8 +3059,9 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(1));
         }
-        queue.admitted();
-        drop(queue);
+        queues.direct.admitted();
+        queues.sources.admitted();
+        drop(queues);
         let (status, body) = read.join().unwrap().0.into_parts(1);
         assert_eq!(status, StatusCode::OK);
         assert!(

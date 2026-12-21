@@ -39,11 +39,36 @@ test("writer pressure rejects inconsistent waits and responses from a retired da
     { ...pressure, published_commit: "24" },
     { ...pressure, direct_queue: { ...pressure.direct_queue, admitted: "8" } },
     { ...pressure, direct_queue: { ...pressure.direct_queue, peak_waiting: "0" } },
+    { ...pressure, direct_queue: { ...pressure.direct_queue, admitted: "2", waiting: "0", peak_waiting: "0" } },
     { ...pressure, direct_queue: { ...pressure.direct_queue, waits: waits.slice(1) } },
     { ...pressure, direct_queue: { ...pressure.direct_queue, max_wait_micros: "100" } },
     { ...pressure, wal_data_syncs_by_width: [1] },
   ]) {
     await assert.rejects(new LocalClient(token, async () => reply(altered)).writerPressure(cut), { code: "PROTOCOL_ERROR" });
+  }
+});
+
+test("writer pressure source scope checks exact extra counters and requires the negotiated reply", async () => {
+  const waits = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 50_000, 100_000, 500_000, 2_000_000, null]
+    .map((upper_micros, index) => ({ upper_micros, count: index === 2 ? "18446744073709551614" : "0" }));
+  const source_queue = { attempted: "36893488147419103230", admitted: "18446744073709551615", refused_full: "18446744073709551615",
+    began: "18446744073709551614", waiting: "1", peak_waiting: "3", max_wait_micros: "435", waits };
+  const pressure = { ...cut, source_queue, direct_queue: { admitted: "0", refused_full: "0", waiting: "0", peak_waiting: "0", max_wait_micros: null,
+    waits: waits.map((bucket) => ({ ...bucket, count: "0" })) }, wal_data_syncs_by_width: Array(16).fill("0") };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, "/api/v1/admin/writer-pressure?sources=yes");
+    assert.equal(init.method, "GET");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    return reply(pressure);
+  });
+  assert.deepEqual(await client.writerPressure(cut, undefined, true), pressure);
+  for (const altered of [undefined, null, { ...source_queue, attempted: "36893488147419103229" },
+    { ...source_queue, began: "18446744073709551615" }, { ...source_queue, began: "01" },
+    { ...source_queue, waiting: "2" }, { ...source_queue, max_wait_micros: "100" },
+    { ...source_queue, waits: waits.slice(1) }, { ...source_queue, attempted: "36893488147419103231" },
+    { ...source_queue, admitted: "18446744073709551614", attempted: "36893488147419103229", waiting: "0", peak_waiting: "0" }]) {
+    await assert.rejects(new LocalClient(token, async () => reply({ ...pressure, source_queue: altered })).writerPressure(cut, undefined, true),
+      { code: "PROTOCOL_ERROR" });
   }
 });
 

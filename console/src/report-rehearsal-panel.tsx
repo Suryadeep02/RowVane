@@ -6,7 +6,7 @@ import metricExample from "./metric-decision-example.json" with { type: "json" }
 import { metricRegressionBlob, parseEventTimeRehearsal, parseMetricDecision, readReportEvidence } from "./report-rehearsal.ts";
 import { downloadDraftBlob, sqlDraftBlob } from "./sql-draft-file.ts";
 import type {
-  EventTimeRehearsal, MetricDecision, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
+  EventTimeRehearsal, MetricDecision, MetricInvariant, RehearsalCase, RehearsalCheck, RehearsalReport, ReportChangeCase, ReportChangeReview, ReportEvidence,
   SourceDeliveryOrders, SourceDeliveryRehearsal,
 } from "./report-rehearsal.ts";
 
@@ -353,6 +353,25 @@ function TimeResults({ report, example = false }: { report: EventTimeRehearsal; 
   </section>;
 }
 
+function MetricInvariantResults({ report }: { report: MetricInvariant }) {
+  const message = report.outcome === "equal" ? "The selected synthetic edit preserved the exact report result."
+    : report.outcome === "different" ? "The selected synthetic edit changed the report result."
+    : report.reason === "baseline_mismatch" ? "The reviewed seed expectation did not match. The edit was not tested."
+    : "The check did not complete with verified evidence. No equality conclusion is available.";
+  return <>
+    <h3>Metric invariant</h3>
+    <p role="status">{message}</p>
+    <p className="result-instance">Option {report.choice} · <bdi>{report.target.table}</bdi> · <bdi>{report.target.column}</bdi></p>
+    {report.rehearsal?.cases.map((entry) => <div key={entry.name}>
+      <h4>{entry.name}</h4>
+      {entry.checks.map((check, index) => <CaseCheck key={index} check={check} columns={entry.columns} />)}
+    </div>)}
+    <details><summary>Invariant identifier</summary>
+      <p className="result-instance">Proposal SHA-256 <code>{report.proposal_sha256}</code></p>
+    </details>
+  </>;
+}
+
 function ReportResults({ report }: { report: ReportEvidence }) {
   switch (report.format) {
     case "rowvane-report-rehearsal-result-v1": return <Results report={report} />;
@@ -361,6 +380,7 @@ function ReportResults({ report }: { report: ReportEvidence }) {
     case "rowvane-source-delivery-orders-v1": return <DeliveryOrderResults report={report} />;
     case "rowvane-event-time-rehearsal-result-v1": return <TimeResults report={report} />;
     case "rowvane-metric-decision-v1": return <MetricDecisionResults key={report.binding_sha256} report={report} />;
+    case "rowvane-metric-invariant-result-v1": return <MetricInvariantResults report={report} />;
   }
 }
 

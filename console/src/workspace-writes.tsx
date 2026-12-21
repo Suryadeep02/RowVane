@@ -251,6 +251,7 @@ export function WorkspaceWrites({
         lifecycle={status.capabilities.includes("view_lifecycle")} leftJoin={status.capabilities.includes("left_join")}
         countedAggregates={status.capabilities.includes("counted_aggregates")}
         fixedDecimal={status.capabilities.includes("fixed_decimal")}
+        joinFanoutCut={status.capabilities.includes("relationship_fanout") ? observedCut : undefined}
         tumblingWindows={status.capabilities.includes("tumbling_windows")}
         rollingWindows={status.capabilities.includes("rolling_windows") && status.capabilities.includes("source_clock_details")}
         windowSourceCut={status.capabilities.includes("source_inventory") ? catalog : undefined}

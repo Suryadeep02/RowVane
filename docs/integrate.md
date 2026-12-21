@@ -215,6 +215,29 @@ python3 -B examples/compare_metric_choices.py regress --daemon "$DAEMON" \
 
 The offline check reproduces the saved decision before running the candidate SQL at the recorded synthetic history. Exit code 0 means the candidate matches the chosen exact output schema and weighted rows. Exit code 2 means they differ. Exit code 1 means the check could not establish the comparison. No provider or live workspace is needed.
 
+### Test a metric invariant
+
+Some business rules require a result to remain unchanged after an edit. For example, a revenue report grouped by region should still show the same revenue when you edit an unrelated customer display label. Use a reviewed synthetic rehearsal suite with an exact expected result at its seed. Save allowed non-key field edits to a file such as `allowed.json`.
+
+```json
+{"format":"rowvane-metric-invariant-options-v1","case_index":"0","mutations":[{"seed_index":"0","column":"label","value":"another synthetic label"}]}
+```
+
+Case and seed indexes start at zero. The replacement value must fit the chosen synthetic field's type and differ from its original value. Choose an option explicitly, starting at 1.
+
+```sh
+umask 077
+python3 -B examples/rehearse_metric_invariant.py select --schema schema.json \
+  --sql report.sql --suite reviewed-suite.json --options allowed.json --choice 1 --output invariant.json
+python3 -B examples/rehearse_metric_invariant.py check --schema schema.json \
+  --sql report.sql --suite reviewed-suite.json --options allowed.json --proposal invariant.json \
+  --daemon "$DAEMON" --reviewed --counterexample-output witness.json > invariant-evidence.json
+```
+
+Review the seed expectation and selected edit before running the check. RowVane reproduces the baseline and compares the result after the edit at a disposable native cut. Exit code 0 means equal, 2 means different, 3 means incomplete, and 1 means the request was refused. A difference can save a replayable witness to a new owner-only file. Open the JSON result under **Evidence** → **Report rehearsal**.
+
+If you want AI to suggest one of the allowed edits, use `draft --model "$OPENAI_MODEL" --rule-file synthetic-rule.txt --show-request` in place of `select --choice 1 --output invariant.json`. Write only a share-approved synthetic rule in a separate text file. Review the synthetic field metadata and the verbatim rule text in the preview. Replace `--show-request` with `--send --output invariant.json` to ask OpenAI, then use the same offline check. The request excludes the selected SQL, fixture cell values and local paths.
+
 ### Review a report change before replacing it
 
 Use the same synthetic history to run the saved SQL and a candidate. The helper registers both reports in one disposable workspace and reads both results at the exact same commits. It reports changes to names, types and nullability separately from rows that appear more often on either side. A review that finds no differences covers the recorded cases.
@@ -768,7 +791,17 @@ Save the proof to a new path outside the client and runtime directories. It's ow
 
 The optional `check-write-proof` command reports the cut where the receipt is still `retained` without opening a snapshot. Use the report name and generation from `list-views` when exporting. Export checks the exact receipt again when it opens the snapshot. The result is from that published cut and can include later commits from other writers. `WRITE_PROOF_MISMATCH` means the workspace branch, producer identity or exact retained receipt no longer matches. A daemon restart preserves the proof while the receipt is retained. A restored branch, later write by the same producer, or retirement of its slot can make the proof unusable. Run the export before the producer submits its next batch if every batch needs its own report.
 
-Use a new output filename under `runtime/exports`. Use `--confirm-plaintext yes` to save unencrypted rows from an encrypted workspace. For ordered source feeds, use [`--after` or `--wait-for`](#wait-for-several-source-partitions) in place of `--after-write`.
+Use a new output filename under `runtime/exports`. Use `--confirm-plaintext yes` to save unencrypted rows from an encrypted workspace. For ordered source feeds, use [`--after` or `--wait-for`](#wait-for-several-source-partitions).
+
+If a report includes both an app's retained write receipt and an ordered source such as hosted PostgreSQL, you can require both saved proofs in one single-report export on a daemon advertising `snapshot_export_dual_proof`.
+
+```sh
+rowvane-daemon export-live-results --runtime-dir ./runtime --view-name 'Daily revenue' \
+  --after source-proof.json --after-write write-proof.json --name daily-revenue.ndjson \
+  --expect-generation "$REPORT_GENERATION" --include-lineage yes
+```
+
+Obtain `source-proof.json` with `wait-source` and the write proof with `prepare-write-proof`. RowVane checks source positions and clocks and the exact retained write receipt at the same pinned report generation. The proofs must belong to the same workspace history. Later unrelated commits may be included, but a stale source proof, superseded write receipt, changed generation or changed session prevents publication. Keep the saved-proof workflow separate from `--wait-for`, which waits for source requirements alone.
 
 ### Export two reports together
 
@@ -1458,6 +1491,19 @@ rowvane-daemon ingest-live-file --runtime-dir ./runtime \
 Use `list-tables` to find the exact target name. The prepared manifest records the table's UUID and current schema layout. Keep the original file and manifest to resume.
 
 Both workflows start each row at revision `1`. To send later corrections to the source, use its next offset and a higher revision for each changed key. [Ordered source example](#send-upstream-changes-with-a-source)
+
+### Compare recurring CSV exports
+
+When an upstream application provides a complete CSV download each day, compare two downloads using the same reviewed schema before deciding how to deliver corrections.
+
+```sh
+rowvane-daemon compare-csv-snapshots --schema ./inventory.schema.json \
+  --before ./earlier.csv --after ./later.csv > inventory.comparison.json
+```
+
+The files may have different row order. Each must be a complete snapshot with a unique typed primary key. The comparison supports up to 16 MiB and 100,000 keys per file and has a separate memory bound for its key indexes. It returns exact added, changed, absent and unchanged counts, per-column difference counts for matched keys, and up to 20 physical record locations. A header-only file is valid when it represents an empty snapshot.
+
+Open **Workspace** → **Prepare a CSV import** → **Compare recurring CSV exports** and select the comparison JSON, both original CSVs and the reviewed schema. The browser checks the exact file fingerprints, row counts and sampled record locations locally. The typed difference counts come from the native comparison. A key absent from the later download is simply missing from that file. The comparison makes no change to RowVane and does not establish that either file matches the live table.
 
 ### Import successive files
 

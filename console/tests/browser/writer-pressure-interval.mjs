@@ -9,10 +9,10 @@ async (page) => {
   const endpoint = origin + "/api/v1/admin/writer-pressure";
   await button("Overview").click();
   async function read() {
-    const response = page.waitForResponse((reply) => reply.url() === endpoint && reply.ok());
+    const response = page.waitForResponse((reply) => [endpoint, endpoint + "?sources=yes"].includes(reply.url()) && reply.ok());
     await panel.getByRole("button", { name: "Read writer pressure" }).click();
     const reply = await response;
-    return { value: await reply.json(), authorization: await reply.request().headerValue("authorization") };
+    return { value: await reply.json(), authorization: await reply.request().headerValue("authorization"), url: reply.url() };
   }
   const baseline = await read();
   await interval.getByRole("button", { name: "Mark baseline" }).click();
@@ -32,6 +32,20 @@ async (page) => {
     mutations: [{ op: "insert", table_id: table, row: [{ type: "int64", value: sequence }] }] });
   await post("transactions", request("1"));
   await post("transactions", request("2"));
+  const sourceEnabled = baseline.value.source_queue !== undefined;
+  if (!sourceEnabled && await panel.getByText("Ordered source batches", { exact: true }).count())
+    throw new Error("A legacy daemon offered unavailable source pressure.");
+  const sourceRequest = { source_id: id(6), epoch: "1", partition: 0, offset: "1",
+    events: [{ revision: "1", change: { op: "upsert", row: [{ type: "int64", value: "100" }] } }] };
+  if (sourceEnabled) {
+    await post("catalog/tables", { table_id: id(4), definition: { name: "Source burst", primary_key_column_id: id(5),
+      columns: [{ column_id: id(5), name: "id", type: "int64", nullable: false }] } });
+    const source = await post("sources", { source_id: id(6), definition: { table_id: id(4), mode: "versioned", partitions: 1 } });
+    const expected = { instance_id: source.instance_id, run_id: source.run_id, published_commit: source.published_commit };
+    await post("source-batches/check", { expected, request: sourceRequest });
+    await post("source-batches", sourceRequest);
+    await post("source-batches", sourceRequest);
+  }
   await post("transactions", request("2"));
   await button("Overview").click();
   await interval.getByText(`Baseline at commit ${baseline.value.published_commit}. Read again after the workload.`, { exact: true }).waitFor();
@@ -44,20 +58,46 @@ async (page) => {
   await expect("Waiting before / after", "0 / 0");
   await expect("Producer frames synchronized during interval", "2");
   await expect("Producer synchronizations during interval", "2");
+  if (sourceEnabled) {
+    await interval.getByText("Ordered source burst", { exact: true }).click();
+    await expect("New source mailbox attempts", "2");
+    await expect("New source admissions", "2");
+    await expect("Source attempts started during interval", "2");
+    await expect("Source mailbox refusals during interval", "0");
+    await expect("Source waiting before / after", "0 / 0");
+  }
   await interval.getByText("Interval wait distribution", { exact: true }).click();
   await interval.getByRole("region", { name: "Interval wait distribution" }).waitFor();
   await interval.getByRole("button", { name: "Replace baseline" }).click();
   await post("transactions", request("2"));
+  if (sourceEnabled) await post("source-batches", sourceRequest);
   const retry = await read();
   if (retry.value.published_commit !== after.value.published_commit) throw new Error("An exact retry advanced the commit.");
   await interval.getByText(`Measured between reads at commits ${after.value.published_commit} and ${retry.value.published_commit}.`, { exact: true }).waitFor();
   await expect("New admissions", "1");
   await expect("Producer synchronizations during interval", "0");
-  await page.route(endpoint, (route) => route.fulfill({ contentType: "application/json", json: { ...after.value, published_commit: retry.value.published_commit } }), { times: 1 });
+  if (sourceEnabled) {
+    await interval.getByText("Ordered source burst", { exact: true }).click();
+    await expect("New source mailbox attempts", "1");
+    await expect("Source attempts started during interval", "1");
+  }
+  const field = sourceEnabled ? "source_queue" : "direct_queue";
+  const impossiblePeak = { ...retry.value, [field]: { ...retry.value[field],
+    peak_waiting: (BigInt(retry.value[field].peak_waiting) + 1n).toString() } };
+  await page.route(retry.url, (route) => route.fulfill({ contentType: "application/json", json: impossiblePeak }), { times: 1 });
+  await read();
+  await panel.getByRole("alert").getByText(/continuous interval/).waitFor();
+  if (await metric("New admissions").count()) throw new Error("Impossible peak growth left interval results visible.");
+  await read();
+  await interval.getByText(`Measured between reads at commits ${after.value.published_commit} and ${retry.value.published_commit}.`, { exact: true }).waitFor();
+  const regressed = sourceEnabled ? { ...retry.value, source_queue: after.value.source_queue } :
+    { ...after.value, published_commit: retry.value.published_commit };
+  await page.route(retry.url, (route) => route.fulfill({ contentType: "application/json", json: regressed }), { times: 1 });
   await read();
   await panel.getByRole("alert").getByText(/continuous interval/).waitFor();
   if (await metric("New admissions").count()) throw new Error("Regressing counters left interval results visible.");
   await interval.getByRole("button", { name: "Clear baseline" }).click();
   await interval.waitFor({ state: "hidden" });
-  return "Measured native producer admissions and synchronizations, an exact replay at the same commit, and refusal of regressing counters.";
+  return sourceEnabled ? "Measured separate producer and negotiated ordered source admissions, exact replays at the same commit, and refusal of regressing counters."
+    : "Preserved legacy producer pressure reads, same-cut replay and refusal of regressing counters with source pressure unavailable.";
 }

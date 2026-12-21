@@ -57,6 +57,42 @@ async (page) => {
   await file.delete();
   await button("Clear report evidence").press("Enter");
   await heading.waitFor({ state: "hidden" });
+  const baseline = { name: "Seed", commit: "4", fresh_calculation: "matched", missing: [], unexpected: [] };
+  const missing = { values: ["30"], multiplicity: "2" };
+  const unexpected = { values: ["54"], multiplicity: "2" };
+  const variant = { name: "One permitted field edit", commit: "5", fresh_calculation: "matched",
+    missing: [missing], unexpected: [unexpected], delta: { added: [unexpected], removed: [missing] }, retry_after_restart: "not_requested" };
+  const evidence = { format: "rowvane-metric-invariant-result-v1", outcome: "different", reason: null,
+    proposal_sha256: "d".repeat(64), table_count: 1, choice: "2", target: { table: "shipments".repeat(20), column: "quantity" },
+    rehearsal: { format: "rowvane-report-rehearsal-result-v1", outcome: "counterexample", expectations: "reviewed",
+      schema_sha256: "a".repeat(64), suite_sha256: "b".repeat(64), sql_sha256: "c".repeat(64),
+      cases: [{ name: "Synthetic amount", outcome: "counterexample", columns: [{ name: "total", type: "int64", nullable: false }],
+        checks: [baseline, variant] }] } };
+  const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
+    : value !== null && typeof value === "object"
+      ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`
+      : JSON.stringify(value);
+  const open = async (record) => {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical(record)));
+    const binding_sha256 = Buffer.from(digest).toString("hex");
+    await page.getByLabel("Open report evidence").setInputFiles({ name: "invariant.json", mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify({ ...record, binding_sha256 })) });
+  };
+  await page.setViewportSize({ width: 320, height: 844 });
+  await open(evidence);
+  const invariant = page.getByRole("heading", { name: "Metric invariant", exact: true });
+  await invariant.waitFor();
+  await page.getByText("The selected synthetic edit changed the report result.", { exact: true }).waitFor();
+  await page.getByRole("table", { name: "Missing from observed result" }).getByText("30", { exact: true }).waitFor();
+  if (await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)) {
+    throw new Error("Invariant evidence overflowed the narrow viewport.");
+  }
+  await open({ ...evidence, outcome: "incomplete", reason: "native_refusal", rehearsal: null });
+  await page.getByText("The check did not complete with verified evidence. No equality conclusion is available.", { exact: true }).waitFor();
+  if (await page.getByRole("table", { name: "Missing from observed result" }).count()) throw new Error("Incomplete evidence retained old results.");
+  await open({ ...evidence, outcome: "equal" });
+  await page.getByRole("alert").getByText(/valid RowVane report rehearsal result/).waitFor();
+  await invariant.waitFor({ state: "hidden" });
   if (calls.length) throw new Error("Metric review sent a write or external request.");
-  return "Reviewed native synthetic results, rejected both choices, downloaded both frozen regression choices and exact SQL without writing to the workspace.";
+  return "Reviewed native synthetic choices, downloaded both frozen regressions, and inspected different and incomplete invariant evidence without writes or external requests.";
 }

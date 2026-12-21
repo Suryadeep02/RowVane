@@ -42,6 +42,10 @@ impl SelectedView {
         self.discovered_at.map(|(commit, _)| commit)
     }
 
+    pub(crate) fn discovered_generation(&self) -> Option<DecimalU64> {
+        self.discovered_at.map(|(_, generation)| generation)
+    }
+
     pub(crate) fn includes(&self, commit: DecimalU64, generation: DecimalU64) -> bool {
         self.discovered_at
             .is_none_or(|(cut, discovered_generation)| {
@@ -92,6 +96,16 @@ impl Selector {
                 discovered_at: None,
             });
         }
+        self.resolve_exact(client, instance, commit, expected).await
+    }
+
+    pub(crate) async fn resolve_exact(
+        &self,
+        client: &Client,
+        instance: &Id,
+        commit: DecimalU64,
+        expected: Option<DecimalU64>,
+    ) -> Result<SelectedView> {
         let catalog = read_inventory(client, instance, commit).await?;
         let view = self.select(catalog.views.iter(), |view| view)?;
         check_expected_generation(expected, view.generation)?;

@@ -899,6 +899,22 @@ check_report_change_example() {
   printf '%s\n' 'Installed report change review reproduced the reduced count discrepancy and verified the repaired query.'
 }
 
+check_metric_invariant_example() {
+  local bundle="$1" sample="$1/examples/report_rehearsal" status=0
+  /bin/cat > invariant-options.json <<'JSON'
+{"format":"rowvane-metric-invariant-options-v1","case_index":"0","mutations":[{"seed_index":"0","column":"customer","value":"43"}]}
+JSON
+  local tool=(/usr/bin/python3 -B "$bundle/examples/rehearse_metric_invariant.py")
+  local input=(--schema "$sample/schema.json" --sql "$sample/report.sql" --suite "$sample/suite.json" --options invariant-options.json)
+  "${tool[@]}" select "${input[@]}" --choice 1 --output invariant-proposal.json
+  "${tool[@]}" check "${input[@]}" --proposal invariant-proposal.json --daemon "$daemon" --reviewed \
+    --counterexample-output invariant-witness.json > invariant-result.json || status=$?
+  [[ "$status" -eq 2 && $(field outcome invariant-result.json) == different ]]
+  [[ $(field format invariant-witness.json) == rowvane-report-rehearsal-v1 ]]
+  [[ $(/usr/bin/stat -c %a invariant-witness.json) == 600 ]]
+  printf '%s\n' 'Installed metric invariant check reproduced a changed result from one synthetic field edit.'
+}
+
 check_source_delivery_example() {
   local bundle="$1" sample="$1/examples/source_delivery_rehearsal"
   /usr/bin/python3 -B "$bundle/examples/rehearse_source_delivery.py" run --daemon "$daemon" \
@@ -1095,6 +1111,7 @@ raise SystemExit(active != {"lo"} or not flags["lo"] & 8)  # IFF_LOOPBACK
   printf '%s\n' 'Installed offline bundle verification and paired CSV conversion matched both original report files.'
   if [[ "$platform" == 'Linux aarch64' ]]; then
     check_report_change_example "$2"
+    check_metric_invariant_example "$2"
     check_source_delivery_example "$2"
     check_event_time_example "$2"
   fi
@@ -1137,6 +1154,7 @@ RowVane/examples/event_time_rehearsal/schema.json
 RowVane/examples/guide_capacity.py
 RowVane/examples/help-topics.json
 RowVane/examples/rehearse_event_time.py
+RowVane/examples/rehearse_metric_invariant.py
 RowVane/examples/rehearse_report.py
 RowVane/examples/rehearse_source_delivery.py
 RowVane/examples/report_change_review/
@@ -1175,6 +1193,7 @@ done
 [[ -s "$scratch/RowVane/examples/review_report_change.py" && -s "$scratch/RowVane/examples/report_change_review/history.json" ]] ||
   fail "missing installed report change review"
 [[ -s "$scratch/RowVane/examples/compare_metric_choices.py" ]] || fail "missing installed metric comparison helper"
+[[ -s "$scratch/RowVane/examples/rehearse_metric_invariant.py" ]] || fail "missing installed metric invariant helper"
 [[ -s "$scratch/RowVane/examples/rehearse_source_delivery.py" && -s "$scratch/RowVane/examples/source_delivery_rehearsal/history.json" ]] ||
   fail "missing installed source delivery rehearsal"
 [[ -s "$scratch/RowVane/examples/rehearse_event_time.py" && -s "$scratch/RowVane/examples/event_time_rehearsal/scenario.json" ]] ||

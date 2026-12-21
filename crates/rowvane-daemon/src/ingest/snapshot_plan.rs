@@ -209,26 +209,7 @@ pub(crate) fn profile_csv_snapshot(
 pub(crate) fn diagnose_csv_snapshot(schema_path: &Path, input: &Path) -> Result<Value> {
     const MAX_ISSUES: usize = 20;
     let schema_bytes = read_file(schema_path, MAX_MANIFEST_BYTES)?;
-    let sheet: SheetSchema = decode(&schema_bytes).map_err(|_| invalid_schema())?;
-    TableDefinition::validate_name(&sheet.name)?;
-    let primary = sheet
-        .columns
-        .iter()
-        .position(|column| column.name == sheet.primary_key)
-        .ok_or_else(invalid_schema)?;
-    let columns = sheet
-        .columns
-        .iter()
-        .map(|column| {
-            TableDefinition::validate_name(&column.name)?;
-            Ok(Column {
-                name: column.name.clone(),
-                data_type: column.data_type,
-                nullable: column.nullable,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let layout = Schema::new(columns, primary)?;
+    let (name, layout) = reviewed_snapshot_schema(&schema_bytes)?;
     let bytes = read_file(input, MAX_FILE_BYTES)?;
     let mut records = Records::new(&bytes, Encoding::CsvSnapshot, layout.clone())?;
     let mut counts = vec![0_u64; layout.columns().len()];
@@ -265,14 +246,14 @@ pub(crate) fn diagnose_csv_snapshot(schema_path: &Path, input: &Path) -> Result<
         }
         invalid_rows += u64::from(affected);
     }
-    let columns = sheet.columns.iter().zip(counts).map(|(column, count)| json!({
+    let columns = layout.columns().iter().zip(counts).map(|(column, count)| json!({
         "name":column.name,"type":column.data_type,"nullable":column.nullable,"invalid_cells":decimal(count),
     })).collect::<Vec<_>>();
     let report = json!({
         "kind":"rowvane-csv-snapshot-diagnostics-v1",
         "file_sha256":format!("{:x}", Sha256::digest(&bytes)),"file_bytes":decimal(bytes.len() as u64),
         "schema_sha256":format!("{:x}", Sha256::digest(&schema_bytes)),"schema_bytes":decimal(schema_bytes.len() as u64),
-        "table_name":sheet.name,"primary_key":sheet.primary_key,"columns":columns,
+        "table_name":name,"primary_key":layout.columns()[layout.primary_key()].name,"columns":columns,
         "total_rows":decimal(rows),"invalid_rows":decimal(invalid_rows),"invalid_cells":decimal(invalid_cells),
         "issues":issues,"issues_truncated":invalid_cells > MAX_ISSUES as u64,
     });
@@ -283,6 +264,35 @@ pub(crate) fn diagnose_csv_snapshot(schema_path: &Path, input: &Path) -> Result<
         )
     })?;
     Ok(report)
+}
+
+pub(super) fn reviewed_snapshot_schema(bytes: &[u8]) -> Result<(Identifier, Schema)> {
+    let raw: Value = decode(bytes).map_err(|_| invalid_schema())?;
+    let sheet: SheetSchema = serde_json::from_value(raw.clone()).map_err(|_| invalid_schema())?;
+    // The console reviews JSON objects. Serde also accepts positional struct
+    // arrays, so round-trip the decoded shape before producing evidence.
+    if serde_json::to_value(&sheet).map_err(|_| invalid_schema())? != raw {
+        return Err(invalid_schema());
+    }
+    TableDefinition::validate_name(&sheet.name)?;
+    let primary = sheet
+        .columns
+        .iter()
+        .position(|column| column.name == sheet.primary_key)
+        .ok_or_else(invalid_schema)?;
+    let columns = sheet
+        .columns
+        .into_iter()
+        .map(|column| {
+            TableDefinition::validate_name(&column.name)?;
+            Ok(Column {
+                name: column.name,
+                data_type: column.data_type,
+                nullable: column.nullable,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((sheet.name, Schema::new(columns, primary)?))
 }
 
 pub(crate) fn prepare_csv_snapshot(

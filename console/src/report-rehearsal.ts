@@ -166,7 +166,18 @@ export type MetricDecision = {
   observation: { case_index: number; step_count: number; commit: string; first: Row[]; second: Row[] };
   binding_sha256: string;
 };
-export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | SourceDeliveryOrders | EventTimeRehearsal | MetricDecision;
+export type MetricInvariant = {
+  format: "rowvane-metric-invariant-result-v1";
+  outcome: "equal" | "different" | "incomplete";
+  reason: "baseline_mismatch" | "native_refusal" | "native_validation_failed" | "evidence_limit" | null;
+  proposal_sha256: string;
+  table_count: number;
+  choice: string;
+  target: { table: string; column: string };
+  rehearsal: RehearsalReport | null;
+  binding_sha256: string;
+};
+export type ReportEvidence = RehearsalReport | ReportChangeReview | SourceDeliveryRehearsal | SourceDeliveryOrders | EventTimeRehearsal | MetricDecision | MetricInvariant;
 
 function expect(condition: unknown): asserts condition {
   if (!condition) throw new Error(invalid);
@@ -949,12 +960,66 @@ export async function readReportRehearsal(file: Pick<File, "size" | "arrayBuffer
   return parseReportRehearsal((await readEvidenceFile(file, invalid)).raw);
 }
 
+async function parseMetricInvariant(raw: unknown, text: string): Promise<MetricInvariant> {
+  const { format, outcome, reason, proposal_sha256, table_count, choice, target, rehearsal: report, binding_sha256 } = exactObject(raw,
+    "format outcome reason proposal_sha256 table_count choice target rehearsal binding_sha256");
+  expect(format === "rowvane-metric-invariant-result-v1" && hash(proposal_sha256) && hash(binding_sha256) &&
+    typeof table_count === "number" && Number.isInteger(table_count) && table_count >= 1 && table_count <= 8 &&
+    typeof choice === "string" && /^(?:[1-9]|1[0-6])$/.exec(choice)?.[0] === choice);
+  const fields = exactObject(target, "table column");
+  const selected = { table: metricIdentifier(fields.table), column: metricIdentifier(fields.column) };
+  expect(outcome === "equal" || outcome === "different" || outcome === "incomplete");
+  expect(reason === null || reason === "baseline_mismatch" || reason === "native_refusal" ||
+    reason === "native_validation_failed" || reason === "evidence_limit");
+  const rehearsal = report === null ? null : parseReportRehearsal(report);
+  if (rehearsal === null) {
+    expect(outcome === "incomplete" && reason !== null && reason !== "baseline_mismatch");
+  } else {
+    expect(rehearsal.expectations === "reviewed" && rehearsal.cases.length === 1);
+    const entry = rehearsal.cases[0]!;
+    const [baseline, variant] = entry.checks;
+    expect(baseline && entry.checks.length <= 2 && baseline.commit === String(table_count + 3));
+    metricText(entry.name, 100);
+    entry.columns.forEach((column) => metricIdentifier(column.name));
+    for (const check of entry.checks) {
+      expect(["matched", "result_above_preview_limit", "unavailable:QUERY_PREVIEW_UNSUPPORTED",
+        "unavailable:QUERY_PREVIEW_LIMIT"].includes(check.fresh_calculation));
+      metricText(check.name, 100);
+      checkMetricCells(check.missing, entry.columns);
+      checkMetricCells(check.unexpected, entry.columns);
+      for (const row of check.missing) row.values.forEach((value, index) => {
+        if (entry.columns[index]!.type === "text" && value !== null) metricText(value, 1024, false);
+      });
+      if (check.delta) {
+        checkMetricCells(check.delta.added, entry.columns);
+        checkMetricCells(check.delta.removed, entry.columns);
+      }
+    }
+    if (outcome === "incomplete") {
+      expect(reason === "baseline_mismatch" && !variant && rehearsal.outcome === "counterexample");
+    } else {
+      expect(reason === null && variant?.name === "One permitted field edit" && baseline.missing.length === 0 &&
+        baseline.unexpected.length === 0 && variant.retry_after_restart === "not_requested" && variant.delta &&
+        canonicalMetric(variant.delta.added) === canonicalMetric(variant.unexpected) &&
+        canonicalMetric(variant.delta.removed) === canonicalMetric(variant.missing) &&
+        (outcome === "equal") === (rehearsal.outcome === "matched"));
+    }
+  }
+  const payload = { format, outcome, reason, proposal_sha256, table_count, choice, target: selected, rehearsal } as const;
+  expect(await metricDigest(canonicalMetric(payload)) === binding_sha256);
+  const result: MetricInvariant = { ...payload, binding_sha256 };
+  const canonical = canonicalMetric(result);
+  expect(canonicalMetric(raw) === canonical && metricFieldCount(text) === metricFieldCount(canonical));
+  return result;
+}
+
 export async function readReportEvidence(file: Pick<File, "size" | "arrayBuffer">): Promise<ReportEvidence> {
   const { raw, text } = await readEvidenceFile(file, "Choose a valid RowVane report evidence file.");
   switch (object(raw).format) {
     case "rowvane-metric-decision-v1":
       if (file.size > METRIC_DECISION_BYTES) throw new Error("The metric decision file exceeds 1 MiB.");
       return parseMetricDecision(raw, text);
+    case "rowvane-metric-invariant-result-v1": return parseMetricInvariant(raw, text);
     case "rowvane-report-change-review-v1": return parseReportChangeReview(raw);
     case "rowvane-source-delivery-rehearsal-result-v1": return parseSourceDeliveryRehearsal(raw);
     case "rowvane-source-delivery-orders-v1": return parseDeliveryOrders(raw, text);

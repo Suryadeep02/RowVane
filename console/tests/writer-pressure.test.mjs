@@ -51,3 +51,58 @@ test("interval totals retain exact large differences, and invalid continuity is 
     { ...latest, wal_data_syncs_by_width: latest.wal_data_syncs_by_width.slice(1) },
   ]) assert.throws(() => compareWriterPressure(baseline, bad));
 });
+
+test("ordered source intervals track their own exact attempts and waiting across one cut", () => {
+  const source = (entry) => ({ ...entry.direct_queue, attempted: (BigInt(entry.direct_queue.admitted) + BigInt(entry.direct_queue.refused_full)).toString(),
+    began: (BigInt(entry.direct_queue.admitted) - BigInt(entry.direct_queue.waiting)).toString() });
+  const first = { ...baseline, source_queue: source(baseline) };
+  const second = { ...baseline, source_queue: source(latest) };
+  const interval = compareWriterPressure(first, second);
+  assert.equal(interval.admitted, "0");
+  assert.equal(interval.source_queue.attempted, "6");
+  assert.equal(interval.source_queue.admitted, "2");
+  assert.equal(interval.source_queue.refused_full, "4");
+  assert.equal(interval.source_queue.started, "4");
+  assert.equal(interval.source_queue.waiting_before, "3");
+  assert.equal(interval.source_queue.waiting_after, "1");
+  assert.equal(writerWaitP95(interval.source_queue.waits), 10_000);
+  for (const changed of [
+    { ...second, source_queue: undefined },
+    { ...second, run_id: "new" },
+    { ...second, published_commit: "16" },
+    { ...second, source_queue: { ...second.source_queue, began: "0" } },
+    { ...second, source_queue: { ...second.source_queue, attempted: "1" } },
+    { ...second, source_queue: { ...second.source_queue, refused_full: "0" } },
+    { ...second, source_queue: { ...second.source_queue, peak_waiting: "3" } },
+    { ...second, source_queue: { ...second.source_queue, max_wait_micros: null } },
+    { ...second, source_queue: { ...second.source_queue, waits: second.source_queue.waits.slice(1) } },
+    { ...second, source_queue: { ...second.source_queue, waiting: "2" } },
+  ]) assert.throws(() => compareWriterPressure(first, changed));
+  assert.throws(() => compareWriterPressure(baseline, second));
+});
+
+test("queue peaks and maximum wait growth require enough new admissions and samples", () => {
+  const first = observation({ admitted: 3n, refused: 0n, waiting: 0n, peak: 1n, fast: 3n, max: "40" });
+  const source = (queue) => ({ ...queue, attempted: (BigInt(queue.admitted) + BigInt(queue.refused_full)).toString(),
+    began: (BigInt(queue.admitted) - BigInt(queue.waiting)).toString() });
+  const sourceBefore = { ...first, source_queue: source(first.direct_queue) };
+  for (const bad of [
+    { ...first.direct_queue, peak_waiting: "2" },
+    { ...first.direct_queue, max_wait_micros: "60" },
+  ]) {
+    assert.throws(() => compareWriterPressure(first, { ...first, direct_queue: bad }));
+    assert.throws(() => compareWriterPressure(sourceBefore, { ...sourceBefore, source_queue: source(bad) }));
+  }
+  const high = observation({ admitted: 3n, refused: 0n, waiting: 0n, peak: 1n, fast: 2n, slow: 1n, max: "8000" });
+  const lowerBucketGrowth = observation({ admitted: 4n, refused: 0n, waiting: 0n, peak: 1n, fast: 3n, slow: 1n, max: "9000" });
+  assert.throws(() => compareWriterPressure(high, lowerBucketGrowth));
+
+  // One request was already waiting at the baseline. A new arrival can
+  // raise the peak to two, and two starts can grow the maximum in one bucket.
+  const waiting = observation({ admitted: 4n, refused: 0n, waiting: 1n, peak: 1n, fast: 3n, max: "40" });
+  const drained = observation({ admitted: 5n, refused: 0n, waiting: 0n, peak: 2n, fast: 5n, max: "60" });
+  assert.equal(compareWriterPressure(waiting, drained).started, "2");
+  assert.equal(compareWriterPressure({ ...waiting, source_queue: source(waiting.direct_queue) },
+    { ...waiting, source_queue: source(drained.direct_queue) }).source_queue.started, "2");
+  assert.throws(() => compareWriterPressure(waiting, { ...drained, direct_queue: { ...drained.direct_queue, peak_waiting: "3" } }));
+});

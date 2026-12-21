@@ -43,7 +43,8 @@ export type JoinField = { side: ReportSide; id: string };
 export type ReportRelationship = { join: "inner" | "left"; leftKey: string; rightKey: string };
 export type JoinedReportQuery =
   | { kind: "rows"; columns: JoinField[] }
-  | { kind: "count"; group?: JoinField };
+  | { kind: "count"; group?: JoinField }
+  | { kind: "sum"; column: string; group?: JoinField };
 
 export function reportFilterOptions(column: InputColumn) {
   const operators: FilterOperator[] = [];
@@ -125,15 +126,19 @@ export function joinedReportSql(
     + (relationship.join === "inner" ? " INNER JOIN " : " LEFT JOIN ")
     + quoteIdentifier(right.definition.name) + " AS " + tableAliases.right
     + " ON " + qualified("left", leftKey.name) + " = " + qualified("right", rightKey.name) + where;
-  if (query.kind === "count") {
-    if (!query.group) return draftWithinLimit('SELECT COUNT(*) AS "row_count"' + from);
+  if (query.kind !== "rows") {
+    const measure = query.kind === "sum" && left.definition.columns.find((column) => column.column_id === query.column);
+    if (query.kind === "sum" && (!measure || !isReportMeasure(measure))) return;
+    const expression = measure ? "SUM(" + qualified("left", measure.name) + ")" : "COUNT(*)";
+    const outputName = measure ? "total" : "row_count";
+    if (!query.group) return draftWithinLimit("SELECT " + expression + " AS " + quoteIdentifier(outputName) + from);
     const { side, id } = query.group;
-    const group = inputs[side].definition.columns.find((column) => column.column_id === id);
+    const group = fields.find((field) => field.side === side && field.column.column_id === id)?.column;
     if (!group) return;
     const dimension = qualified(side, group.name);
-    const alias = group.name === "row_count" ? "row_count_value" : "row_count";
+    const alias = group.name === outputName ? outputName + "_value" : outputName;
     return draftWithinLimit("SELECT " + dimension + " AS " + quoteIdentifier(group.name)
-      + ", COUNT(*) AS " + quoteIdentifier(alias) + from + " GROUP BY " + dimension);
+      + ", " + expression + " AS " + quoteIdentifier(alias) + from + " GROUP BY " + dimension);
   }
 
   const selected = new Set(query.columns.map(fieldKey));

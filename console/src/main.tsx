@@ -725,7 +725,8 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
             </>
           )}
           {writerStatus.capabilities.includes("writer_pressure") && <div hidden={page !== "Overview"}>
-            <WriterPressurePanel key={"pressure:" + connection + ":" + writerStatus.run_id} client={client} cut={evidenceLatest} />
+            <WriterPressurePanel key={"pressure:" + connection + ":" + writerStatus.run_id} client={client} cut={evidenceLatest}
+              includeSources={writerStatus.capabilities.includes("source_writer_pressure")} />
           </div>}
 
           {page === "Workspace" && (

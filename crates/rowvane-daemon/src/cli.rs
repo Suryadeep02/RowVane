@@ -57,7 +57,7 @@ rowvane-daemon status (--runtime-dir PATH | --service-config PATH) [--require-re
 rowvane-daemon watch-workspace (--runtime-dir PATH | --service-config PATH) [--wait-readable SECONDS] [--expect-instance ID] [--min-commit N] [--interval-ms MS] [--count FRAMES]
 rowvane-daemon checkpoint --runtime-dir PATH [--profile yes]
 rowvane-daemon checkpoint-profile (--runtime-dir PATH | --service-config FILE)
-rowvane-daemon writer-pressure (--runtime-dir PATH | --service-config FILE)
+rowvane-daemon writer-pressure (--runtime-dir PATH | --service-config FILE) [--sources yes]
 rowvane-daemon backup|restore --data-dir PATH --package PATH
 rowvane-daemon verify-backup --package PATH
 rowvane-daemon inspect-backup --package PATH [--config PATH] [--requirements FILE]
@@ -76,7 +76,7 @@ rowvane-daemon inspect-workspace-reapplication --runtime-dir PATH --review N
 rowvane-daemon check-gateway-receipt --runtime-dir PATH --receipt FILE
 rowvane-daemon export-results --data-dir PATH --view ID --commit current --output NEW_PATH [--confirm-plaintext yes]
 rowvane-daemon list-views --runtime-dir PATH
-rowvane-daemon export-live-results (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [--after PROOF | --after-write PROOF | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes] [--include-lineage yes]
+rowvane-daemon export-live-results (--runtime-dir PATH | --service-config PATH) (--view ID | --view-name NAME) --name FILE [--expect-instance ID] [--min-commit N] [--expect-generation N] [[--after PROOF] [--after-write PROOF] | --wait-for REQUIREMENTS --timeout SECONDS] [--confirm-plaintext yes] [--include-lineage yes]
 rowvane-daemon export-live-report-pair (--runtime-dir PATH | --service-config PATH) --request FILE --name NEW_DIR [--expect-instance ID] [--min-commit N] [--after PROOF | --after-write PROOF] [--confirm-plaintext yes]
 rowvane-daemon export-table-csv (--runtime-dir PATH | --service-config PATH) --table ID --name NEW_DIR [--expect-instance ID] [--min-commit N] [--confirm-plaintext yes]
 rowvane-daemon wait-source (--runtime-dir PATH | --service-config PATH) --requirements FILE --timeout SECONDS [--output NEW_PATH]
@@ -113,6 +113,7 @@ rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME
 rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
 rowvane-daemon profile-csv-snapshot --input CSV --table-name NAME --primary-key COLUMN [--schema-output NEW_PATH] [--key-issues yes]
 rowvane-daemon diagnose-csv-snapshot --schema FILE --input CSV
+rowvane-daemon compare-csv-snapshots --schema FILE --before CSV --after CSV
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
 rowvane-daemon review-csv-snapshot --plan FILE --input CSV [--bind-plan yes]
 rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH [--include-key-capacity yes]
@@ -345,6 +346,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--key-issues",
         ],
         "diagnose-csv-snapshot" => &["--schema", "--input"],
+        "compare-csv-snapshots" => &["--schema", "--before", "--after"],
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
         "review-csv-snapshot" => &["--plan", "--input", "--bind-plan"],
         "list-sources" => &["--runtime-dir", "--watermarks", "--rolling-clocks"],
@@ -462,7 +464,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         ],
         "checkpoint" => &["--data-dir", "--config", "--runtime-dir", "--profile"],
         "checkpoint-profile" => &["--runtime-dir", "--service-config"],
-        "writer-pressure" => &["--runtime-dir", "--service-config"],
+        "writer-pressure" => &["--runtime-dir", "--service-config", "--sources"],
         "init" | "compact-history" | "inspect-log" | "export-diagnostics" => {
             &["--data-dir", "--config"]
         }
@@ -578,7 +580,13 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     }
     if command == "writer-pressure" {
         let runtime = required_live_runtime_path(&flags)?;
-        let report = server_runtime()?.block_on(crate::writer_pressure::read(&runtime))?;
+        let include_sources = match flags.get("--sources") {
+            None => false,
+            Some(value) if value == "yes" => true,
+            _ => return Err("--sources must be yes".into()),
+        };
+        let report =
+            server_runtime()?.block_on(crate::writer_pressure::read(&runtime, include_sources))?;
         output(serde_json::to_value(report)?)?;
         return Ok(());
     }
@@ -813,6 +821,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(ingest::diagnose_csv_snapshot(
             Path::new(get("--schema")?),
             Path::new(get("--input")?),
+        )?)?;
+        return Ok(());
+    }
+    if command == "compare-csv-snapshots" {
+        output(ingest::compare_csv_snapshots(
+            Path::new(get("--schema")?),
+            Path::new(get("--before")?),
+            Path::new(get("--after")?),
         )?)?;
         return Ok(());
     }
@@ -1348,8 +1364,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             (Some(requirements), Some(seconds), None, None) => {
                 Some((Path::new(requirements), source_timeout(seconds)?))
             }
-            (None, None, None, _) | (None, None, _, None) => None,
-            _ if after_write.is_some() => return Err("use one of --after PROOF, --after-write PROOF, or --wait-for REQUIREMENTS with --timeout".into()),
+            (None, None, _, _) => None,
+            _ if after_write.is_some() => return Err("use --after PROOF and/or --after-write PROOF, or --wait-for REQUIREMENTS with --timeout".into()),
             _ => return Err("use --after PROOF or --wait-for REQUIREMENTS with --timeout".into()),
         };
         let manifest = server_runtime()?.block_on(async {
@@ -1369,10 +1385,14 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 None => after.map(source_handoff::SourceProof::read).transpose()?,
             };
             let write = after_write.map(WriteProof::read).transpose()?;
-            let guard = source
-                .as_ref()
-                .map(snapshot_export::ExportGuard::Source)
-                .or_else(|| write.as_ref().map(snapshot_export::ExportGuard::Write));
+            let guard = match (source.as_ref(), write.as_ref()) {
+                (Some(source), Some(write)) => {
+                    Some(snapshot_export::ExportGuard::Both(source, write))
+                }
+                (Some(source), None) => Some(snapshot_export::ExportGuard::Source(source)),
+                (None, Some(write)) => Some(snapshot_export::ExportGuard::Write(write)),
+                (None, None) => None,
+            };
             snapshot_export::export_live(
                 &runtime,
                 &view,

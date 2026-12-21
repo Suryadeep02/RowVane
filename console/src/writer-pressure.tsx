@@ -35,6 +35,7 @@ function SynchronizationDetails({ widths, interval = false }: { widths: ReturnTy
 
 function WaitAndSync({ value }: { value: WriterPressure }) {
   const queue = value.direct_queue;
+  const sources = value.source_queue;
   const { widths, frames, syncs } = synchronizationWidths(value.wal_data_syncs_by_width);
 
   return <>
@@ -50,11 +51,24 @@ function WaitAndSync({ value }: { value: WriterPressure }) {
     </dl>
     <SynchronizationDetails widths={widths} />
     <p>Wait samples cover direct and slot submissions that reached the writer, including retries. Synchronization counts cover new producer transactions, including slot and gateway writes.</p>
+    {sources && <details>
+      <summary>Ordered source batches</summary>
+      <dl className="metrics">
+        <div><dt>Source mailbox attempts</dt><dd>{integers.format(BigInt(sources.attempted))}</dd></div>
+        <div><dt>Source admissions</dt><dd>{integers.format(BigInt(sources.admitted))}</dd></div>
+        <div><dt>Source attempts started</dt><dd>{integers.format(BigInt(sources.began))}</dd></div>
+        <div><dt>Source mailbox refusals</dt><dd>{integers.format(BigInt(sources.refused_full))}</dd></div>
+        <div><dt>Source waiting / peak</dt><dd>{integers.format(BigInt(sources.waiting))} / {integers.format(BigInt(sources.peak_waiting))}</dd></div>
+        <div><dt>Source p95 wait bucket</dt><dd>{waitLabel(writerWaitP95(sources.waits))}</dd></div>
+      </dl>
+      <p>These counts cover ordered source batches that try the mailbox, including retries and full-mailbox refusals. Read-only checks and requests rejected before trying the mailbox are excluded.</p>
+    </details>}
   </>;
 }
 
 function IntervalMetrics({ value }: { value: ReturnType<typeof compareWriterPressure> }) {
   const { widths, frames, syncs } = synchronizationWidths(value.wal_data_syncs_by_width);
+  const sources = value.source_queue;
   return <>
     <p role="status">Measured between reads at commits {value.from_commit} and {value.to_commit}.</p>
     <dl className="metrics">
@@ -79,10 +93,21 @@ function IntervalMetrics({ value }: { value: ReturnType<typeof compareWriterPres
     </details>
     <SynchronizationDetails widths={widths} interval />
     <p>Started attempts can include requests already waiting at the baseline. Commit numbers can stay unchanged while the writer processes retries and queued work.</p>
+    {sources && <details>
+      <summary>Ordered source burst</summary>
+      <dl className="metrics">
+        <div><dt>New source mailbox attempts</dt><dd>{integers.format(BigInt(sources.attempted))}</dd></div>
+        <div><dt>New source admissions</dt><dd>{integers.format(BigInt(sources.admitted))}</dd></div>
+        <div><dt>Source attempts started during interval</dt><dd>{integers.format(BigInt(sources.started))}</dd></div>
+        <div><dt>Source mailbox refusals during interval</dt><dd>{integers.format(BigInt(sources.refused_full))}</dd></div>
+        <div><dt>Source waiting before / after</dt><dd>{integers.format(BigInt(sources.waiting_before))} / {integers.format(BigInt(sources.waiting_after))}</dd></div>
+        <div><dt>Source interval p95 wait bucket</dt><dd>{waitLabel(writerWaitP95(sources.waits))}</dd></div>
+      </dl>
+    </details>}
   </>;
 }
 
-export function WriterPressurePanel({ client, cut }: { client: LocalClient; cut: Cut }) {
+export function WriterPressurePanel({ client, cut, includeSources = false }: { client: LocalClient; cut: Cut; includeSources?: boolean }) {
   const [read, setRead] = useState<Read>();
   const [baseline, setBaseline] = useState<WriterPressure>();
   const active = useRef<AbortController | null>(null);
@@ -92,7 +117,7 @@ export function WriterPressurePanel({ client, cut }: { client: LocalClient; cut:
     setRead(undefined);
     setBaseline(undefined);
     return () => active.current?.abort();
-  }, [client, cut.instance_id, cut.run_id]);
+  }, [client, cut.instance_id, cut.run_id, includeSources]);
 
   async function inspect() {
     active.current?.abort();
@@ -102,7 +127,7 @@ export function WriterPressurePanel({ client, cut }: { client: LocalClient; cut:
     try {
       const previous = latest.current;
       const expected = previous && BigInt(previous.published_commit) > BigInt(cut.published_commit) ? previous : cut;
-      const value = await client.writerPressure(expected, attempt.signal);
+      const value = await client.writerPressure(expected, attempt.signal, includeSources);
       if (!attempt.signal.aborted) {
         if (previous) compareWriterPressure(previous, value);
         latest.current = value;

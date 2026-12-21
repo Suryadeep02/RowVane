@@ -10,6 +10,7 @@ use rowvane_core::{
     durable::{DecimalU64, DurableState, Id, MAX_PRODUCERS, ProducerSlotKey, StableReceipt},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
 
 pub(crate) const CAPABILITY: &str = "write_receipt_export";
@@ -21,6 +22,7 @@ pub(crate) const MAX_PROOF_BYTES: usize = 4096;
 pub(crate) struct WriteProof {
     pub(crate) format_version: String,
     pub(crate) instance_id: Id,
+    #[serde(deserialize_with = "crate::watch_view::deserialize_lineage")]
     pub(crate) lineage: SourceLineage,
     pub(crate) published_commit: DecimalU64,
     pub(crate) producer_id: Id,
@@ -43,8 +45,23 @@ impl WriteProof {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
         let json = canonical::parse_json(text).map_err(|_| invalid())?;
-        let proof: Self = serde_json::from_value(json).map_err(|_| invalid())?;
+        let proof = Self::decode_document(json)?;
         proof.validate()?;
+        Ok(proof)
+    }
+
+    pub(crate) fn decode_document(mut raw: Value) -> Result<Self> {
+        // Direct proofs historically allowed an explicit null key. Normal
+        // writer output omits it; every other field retains its wire shape.
+        if let Some(fields) = raw.as_object_mut()
+            && fields.get("key") == Some(&Value::Null)
+        {
+            fields.remove("key");
+        }
+        let proof: Self = serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
+        if serde_json::to_value(&proof).ok().as_ref() != Some(&raw) {
+            return Err(invalid());
+        }
         Ok(proof)
     }
 

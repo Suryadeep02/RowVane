@@ -12,9 +12,9 @@
   {
     "id": "spreadsheet",
     "question": "How do I load a spreadsheet or CSV?",
-    "terms": ["csv", "spreadsheet", "excel", "file import", "column type", "initial snapshot", "leading zeros"],
+    "terms": ["csv", "spreadsheet", "excel", "file import", "column type", "initial snapshot", "leading zeros", "compare recurring csv exports", "compare spreadsheet downloads"],
     "answer": "Save the sheet as a CSV. Profile it to check the column types and the key, then prepare and load a typed snapshot.",
-    "steps": ["Open Prepare a CSV import in Workspace. Profile the original file and choose a key and column types.", "Download the schema and diagnose any incompatible cells. Then prepare and verify the original files to unlock the import instructions and first report draft."],
+    "steps": ["Open Prepare a CSV import in Workspace. Profile the original file and choose a key and column types.", "Download the schema and diagnose incompatible cells. Prepare and verify the import plan, or compare two complete recurring exports using the same reviewed schema."],
     "destination": "csv-plan",
     "action": "Review a CSV plan",
     "reference": {"label": "Load an initial snapshot CSV", "path": "docs/integrate.md#load-an-initial-snapshot-csv"}
@@ -72,9 +72,9 @@
   {
     "id": "report-change",
     "question": "How can I check new SQL before replacing a report?",
-    "terms": ["new sql", "replace", "compare sql", "counterexample", "rehearsal", "regression", "metric regression", "business rule", "missing join", "count changes", "safe sql"],
+    "terms": ["new sql", "replace", "compare sql", "counterexample", "rehearsal", "regression", "metric regression", "metric invariant", "business rule", "missing join", "count changes", "safe sql"],
     "answer": "Run both versions on the same synthetic history. Change review compares complete result bags at the same commits and can save the first difference as a replay file.",
-    "steps": ["Put the two SQL definitions in local files and choose a compatible synthetic scenario.", "Run the change review helper and open its result in Evidence. Keep the failing case for future tests, or download a metric regression from an explicitly selected business interpretation."],
+    "steps": ["Put the two SQL definitions in local files and choose a compatible synthetic scenario, or select a reviewed seed and an allowed field edit to test an invariant.", "Run the review helper and open its result in Evidence. Keep any failing case for future tests, or download a metric regression from an explicitly selected business interpretation."],
     "destination": "Evidence",
     "action": "Open Evidence",
     "reference": {"label": "Review a report change", "path": "docs/integrate.md#review-a-report-change-before-replacing-it"}

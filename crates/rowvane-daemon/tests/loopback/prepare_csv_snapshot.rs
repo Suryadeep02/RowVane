@@ -1323,3 +1323,295 @@ async fn an_empty_snapshot_registers_once_and_checks_the_ungrouped_count_before_
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn compare_csv_snapshots_counts_typed_keys_and_binds_exact_bytes() {
+    let roots = Roots::new();
+    let schema = r#"{"name":"Stock","primary_key":"id","columns":[{"name":"id","type":"int64","nullable":false},{"name":"qty","type":"int64","nullable":false},{"name":"note","type":"text","nullable":true},{"name":"at","type":"timestamp_utc","nullable":false}]}"#;
+    let before = [
+        "\u{feff}id,qty,note,at\r\n",
+        "9007199254740993,7,\"private multiline\r\nmarker\",2026-12-12T18:00:00Z\r\n",
+        "-9223372036854775808,1,private absent,2026-12-12T18:00:00Z\r\n",
+        "9223372036854775807,5,null,2026-12-12T18:00:00Z\r\n",
+    ];
+    let after = [
+        "id,qty,note,at\r\n",
+        "9223372036854775807,6,\"null\",2026-12-12T19:00:00+01:00\r\n",
+        "9007199254740992,2,private added,2026-12-12T18:00:00Z\r\n",
+        "9007199254740993,7,\"private multiline\r\nmarker\",2026-12-12T19:00:00+01:00\r\n",
+    ];
+    fs::write(roots.0.join("schema.json"), schema).unwrap();
+    fs::write(roots.0.join("before.csv"), before.concat()).unwrap();
+    fs::write(roots.0.join("after.csv"), after.concat()).unwrap();
+    let args = [
+        "compare-csv-snapshots",
+        "--schema",
+        "schema.json",
+        "--before",
+        "before.csv",
+        "--after",
+        "after.csv",
+    ];
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["kind"], "rowvane-csv-snapshot-comparison-v1");
+    assert_eq!(
+        report["schema_sha256"],
+        format!("{:x}", Sha256::digest(schema.as_bytes()))
+    );
+    assert_eq!(report["schema_bytes"], schema.len().to_string());
+    assert_eq!(report["table_name"], "Stock");
+    assert_eq!(report["primary_key"], "id");
+    assert_eq!(
+        report["before_sha256"],
+        format!("{:x}", Sha256::digest(before.concat().as_bytes()))
+    );
+    assert_eq!(
+        report["after_sha256"],
+        format!("{:x}", Sha256::digest(after.concat().as_bytes()))
+    );
+    assert_eq!(report["before_bytes"], before.concat().len().to_string());
+    assert_eq!(report["after_bytes"], after.concat().len().to_string());
+    for (field, expected) in [
+        ("before_rows", "3"),
+        ("after_rows", "3"),
+        ("added_rows", "1"),
+        ("changed_rows", "1"),
+        ("absent_rows", "1"),
+        ("unchanged_rows", "1"),
+    ] {
+        assert_eq!(report[field], expected, "{field}");
+    }
+    assert_eq!(
+        report["columns"],
+        json!([
+            {"name":"id","type":"int64","nullable":false,"changed_rows":"0"},
+            {"name":"qty","type":"int64","nullable":false,"changed_rows":"1"},
+            {"name":"note","type":"text","nullable":true,"changed_rows":"1"},
+            {"name":"at","type":"timestamp_utc","nullable":false,"changed_rows":"0"},
+        ])
+    );
+    let position = |records: &[&str], index: usize| {
+        json!({
+            "line":(1 + records[..index].iter().map(|r| r.bytes().filter(|b| *b == b'\n').count()).sum::<usize>()).to_string(),
+            "byte_offset":records[..index].iter().map(|r| r.len()).sum::<usize>().to_string(),
+        })
+    };
+    assert_eq!(
+        report["changes"],
+        json!([
+            {"kind":"absent","before":position(&before, 2),"after":null},
+            {"kind":"added","before":null,"after":position(&after, 2)},
+            {"kind":"changed","before":position(&before, 3),"after":position(&after, 1)},
+        ])
+    );
+    assert_eq!(report["changes_truncated"], false);
+    let encoded = report.to_string();
+    for private in [
+        "private multiline",
+        "private absent",
+        "private added",
+        "9007199254740993",
+        "9223372036854775807",
+    ] {
+        assert!(!encoded.contains(private), "comparison leaked a cell");
+    }
+    assert_eq!(
+        fs::read(roots.0.join("before.csv")).unwrap(),
+        before.concat().as_bytes()
+    );
+    assert_eq!(
+        fs::read(roots.0.join("after.csv")).unwrap(),
+        after.concat().as_bytes()
+    );
+    assert_eq!(
+        fs::read(roots.0.join("schema.json")).unwrap(),
+        schema.as_bytes()
+    );
+    assert_eq!(fs::read_dir(roots.0.join("runtime")).unwrap().count(), 0);
+
+    // The new bytes retain the same size but now match the earlier quantity.
+    fs::write(
+        roots.0.join("after.csv"),
+        after.concat().replacen("5807,6,", "5807,5,", 1),
+    )
+    .unwrap();
+    fs::write(roots.0.join("schema.json"), format!("{schema} ")).unwrap();
+    let next = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(next["after_bytes"], report["after_bytes"]);
+    assert_ne!(next["after_sha256"], report["after_sha256"]);
+    assert_ne!(next["schema_sha256"], report["schema_sha256"]);
+    assert_eq!(next["columns"][1]["changed_rows"], "0");
+    assert_eq!(next["columns"][2]["changed_rows"], "1");
+}
+
+#[tokio::test]
+async fn compare_csv_snapshots_rejects_bad_keys_partial_records_and_invalid_types_on_either_side() {
+    let roots = Roots::new();
+    fs::write(roots.0.join("schema.json"), r#"{"name":"Stock","primary_key":"code","columns":[{"name":"code","type":"text","nullable":false},{"name":"qty","type":"int64","nullable":false}]}"#).unwrap();
+    let args = [
+        "compare-csv-snapshots",
+        "--schema",
+        "schema.json",
+        "--before",
+        "before.csv",
+        "--after",
+        "after.csv",
+    ];
+    let good = "code,qty\n\"null\",8\n001,9\n";
+    for bad in [
+        "",
+        "code,wrong\n001,9\n",
+        "code,qty\nnull,1\n",
+        "code,qty\n001,9\n\"001\",10\n",
+        "code,qty\n001,PRIVATE_CELL\n",
+        "code,qty\n001,",
+        "code,qty\n001,\"unterminated",
+        "code,qty\n001,9,PRIVATE_CELL\n",
+    ] {
+        for invalid_side in ["before.csv", "after.csv"] {
+            fs::write(roots.0.join("before.csv"), good).unwrap();
+            fs::write(roots.0.join("after.csv"), good).unwrap();
+            fs::write(roots.0.join(invalid_side), bad).unwrap();
+            let refused = run_cli(&roots.0, &args).await;
+            assert!(
+                !refused.status.success() && refused.stdout.is_empty(),
+                "{invalid_side} unexpectedly accepted"
+            );
+            let error = String::from_utf8_lossy(&refused.stderr);
+            assert!(!error.contains("PRIVATE_CELL"));
+        }
+    }
+
+    // A quoted literal "null" is a valid text key and header-only is a valid
+    // explicitly chosen empty snapshot. Neither can imply a live deletion.
+    fs::write(roots.0.join("before.csv"), good).unwrap();
+    fs::write(roots.0.join("after.csv"), "code,qty\n").unwrap();
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["after_rows"], "0");
+    assert_eq!(report["absent_rows"], "2");
+    assert_eq!(report["added_rows"], "0");
+    fs::write(roots.0.join("before.csv"), "code,qty\n").unwrap();
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["before_rows"], "0");
+    assert_eq!(report["after_rows"], "0");
+    assert_eq!(report["changes"], json!([]));
+}
+
+#[tokio::test]
+async fn reviewed_csv_snapshots_require_exact_schema_objects() {
+    let roots = Roots::new();
+    fs::write(roots.0.join("before.csv"), "id\n1\n").unwrap();
+    fs::write(roots.0.join("after.csv"), "id\n2\n").unwrap();
+    let comparison = [
+        "compare-csv-snapshots",
+        "--schema",
+        "schema.json",
+        "--before",
+        "before.csv",
+        "--after",
+        "after.csv",
+    ];
+    let diagnostics = [
+        "diagnose-csv-snapshot",
+        "--schema",
+        "schema.json",
+        "--input",
+        "before.csv",
+    ];
+    for schema in [
+        r#"["Stock","id",[{"name":"id","type":"int64","nullable":false}]]"#,
+        r#"{"name":"Stock","primary_key":"id","columns":[["id","int64",false]]}"#,
+        r#"{"name":"Stock","primary_key":"id","columns":[{"name":"id","name":"id","type":"int64","nullable":false}]}"#,
+        r#"{"name":"Stock","primary_key":"id","columns":[{"name":"id","type":"int64","nullable":false,"extra":true}]}"#,
+    ] {
+        fs::write(roots.0.join("schema.json"), schema).unwrap();
+        for command in [comparison.as_slice(), diagnostics.as_slice()] {
+            let refused = run_cli(&roots.0, command).await;
+            assert!(
+                !refused.status.success() && refused.stdout.is_empty(),
+                "accepted malformed schema in {}",
+                command[0]
+            );
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("SNAPSHOT_SCHEMA"));
+        }
+    }
+    // Object property order, JSON whitespace and escaped strings do not change
+    // the typed schema, but the comparison binds the exact bytes supplied.
+    let valid = r#" { "columns" : [ { "nullable" : false, "type" : "int64", "name" : "\u0069d" } ],
+         "primary_key" : "id", "name" : "Stock" } "#;
+    fs::write(roots.0.join("schema.json"), valid).unwrap();
+    let report = submit_receipt(run_cli(&roots.0, &comparison).await);
+    assert_eq!(
+        report["schema_sha256"],
+        format!("{:x}", Sha256::digest(valid.as_bytes()))
+    );
+    assert_eq!(report["added_rows"], "1");
+    assert_eq!(report["absent_rows"], "1");
+    let report = submit_receipt(run_cli(&roots.0, &diagnostics).await);
+    assert_eq!(report["invalid_cells"], "0");
+}
+
+#[tokio::test]
+async fn compare_csv_snapshots_bounds_samples_and_refuses_excess_rows_files_and_index_scratch() {
+    let roots = Roots::new();
+    fs::write(roots.0.join("schema.json"), r#"{"name":"Stock","primary_key":"code","columns":[{"name":"code","type":"text","nullable":false}]}"#).unwrap();
+    let args = [
+        "compare-csv-snapshots",
+        "--schema",
+        "schema.json",
+        "--before",
+        "before.csv",
+        "--after",
+        "after.csv",
+    ];
+    fs::write(roots.0.join("before.csv"), "code\n").unwrap();
+    let added = format!(
+        "code\n{}",
+        (0..23).map(|i| format!("{i:03}\n")).collect::<String>()
+    );
+    fs::write(roots.0.join("after.csv"), added).unwrap();
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["added_rows"], "23");
+    assert_eq!(report["changes_truncated"], true);
+    assert_eq!(report["changes"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        report["changes"][19],
+        json!({
+            "kind":"added","before":null,"after":{"line":"21","byte_offset":"81"},
+        })
+    );
+    fs::write(
+        roots.0.join("after.csv"),
+        format!(
+            "code\n{}",
+            (0..100_001).map(|i| format!("{i}\n")).collect::<String>()
+        ),
+    )
+    .unwrap();
+    let refused = run_cli(&roots.0, &args).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("source key limit"));
+
+    fs::File::create(roots.0.join("after.csv"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    let refused = run_cli(&roots.0, &args).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("IMPORT_LIMIT"));
+
+    // Both snapshots independently fit 16 MiB and 100k keys, but retaining
+    // their long typed keys and record indexes would exceed 32 MiB scratch.
+    let long = format!(
+        "code\n{}",
+        (0..95_000)
+            .map(|i| format!("{i:05}{}\n", "x".repeat(162)))
+            .collect::<String>()
+    );
+    assert!(long.len() < 16 * 1024 * 1024);
+    fs::write(roots.0.join("before.csv"), &long).unwrap();
+    fs::write(roots.0.join("after.csv"), &long).unwrap();
+    let refused = run_cli(&roots.0, &args).await;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("SNAPSHOT_COMPARE_LIMIT"));
+}

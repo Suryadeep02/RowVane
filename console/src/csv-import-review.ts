@@ -93,6 +93,10 @@ export async function matchesReviewedCsv(review: CsvReview, file: LocalFile): Pr
 export async function matchesFileDigest(file: LocalFile, expected: string): Promise<boolean> {
   const contents = await file.arrayBuffer();
   if (contents.byteLength !== file.size) return false;
+  return matchesBytesDigest(contents, expected);
+}
+
+export async function matchesBytesDigest(contents: ArrayBuffer, expected: string): Promise<boolean> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", contents));
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("") === expected;
 }
