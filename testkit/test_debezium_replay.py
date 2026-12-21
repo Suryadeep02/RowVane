@@ -269,6 +269,9 @@ class NativeReplayTest(unittest.TestCase):
     def test_series_rejects_stale_and_inconsistent_commit_receipts(self):
         self.run_series(self.check_receipts)
 
+    def test_series_check_is_read_only_and_observes_exact_progress(self):
+        self.run_series(self.check_series_read_only)
+
     def run_series(self, scenario):
         daemon = Path(os.environ.get("ROWVANE_DAEMON", "target/debug/rowvane-daemon")).resolve()
         with tempfile.TemporaryDirectory(prefix="rowvane-debezium-series-native-") as directory:
@@ -326,6 +329,124 @@ class NativeReplayTest(unittest.TestCase):
         result = replay_series(send, manifest, state, TABLE, source, COLLECTION)
         self.assertEqual(result["confirmed_offset"], "2")
         self.assertEqual(result["upstream_lsn"], "650")
+
+    def check_series_read_only(self, root, state, session):
+        source = str(uuid4())
+        captures = [encode([record]) for record in records()]
+        manifest = write_series(root, captures)
+        missing = root / "not-created"
+        command = [sys.executable, "-B", ROOT / "examples/debezium_replay.py", "--runtime-dir", root / "runtime",
+                   "--state-dir", missing, "--table-id", TABLE, "--source-id", source, "--collection", COLLECTION,
+                   "--series-manifest", manifest, "--check-only"]
+
+        def send(method, path, payload=None):
+            status, response = request(session, method, path, payload)
+            self.assertEqual(status, 200, f"{method} {path}")
+            return response
+
+        before = send("GET", "/status")["published_commit"]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["recording"], {"valid": True, "segments": 3, "transactions": "3", "ending_lsn": "910"})
+        self.assertEqual(report["progress"]["source_state"], "unregistered")
+        self.assertIsNone(report["progress"]["local_confirmed_offset"])
+        self.assertIsNone(report["progress"]["remote_offset"])
+        self.assertEqual(report["progress"]["published_commit"], before)
+        self.assertFalse(missing.exists())
+        self.assertEqual(send("GET", "/status")["published_commit"], before)
+
+        from debezium_replay import check_series
+
+        fault = None
+        def reads_only(method, path, payload=None):
+            nonlocal fault
+            self.assertEqual(method, "GET", "A series check attempted a write")
+            reply = send(method, path, payload)
+            if path == "/sources" and fault == "lineage":
+                reply["lineage"] = {"kind": "unexpected"}
+            if path in ("/status", "/sources"):
+                field = "write_lineage" if path == "/status" else "lineage"
+                if fault == "missing_lineage":
+                    reply.pop(field)
+                elif fault == "released_lineage":
+                    reply[field] = {"kind": "released", "authority_epoch": source}
+            if path == "/status":
+                if fault == "no_inventory":
+                    reply["capabilities"].remove("source_inventory")
+                elif fault == "lost_inventory":
+                    fault = "no_inventory"
+            if path == "/status" and fault == "lifecycle" and reply["published_commit"] == before:
+                reply["lifecycle"] = "faulted"
+            if path.endswith("/partitions/0"):
+                if fault == "digest":
+                    reply["latest_request_sha256"] = "0" * 64
+                elif fault == "cut":
+                    reply["published_commit"] = str(int(reply["published_commit"]) + 1)
+            return reply
+
+        manifest = write_series(root, captures[:2])
+        send("POST", "/sources", {"source_id": source, "definition": {
+            "table_id": TABLE, "partitions": 1, "mode": "versioned"}})
+        before = send("GET", "/status")["published_commit"]
+        report = check_series(reads_only, manifest, missing, TABLE, source, COLLECTION)
+        self.assertEqual(report["progress"]["source_state"], "registered")
+        self.assertEqual(report["progress"]["remote_offset"], "0")
+        self.assertIsNone(report["progress"]["local_confirmed_offset"])
+        self.assertIsNone(report["progress"]["remote_receipt_matches_recording"])
+        with self.assertRaisesRegex(RuntimeError, "source registration"):
+            check_series(reads_only, manifest, missing, TABLE, str(uuid4()), COLLECTION)
+        self.assertFalse(missing.exists())
+        self.assertEqual(send("GET", "/status")["published_commit"], before)
+
+        def interrupted(method, path, payload=None):
+            reply = send(method, path, payload)
+            if path == "/source-batches" and payload["offset"] == "2":
+                raise RuntimeError("simulated lost acknowledgement")
+            return reply
+
+        with self.assertRaisesRegex(RuntimeError, "lost acknowledgement"):
+            replay_series(interrupted, manifest, state, TABLE, source, COLLECTION)
+        before = send("GET", "/status")["published_commit"]
+        checkpoint = state / "checkpoint.json"
+        saved = checkpoint.read_bytes()
+        state_files = set(state.iterdir())
+        manifest = write_series(root, captures)
+        report = check_series(reads_only, manifest, state, TABLE, source, COLLECTION)
+        self.assertEqual(report["recording"]["transactions"], "3")
+        self.assertEqual(report["progress"]["source_state"], "registered")
+        self.assertEqual(report["progress"]["accepted_segments"], 2)
+        self.assertEqual(report["progress"]["local_confirmed_offset"], "1")
+        self.assertEqual(report["progress"]["remote_offset"], "2")
+        self.assertTrue(report["progress"]["remote_receipt_matches_recording"])
+        self.assertEqual(report["progress"]["published_commit"], before)
+
+        for fault in ("digest", "cut", "lineage", "lifecycle", "missing_lineage", "released_lineage",
+                      "no_inventory", "lost_inventory"):
+            with self.subTest(fault=fault), self.assertRaises(RuntimeError):
+                check_series(reads_only, manifest, state, TABLE, source, COLLECTION)
+        fault = None
+        with self.assertRaises(RuntimeError):
+            check_series(reads_only, manifest, missing, TABLE, source, COLLECTION)
+        # A changed accepted segment can appear structurally valid, but no longer
+        # matches the binding in the checkpoint. A malformed last segment also fails.
+        for altered in ([captures[0], captures[1].replace(b"4700", b"4800"), captures[2]],
+                        [captures[0], captures[1], captures[2][:-1]]):
+            with self.assertRaises(RuntimeError):
+                check_series(reads_only, write_series(root, altered), state, TABLE, source, COLLECTION)
+        self.assertEqual(send("GET", "/status")["published_commit"], before)
+        self.assertEqual(checkpoint.read_bytes(), saved)
+        self.assertEqual(set(state.iterdir()), state_files)
+        self.assertFalse(missing.exists())
+
+        manifest = write_series(root, captures)
+        replay_series(send, manifest, state, TABLE, source, COLLECTION)
+        before = send("GET", "/status")["published_commit"]
+        report = check_series(reads_only, manifest, state, TABLE, source, COLLECTION)
+        self.assertEqual(report["progress"]["local_confirmed_offset"], "3")
+        self.assertEqual(report["progress"]["remote_offset"], "3")
+        self.assertTrue(report["progress"]["remote_receipt_matches_recording"])
+        self.assertEqual(send("GET", "/status")["published_commit"], before)
 
     def check_series(self, root, state, session):
         source, view = str(uuid4()), str(uuid4())

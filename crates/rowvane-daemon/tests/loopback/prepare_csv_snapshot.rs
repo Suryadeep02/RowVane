@@ -57,6 +57,128 @@ async fn csv_profile_infers_exact_types_and_reports_key_problems_without_cells()
 }
 
 #[tokio::test]
+async fn csv_profile_key_issues_locate_physical_records_without_exposing_keys() {
+    let roots = Roots::new();
+    let records = [
+        "\u{feff}sku,note\r\n",
+        "private-key,\"private note\r\nsecond line\"\r\n",
+        "null,missing\r\n",
+        "\"\",empty\r\n",
+        "private-key,repeated\r\n",
+        "\"null\",literal\r\n",
+        "\"null\",repeated literal\r\n",
+        ",repeated empty\r\n",
+        "0019,padded\r\n",
+        "19,different\r\n",
+    ];
+    fs::write(roots.0.join("sheet.csv"), records.concat()).unwrap();
+    let args = [
+        "profile-csv-snapshot",
+        "--input",
+        "sheet.csv",
+        "--table-name",
+        "Stock",
+        "--primary-key",
+        "sku",
+    ];
+    let legacy = submit_receipt(run_cli(&roots.0, &args).await);
+    let mut report = submit_receipt(
+        run_cli(
+            &roots.0,
+            &[args.as_slice(), &["--key-issues", "yes"]].concat(),
+        )
+        .await,
+    );
+    let position = |record: usize, line: usize| {
+        json!({
+            "line": line.to_string(),
+            "byte_offset": records[..record].iter().map(|text| text.len()).sum::<usize>().to_string(),
+        })
+    };
+    let issue = |record, line, kind: &str, first: Option<Value>| {
+        let mut value = position(record, line);
+        value["kind"] = json!(kind);
+        if let Some(first) = first {
+            value["first_occurrence"] = first;
+        }
+        value
+    };
+    assert_eq!(report["kind"], "rowvane-csv-snapshot-profile-v2");
+    assert_eq!(report["key_issues_truncated"], false);
+    assert_eq!(
+        report["key_issues"],
+        json!([
+            issue(2, 4, "null", None),
+            issue(3, 5, "empty", None),
+            issue(4, 6, "duplicate", Some(position(1, 2))),
+            issue(6, 8, "duplicate", Some(position(5, 7))),
+            issue(7, 9, "empty_duplicate", Some(position(3, 5))),
+        ])
+    );
+    assert_eq!(
+        report["primary_key"],
+        json!({
+            "column":"sku","null_rows":"1","empty_rows":"2","duplicate_rows":"3"
+        })
+    );
+    assert!(!report.to_string().contains("private-key"));
+    assert!(!report.to_string().contains("private note"));
+    report["kind"] = json!("rowvane-csv-snapshot-profile-v1");
+    report.as_object_mut().unwrap().remove("key_issues");
+    report
+        .as_object_mut()
+        .unwrap()
+        .remove("key_issues_truncated");
+    assert_eq!(legacy, report);
+    let invalid = run_cli(
+        &roots.0,
+        &[args.as_slice(), &["--key-issues", "no"]].concat(),
+    )
+    .await;
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    assert!(!roots.0.join("runtime/session.json").exists());
+}
+
+#[tokio::test]
+async fn csv_profile_key_issues_truncate_locations_and_keep_exact_counts() {
+    let roots = Roots::new();
+    fs::write(
+        roots.0.join("sheet.csv"),
+        format!("id\n{}", "x\n".repeat(26)),
+    )
+    .unwrap();
+    let args = [
+        "profile-csv-snapshot",
+        "--input",
+        "sheet.csv",
+        "--table-name",
+        "Stock",
+        "--primary-key",
+        "id",
+        "--key-issues",
+        "yes",
+    ];
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["primary_key"]["duplicate_rows"], "25");
+    assert_eq!(report["key_issues_truncated"], true);
+    let issues = report["key_issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 20);
+    for (index, issue) in issues.iter().enumerate() {
+        assert_eq!(
+            *issue,
+            json!({
+                "kind":"duplicate","line":(index + 3).to_string(),"byte_offset":(index * 2 + 5).to_string(),
+                "first_occurrence":{"line":"2","byte_offset":"3"},
+            })
+        );
+    }
+    fs::write(roots.0.join("sheet.csv"), "id\n1\n2\n").unwrap();
+    let report = submit_receipt(run_cli(&roots.0, &args).await);
+    assert_eq!(report["key_issues_truncated"], false);
+    assert_eq!(report["key_issues"], json!([]));
+}
+
+#[tokio::test]
 async fn a_profiled_schema_prepares_the_original_clean_csv_and_does_not_clobber() {
     let roots = Roots::new();
     let csv = "Order,Price,Flag,At\n1,14.00,true,2026-12-12T18:00:00Z\n2,-2.50,false,null\n";

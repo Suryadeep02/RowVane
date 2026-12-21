@@ -12,10 +12,11 @@ function textKey(input: string, json: boolean): string | undefined {
   }
 }
 
-export function ExactKeyForm({ type, pending, action, onEdit, onKey, onAfter }: {
+export function ExactKeyForm({ type, pending, action, onEdit, onKey, onAfter, label = "Exact primary key" }: {
   type: TableKey["type"];
   pending: boolean;
   action: string;
+  label?: string;
   onEdit: () => void;
   onKey: (key: TableKey) => void;
   onAfter?: (key: TableKey) => void;
@@ -35,7 +36,7 @@ export function ExactKeyForm({ type, pending, action, onEdit, onKey, onAfter }: 
     if (!pending && value !== undefined) onKey({ type, value });
   }}>
     <div className="typed-field">
-      <label htmlFor={inputId}>Exact primary key</label>
+      <label htmlFor={inputId}>{label}</label>
       {type === "text"
         ? <textarea id={inputId} autoComplete="off" spellCheck={false} rows={2}
             value={input} onChange={(event) => edit(event.target.value)} />

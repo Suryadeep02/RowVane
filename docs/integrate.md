@@ -811,6 +811,7 @@ The command returns `next: null` when there are no more rows. Use `--key-file` f
 
 - Read `GET /api/v1/views/{view_id}/snapshot` for a small complete result. It includes the instance, generation, published commit and event cursor.
 - Use `POST /api/v1/views/{view_id}/snapshot-handles` with `{"page_size":"100"}` to open a pinned result. Follow each `next_cursor` at `/api/v1/snapshot-handles/{handle}/pages/{cursor}` and release the handle with `DELETE /api/v1/snapshot-handles/{handle}`. If the handle expires, open a fresh one.
+- With `snapshot_lookup` in status, use an authenticated `POST /api/v1/snapshot-handles/{handle}/lookup` with `{"key":{"type":"int64","value":"205"}}` to find rows matching an exact non-null value in the leading INT64 or TEXT output column. The reply returns up to 20 ordered matching distinct tuples within its byte limit, their multiplicities, and `truncated`. Report totals describe the complete pinned result. The lookup leaves the paging cursor unchanged.
 - Export the pinned result at `GET /api/v1/snapshot-handles/{handle}/export`. Verify the final `complete` record's byte count and SHA-256 against the preceding NDJSON records, including their line endings, before using the export. Encrypted workspaces require `X-RowVane-Plaintext-Export: yes` to confirm that the result will leave the engine as plaintext.
 - Follow `/api/v1/events?run_id={run_id}&after={sequence}` from a snapshot's event cursor to trigger refreshes. The bounded stream gives commit invalidations and trace information. After restart, a cursor gap, or `resnapshot_required`, fetch a fresh snapshot and use its new cursor.
 
@@ -1228,6 +1229,8 @@ For recurring deliveries, keep the complete transactions in separate files, each
 
 Replace the digest placeholders with the exact lowercase SHA-256 of each file. Run the same replay command with `--series-manifest ./series.json` in place of `--capture`. Preserve all accepted segments and append new numbered entries with their predecessor digest. The adapter preflights the declared series before sending, checks one connector, database and table with strictly increasing transaction END LSNs, and resumes from the checked durable offset. Keep the same private state directory, source, and target. Up to 4,096 entries are supported with one segment buffered at a time.
 
+Add `--check-only` to the series command to validate a delivery before replay. The adapter reads the live schema and source position, checks every segment, and compares the retained receipt with the recording when applicable. The report separates the validated transaction count and ending LSN from the local confirmed offset and observed remote progress. An unregistered source is identified separately. The check creates no state directory or checkpoint and sends no writes. Remove `--check-only` when ready to replay.
+
 ## Import a file
 
 For a first change file and an empty target table, prepare a manifest from the table's current schema. Use your target table UUID and a new source UUID. The preparation command validates the file and prints the manifest with its SHA-256 and one transaction per record. Run the live importer with that manifest to load the file while the daemon serves reports.
@@ -1283,8 +1286,10 @@ Profile the file before preparing the import. The command reads the original CSV
 
 ```sh
 rowvane-daemon profile-csv-snapshot --input ./inventory.csv --table-name inventory \
-  --primary-key sku --schema-output ./inventory.schema.json
+  --primary-key sku --key-issues yes > inventory.profile.json
 ```
+
+The optional `--key-issues yes` profile includes the first 20 records with a NULL, empty, or repeated key. It reports each record's physical starting line and zero-based byte offset, and the first occurrence for a duplicate. Open this profile in the wizard to locate the problem rows while keeping key values local. Older daemons use the same profiling command without `--key-issues`.
 
 Review the suggestions and fix any key problems before preparing the import. Zero-padded identifiers and mixed representations stay TEXT. Decimal suggestions require one fixed scale in the input. To start with text columns from the header, use `draft-csv-schema` with `--output`. A reviewed inventory schema can look like this.
 

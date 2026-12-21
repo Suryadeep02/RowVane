@@ -4,9 +4,12 @@ import type { CsvReview } from "./csv-import-review.ts";
 import { isReportMeasure, reportSql } from "./report-query.ts";
 
 const PROFILE_KIND = "rowvane-csv-snapshot-profile-v1";
+const PROFILE_ISSUES_KIND = "rowvane-csv-snapshot-profile-v2";
 const PROFILE_BYTES = 256 * 1024;
 const SCHEMA_BYTES = 64 * 1024;
 const MAX_ROWS = 100_000;
+const MAX_CSV_BYTES = 16 * 1024 * 1024;
+const MAX_KEY_ISSUES = 20;
 
 type ProfileColumn = {
   name: string;
@@ -16,13 +19,20 @@ type ProfileColumn = {
   empty_rows: string;
 };
 
+type KeyPosition = { line: string; byte_offset: string };
+type KeyIssue = KeyPosition & (
+  { kind: "null" | "empty" } | { kind: "duplicate" | "empty_duplicate"; first_occurrence: KeyPosition }
+);
+type ProfileKey = { column: string; null_rows: string; empty_rows: string; duplicate_rows: string };
+
 export type CsvProfile = {
-  kind: typeof PROFILE_KIND;
   total_rows: string;
   table_name: string;
-  primary_key: { column: string; null_rows: string; empty_rows: string; duplicate_rows: string };
+  primary_key: ProfileKey;
   columns: ProfileColumn[];
-};
+} & ({ kind: typeof PROFILE_KIND } | {
+  kind: typeof PROFILE_ISSUES_KIND; key_issues: KeyIssue[]; key_issues_truncated: boolean;
+});
 
 export type CsvColumnChoice = { name: string; type: string; nullable: boolean };
 
@@ -37,9 +47,68 @@ function fields(value: unknown, keys: readonly string[]): Record<string, unknown
 }
 
 function count(value: unknown, limit: number): string {
-  if (typeof value !== "string" || value.length > 6 ||
+  if (typeof value !== "string" || value.length > String(limit).length ||
       /^(?:0|[1-9][0-9]*)$/.exec(value)?.[0] !== value || Number(value) > limit) throw invalidProfile();
   return value;
+}
+
+function position(value: Record<string, unknown>): KeyPosition {
+  const line = count(value.line, MAX_CSV_BYTES);
+  const byte_offset = count(value.byte_offset, MAX_CSV_BYTES - 1);
+  // The header has at least one byte and each preceding physical line has an LF.
+  if (Number(line) < 2 || Number(line) > Number(byte_offset)) throw invalidProfile();
+  return { line, byte_offset };
+}
+
+function before(first: KeyPosition, second: KeyPosition) {
+  const lines = Number(second.line) - Number(first.line);
+  return lines > 0 && Number(second.byte_offset) - Number(first.byte_offset) >= lines;
+}
+
+function readKeyIssues(raw: unknown, truncated: unknown, key: ProfileKey, rows: number): KeyIssue[] {
+  const empty = Number(key.empty_rows);
+  const repeatedEmpty = Math.max(0, empty - 1);
+  const expected = { null: Number(key.null_rows), empty: Number(empty > 0),
+    duplicate: Number(key.duplicate_rows) - repeatedEmpty, empty_duplicate: repeatedEmpty };
+  const total = Object.values(expected).reduce((sum, value) => sum + value, 0);
+  const distinctNonempty = rows - total;
+  if (expected.duplicate < 0 || distinctNonempty < Number(expected.duplicate > 0) ||
+      !Array.isArray(raw) || raw.length !== Math.min(total, MAX_KEY_ISSUES) ||
+      truncated !== (total > MAX_KEY_ISSUES)) throw invalidProfile();
+  const issues: KeyIssue[] = [];
+  const originals = new Map<string, KeyPosition>();
+  let firstEmpty: KeyPosition | undefined;
+  for (const item of raw) {
+    const kind: unknown = item?.kind;
+    if (kind !== "null" && kind !== "empty" && kind !== "duplicate" && kind !== "empty_duplicate") throw invalidProfile();
+    if (--expected[kind] < 0) throw invalidProfile();
+    const repeated = kind === "duplicate" || kind === "empty_duplicate";
+    const value = fields(item, repeated ? ["kind", "line", "byte_offset", "first_occurrence"] : ["kind", "line", "byte_offset"]);
+    const location = position(value);
+    const latest = issues.at(-1);
+    if (latest && !before(latest, location)) throw invalidProfile();
+    if (kind === "duplicate" || kind === "empty_duplicate") {
+      const first = position(fields(value.first_occurrence, ["line", "byte_offset"]));
+      if (!before(first, location)) throw invalidProfile();
+      if (kind === "empty_duplicate") {
+        if (!firstEmpty || first.line !== firstEmpty.line || first.byte_offset !== firstEmpty.byte_offset) throw invalidProfile();
+      } else {
+        originals.set(`${first.line}:${first.byte_offset}`, first);
+      }
+      issues.push({ kind, ...location, first_occurrence: first });
+    } else {
+      if (kind === "empty") firstEmpty = location;
+      issues.push({ kind, ...location });
+    }
+  }
+  // Several duplicates may refer to one original, but originals and affected rows are disjoint.
+  if (originals.size > distinctNonempty) throw invalidProfile();
+  const records = [...issues, ...originals.values()].sort((a, b) => Number(a.line) - Number(b.line));
+  for (const [index, record] of records.entries()) {
+    const previous = records[index - 1];
+    if (previous && !before(previous, record)) throw invalidProfile();
+  }
+  return issues;
 }
 
 export async function readCsvProfile(file: Pick<Blob, "size" | "arrayBuffer">): Promise<CsvProfile> {
@@ -52,9 +121,11 @@ export async function readCsvProfile(file: Pick<Blob, "size" | "arrayBuffer">): 
   } catch {
     throw invalidProfile();
   }
-  const result = fields(document, ["kind", "total_rows", "table_name", "primary_key", "columns"]);
+  const hasIssues = document && typeof document === "object" && "kind" in document && document.kind === PROFILE_ISSUES_KIND;
+  const baseFields = ["kind", "total_rows", "table_name", "primary_key", "columns"];
+  const result = fields(document, hasIssues ? [...baseFields, "key_issues", "key_issues_truncated"] : baseFields);
   const { kind, table_name } = result;
-  if (kind !== PROFILE_KIND || !validIdentifier(table_name) || !Array.isArray(result.columns)) throw invalidProfile();
+  if ((kind !== PROFILE_KIND && kind !== PROFILE_ISSUES_KIND) || !validIdentifier(table_name) || !Array.isArray(result.columns)) throw invalidProfile();
   const total_rows = count(result.total_rows, MAX_ROWS);
   const rows = Number(total_rows);
   const key = fields(result.primary_key, ["column", "null_rows", "empty_rows", "duplicate_rows"]);
@@ -77,8 +148,11 @@ export async function readCsvProfile(file: Pick<Blob, "size" | "arrayBuffer">): 
   });
   const names = new Set(columns.map((column) => column.name));
   if (!names.has(key.column) || names.size !== columns.length) throw invalidProfile();
-  return { kind, total_rows, table_name,
-    primary_key: { column: key.column, null_rows: keyNulls, empty_rows: keyEmpty, duplicate_rows }, columns };
+  const primary_key = { column: key.column, null_rows: keyNulls, empty_rows: keyEmpty, duplicate_rows };
+  const base = { total_rows, table_name, primary_key, columns };
+  if (kind === PROFILE_KIND) return { kind, ...base };
+  const key_issues = readKeyIssues(result.key_issues, result.key_issues_truncated, primary_key, rows);
+  return { kind, ...base, key_issues, key_issues_truncated: result.key_issues_truncated === true };
 }
 
 export function suggestedCsvColumns(profile: CsvProfile): CsvColumnChoice[] {

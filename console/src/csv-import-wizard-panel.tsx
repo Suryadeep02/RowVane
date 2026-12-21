@@ -7,7 +7,7 @@ import { downloadJson } from "./download-json.ts";
 import { downloadDraftBlob, sqlDraftBlob } from "./sql-draft-file.ts";
 
 const exampleCsv = "sku,category,quantity\r\n0012,A,4\r\n0013,A,7\r\n0014,null,3\r\n";
-const profileCommand = "rowvane-daemon profile-csv-snapshot --input ./inventory.csv --table-name inventory --primary-key sku > inventory.profile.json";
+const profileCommand = "rowvane-daemon profile-csv-snapshot --input ./inventory.csv --table-name inventory --primary-key sku --key-issues yes > inventory.profile.json";
 const prepareCommand = "rowvane-daemon prepare-csv-snapshot --schema ./inventory.schema.json --input ./inventory.csv --batch-rows 200 --output ./inventory.plan.json";
 const reviewCommand = "rowvane-daemon review-csv-snapshot --plan ./inventory.plan.json --input ./inventory.csv --bind-plan yes > inventory.review.json";
 
@@ -83,7 +83,7 @@ export function CsvImportWizard({ wizard }: { wizard: ReturnType<typeof useCsvIm
     <h3>1. Profile your spreadsheet</h3>
     <p>Run this command in a terminal. Substitute your CSV filename, table name and key column. Use <code>./rowvane-daemon</code> if you are running the binary from the downloaded bundle.</p>
     <pre>{profileCommand}</pre>
-    <p>The native profiler reads the original file and counts rows and key problems. Open the generated JSON here to review the suggested structure. It contains column names and counts, and stays in your browser.</p>
+    <p>The native profiler reads the original file and counts rows and key problems. It can locate the first 20 affected records. Open the generated JSON here to review the column names, counts and issue locations. It stays in your browser. If an older daemon does not recognize <code>--key-issues yes</code>, omit that option.</p>
     <div className="editor-actions">
       <label htmlFor="csv-profile-file">CSV profile file</label>
       <input id="csv-profile-file" ref={picker} type="file" accept=".json,application/json" onChange={(event) => void openProfile(event)} />
@@ -100,6 +100,21 @@ export function CsvImportWizard({ wizard }: { wizard: ReturnType<typeof useCsvIm
         </select>
       </label>
       <p>Profiled key <bdi>{profile.primary_key.column}</bdi> · {profile.primary_key.null_rows} NULL, {profile.primary_key.empty_rows} empty, {profile.primary_key.duplicate_rows} duplicate rows.</p>
+      {"key_issues" in profile && profile.key_issues.length > 0 && <>
+        <p>Correct the key at each listed record in the original CSV and profile the file again. Line numbers include the header and physical lines inside quoted fields. Byte offsets start at zero.</p>
+        <div className="table-scroll" role="region" aria-label="Key issue locations" tabIndex={0}>
+          <table>
+            <caption>{profile.key_issues_truncated ? "First 20 key issue locations" : "Key issue locations"}</caption>
+            <thead><tr><th scope="col">Problem</th><th scope="col">Line</th><th scope="col">Byte offset</th><th scope="col">First occurrence</th></tr></thead>
+            <tbody>{profile.key_issues.map((entry) => <tr key={entry.byte_offset}>
+              <th scope="row">{{ null: "NULL key", empty: "Empty key", duplicate: "Repeated key", empty_duplicate: "Empty and repeated key" }[entry.kind]}</th>
+              <td>{entry.line}</td><td>{entry.byte_offset}</td>
+              <td>{"first_occurrence" in entry ? `Line ${entry.first_occurrence.line}, byte ${entry.first_occurrence.byte_offset}` : "—"}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+        {profile.key_issues_truncated && <p>More affected records remain. Repair the listed records and profile again to locate additional issues.</p>}
+      </>}
       <p>Choose text for identifiers with leading zeros. Decimal types use <code>decimal(precision,scale)</code>, for example <code>decimal(18,2)</code>. Unquoted <code>null</code> in the CSV denotes a missing value.</p>
       <datalist id="csv-profile-types">
         {["text", "int64", "bool", "timestamp_utc", "decimal(18,2)"].map((type) => <option value={type} key={type} />)}

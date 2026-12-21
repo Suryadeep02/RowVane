@@ -74,6 +74,14 @@ impl BagRows {
     pub fn iter_from(&self, offset: usize) -> BagIter<'_> {
         BagIter(self.entries.entries_from(offset))
     }
+    pub fn with_prefix<'a>(
+        &'a self,
+        prefix: &'a Row,
+    ) -> impl Iterator<Item = (&'a Row, &'a i128)> + 'a {
+        self.entries
+            .range(prefix, None)
+            .take_while(move |(row, _)| row.starts_with(prefix))
+    }
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &Row> {
         self.entries.keys()
     }

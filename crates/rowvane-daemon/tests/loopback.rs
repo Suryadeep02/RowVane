@@ -2785,6 +2785,37 @@ async fn paged_lease_export(encrypted: bool) {
     let lease = format!("snapshot-handles/{}", first["handle"].as_str().unwrap());
     let next = format!("{lease}/pages/{}", first["next_cursor"].as_str().unwrap());
     assert_eq!(request("GET", &next, None, false).await.0, 401);
+    let lookup = format!("{lease}/lookup");
+    let key = |value| json!({"key":{"type":"int64","value":value}});
+    assert_eq!(request("POST", &lookup, Some(key("1")), false).await.0, 401);
+    let (status, matches) = request("POST", &lookup, Some(key("1")), true).await;
+    assert_eq!(status, 200, "{matches}");
+    assert_eq!(
+        matches["rows"],
+        json!([{"values":[{"type":"int64","value":"1"}],"multiplicity":"2"}])
+    );
+    assert_eq!(matches["truncated"], false);
+    let (status, missing) = request("POST", &lookup, Some(key("2")), true).await;
+    assert_eq!(status, 200, "{missing}");
+    assert_eq!(missing["rows"], json!([]));
+    for malformed in [
+        json!([{"type":"int64","value":"1"}]),
+        json!({"key":["int64","1"]}),
+        json!({"key":{"type":"int64","value":"1"},"extra":true}),
+        json!({"key":{"type":"int64","value":"1","extra":true}}),
+    ] {
+        let (status, error) = request("POST", &lookup, Some(malformed), true).await;
+        assert_eq!(status, 400, "{error}");
+        assert_eq!(error["error"]["code"], "INVALID_BODY");
+    }
+    for invalid in [
+        json!({"key":{"type":"int64","value":null}}),
+        json!({"key":{"type":"text","value":"1"}}),
+    ] {
+        let (status, error) = request("POST", &lookup, Some(invalid), true).await;
+        assert_eq!(status, 400, "{error}");
+        assert_eq!(error["error"]["code"], "SNAPSHOT_LOOKUP_KEY");
+    }
     for _ in 0..3 {
         assert_eq!(
             request("POST", &path, Some(open.clone()), true).await.0,
@@ -2825,6 +2856,9 @@ async fn paged_lease_export(encrypted: bool) {
     )
     .await;
     assert_eq!(status, 200, "{receipt}");
+    let (status, old_matches) = request("POST", &lookup, Some(key("1")), true).await;
+    assert_eq!(status, 200, "{old_matches}");
+    assert_eq!(old_matches, matches);
     let (status, page) = request("GET", &next, None, true).await;
     assert_eq!(status, 200, "{page}");
     assert_eq!(page["published_commit"], "4");
@@ -2903,6 +2937,7 @@ async fn paged_lease_export(encrypted: bool) {
     let (status, expired) = request("GET", &next, None, true).await;
     assert_eq!(status, 410);
     assert_eq!(expired["error"]["code"], "SNAPSHOT_EXPIRED");
+    assert_eq!(request("POST", &lookup, Some(key("1")), true).await.0, 410);
     assert_eq!(exchange(address, &export_request).await.0, 410);
     let (_, current) = request("POST", &path, Some(open), true).await;
     assert_eq!(current["published_commit"], "7");

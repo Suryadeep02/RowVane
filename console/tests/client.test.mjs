@@ -277,6 +277,92 @@ test("pages stay at the opened cut, generation and schema and require consecutiv
   await assert.rejects(expired.snapshotPage(first), (error) => error instanceof ApiFailure && error.code === "SNAPSHOT_EXPIRED");
 });
 
+test("pinned lookup returns only ordered matching tuples from the original lease", async () => {
+  const handle = "30be0679-429d-4008-871f-a04271274c29";
+  const cursor = "30be0679-429d-4008-871f-a04271274c2a";
+  const columns = [{ name: "id", data_type: "int64", nullable: true }, { name: "note", data_type: "text", nullable: true }];
+  const key = { type: "int64", value: "9007199254740993" };
+  const rows = [
+    { values: [key, { type: "text", value: null }], multiplicity: "2" },
+    { values: [key, { type: "text", value: "a" }], multiplicity: "1" },
+  ];
+  const matched = { ...cut, view_id: view, generation: "1", handle, columns, total_rows: "4", total_multiplicity: "5", rows, truncated: false };
+  const page = { ...cut, view_id: view, generation: "1", handle, columns, total_rows: "4", total_multiplicity: "5", rows: rows.slice(0, 1), offset: "0", next_cursor: cursor };
+  const client = new LocalClient(token, async (path, init) => {
+    assert.equal(path, `/api/v1/snapshot-handles/${handle}/lookup`);
+    assert.equal(init.method, "POST");
+    assert.equal(init.headers.Authorization, "Bearer " + token);
+    assert.deepEqual(JSON.parse(init.body), { key });
+    return reply(matched);
+  });
+  assert.deepEqual(await client.snapshotLookup(page, key), matched);
+  for (const changed of [
+    { run_id: view }, { published_commit: "26" }, { handle: view }, { generation: "2" },
+    { total_multiplicity: "6" }, { columns: [{ ...columns[0], name: "changed" }, columns[1]] },
+    { columns: [{ ...columns[0], extra: true }, columns[1]] },
+    { rows: rows.toReversed() }, { rows: [rows[0], rows[0]] }, { rows: [{ ...rows[0], values: [{ ...key, value: "1" }, rows[0].values[1]] }] },
+    { rows: [{ ...rows[0], extra: true }] }, { rows: [{ ...rows[0], values: [{ ...key, extra: true }, rows[0].values[1]] }] },
+    { rows: [], truncated: true }, { rows: Array(21).fill(rows[0]) },
+  ]) {
+    const bad = new LocalClient(token, async () => reply({ ...matched, ...changed }));
+    await assert.rejects(bad.snapshotLookup(page, key), { code: "PROTOCOL_ERROR" });
+  }
+  const noRequest = new LocalClient(token, async () => assert.fail("invalid lookup should be local"));
+  await assert.rejects(noRequest.snapshotLookup(page, { type: "text", value: "1" }), { code: "SNAPSHOT_LOOKUP_KEY" });
+  const unbounded = new LocalClient(token, async () => new Response(JSON.stringify(matched) + " ".repeat(256 * 1024)));
+  await assert.rejects(unbounded.snapshotLookup(page, key), { code: "PROTOCOL_ERROR" });
+  const expired = new LocalClient(token, async () => reply({ error: { code: "SNAPSHOT_EXPIRED" } }, { status: 410 }));
+  await assert.rejects(expired.snapshotLookup(page, key), { code: "SNAPSHOT_EXPIRED" });
+});
+
+test("pinned lookup agrees with visible matches and still allows a prefix cut short by the byte limit", async () => {
+  const key = { type: "text", value: "blue" };
+  const row = (value, color = "blue") => ({ values: [{ ...key, value: color }, { type: "int64", value }], multiplicity: "1" });
+  const result = {
+    ...cut, view_id: view, generation: "1", handle: "30be0679-429d-4008-871f-a04271274c29",
+    columns: [{ name: "color", data_type: "text", nullable: false }, { name: "n", data_type: "int64", nullable: false }],
+    total_rows: "5", total_multiplicity: "6",
+  };
+  const middle = { ...result, rows: [row("2"), row("4")], offset: "1", next_cursor: "30be0679-429d-4008-871f-a04271274c2a" };
+  const all = { ...middle, offset: "0", next_cursor: null,
+    rows: [row("1"), ...middle.rows, row("5"), { ...row("6", "red"), multiplicity: "2" }] };
+  const lookup = (page, rows, truncated = false) => new LocalClient(token, async () =>
+    reply({ ...result, rows, truncated })).snapshotLookup(page, key);
+  const matches = [row("1"), row("2"), row("4"), row("5")];
+  assert.deepEqual((await lookup(middle, matches)).rows, matches);
+  assert.deepEqual((await lookup(all, matches)).rows, matches);
+  for (const page of [middle, all]) {
+    for (const prefix of [[row("1")], [row("1"), row("2")]]) {
+      assert.deepEqual((await lookup(page, prefix, true)).rows, prefix);
+    }
+    for (const [rows, truncated] of [
+      [[], false], [[row("2")], false], [[row("4")], true], [[row("2"), row("3")], true],
+      [[{ ...row("2"), multiplicity: "2" }, row("4")], false],
+    ]) await assert.rejects(lookup(page, rows, truncated), { code: "PROTOCOL_ERROR" });
+  }
+  await assert.rejects(lookup(all, [...matches, { ...row("6"), multiplicity: "2" }]), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(lookup(all, matches, true), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(lookup(middle, [row("-1"), ...matches.slice(0, 3)]), { code: "PROTOCOL_ERROR" });
+  const last = { ...all, offset: "4", rows: all.rows.slice(-1) };
+  const prefix = matches.slice(0, 3);
+  assert.deepEqual((await lookup(middle, prefix, true)).rows, prefix);
+  assert.deepEqual((await lookup(last, prefix, true)).rows, prefix);
+  await assert.rejects(lookup(last, matches, true), { code: "PROTOCOL_ERROR" });
+  await assert.rejects(lookup(last, [{ ...row("5"), multiplicity: "2" }]), { code: "PROTOCOL_ERROR" });
+});
+
+test("a single-column pinned lookup cannot have a second distinct matching row", async () => {
+  const key = { type: "int64", value: "7" };
+  const result = { ...cut, view_id: view, generation: "1", handle: "30be0679-429d-4008-871f-a04271274c29",
+    columns: [{ name: "n", data_type: "int64", nullable: false }], total_rows: "3", total_multiplicity: "4" };
+  const page = { ...result, offset: "0", next_cursor: "30be0679-429d-4008-871f-a04271274c2a",
+    rows: [{ values: [{ ...key, value: "1" }], multiplicity: "1" }] };
+  const rows = [{ values: [key], multiplicity: "2" }];
+  const lookup = (truncated) => new LocalClient(token, async () => reply({ ...result, rows, truncated })).snapshotLookup(page, key);
+  assert.deepEqual((await lookup(false)).rows, rows);
+  await assert.rejects(lookup(true), { code: "PROTOCOL_ERROR" });
+});
+
 test("fixed-scale snapshots accept precise values and reject malformed decimal cells", async () => {
   const type = "decimal(38,6)";
   const exact = "99999999999999999999999999999999.123456";

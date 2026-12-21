@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { FormEvent, Ref } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiFailure, catalogTables, catalogViews, LocalClient } from "./client.ts";
-import type { Catalog, Cut, MaterializedResult, Snapshot, SnapshotPage, SourceBatchIntent, Status } from "./client.ts";
+import type { Catalog, Cut, MaterializedResult, Snapshot, SnapshotLookup, SnapshotPage, SourceBatchIntent, Status, TableKey } from "./client.ts";
+import { ExactKeyForm } from "./exact-key-form.tsx";
 import { chartResult } from "./result-chart.ts";
 import { compareChartCuts } from "./result-chart-comparison.ts";
 import { WorkspaceChart } from "./workspace-chart.tsx";
@@ -717,10 +718,11 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
               <WorkspaceCapacity status={writerStatus} />
               {writerStatus.capabilities.includes("checkpoint_profile") &&
                 <CheckpointProfilePanel key={"checkpoint:" + connection + ":" + writerStatus.run_id} client={client} status={writerStatus} />}
-              {writerStatus.capabilities.includes("writer_pressure") &&
-                <WriterPressurePanel key={"pressure:" + connection + ":" + writerStatus.run_id} client={client} cut={writerStatus} />}
             </>
           )}
+          {writerStatus.capabilities.includes("writer_pressure") && <div hidden={page !== "Overview"}>
+            <WriterPressurePanel key={"pressure:" + connection + ":" + writerStatus.run_id} client={client} cut={evidenceLatest} />
+          </div>}
 
           {page === "Workspace" && (
             <>
@@ -770,6 +772,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                   {selected && <WorkspaceResults key={`${connection}:${status.run_id}:${selected.view_id}`} client={client}
                     viewId={selected.view_id} cut={cut} snapshot={snapshot} wholeLimit={inspection.wholeLimit}
                     paging={inspection.status.capabilities.includes("snapshot_paging")}
+                    lookupAvailable={inspection.status.capabilities.includes("snapshot_lookup")}
                     exporting={inspection.status.capabilities.includes("snapshot_export")} />}
                   {selected && (
                     <details className="panel registered-sql" key={selected.view_id}>
@@ -845,8 +848,8 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   );
 }
 
-function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, exporting }: {
-  client: LocalClient; viewId: string; cut: Cut; snapshot?: Snapshot; wholeLimit?: boolean; paging: boolean; exporting: boolean;
+function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, exporting, lookupAvailable }: {
+  client: LocalClient; viewId: string; cut: Cut; snapshot?: Snapshot; wholeLimit?: boolean; paging: boolean; exporting: boolean; lookupAvailable: boolean;
 }) {
   const [display, setDisplay] = useState<SnapshotPage>();
   const [sorting, setSorting] = useState<ResultSort & { generation: string }>();
@@ -857,6 +860,9 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
   const [message, setMessage] = useState<string>();
   const [download, setDownload] = useState<VerifiedDownload>();
   const [comparison, setComparison] = useState<SnapshotComparison>();
+  const [lookup, setLookup] = useState<SnapshotLookup>();
+  const [lookupError, setLookupError] = useState<string>();
+  const lookupRevision = useRef(0);
   const [matchKey, setMatchKey] = useState(false);
   const keyName = display && comparisonKey(display.columns);
   const mounted = useRef(true);
@@ -873,16 +879,29 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
     };
   }, [client]);
 
-  async function interact(action: "open" | "next" | "release" | "export" | "compare") {
+  async function interact(action: "open" | "next" | "release" | "export" | "compare" | "lookup", key?: TableKey) {
     if (busy.current || (action === "next" && !held.current?.next_cursor) ||
-        ((action === "export" || action === "compare") && !held.current)) return;
+        ((action === "export" || action === "compare" || action === "lookup") && !held.current) ||
+        (action === "lookup" && !key)) return;
     busy.current = true;
     setPending(true);
     setMessage(undefined);
-    if (action !== "next" && action !== "compare") setDownload(undefined);
+    if (action !== "next" && action !== "compare" && action !== "lookup") setDownload(undefined);
     if (action === "open" || action === "release" || action === "compare") setComparison(undefined);
     if (action === "open" || action === "release") setMatchKey(false);
+    if (action === "open" || action === "release" || action === "lookup") {
+      setLookup(undefined);
+      setLookupError(undefined);
+    }
+    const revision = lookupRevision.current;
     try {
+      if (action === "lookup" && key) {
+        const controller = new AbortController();
+        streamRequest.current = controller;
+        const result = await client.snapshotLookup(held.current!, key, controller.signal);
+        if (mounted.current && revision === lookupRevision.current) setLookup(result);
+        return;
+      }
       if (action === "compare") {
         const controller = new AbortController();
         streamRequest.current = controller;
@@ -931,18 +950,25 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
       setExpired(false);
     } catch (error) {
       if (!mounted.current) return;
-      if (error instanceof ApiFailure && (error.code === "PINNED_SNAPSHOT_EXPIRED" ||
-          (action !== "compare" && error.code === "SNAPSHOT_EXPIRED"))) {
+      const leaseExpired = error instanceof ApiFailure && (error.code === "PINNED_SNAPSHOT_EXPIRED" ||
+          (action !== "compare" && error.code === "SNAPSHOT_EXPIRED"));
+      if (leaseExpired) {
         held.current = undefined;
         setExpired(true);
+        setLookup(undefined);
+        setLookupError(undefined);
       } else if (!held.current && display) {
         setExpired(true);
+      }
+      if (action === "lookup" && !leaseExpired) {
+        if (revision === lookupRevision.current) setLookupError(error instanceof ApiFailure && error.code === "RESPONSE_LIMIT"
+          ? "A matching row or its schema exceeds the lookup byte limit." : errorText(error));
+        return;
       }
       if (action === "export" && !(error instanceof ApiFailure && error.code.startsWith("EXPORT_"))) {
         setMessage(`Export incomplete. ${errorText(error)}`);
       } else {
-        setMessage(error instanceof ApiFailure && error.code === "RESPONSE_LIMIT"
-          ? "A result row or its schema exceeds the page byte limit." : errorText(error));
+        setMessage(error instanceof ApiFailure && error.code === "RESPONSE_LIMIT" ? "A result row or its schema exceeds the page byte limit." : errorText(error));
       }
     } finally {
       streamRequest.current = undefined;
@@ -984,6 +1010,29 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
       {display && <p role="status">{expired ? "Last complete page" : "Pinned snapshot"} at commit {display.published_commit}, generation {display.generation}.</p>}
       {message && <p role="alert">{message}</p>}
       {download && <ExportDownloads key={download.name} download={download} />}
+      {lookupAvailable && display && !expired && (display.columns[0]?.data_type === "int64" || display.columns[0]?.data_type === "text") &&
+        <details key={display.handle}>
+          <summary>Find rows in pinned snapshot</summary>
+          <p>Match the first output column, {display.columns[0].name}. Up to 20 distinct rows are returned at this pinned commit.</p>
+          <ExactKeyForm type={display.columns[0].data_type} label={`Exact ${display.columns[0].name} value`} action="Find matching rows" pending={pending}
+            onEdit={() => { lookupRevision.current += 1; setLookup(undefined); setLookupError(undefined); }} onKey={(key) => { void interact("lookup", key); }} />
+          {lookupError && <p role="alert">{lookupError}</p>}
+          {lookup && <>
+            <p role="status">{lookup.rows.length ? `Found ${lookup.rows.length} distinct matching ${lookup.rows.length === 1 ? "row" : "rows"}${lookup.truncated ? " (more match)" : ""}.` : "No matching rows."}</p>
+            {lookup.rows.length > 0 && <div className="table-scroll" tabIndex={0} role="region" aria-label="Pinned result lookup matches">
+              <table>
+                <caption>Rows matched at commit {lookup.published_commit}, generation {lookup.generation}</caption>
+                <thead><tr>{lookup.columns.map((column, index) => <th key={index} scope="col">{column.name}<span>{column.data_type}</span></th>)}
+                  <th scope="col">Multiplicity</th></tr></thead>
+                <tbody>{lookup.rows.map((row, index) => <tr key={index}>
+                  {row.values.map((cell, cellIndex) => <td key={cellIndex}><CellValue cell={cell} /></td>)}
+                  <td className="numeric">{row.multiplicity}</td>
+                </tr>)}</tbody>
+              </table>
+            </div>}
+            <button type="button" onClick={() => setLookup(undefined)}>Clear matches</button>
+          </>}
+        </details>}
     </section>}
     <WorkspaceChart key={`${cut.instance_id}:${cut.run_id}:${viewId}:${shown?.generation ?? ""}`}
       selection={chartResult(snapshot, display, wholeLimit)} expired={expired} pin={display?.handle} cuts={chartCuts} />

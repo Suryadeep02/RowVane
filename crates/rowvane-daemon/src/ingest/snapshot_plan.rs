@@ -158,12 +158,13 @@ pub(crate) fn profile_csv_snapshot(
     name: Identifier,
     primary_key: Identifier,
     output: Option<&Path>,
+    include_key_issues: bool,
 ) -> Result<Value> {
     TableDefinition::validate_name(&name)?;
     let bytes = read_file(input, MAX_FILE_BYTES)?;
     let layout = snapshot_layout(&bytes, &primary_key)?;
     let primary = layout.primary_key();
-    let profile = super::csv_profile::scan(&bytes, layout.clone())?;
+    let profile = super::csv_profile::scan(&bytes, layout.clone(), include_key_issues)?;
     let suggested = Schema::new(
         layout
             .columns()
@@ -187,11 +188,16 @@ pub(crate) fn profile_csv_snapshot(
         })
         .collect::<Vec<_>>();
     let key = &profile.columns[primary];
-    let document = json!({
+    let mut document = json!({
         "kind":"rowvane-csv-snapshot-profile-v1","total_rows":decimal(profile.rows),"table_name":name,
         "primary_key":{"column":primary_key,"null_rows":decimal(key.nulls),"empty_rows":decimal(key.empty),
             "duplicate_rows":decimal(profile.duplicate_keys)},"columns":columns,
     });
+    if include_key_issues {
+        document["kind"] = json!("rowvane-csv-snapshot-profile-v2");
+        document["key_issues"] = json!(profile.key_issues);
+        document["key_issues_truncated"] = json!(profile.key_issues_truncated);
+    }
     if let Some(path) = output {
         publish_json(&sheet_schema(name, &suggested)?, path)?;
     }

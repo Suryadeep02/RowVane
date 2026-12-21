@@ -1,6 +1,6 @@
 use crate::snapshot_export::{Completion, ExportCut, ExportEncoder, MAX_EXPORT_BYTES};
 use rowvane_core::{
-    Column, Error, Result, Row,
+    Column, DataType, Error, Result, Row,
     bag::{BagRows, Relation},
     database::SnapshotRef,
     durable::{DecimalU64, Id},
@@ -13,6 +13,8 @@ use std::{
 
 const MAX_HANDLES: usize = 4;
 pub(crate) const MAX_PAGE_ROWS: usize = 1_000;
+pub(crate) const LOOKUP_BYTES: usize = 256 * 1024;
+const MAX_LOOKUP_ROWS: usize = 20;
 const IDLE: Duration = Duration::from_secs(30);
 const LIFETIME: Duration = Duration::from_secs(5 * 60);
 const LEASE_OVERHEAD: u64 = 1_024;
@@ -128,6 +130,22 @@ pub(crate) struct SnapshotPage<'a> {
     total_multiplicity: u128,
     rows: SnapshotSlice<'a>,
     pub(crate) next_cursor: Option<Id>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SnapshotLookup<'a> {
+    handle: Id,
+    instance_id: &'a Id,
+    run_id: &'a str,
+    view_id: &'a Id,
+    published_commit: DecimalU64,
+    generation: DecimalU64,
+    columns: &'a [Column],
+    total_rows: DecimalU64,
+    #[serde(serialize_with = "decimal_total")]
+    total_multiplicity: u128,
+    rows: Vec<SnapshotRow<'a>>,
+    truncated: bool,
 }
 
 fn wire_size(value: &(impl Serialize + ?Sized)) -> Result<usize> {
@@ -317,6 +335,71 @@ impl SnapshotLeases {
         let lease = self.leases.remove(handle).ok_or_else(expired)?;
         self.retained_bytes -= lease.retained_bytes;
         Ok(())
+    }
+
+    pub(crate) fn lookup<'a>(
+        &'a mut self,
+        handle: &Id,
+        prefix: &'a Row,
+        now: Instant,
+    ) -> Result<SnapshotLookup<'a>> {
+        self.purge(now);
+        let lease = self.leases.get_mut(handle).ok_or_else(expired)?;
+        if prefix.len() != 1
+            || prefix[0].is_null()
+            || !matches!(prefix[0].data_type(), DataType::Int64 | DataType::Text)
+            || !lease
+                .columns
+                .first()
+                .is_some_and(|column| column.data_type == prefix[0].data_type())
+        {
+            return Err(Error::new(
+                "SNAPSHOT_LOOKUP_KEY",
+                "use a non-null leading INT64 or TEXT value",
+            ));
+        }
+        prefix[0].validate()?;
+        let mut document = SnapshotLookup {
+            handle: handle.clone(),
+            instance_id: &lease.instance_id,
+            run_id: &lease.run_id,
+            view_id: &lease.view_id,
+            published_commit: DecimalU64::new(lease.commit),
+            generation: DecimalU64::new(lease.generation),
+            columns: &lease.columns,
+            total_rows: DecimalU64::new(lease.result.rows().len() as u64),
+            total_multiplicity: lease.total_multiplicity,
+            rows: Vec::new(),
+            truncated: false,
+        };
+        let limit = self.max_page_bytes.min(LOOKUP_BYTES);
+        let mut remaining =
+            limit - crate::json_size::wire_size(&document, limit).ok_or_else(response_limit)?;
+        for (values, weight) in lease.result.rows().with_prefix(prefix) {
+            if document.rows.len() == MAX_LOOKUP_ROWS {
+                document.truncated = true;
+                break;
+            }
+            let row = SnapshotRow {
+                values,
+                multiplicity: *weight,
+            };
+            let separator = usize::from(!document.rows.is_empty());
+            let fit = remaining
+                .checked_sub(separator)
+                .and_then(|bytes| crate::json_size::wire_size(&row, bytes));
+            let Some(bytes) = fit else {
+                if document.rows.is_empty() {
+                    return Err(response_limit());
+                }
+                document.truncated = true;
+                break;
+            };
+            remaining -= bytes + separator;
+            document.rows.push(row);
+        }
+        lease.touched = now;
+        Ok(document)
     }
 
     pub(crate) fn start_export(
@@ -576,6 +659,129 @@ mod tests {
             leases.page(&handle, &cursor, now).unwrap_err().code,
             "SNAPSHOT_EXPIRED"
         );
+    }
+
+    #[test]
+    fn lookup_seeks_exact_text_prefixes_and_caps_results_without_advancing_cursor() {
+        let now = Instant::now();
+        let instance = Id::new(INSTANCE).unwrap();
+        let columns = [
+            Column {
+                name: Identifier::new("category", false).unwrap(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+            Column {
+                name: Identifier::new("amount", false).unwrap(),
+                data_type: DataType::Int64,
+                nullable: true,
+            },
+        ];
+        let mut delta = Delta::default();
+        delta
+            .add(vec![Value::Text(None), Value::Int64(None)], 1)
+            .unwrap();
+        for index in 0..1_000 {
+            delta
+                .add(
+                    vec![
+                        Value::Text(Some(format!("A{index:04}"))),
+                        Value::Int64(Some(index)),
+                    ],
+                    1,
+                )
+                .unwrap();
+        }
+        let key = Value::Text(Some("B\n".to_owned()));
+        for index in 0..21 {
+            delta
+                .add(vec![key.clone(), Value::Int64(Some(index))], 3)
+                .unwrap();
+        }
+        delta
+            .add(
+                vec![Value::Text(Some("B\nextra".to_owned())), Value::Int64(None)],
+                9,
+            )
+            .unwrap();
+        let relation = Relation::default().apply(&delta).unwrap();
+        let mut leases = SnapshotLeases::new(64 * 1024 * 1024, crate::api::LARGE_REPLY_BYTES);
+        let page = leases
+            .open(&instance, RUN, pin(&relation, &columns, 7, 2), 2, now)
+            .unwrap();
+        let (handle, cursor) = (page.handle, page.next_cursor.unwrap());
+        let prefix = vec![key.clone()];
+        let lookup = leases.lookup(&handle, &prefix, now).unwrap();
+        assert!(lookup.truncated);
+        assert_eq!(lookup.rows.len(), MAX_LOOKUP_ROWS);
+        for (i, row) in lookup.rows.iter().enumerate() {
+            assert_eq!(row.values, &vec![key.clone(), Value::Int64(Some(i as i64))]);
+            assert_eq!(row.multiplicity, 3);
+        }
+        let page = leases.page(&handle, &cursor, now).unwrap();
+        assert_eq!(page.offset.get(), 2);
+        assert_eq!(
+            page.rows.iter().next().unwrap().values[0],
+            Value::Text(Some("A0001".to_owned()))
+        );
+        let adjacent = vec![Value::Text(Some("B\nextra".to_owned()))];
+        let exact = leases.lookup(&handle, &adjacent, now).unwrap();
+        assert_eq!(exact.rows.len(), 1);
+        assert!(!exact.truncated);
+        assert_eq!(exact.rows[0].multiplicity, 9);
+        let absent = vec![Value::Text(Some("B".to_owned()))];
+        assert!(
+            leases
+                .lookup(&handle, &absent, now)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            leases
+                .lookup(&handle, &prefix, now + IDLE)
+                .unwrap_err()
+                .code,
+            "SNAPSHOT_EXPIRED"
+        );
+    }
+
+    #[test]
+    fn lookup_limits_encoded_bytes_even_when_the_lease_can_page_a_wider_result() {
+        let now = Instant::now();
+        let columns = [
+            schema()[0].clone(),
+            Column {
+                name: Identifier::new("detail", false).unwrap(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+        ];
+        let mut delta = Delta::default();
+        let key = Value::Int64(Some(i64::MAX));
+        for i in 0..3 {
+            let detail = format!("{i}{}", "\u{1}".repeat(16_000));
+            delta
+                .add(vec![key.clone(), Value::Text(Some(detail))], 1)
+                .unwrap();
+        }
+        let relation = Relation::default().apply(&delta).unwrap();
+        let mut leases = SnapshotLeases::new(64 * 1024 * 1024, crate::api::LARGE_REPLY_BYTES);
+        let handle = leases
+            .open(
+                &Id::new(INSTANCE).unwrap(),
+                RUN,
+                pin(&relation, &columns, 7, 2),
+                1,
+                now,
+            )
+            .unwrap()
+            .handle;
+        let prefix = vec![key];
+        let lookup = leases.lookup(&handle, &prefix, now).unwrap();
+        assert!(lookup.truncated);
+        assert_eq!(lookup.rows.len(), 2);
+        assert!(wire_size(&lookup).unwrap() <= LOOKUP_BYTES);
     }
 
     #[test]

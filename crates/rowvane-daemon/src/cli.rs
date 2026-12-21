@@ -111,7 +111,7 @@ rowvane-daemon ingest-file --data-dir PATH --manifest PATH --input PATH --progre
 rowvane-daemon ingest-live-file --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
 rowvane-daemon prepare-import --runtime-dir PATH (--table ID | --table-name NAME) --source ID --format csv|ndjson|csv_snapshot --mode versioned|arrival_order --input PATH [--batch-rows N] [--segment N --previous-offset P | --next-segment yes] [--output NEW_PATH]
 rowvane-daemon draft-csv-schema --input CSV --table-name NAME --primary-key COLUMN [--output NEW_PATH]
-rowvane-daemon profile-csv-snapshot --input CSV --table-name NAME --primary-key COLUMN [--schema-output NEW_PATH]
+rowvane-daemon profile-csv-snapshot --input CSV --table-name NAME --primary-key COLUMN [--schema-output NEW_PATH] [--key-issues yes]
 rowvane-daemon prepare-csv-snapshot --schema FILE --input CSV [--batch-rows N] [--output NEW_PATH]
 rowvane-daemon review-csv-snapshot --plan FILE --input CSV [--bind-plan yes]
 rowvane-daemon check-import --runtime-dir PATH (--manifest FILE | --plan FILE) --input PATH
@@ -333,6 +333,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "--table-name",
             "--primary-key",
             "--schema-output",
+            "--key-issues",
         ],
         "prepare-csv-snapshot" => &["--schema", "--input", "--batch-rows", "--output"],
         "review-csv-snapshot" => &["--plan", "--input", "--bind-plan"],
@@ -779,11 +780,21 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         output(if command == "draft-csv-schema" {
             ingest::draft_csv_schema(input, name, key, flags.get("--output").map(Path::new))?
         } else {
+            let include_key_issues = match flags.get("--key-issues") {
+                None => false,
+                Some(value) if value == "yes" => true,
+                Some(_) => {
+                    return Err(
+                        "use --key-issues yes to include physical key issue locations".into(),
+                    );
+                }
+            };
             ingest::profile_csv_snapshot(
                 input,
                 name,
                 key,
                 flags.get("--schema-output").map(Path::new),
+                include_key_issues,
             )?
         })?;
         return Ok(());

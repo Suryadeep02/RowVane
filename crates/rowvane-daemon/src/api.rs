@@ -4,7 +4,7 @@ use crate::events::{Cursor, Events};
 use crate::gateway::{Gateway, GatewayDirectory, GatewayRoute, GatewayStatus, WorkspaceRestore};
 use crate::relationships::Relationship;
 use crate::snapshot_export::MAX_EXPORT_BYTES;
-use crate::snapshot_leases::{LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
+use crate::snapshot_leases::{LOOKUP_BYTES, LeaseExport, MAX_PAGE_ROWS, SnapshotLeases};
 use crate::source_handoff;
 use hyper::{Method, StatusCode, body::Bytes};
 use rowvane_core::{
@@ -115,6 +115,7 @@ pub(crate) enum Route {
         handle: Id,
         cursor: Id,
     },
+    SnapshotLookup(Id),
     ReleaseSnapshot(Id),
     Gateway(GatewayRoute),
     Checkpoint,
@@ -242,6 +243,12 @@ impl Route {
                     cursor: Id::new(cursor).ok()?,
                 }
             }
+            (&Method::POST, path) if path.starts_with("/api/v1/snapshot-handles/") => {
+                let handle = path
+                    .strip_prefix("/api/v1/snapshot-handles/")?
+                    .strip_suffix("/lookup")?;
+                Self::SnapshotLookup(Id::new(handle).ok()?)
+            }
             (&Method::DELETE, path) if path.starts_with("/api/v1/snapshot-handles/") => {
                 Self::ReleaseSnapshot(
                     Id::new(path.strip_prefix("/api/v1/snapshot-handles/")?).ok()?,
@@ -358,6 +365,7 @@ impl Route {
                 | Self::OpenSnapshot(_)
                 | Self::OpenReportSnapshots
                 | Self::SnapshotPage { .. }
+                | Self::SnapshotLookup(_)
         )
     }
 
@@ -367,6 +375,7 @@ impl Route {
             Self::OpenSnapshot(_)
                 | Self::OpenReportSnapshots
                 | Self::SnapshotPage { .. }
+                | Self::SnapshotLookup(_)
                 | Self::ReleaseSnapshot(_)
         )
     }
@@ -1088,6 +1097,12 @@ impl EngineAccess {
                 let page = snapshots.page(handle, cursor, Instant::now())?;
                 encode_reply(page)
             }
+            Route::SnapshotLookup(handle) => {
+                drop(published);
+                let prefix = vec![snapshot_lookup_key(&command.body)?];
+                let lookup = snapshots.lookup(handle, &prefix, Instant::now())?;
+                encode_reply_bounded(lookup, LOOKUP_BYTES)
+            }
             Route::ReleaseSnapshot(handle) => {
                 drop(published);
                 snapshots.release(handle, Instant::now())?;
@@ -1453,6 +1468,16 @@ struct OpenSnapshot {
     page_size: DecimalU64,
     #[serde(default, deserialize_with = "snapshot_write_proof")]
     after_write: Option<crate::write_proof::WriteProof>,
+}
+
+fn snapshot_lookup_key(body: &[u8]) -> Result<rowvane_core::Value, Error> {
+    // Derived struct decoders also accept positional arrays. Require both JSON objects here.
+    let mut input: serde_json::Map<String, Value> = decode(body)?;
+    input
+        .remove("key")
+        .filter(|key| input.is_empty() && key.is_object())
+        .and_then(|key| serde_json::from_value(key).ok())
+        .ok_or_else(|| Error::new("INVALID_BODY", "expected a single typed lookup key"))
 }
 
 #[derive(Deserialize)]
@@ -1880,6 +1905,7 @@ impl PublishedRead {
                     "live_commit_trace",
                     "view_lifecycle",
                     "snapshot_paging",
+                    "snapshot_lookup",
                     "snapshot_export",
                     "view_summary",
                     "producer_slots",
@@ -2583,6 +2609,11 @@ pub(crate) fn engine_error(e: Error) -> Reply {
         "TABLE_KEY_TYPE" => (
             StatusCode::BAD_REQUEST,
             "use an exact, non-null key with the table's primary key type",
+            false,
+        ),
+        "SNAPSHOT_LOOKUP_KEY" => (
+            StatusCode::BAD_REQUEST,
+            "use a non-null INT64 or TEXT value matching the first result column",
             false,
         ),
         "GATEWAY_BODY_LIMIT" => (

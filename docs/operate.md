@@ -532,6 +532,8 @@ The direct queue counts accepted mailbox attempts, including slot submissions an
 
 WAL widths count successful synchronizations for producer transactions, including slot and gateway writes. A width of three means three new producer frames shared one synchronization. Ordered source batches, receipt replays, failed or indeterminate synchronizations, catalog writes and checkpoint files are outside these counters. A synchronized group can still have members to publish at the reported cut.
 
+To measure a burst of traffic in the console, choose **Read writer pressure**, then **Mark baseline**. Send your workload and read writer pressure again. The interval shows new admissions and mailbox refusals, attempts that started, waiting before and after, the interval p95 wait bucket, and producer frames and synchronizations during the measurement. Attempts already queued at the baseline can start during the interval. An exact retry can change the counters at the same published commit. Replace or clear the baseline to measure another workload. A reconnect starts a new measurement.
+
 For a script, the authenticated `GET /api/v1/admin/writer-pressure` response includes `direct_queue.waits` with each bucket's `upper_micros` and decimal `count`. The final bucket has a `null` upper bound. `wal_data_syncs_by_width[0]` counts single-frame synchronizations. For an interval, subtract the earlier counters from the later counters in the same instance and run. The `writer_pressure` status capability identifies support for this read.
 
 ## Measure source correction cost

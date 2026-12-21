@@ -366,6 +366,13 @@ export type SnapshotPage = MaterializedResult & {
   next_cursor: string | null;
 };
 
+export type SnapshotLookup = MaterializedResult & {
+  handle: string;
+  total_rows: string;
+  total_multiplicity: string;
+  truncated: boolean;
+};
+
 export type Catalog = Cut & {
   views?: CatalogView[];
   tables?: CurrentTable[];
@@ -441,6 +448,7 @@ const TABLE_PREVIEW_ROWS = 20;
 const QUERY_PREVIEW_BYTES = 1_048_576;
 const QUERY_PREVIEW_ROWS = 20;
 const VIEW_SUMMARY_BYTES = 1_048_576;
+const SNAPSHOT_LOOKUP_BYTES = 256 * 1024;
 const VIEW_SUMMARY_COUNTS_BYTES = 65_536;
 
 function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
@@ -1025,6 +1033,39 @@ function checkedPage(value: Record<string, unknown>, maxRows: number): SnapshotP
     throw new ApiFailure("PROTOCOL_ERROR");
   }
   return result as SnapshotPage;
+}
+
+function checkLookupOverlap(page: SnapshotPage, key: TableKey, rows: SnapshotLookup["rows"], truncated: boolean, encoder: TextEncoder) {
+  // The page is contiguous. Hits inside its bounds must be the same ordered prefix of its matching rows.
+  const first = page.rows[0];
+  const last = page.rows.at(-1);
+  const visible = page.rows.filter((row) => row.values[0]?.value === key.value);
+  let before = 0n, after = 0n, overlap = 0;
+  let weight = page.rows.reduce((sum, row) => sum + BigInt(row.multiplicity), 0n);
+  for (const row of rows) {
+    if (first && compareTuple(row.values, first.values, encoder) < 0) before++;
+    else if (last && compareTuple(row.values, last.values, encoder) > 0) after++;
+    else {
+      const known = visible[overlap++];
+      if (!known || compareTuple(row.values, known.values, encoder) !== 0 ||
+          row.multiplicity !== known.multiplicity) throw new ApiFailure("PROTOCOL_ERROR");
+      continue;
+    }
+    weight += BigInt(row.multiplicity);
+  }
+  const left = BigInt(page.offset) - before;
+  const right = BigInt(page.total_rows) - BigInt(page.offset) - BigInt(page.rows.length) - after;
+  const total = BigInt(page.total_multiplicity);
+  if (left < 0n || right < 0n || weight + left + right > total || total > weight + (left + right) * MAX_MULTIPLICITY ||
+      (overlap < visible.length && (!truncated || after > 0n))) throw new ApiFailure("PROTOCOL_ERROR");
+  if (truncated) {
+    const moreBefore = before === BigInt(rows.length) && left > 0n;
+    const lastKey = last?.values[0];
+    const moreAfter = right > 0n && lastKey && compareTuple([key], [lastKey], encoder) >= 0;
+    if (!rows.length || page.columns.length === 1 || (overlap === visible.length && !moreBefore && !moreAfter)) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+  }
 }
 
 function cellMatches(value: unknown, kind: DataType, nullable: boolean): boolean {
@@ -2067,6 +2108,42 @@ export class LocalClient {
           return !prior || column.name !== prior.name || column.data_type !== prior.data_type || column.nullable !== prior.nullable;
         })) throw new ApiFailure("PROTOCOL_ERROR");
     return page;
+  }
+
+  async snapshotLookup(page: SnapshotPage, key: TableKey, signal?: AbortSignal): Promise<SnapshotLookup> {
+    if (!id(page.handle)) throw new ApiFailure("PROTOCOL_ERROR");
+    if (!validTableKey(key) || page.columns[0]?.data_type !== key.type) throw new ApiFailure("SNAPSHOT_LOOKUP_KEY");
+    const response = await this.#fetch(`/snapshot-handles/${page.handle}/lookup`, signal, JSON.stringify({ key }));
+    const value = cut(await this.#readJson(response, signal, SNAPSHOT_LOOKUP_BYTES), page);
+    const { handle, view_id, generation, published_commit, total_rows, total_multiplicity, truncated } = value;
+    if (Object.keys(value).length !== 11 || handle !== page.handle || view_id !== page.view_id || generation !== page.generation ||
+        published_commit !== page.published_commit || total_rows !== page.total_rows || total_multiplicity !== page.total_multiplicity ||
+        typeof truncated !== "boolean" || !Array.isArray(value.columns) || !Array.isArray(value.rows) || value.rows.length > 20) {
+      throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    const columns = resultColumns(value.columns);
+    if (value.columns.some((column) => Object.keys(object(column)).length !== 3) ||
+        columns.length !== page.columns.length || columns.some((column, index) => {
+      const prior = page.columns[index];
+      return !prior || column.name !== prior.name || column.data_type !== prior.data_type || column.nullable !== prior.nullable;
+    })) throw new ApiFailure("PROTOCOL_ERROR");
+    const rows = value.rows.map((raw) => {
+      const row = checkResultRow(raw, columns);
+      if (Object.keys(object(raw)).length !== 2 || row.values.some((cell) => Object.keys(cell).length !== 2)) {
+        throw new ApiFailure("PROTOCOL_ERROR");
+      }
+      return row;
+    });
+    const encoder = new TextEncoder();
+    for (const [index, row] of rows.entries()) {
+      const previous = rows[index - 1];
+      if (row.values[0]?.value !== key.value || row.values[0]?.type !== key.type ||
+          row.values.some((cell) => cell.type === "text" && typeof cell.value === "string" && !validText(cell.value)) ||
+          (previous && compareTuple(previous.values, row.values, encoder) >= 0)) throw new ApiFailure("PROTOCOL_ERROR");
+    }
+    checkLookupOverlap(page, key, rows, truncated, encoder);
+    return { instance_id: page.instance_id, run_id: page.run_id, published_commit, handle, view_id, generation,
+      columns, rows, total_rows, total_multiplicity, truncated };
   }
 
   async releaseSnapshot(page: SnapshotPage, signal?: AbortSignal): Promise<void> {

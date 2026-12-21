@@ -29,9 +29,22 @@ async (page) => {
     name, mimeType: name.endsWith(".csv") ? "text/csv" : "application/json", buffer: Buffer.from(contents),
   });
   const uploadProfile = (value) => choose("CSV profile file", "inventory.profile.json", JSON.stringify(value));
+  const duplicateProfile = { ...profile, kind: "rowvane-csv-snapshot-profile-v2", total_rows: "4",
+    primary_key: { ...profile.primary_key, empty_rows: "2", duplicate_rows: "1" },
+    columns: [{ ...profile.columns[0], empty_rows: "2" }, ...profile.columns.slice(1)],
+    key_issues: [
+      { kind: "empty", line: "4", byte_offset: "45" },
+      { kind: "empty_duplicate", line: "6", byte_offset: "63", first_occurrence: { line: "4", byte_offset: "45" } },
+    ], key_issues_truncated: false,
+  };
+  await uploadProfile(duplicateProfile);
+  const locations = panel.getByRole("region", { name: "Key issue locations", exact: true });
+  await locations.getByRole("row", { name: /Empty and repeated key.*6.*63.*4.*45/ }).waitFor();
+  if (await button("Download schema").isEnabled()) throw new Error("An invalid key could be downloaded.");
   await uploadProfile(profile);
   const saveSchema = button("Download schema");
   await saveSchema.waitFor();
+  if (await locations.count()) throw new Error("A legacy profile retained stale repair locations.");
   const key = panel.getByLabel("Primary key column", { exact: true });
   const skuType = panel.getByLabel("Type for sku", { exact: true });
   if (await skuType.inputValue() !== "text" || !(await saveSchema.isEnabled())) throw new Error("The native key suggestion was not preserved.");

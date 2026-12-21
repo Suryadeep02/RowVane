@@ -4,16 +4,36 @@ use super::{
 };
 use rowvane_core::{
     Column, DataType, Error, Result, Schema, Value,
-    durable::MAX_SOURCE_KEYS,
+    durable::{DecimalU64, MAX_SOURCE_KEYS},
     schema::MAX_BASE_DECIMAL_PRECISION,
     types::{DecimalType, MAX_TEXT_BYTES},
 };
-use std::collections::HashSet;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+
+const MAX_KEY_ISSUES: usize = 20;
 
 pub(super) struct CsvProfile {
     pub(super) rows: u64,
     pub(super) duplicate_keys: u64,
     pub(super) columns: Vec<ColumnProfile>,
+    pub(super) key_issues: Vec<KeyIssue>,
+    pub(super) key_issues_truncated: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct KeyPosition {
+    line: DecimalU64,
+    byte_offset: DecimalU64,
+}
+
+#[derive(Serialize)]
+pub(super) struct KeyIssue {
+    kind: &'static str,
+    #[serde(flatten)]
+    position: KeyPosition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_occurrence: Option<KeyPosition>,
 }
 
 #[derive(Default)]
@@ -85,7 +105,7 @@ fn decimal(field: &(String, bool)) -> Option<DecimalType> {
     scalar(field, DataType::Decimal(kind)).map(|_| kind)
 }
 
-pub(super) fn scan(bytes: &[u8], layout: Schema) -> Result<CsvProfile> {
+pub(super) fn scan(bytes: &[u8], layout: Schema, include_key_issues: bool) -> Result<CsvProfile> {
     let primary = layout.primary_key();
     let width = layout.columns().len();
     let mut records = Records::new(bytes, Encoding::CsvSnapshot, layout)?;
@@ -93,8 +113,11 @@ pub(super) fn scan(bytes: &[u8], layout: Schema) -> Result<CsvProfile> {
         .map(|_| ColumnProfile::default())
         .collect::<Vec<_>>();
     let mut keys = HashSet::new();
+    let mut located_keys = HashMap::new();
     let mut rows = 0;
     let mut duplicate_keys = 0;
+    let mut key_issues = Vec::new();
+    let mut key_issues_truncated = false;
     while !records.done() {
         if rows >= MAX_SOURCE_KEYS as u64 {
             return Err(Error::new(
@@ -116,8 +139,52 @@ pub(super) fn scan(bytes: &[u8], layout: Schema) -> Result<CsvProfile> {
             }
             let key = index == primary;
             columns[index].observe(&field, key);
-            if key && !csv_null(&field) && !keys.insert(field.0) {
-                duplicate_keys += 1;
+            if !key {
+                continue;
+            }
+            if !include_key_issues {
+                if !csv_null(&field) && !keys.insert(field.0) {
+                    duplicate_keys += 1;
+                }
+                continue;
+            }
+            let position = KeyPosition {
+                line: DecimalU64::new(line as u64),
+                byte_offset: DecimalU64::new(byte as u64),
+            };
+            let (kind, first_occurrence) = if csv_null(&field) {
+                ("null", None)
+            } else {
+                let empty = field.0.is_empty();
+                match located_keys.entry(field.0) {
+                    Entry::Occupied(entry) => {
+                        duplicate_keys += 1;
+                        (
+                            if empty {
+                                "empty_duplicate"
+                            } else {
+                                "duplicate"
+                            },
+                            Some(*entry.get()),
+                        )
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(position);
+                        if !empty {
+                            continue;
+                        }
+                        ("empty", None)
+                    }
+                }
+            };
+            if key_issues.len() < MAX_KEY_ISSUES {
+                key_issues.push(KeyIssue {
+                    kind,
+                    position,
+                    first_occurrence,
+                });
+            } else {
+                key_issues_truncated = true;
             }
         }
         rows += 1;
@@ -126,5 +193,7 @@ pub(super) fn scan(bytes: &[u8], layout: Schema) -> Result<CsvProfile> {
         rows,
         duplicate_keys,
         columns,
+        key_issues,
+        key_issues_truncated,
     })
 }

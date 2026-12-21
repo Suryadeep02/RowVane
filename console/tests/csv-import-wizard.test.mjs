@@ -44,6 +44,85 @@ test("native key issues are visible but prevent a schema download", async () => 
   }
 });
 
+test("version two profiles retain bounded physical key issue locations", async () => {
+  const located = {
+    ...profile, kind: "rowvane-csv-snapshot-profile-v2", total_rows: "6",
+    primary_key: { column: "sku", null_rows: "1", empty_rows: "2", duplicate_rows: "2" },
+    columns: [{ ...profile.columns[0], null_rows: "1", empty_rows: "2" }, ...profile.columns.slice(1)],
+    key_issues: [
+      { kind: "null", line: "4", byte_offset: "42" },
+      { kind: "empty", line: "5", byte_offset: "52" },
+      { kind: "duplicate", line: "6", byte_offset: "60", first_occurrence: { line: "2", byte_offset: "22" } },
+      { kind: "empty_duplicate", line: "7", byte_offset: "71", first_occurrence: { line: "5", byte_offset: "52" } },
+    ],
+    key_issues_truncated: false,
+  };
+  assert.deepEqual(await readCsvProfile(asFile(located)), located);
+  const truncated = { ...profile, kind: located.kind, total_rows: "26",
+    primary_key: { ...profile.primary_key, duplicate_rows: "25" }, key_issues_truncated: true,
+    key_issues: Array.from({ length: 20 }, (_, i) => ({ kind: "duplicate", line: String(i + 3),
+      byte_offset: String(5 + 2 * i), first_occurrence: { line: "2", byte_offset: "3" } })),
+  };
+  assert.deepEqual(await readCsvProfile(asFile(truncated)), truncated);
+  const clean = { ...profile, kind: located.kind, key_issues: [], key_issues_truncated: false };
+  assert.deepEqual(await readCsvProfile(asFile(clean)), clean);
+  for (const invalid of [
+    { ...located, kind: profile.kind },
+    { ...located, key_issues_truncated: true },
+    { ...located, key_issues: located.key_issues.slice(1) },
+    { ...located, key_issues: [...located.key_issues].reverse() },
+    { ...located, key_issues: [{ ...located.key_issues[0], key: "raw" }, ...located.key_issues.slice(1)] },
+    { ...located, key_issues: [{ ...located.key_issues[0], line: "04" }, ...located.key_issues.slice(1)] },
+    { ...located, key_issues: [{ ...located.key_issues[0], byte_offset: "16777216" }, ...located.key_issues.slice(1)] },
+    { ...located, key_issues: [...located.key_issues.slice(0, 2), { ...located.key_issues[2], first_occurrence: { line: "6", byte_offset: "60" } }, located.key_issues[3]] },
+    { ...located, key_issues: [...located.key_issues.slice(0, 3), { ...located.key_issues[3], first_occurrence: { line: "2", byte_offset: "22" } }] },
+    { ...truncated, key_issues: [...truncated.key_issues, { ...truncated.key_issues[19], line: "23", byte_offset: "45" }] },
+    { ...truncated, key_issues_truncated: false },
+  ]) await assert.rejects(readCsvProfile(asFile(invalid)), /RowVane CSV profile/);
+});
+
+test("duplicate references must agree on record positions and fit the number of distinct nonempty keys", async () => {
+  const located = {
+    ...profile, kind: "rowvane-csv-snapshot-profile-v2", total_rows: "5",
+    primary_key: { ...profile.primary_key, empty_rows: "1", duplicate_rows: "2" },
+    columns: [{ ...profile.columns[0], empty_rows: "1" }, ...profile.columns.slice(1)],
+    key_issues: [
+      { kind: "empty", line: "4", byte_offset: "40" },
+      { kind: "duplicate", line: "5", byte_offset: "50", first_occurrence: { line: "3", byte_offset: "30" } },
+      { kind: "duplicate", line: "6", byte_offset: "60", first_occurrence: { line: "2", byte_offset: "22" } },
+    ], key_issues_truncated: false,
+  };
+  assert.deepEqual(await readCsvProfile(asFile(located)), located);
+  for (const first_occurrence of [
+    { line: "2", byte_offset: "1" },
+    { line: "3", byte_offset: "22" }, { line: "2", byte_offset: "30" },
+    { line: "2", byte_offset: "31" }, { line: "2", byte_offset: "41" },
+    { line: "4", byte_offset: "40" }, { line: "5", byte_offset: "50" },
+  ]) {
+    const invalid = structuredClone(located);
+    invalid.key_issues[2].first_occurrence = first_occurrence;
+    await assert.rejects(readCsvProfile(asFile(invalid)), /RowVane CSV profile/);
+  }
+  const impossibleLines = structuredClone(located);
+  impossibleLines.key_issues[2].line = "20";
+  await assert.rejects(readCsvProfile(asFile(impossibleLines)), /RowVane CSV profile/);
+  await assert.rejects(readCsvProfile(asFile({ ...located, total_rows: "4" })), /RowVane CSV profile/);
+});
+
+test("a nonempty duplicate past the first 20 issues still requires an original record", async () => {
+  const first = { line: "2", byte_offset: "22" };
+  const truncated = {
+    ...profile, kind: "rowvane-csv-snapshot-profile-v2", total_rows: "22",
+    primary_key: { ...profile.primary_key, empty_rows: "20", duplicate_rows: "20" },
+    columns: [{ ...profile.columns[0], empty_rows: "20" }, ...profile.columns.slice(1)],
+    key_issues: [{ kind: "empty", ...first }, ...Array.from({ length: 19 }, (_, i) => ({
+      kind: "empty_duplicate", line: String(i + 3), byte_offset: String(30 + i * 8), first_occurrence: first,
+    }))], key_issues_truncated: true,
+  };
+  assert.deepEqual(await readCsvProfile(asFile(truncated)), truncated);
+  await assert.rejects(readCsvProfile(asFile({ ...truncated, total_rows: "21" })), /RowVane CSV profile/);
+});
+
 test("native profile parsing rejects malformed counts, extra row data and inconsistent metadata", async () => {
   for (const invalid of [
     { ...profile, total_rows: "03" },
