@@ -156,10 +156,14 @@ async (page) => {
   await follow.press("Enter");
   const limited = await update("10", "95");
   await page.getByText("This result exceeds the whole snapshot limit.", { exact: true }).waitFor();
+  await page.getByRole("region", { name: "Live report summary", exact: true }).waitFor();
+  if (await follow.isVisible()) throw new Error("A paused complete-result follower looked active beside the summary.");
+  await page.getByText("Last complete result at commit " + beforeSwitch.published_commit + ", generation 1.", { exact: true }).waitFor();
   await checkRows(beforeSwitch.published_commit, "85,1");
   await button("Open paged snapshot").waitFor();
   await button("Refresh").press("Enter");
   await checkRows(limited.published_commit, "95,1");
+  if (await follow.getAttribute("aria-pressed") !== "true") throw new Error("A refreshed complete result lost its existing follow preference.");
 
   await page.route(stream, (route) => route.fulfill({ status: 409, contentType: "application/json",
     json: { error: { code: "RESNAPSHOT_REQUIRED" } } }), { times: 1 });

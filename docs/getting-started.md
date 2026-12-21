@@ -132,6 +132,8 @@ To advance a partition watermark, enable the browser writer in **Workspace**, th
 
 Choose **Follow updates** in Workspace to refresh the selected report as new commits arrive. This is active for the current view while Workspace is open. A paged snapshot and its downloads keep their pinned commit. If the trace loses its position, open **Trace** and choose **Restart trace at current commit** before following again.
 
+When the complete report exceeds the snapshot limit, supported daemons provide a **Live report summary** in Workspace. It shows the exact distinct row count and total multiplicity at the checked commit, along with the first ten distinct rows in engine order when the preview fits its byte limit. Choose **Follow live summary** to update it as commits arrive. A paged snapshot remains available for inspecting more rows and preparing a complete export.
+
 In a complete Workspace result, select a column header to sort ascending. Select it again for descending order, or a third time for the original order. The selected sort applies as new results arrive. Paged snapshots and their exports use the original order.
 
 ### Chart a saved report

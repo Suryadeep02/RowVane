@@ -338,6 +338,13 @@ export type Snapshot = MaterializedResult & {
   event_cursor: { run_id: string; sequence: string };
 };
 
+export type ViewSummary = Cut & Pick<MaterializedResult, "view_id" | "generation"> & {
+  event_cursor: Snapshot["event_cursor"];
+  total_rows: string;
+  total_multiplicity: string;
+  preview: Pick<MaterializedResult, "columns" | "rows"> | null;
+};
+
 export type SnapshotPage = MaterializedResult & {
   handle: string;
   offset: string;
@@ -419,6 +426,8 @@ const COLUMN_MIGRATION_CHECK_BYTES = 1_048_576;
 const TABLE_PREVIEW_ROWS = 20;
 const QUERY_PREVIEW_BYTES = 1_048_576;
 const QUERY_PREVIEW_ROWS = 20;
+const VIEW_SUMMARY_BYTES = 1_048_576;
+const VIEW_SUMMARY_COUNTS_BYTES = 65_536;
 
 function decimalType(kind: unknown, maxPrecision = 38): { precision: number; scale: number } | undefined {
   if (typeof kind !== "string" || kind.length > 14) return;
@@ -895,7 +904,7 @@ function checkedSourceClocks(document: unknown, expected: Cut, source: SourceSum
     epoch: source.epoch, clock: { watermark, complete }, rolling_clock, partitions };
 }
 
-async function boundedJson(response: Response, limit: number): Promise<unknown> {
+async function boundedJson(response: Response, limit: number, limitCode: "PROTOCOL_ERROR" | "RESPONSE_LIMIT" = "PROTOCOL_ERROR"): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) throw new ApiFailure("PROTOCOL_ERROR");
   const bytes = new Uint8Array(limit);
@@ -904,7 +913,7 @@ async function boundedJson(response: Response, limit: number): Promise<unknown> 
     for (;;) {
       const read = await reader.read();
       if (read.done) break;
-      if (read.value.length > limit - length) throw new ApiFailure("PROTOCOL_ERROR");
+      if (read.value.length > limit - length) throw new ApiFailure(limitCode);
       bytes.set(read.value, length);
       length += read.value.length;
     }
@@ -1102,23 +1111,13 @@ function checkedTableInspection(value: Record<string, unknown>, table: string, q
   return value as TableInspection;
 }
 
-function checkedQueryPreview(value: Record<string, unknown>, expected: Cut): QueryPreview {
-  const { columns: rawColumns, rows: rawRows, total_rows, total_multiplicity, truncated } = value;
-  if (value.published_commit !== expected.published_commit || !Array.isArray(rawColumns) ||
-      rawColumns.length === 0 || rawColumns.length > 2_000 || !Array.isArray(rawRows) || rawRows.length > QUERY_PREVIEW_ROWS ||
-      !integer(total_rows, 0n, MAX_U64) ||
-      !integer(total_multiplicity, BigInt(total_rows), (1n << 128n) - 1n) || typeof truncated !== "boolean") {
-    throw new ApiFailure("PROTOCOL_ERROR");
-  }
+function checkedBagPrefix(rawColumns: unknown[], rawRows: unknown[], totalRows: string, totalMultiplicity: string) {
   const columns = resultColumns(rawColumns);
   if (new Set(columns.map((column) => column.name)).size !== columns.length ||
       columns.some((column) => column.name === "" || column.name.includes("\0") || !validText(column.name))) {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
-  const remaining = BigInt(total_rows) - BigInt(rawRows.length);
-  if (remaining < 0n || truncated !== (remaining > 0n) || (total_rows !== "0" && rawRows.length === 0)) {
-    throw new ApiFailure("PROTOCOL_ERROR");
-  }
+  const remaining = BigInt(totalRows) - BigInt(rawRows.length);
   const rows = rawRows.map((row) => checkResultRow(row, columns));
   const encoder = new TextEncoder();
   let weight = 0n;
@@ -1130,11 +1129,47 @@ function checkedQueryPreview(value: Record<string, unknown>, expected: Cut): Que
     }
     weight += BigInt(row.multiplicity);
   }
-  const total = BigInt(total_multiplicity);
-  if (weight + remaining > total || (remaining === 0n && weight !== total)) {
+  const total = BigInt(totalMultiplicity);
+  if (remaining < 0n || weight + remaining > total || total > weight + remaining * MAX_MULTIPLICITY) {
     throw new ApiFailure("PROTOCOL_ERROR");
   }
+  return { columns, rows };
+}
+
+function checkedQueryPreview(value: Record<string, unknown>, expected: Cut): QueryPreview {
+  const { columns: rawColumns, rows: rawRows, total_rows, total_multiplicity, truncated } = value;
+  if (value.published_commit !== expected.published_commit || !Array.isArray(rawColumns) ||
+      rawColumns.length === 0 || rawColumns.length > 2_000 || !Array.isArray(rawRows) || rawRows.length > QUERY_PREVIEW_ROWS ||
+      !integer(total_rows, 0n, MAX_U64) ||
+      !integer(total_multiplicity, BigInt(total_rows), MAX_U128) || typeof truncated !== "boolean") {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const remaining = BigInt(total_rows) - BigInt(rawRows.length);
+  if (remaining < 0n || truncated !== (remaining > 0n) || (total_rows !== "0" && rawRows.length === 0)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const { columns, rows } = checkedBagPrefix(rawColumns, rawRows, total_rows, total_multiplicity);
   return { ...value, columns, rows } as QueryPreview;
+}
+
+function checkedViewSummary(value: Record<string, unknown>, viewId: string, generation: string, preview: 0 | 10): ViewSummary {
+  const { columns: rawColumns, rows: rawRows, total_rows, total_multiplicity } = value;
+  const cursor = object(value.event_cursor);
+  if (value.view_id !== viewId || value.generation !== generation || BigInt(generation) > BigInt(String(value.published_commit)) ||
+      cursor.run_id !== value.run_id || !integer(cursor.sequence, 0n, BigInt(String(value.published_commit))) ||
+      !Array.isArray(rawColumns) || !Array.isArray(rawRows) ||
+      !integer(total_rows, 0n, MAX_U64) || !integer(total_multiplicity, BigInt(total_rows), MAX_U128) ||
+      (total_rows === "0" && total_multiplicity !== "0") ||
+      BigInt(rawRows.length) !== (BigInt(total_rows) < BigInt(preview) ? BigInt(total_rows) : BigInt(preview)) ||
+      (preview === 0 ? rawColumns.length !== 0 : rawColumns.length === 0 || rawColumns.length > 2_000)) {
+    throw new ApiFailure("PROTOCOL_ERROR");
+  }
+  const { columns, rows } = checkedBagPrefix(rawColumns, rawRows, total_rows, total_multiplicity);
+  return {
+    instance_id: String(value.instance_id), run_id: String(value.run_id), published_commit: String(value.published_commit),
+    view_id: viewId, generation, event_cursor: { run_id: String(cursor.run_id), sequence: cursor.sequence },
+    total_rows, total_multiplicity, preview: preview === 0 ? null : { columns, rows },
+  };
 }
 
 function checkedReceipt(value: unknown, published: unknown): Receipt {
@@ -1221,13 +1256,15 @@ export class LocalClient {
     return this.#readJson(await this.#fetch(path, signal, body), signal);
   }
 
-  async #readJson(response: Response, signal?: AbortSignal, limit?: number): Promise<unknown> {
+  async #readJson(response: Response, signal?: AbortSignal, limit?: number,
+    limitCode?: "PROTOCOL_ERROR" | "RESPONSE_LIMIT"): Promise<unknown> {
     if (response.status === 401) throw new ApiFailure("UNAUTHORIZED", undefined, 401);
     let payload: unknown;
     try {
-      payload = limit === undefined ? await response.json() : await boundedJson(response, limit);
+      payload = limit === undefined ? await response.json() : await boundedJson(response, limit, limitCode);
     } catch (error) {
       if (signal?.aborted) throw error;
+      if (limitCode === "RESPONSE_LIMIT" && error instanceof ApiFailure && error.code === limitCode) throw error;
       throw new ApiFailure("PROTOCOL_ERROR");
     }
     if (!response.ok) {
@@ -1908,6 +1945,27 @@ export class LocalClient {
     }
     materializedResult(value, 10_000);
     return value as unknown as Snapshot;
+  }
+
+  async viewSummary(viewId: string, generation: string, expected: Cut,
+    { signal, countsOnly = false }: { signal?: AbortSignal; countsOnly?: boolean } = {}): Promise<ViewSummary> {
+    if (!id(viewId) || !integer(generation, 1n, MAX_U64)) throw new ApiFailure("PROTOCOL_ERROR");
+    const read = async (preview: 0 | 10) => {
+      const response = await this.#fetch(`/views/${viewId}/summary/${preview}`, signal);
+      const value = cut(await this.#readJson(response, signal, preview ? VIEW_SUMMARY_BYTES : VIEW_SUMMARY_COUNTS_BYTES,
+        response.ok ? "RESPONSE_LIMIT" : "PROTOCOL_ERROR"), expected);
+      return checkedViewSummary(value, viewId, generation, preview);
+    };
+    if (countsOnly) return read(0);
+    try {
+      return await read(10);
+    } catch (error) {
+      if (!signal?.aborted && error instanceof ApiFailure && error.code === "RESPONSE_LIMIT" &&
+          (error.serverStatus === undefined || error.serverStatus === 413)) {
+        return read(0);
+      }
+      throw error;
+    }
   }
 
   async openSnapshot(viewId: string, expected: Cut, pageSize: number, signal?: AbortSignal): Promise<SnapshotPage> {

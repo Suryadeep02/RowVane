@@ -37,6 +37,7 @@ import type { SourceBatchSession } from "./source-batch-tracking.ts";
 import { clearSourceBatchTracking, readSourceBatchTracking, saveSourceBatchTracking, tabSourceBatchStorage } from "./source-batch-tracking.ts";
 import { TableBrowser } from "./table-browser.tsx";
 import { FollowResult } from "./follow-result.tsx";
+import { LiveReportSummary } from "./live-report-summary.tsx";
 import { HelpPanel } from "./help-panel.tsx";
 import { CsvImportReviewPanel } from "./csv-import-review-panel.tsx";
 import { PostgresAuditPanel } from "./postgres-audit-panel.tsx";
@@ -518,6 +519,7 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
   const views = catalogViews(catalog);
   const tables = catalogTables(catalog);
   const selected = views.find((entry) => entry.view_id === inspection.selected);
+  const summaryMode = Boolean(inspection.wholeLimit) && writerStatus.capabilities.includes("view_summary");
   const lifecycle = inspection.status.lifecycle.replaceAll("_", " ");
   const connectionLabel = refreshError ? "Stale" : traceUncertain ? "Live updates unconfirmed" : busy ? "Refreshing" : "Connected";
   const connectionAnnouncement = refreshError ? "The workspace may be stale." : traceUncertain
@@ -748,15 +750,22 @@ function WorkspaceApp({ client, status, connection, reconnectButton, reconnect, 
                       {writerStatus.capabilities.includes("live_commit_trace") && selected && snapshot &&
                         snapshot.instance_id === cut.instance_id && snapshot.run_id === cut.run_id &&
                         snapshot.view_id === selected.view_id && snapshot.generation === selected.generation &&
-                        <FollowResult key={connection + ":" + cut.run_id + ":" + selected.view_id + ":" + selected.generation}
-                          client={client} snapshot={snapshot} target={evidenceLatest} traceUncertain={traceUncertain}
-                          busy={busy} wholeLimit={!!inspection.wholeLimit} onSnapshot={acceptFollowSnapshot}
-                          onLimit={followWholeLimit} openTrace={() => {
-                            setPage("Trace");
-                            requestAnimationFrame(() => content.current?.focus());
-                          }} />}
+                        <div className="follow-controls" hidden={summaryMode}>
+                          <FollowResult key={connection + ":" + cut.run_id + ":" + selected.view_id + ":" + selected.generation}
+                            client={client} snapshot={snapshot} target={evidenceLatest} traceUncertain={traceUncertain}
+                            busy={busy} wholeLimit={!!inspection.wholeLimit} onSnapshot={acceptFollowSnapshot}
+                            onLimit={followWholeLimit} openTrace={() => {
+                              setPage("Trace");
+                              requestAnimationFrame(() => content.current?.focus());
+                            }} />
+                        </div>}
                     </div>
                   )}
+                  {selected && summaryMode &&
+                    <LiveReportSummary key={`${connection}:${cut.run_id}:${selected.view_id}:${selected.generation}`}
+                      client={client} viewId={selected.view_id} generation={selected.generation} target={evidenceLatest}
+                      canFollow={writerStatus.capabilities.includes("live_commit_trace")}
+                      traceUncertain={traceUncertain} workspaceStale={Boolean(refreshError)} busy={busy} openTrace={() => openPage("Trace")} />}
                   {selected && <WorkspaceResults key={`${connection}:${status.run_id}:${selected.view_id}`} client={client}
                     viewId={selected.view_id} cut={cut} snapshot={snapshot} wholeLimit={inspection.wholeLimit}
                     paging={inspection.status.capabilities.includes("snapshot_paging")}
@@ -948,6 +957,7 @@ function WorkspaceResults({ client, viewId, cut, snapshot, wholeLimit, paging, e
     {(paging || wholeLimit) && <section className="panel snapshot-tools" aria-label="Snapshot paging">
       <h2>Snapshot tools</h2>
       {wholeLimit && <p>This result exceeds the whole snapshot limit.</p>}
+      {wholeLimit && snapshot && !display && <p>Last complete result at commit {snapshot.published_commit}, generation {snapshot.generation}.</p>}
       {paging && <div className="editor-actions">
         <button type="button" aria-disabled={pending} onClick={() => { void interact("open"); }}>
           {display ? "Open fresh snapshot" : "Open paged snapshot"}
